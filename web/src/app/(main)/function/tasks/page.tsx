@@ -48,6 +48,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { RoleLLMSelectors, type TaskAgentRole } from "@/components/role-llm-selectors";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -129,10 +130,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { intlLocale, t } from "@/i18n";
-import { setVisibleInterval } from "@/lib/polling";
+import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { parseTaskMaxWorkersInput } from "@/lib/task-workers";
 import type {
   AssetInterceptRuleInput,
   TaskCredentialInput,
@@ -468,21 +470,28 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  const [loadGate] = React.useState(createLatestRequestGate);
 
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((r) => {
+  const load = React.useCallback(
+    async (opts?: { background?: boolean }) => {
+      const seq = loadGate.begin(opts);
+      if (seq === null) return;
+      try {
+        const r = await api.tasks();
+        if (!loadGate.isCurrent(seq)) return;
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
         setTasks(next);
-      })
-      .catch(() => {
+      } catch {
         // Polling is best-effort; the next interval retries automatically.
-      });
-  }, []);
+      } finally {
+        loadGate.finish(seq);
+      }
+    },
+    [loadGate],
+  );
 
   const loadCategories = React.useCallback(() => {
     api
@@ -497,20 +506,24 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
     loadCategories();
-    const stopPolling = setVisibleInterval(load, POLL_MS);
-    return stopPolling;
-  }, [load, loadCategories]);
+    const stopPolling = setVisibleInterval(() => load({ background: true }), POLL_MS);
+    return () => {
+      stopPolling();
+      loadGate.reset();
+    };
+  }, [load, loadCategories, loadGate]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
     loadCategories();
-    load();
+    void load();
   }, [load, loadCategories]);
 
   const applyTaskCategoryMove = React.useCallback(
     (taskID: string, category: TaskCategory | null) => {
+      loadGate.reset();
       setTasks((current) => {
         const next = current.map((task) =>
           task.id === taskID ? { ...task, category_id: category?.id, category_name: category?.name } : task,
@@ -520,7 +533,7 @@ export default function TasksPage() {
       });
       loadCategories();
     },
-    [loadCategories],
+    [loadCategories, loadGate],
   );
 
   React.useEffect(() => {
@@ -725,25 +738,30 @@ export default function TasksPage() {
 
   const archiveSelectedTasks = React.useCallback(async () => {
     if (archivableTaskIDs.length === 0) return;
-    const result = await api.archiveTasks(archivableTaskIDs);
-    const succeeded = result.items.filter((item) => item.ok);
-    const failed = result.items.filter((item) => !item.ok);
-    if (succeeded.length > 0) toast.success(t("Queued {count} tasks for archiving", { count: succeeded.length }));
-    if (failed.length > 0) {
-      toast.error(
-        t("{count} tasks could not be archived: {details}", {
-          count: failed.length,
-          details: failed
-            .slice(0, 3)
-            .map((item) => `#${item.id} (${item.error || t("state changed")})`)
-            .join("; "),
-        }),
-      );
+    try {
+      const result = await api.archiveTasks(archivableTaskIDs);
+      const succeeded = result.items.filter((item) => item.ok);
+      const failed = result.items.filter((item) => !item.ok);
+      if (succeeded.length > 0) toast.success(t("Queued {count} tasks for archiving", { count: succeeded.length }));
+      if (failed.length > 0) {
+        toast.error(
+          t("{count} tasks could not be archived: {details}", {
+            count: failed.length,
+            details: failed
+              .slice(0, 3)
+              .map((item) => `#${item.id} (${item.error || t("state changed")})`)
+              .join("; "),
+          }),
+        );
+      }
+      setSelectedIds(new Set());
+      setActiveTab("archived");
+      lastRef.current = "";
+      load();
+    } catch (error) {
+      toast.error(t("Archive failed: {error}", { error: (error as Error).message }));
+      throw error;
     }
-    setSelectedIds(new Set());
-    setActiveTab("archived");
-    lastRef.current = "";
-    load();
   }, [archivableTaskIDs, load]);
 
   const controlSelectedTasks = React.useCallback(
@@ -1253,8 +1271,8 @@ function ConcurrencySettingsDialog() {
         <div className="grid gap-5 py-2">
           <div className="flex items-center justify-between gap-4">
             <div className="grid gap-1">
-              <Label htmlFor="task-concurrency-enabled">{t("Enable task concurrency limit")}</Label>
-              <span className="text-muted-foreground text-xs">{t("Off by default")}</span>
+              <Label htmlFor="task-concurrency-enabled">{t("Limit concurrent tasks")}</Label>
+              <span className="text-muted-foreground text-xs">{t("Off by default (unlimited)")}</span>
             </div>
             <Switch id="task-concurrency-enabled" checked={enabled} onCheckedChange={setEnabled} disabled={loading} />
           </div>
@@ -1680,6 +1698,8 @@ function ArchiveConfirmDialog({
               try {
                 await onConfirm();
                 setOpen(false);
+              } catch {
+                // Error already surfaced by onConfirm; keep dialog open for retry.
               } finally {
                 setPending(false);
               }
@@ -1726,6 +1746,8 @@ function ControlledArchiveConfirmDialog({
               try {
                 await onConfirm(task);
                 onOpenChange(false);
+              } catch {
+                // Error already surfaced by onConfirm; keep dialog open for retry.
               } finally {
                 setPending(false);
               }
@@ -1837,6 +1859,8 @@ function ArchiveDeleteDialog({
               try {
                 await onConfirm();
                 setOpen(false);
+              } catch {
+                // Error already surfaced by onConfirm; keep dialog open for retry.
               } finally {
                 setPending(false);
               }
@@ -1854,6 +1878,7 @@ function ArchiveDeleteDialog({
 function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [archives, setArchives] = React.useState<TaskArchive[]>([]);
   const [query, setQuery] = React.useState("");
+  const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [stateFilter, setStateFilter] = React.useState("all");
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(20);
@@ -1861,45 +1886,71 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
   const pendingRestoreIDs = React.useRef(new Set<number>());
+  const [loadGate] = React.useState(createLatestRequestGate);
 
-  const load = React.useCallback(async () => {
-    try {
-      const result = await api.taskArchives({
-        page,
-        size: pageSize,
-        q: query.trim(),
-        state: stateFilter === "all" ? undefined : stateFilter,
-      });
-      setArchives(result.items);
-      setTotal(result.total);
-      setSelected((current) => {
-        const visible = new Set(result.items.map((archive) => archive.id));
-        return new Set([...current].filter((id) => visible.has(id)));
-      });
-      const pending = [...pendingRestoreIDs.current];
-      if (pending.length > 0) {
-        const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
-        let restored = false;
-        states.forEach((state, index) => {
-          if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
-          if (!state.reason.message.includes("archive not found")) return;
-          pendingRestoreIDs.current.delete(pending[index]);
-          restored = true;
+  React.useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) return;
+    const timer = setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [query, debouncedQuery]);
+
+  const load = React.useCallback(
+    async (opts?: { background?: boolean }) => {
+      const seq = loadGate.begin(opts);
+      if (seq === null) return;
+      try {
+        const result = await api.taskArchives({
+          page,
+          size: pageSize,
+          q: debouncedQuery,
+          state: stateFilter === "all" ? undefined : stateFilter,
         });
-        if (restored) onChanged();
+        if (!loadGate.isCurrent(seq)) return;
+        setArchives(result.items);
+        setTotal(result.total);
+        setSelected((current) => {
+          const visible = new Set(result.items.map((archive) => archive.id));
+          return new Set([...current].filter((id) => visible.has(id)));
+        });
+        const pending = [...pendingRestoreIDs.current];
+        if (pending.length > 0) {
+          const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
+          if (!loadGate.isCurrent(seq)) return;
+          let restored = false;
+          states.forEach((state, index) => {
+            if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
+            if (!state.reason.message.includes("archive not found")) return;
+            pendingRestoreIDs.current.delete(pending[index]);
+            restored = true;
+          });
+          if (restored) onChanged();
+        }
+      } catch (error) {
+        if (!loadGate.isCurrent(seq)) return;
+        if (!opts?.background) {
+          toast.error(t("Failed to load the archive list: {error}", { error: (error as Error).message }));
+        }
+      } finally {
+        if (loadGate.finish(seq)) {
+          setLoading(false);
+        }
       }
-    } catch (error) {
-      toast.error(t("Failed to load the archive list: {error}", { error: (error as Error).message }));
-    } finally {
-      setLoading(false);
-    }
-  }, [onChanged, page, pageSize, query, stateFilter]);
+    },
+    [debouncedQuery, loadGate, onChanged, page, pageSize, stateFilter],
+  );
 
   React.useEffect(() => {
     void load();
-    const stopPolling = setVisibleInterval(() => void load(), 2_000);
-    return stopPolling;
-  }, [load]);
+    const stopPolling = setVisibleInterval(() => load({ background: true }), 2_000);
+    return () => {
+      stopPolling();
+      loadGate.reset();
+    };
+  }, [load, loadGate]);
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -2001,7 +2052,6 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
               value={query}
               onChange={(event) => {
                 setQuery(event.target.value);
-                setPage(1);
               }}
               placeholder={t("Search task name / description / ID")}
               className="pl-8"
@@ -3307,6 +3357,9 @@ function CreateTaskSheet({
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [llmRotate, setLLMRotate] = React.useState(false);
+  const [roleLLMProfiles, setRoleLLMProfiles] = React.useState<Record<string, number>>({});
+  const [maxWorkersInput, setMaxWorkersInput] = React.useState("");
+  const [globalDefaultWorkers, setGlobalDefaultWorkers] = React.useState<number>(3);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // task-level timeout (minutes); empty/0 = no limit
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner heartbeat (minutes); default 10, minimum 10 (matching the backend)
@@ -3331,7 +3384,7 @@ function CreateTaskSheet({
     window.history.replaceState(null, "", url);
   }, []);
 
-  // load LLM profiles once for the create-task profile picker.
+  // load LLM profiles, companies, and global worker default for the create-task drawer.
   React.useEffect(() => {
     api
       .llmProfiles()
@@ -3341,7 +3394,22 @@ function CreateTaskSheet({
       .companies()
       .then(setCompanies)
       .catch(() => setCompanies([]));
+    api
+      .settings()
+      .then((s) => {
+        if (s.workers && s.workers > 0) setGlobalDefaultWorkers(s.workers);
+      })
+      .catch(() => {});
   }, []);
+
+  const handleRoleOverrideChange = (role: TaskAgentRole, profileId: number | null) => {
+    setRoleLLMProfiles((prev) => {
+      const next = { ...prev };
+      if (profileId && profileId > 0) next[role] = profileId;
+      else delete next[role];
+      return next;
+    });
+  };
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3367,13 +3435,19 @@ function CreateTaskSheet({
 
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
-      toast.error(t("Please fill in the description and goal"));
+      toast.error(t("Please fill in the target & context and goal"));
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
       toast.error(t("Link up to {count} source tasks", { count: MAX_SOURCE_TASKS }));
       return;
     }
+    const parsedWorkers = parseTaskMaxWorkersInput(maxWorkersInput);
+    if (!parsedWorkers.ok) {
+      toast.error(t("Enter a worker count of at least 1, or leave empty for global default"));
+      return;
+    }
+    const parsedMaxWorkers = parsedWorkers.value;
     setCreating(true);
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
@@ -3385,6 +3459,8 @@ function CreateTaskSheet({
         goal: goal.trim(),
         llmProfileIds: llmProfileIDs.map(Number),
         llmRotate,
+        roleLlmProfiles: roleLLMProfiles,
+        maxWorkers: parsedMaxWorkers,
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
         timeoutSeconds: timeoutSec,
@@ -3408,6 +3484,8 @@ function CreateTaskSheet({
       setCompanyIDs([]);
       setLLMProfileIDs([]);
       setLLMRotate(false);
+      setRoleLLMProfiles({});
+      setMaxWorkersInput("");
       setTimeoutMin("");
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
@@ -3424,6 +3502,10 @@ function CreateTaskSheet({
       setCreating(false);
     }
   }
+
+  const roleOverrideCount = Object.values(roleLLMProfiles).filter((id) => id > 0).length;
+  const modelsParallelBadgeCount = llmProfileIDs.length + roleOverrideCount + (maxWorkersInput.trim() ? 1 : 0);
+  const scopeAccessBadgeCount = sourceTaskIDs.length + companyIDs.length + interceptRules.length + credentials.length;
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>
@@ -3462,36 +3544,40 @@ function CreateTaskSheet({
               }}
               portalContainer={sheetContentRef}
             />
-            <div className="grid gap-2">
-              <Label htmlFor="name">{t("Name (optional)")}</Label>
-              <Input
-                id="name"
-                placeholder={t("A recognizable name for the task, e.g. Acme website penetration test")}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="name">{t("Name (optional)")}</Label>
+                <Input
+                  id="name"
+                  placeholder={t("A recognizable name for the task, e.g. Acme website penetration test")}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </div>
+              <Field>
+                <FieldLabel htmlFor="task-category">{t("Task category")}</FieldLabel>
+                <CategoryPicker
+                  categories={categories}
+                  value={categoryID}
+                  onValueChange={setCategoryID}
+                  onCategoryCreated={onCategoriesChanged}
+                  portalContainer={sheetContentRef}
+                />
+              </Field>
             </div>
-            <Field>
-              <FieldLabel htmlFor="task-category">{t("Task category")}</FieldLabel>
-              <CategoryPicker
-                categories={categories}
-                value={categoryID}
-                onValueChange={setCategoryID}
-                onCategoryCreated={onCategoriesChanged}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>{t("Optional, single category; used for task list filtering and archiving, never affecting agent execution.")}</FieldDescription>
-            </Field>
             <div className="grid gap-2">
-              <Label htmlFor="description">{t("Description")}</Label>
+              <Label htmlFor="description">{t("Target & context")}</Label>
               <Textarea
                 id="description"
                 className="min-h-32"
-                placeholder={t("Test target and background, e.g. test the example.com site")}
+                placeholder={t("URLs, IPs, domains, architecture, constraints, or background notes — e.g. https://app.example.com (React + Node API, staging env)")}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
               />
-              {/* Upload files (multi-select): staged under drafts/, with absolute paths appended to the description above so the worker can open them with Read/Bash. */}
+              <p className="text-muted-foreground text-xs">
+                {t("Extracts initial target assets and gives agents background context and reference files for the engagement.")}
+              </p>
+              {/* Upload reference files (multi-select): staged under drafts/, with absolute paths appended to target & context so agents can open them with Read/Bash. */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}
@@ -3508,56 +3594,109 @@ function CreateTaskSheet({
                   disabled={uploading}
                 >
                   {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
-                  {t("Upload files")}
+                  {t("Attach reference files")}
                 </Button>
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
-                    ? t("{count} files uploaded; their absolute paths were appended to the end of the description (editable)", {
+                    ? t("{count} reference files attached; paths appended above (editable)", {
                         count: uploadCount,
                       })
-                    : t("Multi-select; after upload, absolute file paths are appended to the description for the worker to open with Read/Bash")}
+                    : t("OpenAPI specs, binaries, wordlists, or notes — paths are appended above for agents to inspect via Read/Bash")}
                 </span>
               </div>
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="goal">{t("Goal")}</Label>
+              <Label htmlFor="goal">{t("Goal (success criteria)")}</Label>
               <Textarea
                 id="goal"
-                className="min-h-32"
-                placeholder={t("What to achieve, e.g. gain admin panel access or server privileges")}
+                className="min-h-28"
+                placeholder={t("Concrete result that proves completion — e.g. prove unauthorized access to /admin or obtain RCE on the API host")}
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
               />
+              <p className="text-muted-foreground text-xs">
+                {t("Decomposed into verifiable goals; drives the Planner and determines when the task is judged complete.")}
+              </p>
             </div>
+
+            {/* Accordion 1: Models & parallelism */}
             <Collapsible>
               <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
                 <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
-                {t("Context & scope")}
-                {sourceTaskIDs.length + companyIDs.length + interceptRules.length + llmProfileIDs.length + credentials.length > 0 && (
+                {t("Models & parallelism")}
+                {modelsParallelBadgeCount > 0 && (
                   <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
-                    {sourceTaskIDs.length + companyIDs.length + interceptRules.length + llmProfileIDs.length + credentials.length}
+                    {modelsParallelBadgeCount}
                   </Badge>
                 )}
                 <span className="text-muted-foreground ml-auto text-xs font-normal">
-                  {t("Linked tasks")} · {t("LLM")} · {t("Credentials")}
+                  {t("Workers")} · {t("LLM chain")} · {t("By role")}
                 </span>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
-            <Field>
-              <FieldLabel htmlFor="source-tasks">{t("Linked tasks")}</FieldLabel>
-              <SourceTaskPicker
-                tasks={tasks}
-                value={sourceTaskIDs}
-                onValueChange={setSourceTaskIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                {t(
-                  "Link up to {count} tasks. Live, read-only inheritance of the selected tasks' persistent blackboards, asset scope, and related traffic; the new task writes to its own blackboard.",
-                  { count: MAX_SOURCE_TASKS },
+                <div className="grid gap-2">
+                  <Label htmlFor="task-max-workers-create">{t("Parallel workers")}</Label>
+                  <Input
+                    id="task-max-workers-create"
+                    type="text"
+                    inputMode="numeric"
+                    className="w-56"
+                    placeholder={t("Default ({count} global)", { count: globalDefaultWorkers })}
+                    value={maxWorkersInput}
+                    onChange={(e) => setMaxWorkersInput(e.target.value)}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    {t("Leave empty to inherit the global default ({count}). No hard upper limit — adjustable live while the task runs.", {
+                      count: globalDefaultWorkers,
+                    })}
+                  </p>
+                </div>
+                <Field>
+                  <FieldLabel htmlFor="llm-profiles">{t("Task LLM config chain")}</FieldLabel>
+                  <TaskLLMProfileChain
+                    profiles={profiles}
+                    value={llmProfileIDs}
+                    rotate={llmRotate}
+                    onRotateChange={setLLMRotate}
+                    hasWorkerRoleOverride={(roleLLMProfiles.worker ?? 0) > 0}
+                    onValueChange={setLLMProfileIDs}
+                    inputId="llm-profiles"
+                    portalContainer={sheetContentRef}
+                  />
+                  <FieldDescription>
+                    {t("Task choices outrank global defaults. Reorder profiles for worker rotation or ordered failover.")}
+                  </FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel>{t("Override models by role (optional)")}</FieldLabel>
+                  <RoleLLMSelectors
+                    profiles={profiles}
+                    value={roleLLMProfiles}
+                    onChange={handleRoleOverrideChange}
+                    inheritLabel={llmProfileIDs.length > 0 ? t("Follow task chain") : t("Follow global role / active model")}
+                  />
+                  <FieldDescription>
+                    {t("Pin specific models for Planner, Workers, or Main agent on this task. Overrides both the task chain and global defaults.")}
+                  </FieldDescription>
+                </Field>
+              </CollapsibleContent>
+            </Collapsible>
+
+            {/* Accordion 2: Scope, access & inheritance */}
+            <Collapsible>
+              <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
+                <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
+                {t("Scope, access & inheritance")}
+                {scopeAccessBadgeCount > 0 && (
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
+                    {scopeAccessBadgeCount}
+                  </Badge>
                 )}
-              </FieldDescription>
-            </Field>
+                <span className="text-muted-foreground ml-auto text-xs font-normal">
+                  {t("Companies")} · {t("Rules")} · {t("Credentials")} · {t("Linked tasks")}
+                </span>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="grid gap-5 pt-5">
             <Field>
               <FieldLabel htmlFor="task-companies">{t("Linked company asset scope")}</FieldLabel>
               <CompanyPicker
@@ -3579,21 +3718,6 @@ function CreateTaskSheet({
                 {t(
                   "Applies to this task only and is not written to global rules. Evaluation order: \"Block\" rules (including global ones) match first, and a hit forbids testing; with no hit and \"Allow\" rules configured for this task, an asset must match an allow rule to be permitted, otherwise testing is likewise forbidden; with no allow rules configured, no whitelist is active.",
                 )}
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="llm-profiles">{t("LLM config chain")}</FieldLabel>
-              <TaskLLMProfileChain
-                profiles={profiles}
-                value={llmProfileIDs}
-                rotate={llmRotate}
-                onRotateChange={setLLMRotate}
-                onValueChange={setLLMProfileIDs}
-                inputId="llm-profiles"
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                {t("Reorder profiles to choose worker rotation order or failover priority. Saving the chain resets exhausted profiles.")}
               </FieldDescription>
             </Field>
             <Field>
@@ -3649,6 +3773,21 @@ function CreateTaskSheet({
                 )}
               </FieldDescription>
             </Field>
+            <Field>
+              <FieldLabel htmlFor="source-tasks">{t("Linked tasks")}</FieldLabel>
+              <SourceTaskPicker
+                tasks={tasks}
+                value={sourceTaskIDs}
+                onValueChange={setSourceTaskIDs}
+                portalContainer={sheetContentRef}
+              />
+              <FieldDescription>
+                {t(
+                  "Link up to {count} tasks. Live, read-only inheritance of the selected tasks' persistent blackboards, asset scope, and related traffic; the new task writes to its own blackboard.",
+                  { count: MAX_SOURCE_TASKS },
+                )}
+              </FieldDescription>
+            </Field>
               </CollapsibleContent>
             </Collapsible>
 
@@ -3701,11 +3840,11 @@ function CreateTaskSheet({
                       checked={seedFirstIntent}
                       onCheckedChange={(v) => setSeedFirstIntent(!!v)}
                     />
-                    {t("Dispatch the first intent directly (description + goal)")}
+                    {t("Start working immediately (skip initial planning)")}
                   </label>
                   <p className="text-muted-foreground text-xs">
                     {t(
-                      "When enabled, the \"description + goal\" is dispatched as one intent right at creation; the worker starts without waiting for the first planning round and the planner takes over afterwards to judge/follow up. Recommended for settings like CTF where one run usually solves it directly; disabled follows the standard plan-then-execute flow.",
+                      "Sends your description and goal straight to a worker at creation without waiting for the Planner's first round; the Planner takes over afterward. Great for focused tasks like CTFs; leave off for normal plan-first workflows.",
                     )}
                   </p>
                 </div>
@@ -3716,11 +3855,11 @@ function CreateTaskSheet({
                       checked={coverageEnabled}
                       onCheckedChange={(v) => setCoverageEnabled(!!v)}
                     />
-                    {t("Asset coverage feature")}
+                    {t("Track asset coverage")}
                   </label>
                   <p className="text-muted-foreground text-xs">
                     {t(
-                      "On by default: computes and displays test coverage, shows testing progress on the situational graph, and automatically accumulates the test scope. When off, coverage is no longer computed or displayed, the situational graph shows assets without progress, and agents no longer receive scope-related tools. Disabling does not affect \"Linked company asset scope\".",
+                      "On by default: tracks testing progress on the graph and automatically expands the task's asset scope. Turn off to disable coverage tracking and scope-tracking tools (linked company scope is unaffected).",
                     )}
                   </p>
                 </div>

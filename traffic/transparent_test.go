@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -576,4 +578,165 @@ func TestTransparentTCPByteCapsTruncationBlobSpillAndConcurrency(t *testing.T) {
 		t.Fatalf("want 3 recorded streams (1 big + 2 concurrent), got %d", len(all))
 	}
 	_ = strconv.Itoa(len(all))
+}
+
+// TRAFFIC-006: TransparentTCPConfig.withDefaults must default DialContext to
+// intercept.PinnedDialer("transparent", false) so a TargetScope on BaseContext
+// is enforced by default (matching SOCKS5Config.withDefaults).
+func TestTransparentTCPDefaultDialerEnforcesTargetScope(t *testing.T) {
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+
+	var upstreamHits atomic.Int32
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			upstreamHits.Add(1)
+			_ = c.Close()
+		}
+	}()
+	targetAddr := ln.Addr().(*net.TCPAddr)
+
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	// Leave DialContext nil so withDefaults() installs intercept.PinnedDialer.
+	listenAddr, err := tr.StartTransparentTCP(TransparentTCPConfig{
+		Addr: "127.0.0.1:0",
+		BaseContext: func() context.Context {
+			return intercept.WithTargetScope(context.Background(), intercept.TargetScope{
+				TaskID:      "transparent-default-dialer",
+				Enabled:     func() bool { return true },
+				Interceptor: nil, // forces TARGET_GATE_UNAVAILABLE from PinnedDialer
+			})
+		},
+		origDst: func(net.Conn) (net.IP, int, error) {
+			return targetAddr.IP.To4(), targetAddr.Port, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := net.DialTimeout("tcp4", listenAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("expected connection blocked by default PinnedDialer to close without data")
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream received %d connections despite active TargetScope", upstreamHits.Load())
+	}
+}
+
+// R6-TRF-03: TransparentTCPConfig.IdleTimeout must only close a stream when
+// neither direction transfers bytes for IdleTimeout, keeping active asymmetric
+// or unidirectional transfers alive without premature FIN from the silent side.
+func TestTransparentTCPIdleTimeoutSurvivesActiveUnidirectionalTransfer(t *testing.T) {
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+
+	const (
+		idleTimeout = 120 * time.Millisecond
+		chunks      = 8
+		chunkDelay  = 40 * time.Millisecond // ~320ms total > 2.5x idleTimeout
+		chunkData   = "transparent-data"
+		finalAck    = "TRANSPARENT-ACK"
+	)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	targetAddr := ln.Addr().(*net.TCPAddr)
+
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		want := strings.Repeat(chunkData, chunks)
+		if string(got) != want {
+			serverErr <- fmt.Errorf("server received %d bytes, want %d", len(got), len(want))
+			return
+		}
+		if _, err := conn.Write([]byte(finalAck)); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	listenAddr, err := tr.StartTransparentTCP(TransparentTCPConfig{
+		Addr:        "127.0.0.1:0",
+		IdleTimeout: idleTimeout,
+		origDst: func(net.Conn) (net.IP, int, error) {
+			return targetAddr.IP.To4(), targetAddr.Port, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := net.DialTimeout("tcp4", listenAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	for i := 0; i < chunks; i++ {
+		if _, err := c.Write([]byte(chunkData)); err != nil {
+			t.Fatalf("write chunk %d: %v", i, err)
+		}
+		if i+1 < chunks {
+			time.Sleep(chunkDelay)
+		}
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ack, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("read final ack: %v", err)
+	}
+	if string(ack) != finalAck {
+		t.Fatalf("final ack = %q, want %q", string(ack), finalAck)
+	}
+	if serr := <-serverErr; serr != nil {
+		t.Fatalf("server error: %v", serr)
+	}
 }

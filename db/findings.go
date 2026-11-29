@@ -1,11 +1,13 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -418,20 +420,30 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	defer tx.Rollback()
 
-	// Acquire ROW EXCLUSIVE on exploration_anchors before FOR SHARE on tasks
-	// to match the canonical assets/exploration_anchors -> tasks lock order
-	// used by DeleteTaskCascadePrepared and CompleteTaskArchive.
+	// Acquire ROW EXCLUSIVE on exploration_anchors, then FOR SHARE on the
+	// owning tasks row before locking findings and exploration_nodes so
+	// AddFindingFollowUpIntent follows the canonical exploration_anchors ->
+	// tasks -> findings -> exploration_nodes lock order used by DeleteFinding,
+	// LockFindingEvidenceTx, SoftDeleteIntent, CancelIntent, and
+	// DeleteTaskCascadePrepared.
 	if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+		return 0, Activity{}, err
+	}
+
+	var taskID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(&taskID); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, Activity{}, ErrFindingOriginUnavailable
+		}
 		return 0, Activity{}, err
 	}
 
 	var liveNodeID int64
 	err = tx.QueryRow(`SELECT n.id
 		FROM findings f
-		JOIN tasks t ON t.id=f.task_id
-		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
-		WHERE f.id=$1 AND f.node_id=$2 AND t.exploration_id=$3 AND n.kind='finding'
-		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID)
+		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=$3
+		WHERE f.id=$1 AND f.node_id=$2 AND f.task_id=$4 AND n.kind='finding'
+		FOR SHARE OF f, n`, findingID, findingNodeID, s.expID, taskID).Scan(&liveNodeID)
 	if err == sql.ErrNoRows {
 		return 0, Activity{}, ErrFindingOriginUnavailable
 	}
@@ -789,14 +801,22 @@ type FindingReportStateBatchResult struct {
 // others; a database error rolls the whole batch back. No notification event
 // is written — status-change pushes stay on findings.status.
 func (d *DB) SetFindingReportStates(ctx context.Context, ids []int64, state string) ([]FindingReportStateBatchResult, error) {
-	out := make([]FindingReportStateBatchResult, 0, len(ids))
+	out := make([]FindingReportStateBatchResult, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	order := sortedFindingIDIndices(ids)
 	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		for _, id := range ids {
+		if err := lockFindingTasksShareTx(ctx, tx, ids); err != nil {
+			return err
+		}
+		for _, idx := range order {
+			id := ids[idx]
 			from, found, changed, err := setFindingReportStateTx(ctx, tx, id, state)
 			if err != nil {
 				return err
 			}
-			out = append(out, FindingReportStateBatchResult{ID: id, From: from, Found: found, Changed: changed})
+			out[idx] = FindingReportStateBatchResult{ID: id, From: from, Found: found, Changed: changed}
 		}
 		return nil
 	})
@@ -804,6 +824,43 @@ func (d *DB) SetFindingReportStates(ctx context.Context, ids []int64, state stri
 		return nil, err
 	}
 	return out, nil
+}
+
+// lockFindingTasksShareTx locks the distinct owning tasks rows FOR SHARE in
+// ascending task id order before bulk finding updates lock findings FOR UPDATE,
+// enforcing the canonical tasks -> findings -> exploration_nodes lock order
+// against DeleteTaskCascadePrepared and CompleteTaskArchive.
+func lockFindingTasksShareTx(ctx context.Context, tx *sql.Tx, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM tasks
+WHERE id IN (SELECT DISTINCT task_id FROM findings WHERE id = ANY($1::bigint[]) AND task_id IS NOT NULL)
+ORDER BY id FOR SHARE`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
+// sortedFindingIDIndices returns positions of ids ordered by ascending finding
+// id (preserving original position for duplicates) so bulk updates lock
+// findings deterministically while returning results in the caller's order.
+func sortedFindingIDIndices(ids []int64) []int {
+	order := make([]int, len(ids))
+	for i := range ids {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := cmp.Compare(ids[a], ids[b]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return order
 }
 
 func setFindingReportStateTx(ctx context.Context, tx *sql.Tx, id int64, state string) (from string, found bool, changed bool, err error) {

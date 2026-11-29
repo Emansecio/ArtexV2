@@ -28,18 +28,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import type {
   Activity,
-  Agent,
   ConvTokenSummary,
   Finding,
   InterceptPending,
   LLMProfile,
-  MCPServer,
   Settings,
-  SkillItem,
   Stats,
   Task,
-  TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -150,15 +145,10 @@ export default function DashboardPage() {
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
   const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
   const [loaded, setLoaded] = React.useState(false);
   const [tasksLoaded, setTasksLoaded] = React.useState(false);
@@ -190,7 +180,8 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // The remaining fast sources stay batched so one poll causes a single render,
+  // while Promise.allSettled isolates failures across independent panels.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -198,18 +189,23 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [fPage, fStats, stats, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const [fPageRes, fStatsRes, statsRes, pendingRes, activityRes, convTokensRes] = await Promise.allSettled([
           api.findingsPage({ page: 1, pageSize: 8 }),
-          api.findingStats().catch(() => null),
+          api.findingStats(),
           api.stats(),
           api.interceptPending(),
           api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
           api.conversationTokens(),
         ]);
         if (!alive) return;
-        setFindings(fPage.items ?? []);
-        setFindingTotal(fStats?.total ?? fPage.total ?? (fPage.items?.length ?? 0));
+        const fPage = fPageRes.status === "fulfilled" ? fPageRes.value : null;
+        const fStats = fStatsRes.status === "fulfilled" ? fStatsRes.value : null;
+        if (fPage) {
+          setFindings(fPage.items ?? []);
+        }
+        if (fStats || fPage) {
+          setFindingTotal(fStats?.total ?? fPage?.total ?? (fPage?.items?.length ?? 0));
+        }
         if (fStats) {
           setFindingSev({
             critical: fStats.critical ?? 0,
@@ -218,14 +214,19 @@ export default function DashboardPage() {
             low: fStats.low ?? 0,
           });
         }
-        setStats(stats);
-        if (stats?.asset_counts) setAssetCounts(stats.asset_counts);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-      } catch {
-        // Preserve stale data and retry on the next interval.
+        if (statsRes.status === "fulfilled") {
+          setStats(statsRes.value);
+          if (statsRes.value?.asset_counts) setAssetCounts(statsRes.value.asset_counts);
+        }
+        if (pendingRes.status === "fulfilled") {
+          setPending(pendingRes.value);
+        }
+        if (activityRes.status === "fulfilled") {
+          setActivity(activityRes.value.items);
+        }
+        if (convTokensRes.status === "fulfilled") {
+          setConvTokens(convTokensRes.value);
+        }
       } finally {
         loading = false;
         if (alive) setLoaded(true);
@@ -242,26 +243,11 @@ export default function DashboardPage() {
   // Static / slow-changing configuration loaded once on mount (no polling loop).
   React.useEffect(() => {
     let alive = true;
-    void Promise.all([
-      api.settings(),
-      api.agents(),
-      api.mcpServers(),
-      api.skills(),
-      api.tools(),
-      api.llmProfiles(),
-    ])
-      .then(([settings, agentList, mcpList, skillList, toolList, profileList]) => {
-        if (!alive) return;
-        setSettings(settings);
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-      })
-      .catch(() => {
-        /* non-critical static metadata */
-      });
+    void Promise.allSettled([api.settings(), api.llmProfiles()]).then(([settingsRes, profilesRes]) => {
+      if (!alive) return;
+      if (settingsRes.status === "fulfilled") setSettings(settingsRes.value);
+      if (profilesRes.status === "fulfilled") setLLMProfiles(profilesRes.value);
+    });
     return () => {
       alive = false;
     };
@@ -271,17 +257,10 @@ export default function DashboardPage() {
   React.useEffect(() => {
     let alive = true;
     const load = async () => {
-      try {
-        const [traf, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setUsageStats(usage);
-      } catch {
-        /* transient errors */
-      }
+      const [trafRes, usageRes] = await Promise.allSettled([api.traffic(0, 50), api.usageStats(365)]);
+      if (!alive) return;
+      if (trafRes.status === "fulfilled") setTraffic(trafRes.value.exchanges ?? []);
+      if (usageRes.status === "fulfilled") setUsageStats(usageRes.value);
     };
     void load();
     const stopPolling = setVisibleInterval(load, 15000, { topics: ["traffic", "stats"] });
@@ -365,7 +344,6 @@ export default function DashboardPage() {
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
   const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────

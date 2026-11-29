@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
@@ -498,5 +500,104 @@ func TestAsyncBatchRecordViewsReadYourWritesAndClose(t *testing.T) {
 	)
 	if err := tr.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// R5-TRF-04: concurrent recordViews and Close must never race with t.db.Close,
+// leave orphaned blob files on disk from post-close fallback writes, or drop
+// records into recCh after recordLoop exits (leaving recPending non-zero).
+func TestRecordViewsConcurrentWithCloseNoOrphanBlobsOrRace(t *testing.T) {
+	for iter := 0; iter < 8; iter++ {
+		dir := t.TempDir()
+		tr, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Start producers writing spilled (> maxInlineBody) bodies while Close fires.
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const workers = 6
+		const perWorker = 8
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < perWorker; i++ {
+					u, _ := url.Parse(fmt.Sprintf("https://close-race.example/w%d/%d", w, i))
+					body := append([]byte(fmt.Sprintf("iter=%d-w=%d-i=%d-", iter, w, i)), bytes.Repeat([]byte("B"), maxInlineBody+64)...)
+					tr.recordViews(
+						requestView{method: "POST", url: u, proto: "HTTP/1.1", header: http.Header{"Content-Type": []string{"text/plain"}}, body: []byte("req")},
+						responseView{status: 200, header: http.Header{"Content-Type": []string{"text/plain"}}, body: body},
+						nil,
+					)
+				}
+			}(w)
+		}
+
+		close(start)
+		// Let a few records enter the queue, then close concurrently with active producers.
+		time.Sleep(time.Millisecond)
+		if err := tr.Close(); err != nil {
+			t.Fatalf("iter %d Close: %v", iter, err)
+		}
+		wg.Wait()
+
+		// Post-Close recordViews must be a clean no-op (no blob spill, no recPending leak).
+		postURL, _ := url.Parse("https://close-race.example/after-close")
+		postBody := append([]byte("after-close-unique-"), bytes.Repeat([]byte("Z"), maxInlineBody+64)...)
+		tr.recordViews(
+			requestView{method: "POST", url: postURL, proto: "HTTP/1.1", header: http.Header{}, body: []byte("req")},
+			responseView{status: 200, header: http.Header{"Content-Type": []string{"text/plain"}}, body: postBody},
+			nil,
+		)
+
+		if pending := tr.recPending.Load(); pending != 0 {
+			t.Fatalf("iter %d recPending = %d after Close, want 0", iter, pending)
+		}
+
+		// Re-open the SQLite index and verify every blob file on disk is referenced in blob_refs.
+		tr2, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("iter %d reopen: %v", iter, err)
+		}
+		refs := map[string]bool{}
+		rows, err := tr2.DB().Query(`SELECT hash FROM blob_refs`)
+		if err != nil {
+			tr2.Close()
+			t.Fatalf("iter %d query blob_refs: %v", iter, err)
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				tr2.Close()
+				t.Fatal(err)
+			}
+			refs[h] = true
+		}
+		rows.Close()
+		tr2.Close()
+
+		blobsRoot := filepath.Join(dir, "_blobs", "sha256")
+		if _, err := os.Stat(blobsRoot); err == nil {
+			err := filepath.WalkDir(blobsRoot, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil || d.IsDir() {
+					return walkErr
+				}
+				name := d.Name()
+				if strings.HasSuffix(name, ".bin") {
+					hash := strings.TrimSuffix(name, ".bin")
+					if !refs[hash] {
+						t.Errorf("iter %d orphaned blob on disk not in blob_refs: %s", iter, p)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("iter %d walk blobs: %v", iter, err)
+			}
+		}
 	}
 }

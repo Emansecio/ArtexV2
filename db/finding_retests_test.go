@@ -240,3 +240,121 @@ func TestRetestFixedTriageOnlyAfterSuccessfulCompletion(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateFindingRetestSnapshotsAssociatedAssetsUsingPKIndex verifies DB-009
+// (index-backed asset snapshot lookup via assets_pkey without sequential scan)
+// and DB-005 (assets.auth stays sealed in finding_retests.snapshot at rest and
+// is decrypted by FindingRetestForConversation).
+func TestCreateFindingRetestSnapshotsAssociatedAssetsUsingPKIndex(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	as := d.Assets()
+	svcURL := "https://retest-pk-index.example/app"
+	aid1, err := as.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL: svcURL,
+		Auth: []map[string]any{
+			{"type": "basic", "username": "alice", "password": "retest-secret-pw"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aid2, err := as.UpsertIP(UpsertIPReq{IP: "198.51.100.77"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE id IN ($1,$2) OR domain='retest-pk-index.example' OR root_domain='retest-pk-index.example'`, aid1, aid2)
+	})
+
+	fid, err := d.AddFinding(0, 0, "sqli", "retest asset snapshot", "high", "summary", "poc", "worker", []int64{aid1, aid2, aid1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = d.DeleteFinding(fid)
+	})
+
+	r, c, created, err := d.CreateFindingRetest(t.Context(), fid, "verify assets")
+	if err != nil || !created || c == nil {
+		t.Fatalf("CreateFindingRetest: r=%+v c=%+v created=%v err=%v", r, c, created, err)
+	}
+
+	// Stored snapshot keeps assets.auth encrypted at rest.
+	var storedSnapshot string
+	if err := d.QueryRow(`SELECT snapshot::text FROM finding_retests WHERE id=$1`, r.ID).Scan(&storedSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(storedSnapshot, "retest-secret-pw") {
+		t.Fatalf("finding_retests.snapshot leaked plaintext auth at rest: %s", storedSnapshot)
+	}
+
+	// FindingRetestForConversation returns deduplicated assets with decrypted auth.
+	full, err := d.FindingRetestForConversation(t.Context(), c.ID)
+	if err != nil || full == nil {
+		t.Fatalf("FindingRetestForConversation: %+v err=%v", full, err)
+	}
+	var snap struct {
+		Assets []struct {
+			ID   int64            `json:"id"`
+			Auth []map[string]any `json:"auth"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(full.Snapshot, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Assets) != 2 {
+		t.Fatalf("snapshot assets len=%d, want 2: %s", len(snap.Assets), full.Snapshot)
+	}
+	foundDecrypted := false
+	for _, a := range snap.Assets {
+		if a.ID == aid1 && len(a.Auth) == 1 && a.Auth[0]["password"] == "retest-secret-pw" {
+			foundDecrypted = true
+		}
+	}
+	if !foundDecrypted {
+		t.Fatalf("decrypted auth missing from retest snapshot: %s", full.Snapshot)
+	}
+
+	// Confirm the rewritten subquery can probe assets_pkey directly (even on a
+	// small test DB where PG might prefer Seq Scan by default, disabling seqscan
+	// proves the predicate is indexable via assets_pkey, unlike @>).
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(`EXPLAIN SELECT COALESCE((
+		SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE a.id IN (
+			SELECT elem::bigint
+			FROM jsonb_array_elements_text(
+				CASE WHEN jsonb_typeof(f.asset_ids)='array' THEN f.asset_ids ELSE '[]'::jsonb END
+			) AS elem
+			WHERE elem ~ '^[0-9]+$'
+		)
+	), '[]'::jsonb) FROM findings f WHERE f.id=$1`, fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		planLines = append(planLines, line)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "assets_pkey") || strings.Contains(plan, "Seq Scan on assets") {
+		t.Fatalf("expected Index Scan on assets_pkey without Seq Scan, got:\n%s", plan)
+	}
+}

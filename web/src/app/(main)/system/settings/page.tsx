@@ -98,7 +98,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ workers: n })
       .then((s) => {
-        apply(s);
+        setWorkers(String(s.workers ?? n));
         toast.success(t("Saved the concurrent worker agent count (applies to tasks started afterwards)"));
       })
       .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
@@ -110,7 +110,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((s) => {
-        apply(s);
+        setPyInterp(s.python_interpreter ?? "");
         toast.success(t("Saved Python interpreter config"));
       })
       .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
@@ -126,11 +126,19 @@ export default function SystemSettingsPage() {
   };
 
   React.useEffect(() => {
+    let alive = true;
     api
       .settings()
-      .then(apply)
+      .then((s) => {
+        if (alive) apply(s);
+      })
       .catch(() => undefined)
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (alive) setLoaded(true);
+      });
+    return () => {
+      alive = false;
+    };
   }, [apply]);
 
   const toggleTraffic = (v: boolean) => {
@@ -138,7 +146,7 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .setSettings({ traffic_capture: v })
-      .then(apply)
+      .then((s) => setTrafficCapture(!!s.traffic_capture))
       .catch(() => setTrafficCapture(!v)) // revert on failure
       .finally(() => setSaving(false));
   };
@@ -147,7 +155,7 @@ export default function SystemSettingsPage() {
     setInjectPlanner(v); // optimistic
     api
       .setSettings({ constraints_inject_planner: v })
-      .then(apply)
+      .then((s) => setInjectPlanner(s.constraints_inject_planner !== false))
       .catch(() => setInjectPlanner(!v)); // revert on failure
   };
 
@@ -157,8 +165,8 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ agent_traffic_binding: v })
       .then((s) => {
-        apply(s);
-        toast.success(v ? t("Enabled automatic agent traffic binding") : t("Disabled automatic agent traffic binding"));
+        setAgentTrafficBinding(!!s.agent_traffic_binding);
+        toast.success(v ? t("Auto-attach HTTP traffic enabled") : t("Auto-attach HTTP traffic disabled"));
       })
       .catch((e) => {
         setAgentTrafficBinding(!v);
@@ -171,7 +179,7 @@ export default function SystemSettingsPage() {
     setInjectWorker(v); // optimistic
     api
       .setSettings({ constraints_inject_worker: v })
-      .then(apply)
+      .then((s) => setInjectWorker(s.constraints_inject_worker !== false))
       .catch(() => setInjectWorker(!v)); // revert on failure
   };
 
@@ -180,11 +188,11 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ noa_compaction: v })
       .then((s) => {
-        apply(s);
+        setNoaCompaction(!!s.noa_compaction);
         toast.success(
           v
-            ? t("Enabled noa context compaction (applies to runs started afterwards)")
-            : t("Disabled noa context compaction (built-in compaction restored)"),
+            ? t("Smart context compaction enabled (applies to new runs)")
+            : t("Smart context compaction disabled (built-in compaction restored)"),
         );
       })
       .catch((e) => {
@@ -193,20 +201,25 @@ export default function SystemSettingsPage() {
       });
   };
 
-  // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
+  const applyWebSearchPatch = React.useCallback((s: Settings, patch: Partial<Settings>) => {
+    if ("web_search_enabled" in patch) setWebSearch(!!s.web_search_enabled);
+    if ("web_search_backend" in patch) setBackend(s.web_search_backend || "ddgs");
+  }, []);
+
+  // Persist a web-search patch (enable and/or backend). Optimistic with scoped refetch.
   const saveWebSearch = (patch: Partial<Settings>) => {
     setSaving(true);
     api
       .setSettings(patch)
       .then((s) => {
-        apply(s);
+        applyWebSearchPatch(s, patch);
         toast.success(t("Saved web search config"));
       })
       .catch((e) => {
         toast.error(t("Save failed: {error}", { error: (e as Error).message }));
         api
           .settings()
-          .then(apply)
+          .then((s) => applyWebSearchPatch(s, patch))
           .catch(() => undefined);
       })
       .finally(() => setSaving(false));
@@ -217,7 +230,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ brave_search_api_key: braveKeyInput })
       .then((s) => {
-        apply(s);
+        setBraveKeySet(!!s.brave_key_set);
         setBraveKeyInput("");
         toast.success(t("Saved Brave API Key"));
       })
@@ -230,7 +243,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ tavily_search_api_key: tavilyKeyInput })
       .then((s) => {
-        apply(s);
+        setTavilyKeySet(!!s.tavily_key_set);
         setTavilyKeyInput("");
         toast.success(t("Saved Tavily API Key"));
       })
@@ -243,7 +256,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({ keenable_search_api_key: keenableKeyInput })
       .then((s) => {
-        apply(s);
+        setKeenableKeySet(!!s.keenable_key_set);
         setKeenableKeyInput("");
         toast.success(t("Saved Keenable API Key"));
       })
@@ -252,24 +265,26 @@ export default function SystemSettingsPage() {
   };
 
   const saveProxy = () => {
+    const trimmed = proxyInput.trim();
     setSavingProxy(true);
     api
-      .setSettings({ web_search_proxy: proxyInput.trim() })
+      .setSettings({ web_search_proxy: trimmed })
       .then((s) => {
-        apply(s);
-        toast.success(proxyInput.trim() ? t("Saved egress proxy") : t("Cleared egress proxy (direct connection)"));
+        setProxyInput(s.web_search_proxy ?? "");
+        toast.success(trimmed ? t("Saved egress proxy") : t("Cleared egress proxy (direct connection)"));
       })
       .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
       .finally(() => setSavingProxy(false));
   };
 
   const saveGlobalProxy = () => {
+    const trimmed = globalProxyInput.trim();
     setSavingGlobalProxy(true);
     api
-      .setSettings({ global_proxy: globalProxyInput.trim() })
+      .setSettings({ global_proxy: trimmed })
       .then((s) => {
-        apply(s);
-        toast.success(globalProxyInput.trim() ? t("Saved global proxy") : t("Cleared global proxy (direct connection)"));
+        setGlobalProxyInput(s.global_proxy ?? "");
+        toast.success(trimmed ? t("Saved global proxy") : t("Cleared global proxy (direct connection)"));
       })
       .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
       .finally(() => setSavingGlobalProxy(false));
@@ -335,17 +350,15 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               {t(
-                "When enabled, every agent's HTTP traffic is stored in full through the recording proxy, and agents are injected with the traffic_search / traffic_get tools and proxy configuration (the prompt includes proxy notes).",
+                "Routes agents' HTTP traffic through the local recording proxy so you can inspect requests and responses, and lets agents search captured traffic.",
               )}
               <details className="mt-2 text-xs">
                 <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
                   {t("Details")}
                 </summary>
                 <p className="mt-1">
-                  {rich(
-                    t(
-                      "When off (default) no traffic is recorded: the agent does <b>not</b> receive proxy configuration or traffic tools, and the prompt contains <b>no</b> proxy-related content. Agents are rebuilt immediately after switching.",
-                    ),
+                  {t(
+                    "Off by default: agents connect directly without proxy configuration or traffic tools. Switching takes effect immediately by rebuilding active agents.",
                   )}
                 </p>
               </details>
@@ -353,7 +366,9 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {trafficCapture ? t("On · recording traffic and injecting proxy") : t("Off · no recording, no proxy injection")}
+              {trafficCapture
+                ? t("On · capturing HTTP traffic via local proxy")
+                : t("Off · direct connections, nothing recorded")}
             </Label>
             <Switch
               id="traffic-capture"
@@ -370,12 +385,12 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <Link2Icon className="size-4" />
-              {t("Automatic agent traffic binding")}
+              {t("Auto-attach HTTP traffic to findings")}
             </CardTitle>
             <CardDescription id="agent-traffic-binding-description">
               {rich(
                 t(
-                  "Off by default. When enabled, the report agent triggered on vulnerability creation reviews existing HTTP requests/responses and links the matching traffic before writing the report. <b>Reading packets and the extra tool calls increase token consumption.</b>",
+                  "Off by default. When a vulnerability is found, the report agent searches captured HTTP traffic and attaches matching requests as evidence before writing the report. <b>Uses extra tokens.</b>",
                 ),
               )}
               <details className="mt-2 text-xs">
@@ -384,7 +399,7 @@ export default function SystemSettingsPage() {
                 </summary>
                 <p className="mt-1">
                   {t(
-                    "Reporting still works for TCP, uncaptured traffic, or when no traffic matches. This switch does not affect traffic capture, manual binding, or viewing saved evidence. It takes effect for the next round of agents; once disabled, new automatic bindings are rejected immediately.",
+                    "Reports still generate when no traffic matches or capture is off. Manual attachment and saved evidence are unaffected. Applies on the next agent run; turning it off blocks new auto-attachments immediately.",
                   )}
                 </p>
               </details>
@@ -392,7 +407,9 @@ export default function SystemSettingsPage() {
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="agent-traffic-binding" className="text-sm font-normal text-muted-foreground">
-              {agentTrafficBinding ? t("On · increases token consumption") : t("Off · manual binding still available")}
+              {agentTrafficBinding
+                ? t("On · report agent auto-attaches traffic (uses extra tokens)")
+                : t("Off · attach traffic manually if needed")}
             </Label>
             <Switch
               id="agent-traffic-binding"
@@ -469,26 +486,28 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <ShieldAlertIcon className="size-4" />
-              {t("Operation constraint injection")}
+              {t("Apply task operation rules")}
             </CardTitle>
             <CardDescription>
-              {rich(
-                t(
-                  'When enabled, each task\'s <b>operation constraints</b> (the allow/deny entries maintained under "Operation constraints" in the task overview) are spliced into the corresponding agent\'s system prompt to bound the exploration scope (e.g. "only test the current port", "no brute forcing").',
-                ),
+              {t(
+                'Sends each task\'s allow/deny rules (set under "Operation constraints" in the task overview) to agents so they stay within scope (e.g. "no brute forcing", "only test this port").',
               )}
-              <br />
-              {rich(
-                t(
-                  "You can control injection into the <b>planner</b> and the <b>worker</b> separately; both are on by default. Switching takes effect immediately (read on the next turn) without rebuilding agents. When off, the agent no longer sees the constraints.",
-                ),
-              )}
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+                  {t("Details")}
+                </summary>
+                <p className="mt-1">
+                  {t(
+                    "Both switches are on by default and work independently. Changes take effect on the next agent turn without restarting. Turning one off hides those rules from that agent.",
+                  )}
+                </p>
+              </details>
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-planner" className="text-sm font-normal text-muted-foreground">
-                {injectPlanner ? t("Inject into planner · On") : t("Inject into planner · Off")}
+                {injectPlanner ? t("Send rules to Planner · On") : t("Send rules to Planner · Off")}
               </Label>
               <Switch
                 id="inject-planner"
@@ -499,7 +518,7 @@ export default function SystemSettingsPage() {
             </div>
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-worker" className="text-sm font-normal text-muted-foreground">
-                {injectWorker ? t("Inject into worker · On") : t("Inject into worker · Off")}
+                {injectWorker ? t("Send rules to Workers · On") : t("Send rules to Workers · Off")}
               </Label>
               <Switch
                 id="inject-worker"
@@ -519,19 +538,23 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               {t(
-                "Mechanisms still being validated, off by default. They may change agent behavior or affect stability; enable only after understanding the impact.",
+                "Off by default. Lets the model summarize and trim long conversations instead of using built-in truncation, while archiving the original messages in the task folder.",
               )}
-              <br />
-              {rich(
-                t(
-                  "<b>noa context compaction</b>: the model actively compacts long conversation history (norma v0.4.0). When enabled, the four agent types integrated into the platform (<b>planner / worker / main agent / chat</b>) switch to noa-managed context in place of the built-in compaction, and the pre-compaction originals are archived under the task working directory for later review. Switching takes effect immediately (for runs started afterwards) without rebuilding agents; when disabled, the built-in compaction is restored immediately.",
-                ),
-              )}
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+                  {t("Details")}
+                </summary>
+                <p className="mt-1">
+                  {t(
+                    "Applies to Planner, Workers, Main agent, and Chat on runs started after switching. Turning it off restores built-in compaction immediately. Still experimental and may change agent behavior.",
+                  )}
+                </p>
+              </details>
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              {noaCompaction ? t("noa context compaction · On") : t("noa context compaction · Off")}
+              {noaCompaction ? t("Smart context compaction (noa) · On") : t("Smart context compaction (noa) · Off")}
             </Label>
             <Switch
               id="noa-compaction"
@@ -552,25 +575,27 @@ export default function SystemSettingsPage() {
               {t("Web search")}
             </CardTitle>
             <CardDescription>
-              {rich(
-                t(
-                  "This is the web search <b>master switch + source config</b>. Only when it is enabled can <b>each agent's config</b> separately choose whether to enable <b>web_search</b> (returns only titles/links/snippets without fetching bodies; fetching is handled by WebFetch). Web search does <b>not</b> go through the recording proxy and is independent of traffic capture.",
-                ),
+              {t(
+                "Allows agents to search the web using the provider chosen below. After turning this on, enable web search per agent in Agents settings.",
               )}
-              <br />
-              {rich(
-                t(
-                  "Sources: <b>DuckDuckGo (ddgs)</b> (no key needed), <b>Brave (free tier)</b> (requires a Brave API Key), <b>Tavily</b> (requires a Tavily API Key) or <b>DeepSeek</b> (reuses the current LLM config). When the master switch is off, the per-agent web search switches are unavailable.",
-                ),
-              )}
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+                  {t("Details")}
+                </summary>
+                <p className="mt-1">
+                  {t(
+                    "Search returns titles, links, and snippets only (pages are fetched separately via WebFetch). Search requests bypass the recording proxy. When off, per-agent web search toggles are disabled.",
+                  )}
+                </p>
+              </details>
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="web-search" className="text-sm font-normal text-muted-foreground">
                 {webSearch
-                  ? t("Master switch on · can be enabled per agent config")
-                  : t("Off · agents cannot enable web search")}
+                  ? t("On · available to enable per agent")
+                  : t("Off · web search disabled for all agents")}
               </Label>
               <Switch
                 id="web-search"

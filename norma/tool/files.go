@@ -103,11 +103,11 @@ const readOutputBonus = 1000
 func readCapture(tc *ToolContext, s string, start int) string {
 	max := maxOut(tc) + readOutputBonus
 	if len(s) <= max {
-		return s
+		return SanitizeToolOutput(s)
 	}
 	head, headLines := headWithinBudget(s, max)
 	nextOffset := start + headLines + 1 // 1-based file line to continue from
-	return head + fmt.Sprintf(
+	return SanitizeToolOutput(head) + fmt.Sprintf(
 		"\n... [Read truncated to fit the output limit. Continue reading the file with Read offset=%d (and an optional limit), or narrow with Grep/`sed -n`.] ...",
 		nextOffset)
 }

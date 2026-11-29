@@ -16,6 +16,7 @@ func TestMicroCompactExtraToolsBatchAndSpillPreservation(t *testing.T) {
 		MicroThresholdRatio:   0.35,
 		MicroKeepRecent:       2,
 		MicroBatchInterval:    3,
+		MicroSpillDir:         "/data/spill",
 		ExtraCompactableTools: []string{"traffic_query", "list_assets"},
 		SummaryMaxTokens:      4096,
 	}

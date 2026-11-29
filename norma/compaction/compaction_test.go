@@ -228,3 +228,99 @@ func TestIsOverflow(t *testing.T) {
 		t.Fatal("false positive")
 	}
 }
+
+// RT4-04: Pre() must not skip AutoCompact, predictive compaction, or
+// SpeculativePreCompact when their thresholds trigger at or below microThreshold().
+func TestPreRunsAutoAndSpeculativeBelowMicroThreshold(t *testing.T) {
+	makeMsgs := func() []llm.Message {
+		var msgs []llm.Message
+		for i := 0; i < 8; i++ {
+			msgs = append(msgs, bigMsg(llm.RoleUser, 1000))
+		}
+		return msgs
+	}
+
+	t.Run("autoThreshold_below_microThreshold", func(t *testing.T) {
+		// effectiveWindow = 50000 - 10000 = 40000
+		// microThreshold  = 40000 * 0.90 = 36000
+		// autoThreshold   = 40000 - 13000 = 27000
+		called := false
+		c := New(Config{
+			ContextWindow:       50000,
+			MaxOutputTokens:     10000,
+			KeepRecent:          2,
+			MicroThresholdRatio: 0.90,
+		}, func(_ context.Context, _ []llm.Message) (string, error) {
+			called = true
+			return "AUTO_DIGEST", nil
+		})
+		out := c.Pre(context.Background(), makeMsgs(), 28000)
+		if !called {
+			t.Fatal("AutoCompact did not run when tok >= autoThreshold() below microThreshold()")
+		}
+		if llm.LastBoundaryIndex(out) < 0 {
+			t.Fatal("expected compaction boundary in output")
+		}
+	})
+
+	t.Run("predictiveOver_below_microThreshold", func(t *testing.T) {
+		// effectiveWindow = 60000 - 20000 = 40000
+		// microThreshold  = 40000 * 0.60 = 24000
+		// maxTurnGrowth   = 20000 + 15000 = 35000 => predictiveOver triggers at tok > 5000
+		called := false
+		c := New(Config{
+			ContextWindow:   60000,
+			MaxOutputTokens: 20000,
+			KeepRecent:      2,
+		}, func(_ context.Context, _ []llm.Message) (string, error) {
+			called = true
+			return "PRED_DIGEST", nil
+		})
+		out := c.Pre(context.Background(), makeMsgs(), 6000)
+		if !called {
+			t.Fatal("predictive AutoCompact did not run below microThreshold()")
+		}
+		if llm.LastBoundaryIndex(out) < 0 {
+			t.Fatal("expected compaction boundary in output")
+		}
+	})
+
+	t.Run("speculative_below_microThreshold", func(t *testing.T) {
+		// effectiveWindow = 50000 - 2000 = 48000
+		// microThreshold  = 48000 * 0.90 = 43200
+		// autoThreshold   = 48000 - 13000 = 35000
+		// speculative     = 0.90 * 35000 = 31500 (note maxTurnGrowth = 2000+15000 = 17000,
+		// so tok=30000 would NOT trigger predictiveOver; wait: 31500+17000=48500>48000,
+		// so use ContextWindow=60000, MaxOutputTokens=1000 => effective=59000,
+		// micro=53100, auto=46000, spec=41400, maxTurnGrowth=16000 => 41500+16000=57500 <= 59000).
+		specStarted := make(chan struct{}, 1)
+		c := New(Config{
+			ContextWindow:         60000,
+			MaxOutputTokens:       1000,
+			KeepRecent:            2,
+			MicroThresholdRatio:   0.90,
+			SpeculativePreCompact: true,
+		}, func(_ context.Context, _ []llm.Message) (string, error) {
+			select {
+			case specStarted <- struct{}{}:
+			default:
+			}
+			return "SPEC_DIGEST", nil
+		})
+		defer c.CancelSpeculative()
+		out := c.Pre(context.Background(), makeMsgs(), 42000)
+		if llm.LastBoundaryIndex(out) >= 0 {
+			t.Fatal("speculative pre-compact should not synchronously insert a boundary")
+		}
+		select {
+		case <-specStarted:
+		default:
+			// Give the background goroutine a brief moment to enter summarize.
+			ctx := context.Background()
+			start, tail := c.workingBounds(makeMsgs())
+			if sum, _, _, ok := c.tryTakeSpeculative(ctx, start, tail); !ok || sum != "SPEC_DIGEST" {
+				t.Fatalf("expected speculative job to start below microThreshold: ok=%v sum=%q", ok, sum)
+			}
+		}
+	})
+}

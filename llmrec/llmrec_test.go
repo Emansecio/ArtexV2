@@ -5,6 +5,7 @@ import (
 	"iter"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
@@ -65,6 +66,47 @@ func TestCompleteForwardsAtomicResponse(t *testing.T) {
 	}
 	if usage.InputTokens != 7 || usage.OutputTokens != 3 {
 		t.Fatalf("Complete() usage=%+v", usage)
+	}
+}
+
+// LLM-R5-05: Wrap with pg == nil must never panic even when enabled is nil
+// (unconditional recording) or returns true, while still metering ctx sinks.
+func TestRecorderNilPGDoesNotPanicWhenRecordingEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled func() bool
+	}{
+		{"nil_enabled", nil},
+		{"true_enabled", func() bool { return true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var usages []llm.Usage
+			var stops []string
+			ctx := WithUsageSink(context.Background(), func(u llm.Usage) { usages = append(usages, u) })
+			ctx = WithStopSink(ctx, func(s string) { stops = append(stops, s) })
+
+			recorder := Wrap(meteredStreamProvider{}, nil, "model", "profile", "", "", tc.enabled)
+			for _, err := range recorder.Stream(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}}) {
+				if err != nil {
+					t.Fatalf("Stream() err: %v", err)
+				}
+			}
+			msg, stop, usage, err := recorder.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}})
+			if err != nil {
+				t.Fatalf("Complete() err: %v", err)
+			}
+			if msg.Text() != "answer" || stop != "stop" || usage.InputTokens != 7 {
+				t.Fatalf("unexpected Complete result: text=%q stop=%q usage=%+v", msg.Text(), stop, usage)
+			}
+			if len(usages) != 2 || usages[0].InputTokens != 23 || usages[1].InputTokens != 7 {
+				t.Fatalf("usage sink saw %+v", usages)
+			}
+			if len(stops) != 2 || stops[0] != "" || stops[1] != "stop" {
+				t.Fatalf("stop sink saw %+v", stops)
+			}
+			// Defensive guard when record() is invoked directly with nil pg.
+			recorder.record(llm.CompletionRequest{}, "exp1-worker", "1", "worker", "", nil, time.Now(), "hi", "", llm.Usage{}, "end_turn", nil)
+		})
 	}
 }
 

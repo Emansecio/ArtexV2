@@ -250,12 +250,12 @@ func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	var name, description, goal, status, categoryName string
 	var categoryID *int64
 	var paused, queued bool
-	var deadline *time.Time
+	var deadline, pausedAt *time.Time
 	err = tx.QueryRow(`SELECT COALESCE(t.name,''), t.description, t.goal, t.status,
- t.category_id, COALESCE(c.name,''), t.paused, t.queued, t.deadline_at
+ t.category_id, COALESCE(c.name,''), t.paused, t.queued, t.deadline_at, t.paused_at
 FROM tasks t LEFT JOIN task_categories c ON c.id=t.category_id
 WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
-		&name, &description, &goal, &status, &categoryID, &categoryName, &paused, &queued, &deadline,
+		&name, &description, &goal, &status, &categoryID, &categoryName, &paused, &queued, &deadline, &pausedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskArchiveNotFound
@@ -307,7 +307,11 @@ LIMIT 1`, taskID).Scan(&dependent)
 	}
 	remaining := int64(0)
 	if paused && deadline != nil {
-		remaining = int64(time.Until(*deadline).Seconds())
+		if pausedAt != nil {
+			remaining = int64(deadline.Sub(*pausedAt).Seconds())
+		} else {
+			remaining = int64(time.Until(*deadline).Seconds())
+		}
 		if remaining < 0 {
 			remaining = 0
 		}
@@ -322,7 +326,16 @@ VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
+	 warnings=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.warnings ELSE task_archives.warnings END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
+	 task_name=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.task_name ELSE task_archives.task_name END,
+	 task_description=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.task_description ELSE task_archives.task_description END,
+	 task_goal=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.task_goal ELSE task_archives.task_goal END,
+	 original_status=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.original_status ELSE task_archives.original_status END,
+	 category_id_snapshot=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.category_id_snapshot ELSE task_archives.category_id_snapshot END,
+	 category_name_snapshot=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.category_name_snapshot ELSE task_archives.category_name_snapshot END,
+	 source_task_ids=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.source_task_ids ELSE task_archives.source_task_ids END,
+	 remaining_timeout_seconds=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.remaining_timeout_seconds ELSE task_archives.remaining_timeout_seconds END,
 	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
 		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
 		categoryID, categoryName, sources, remaining)
@@ -815,6 +828,8 @@ FROM findings WHERE task_id=$1`, []any{taskID}},
 
 func jsonInt64(value any) (int64, bool) {
 	switch value := value.(type) {
+	case int64:
+		return value, true
 	case float64:
 		return int64(value), value == float64(int64(value))
 	case json.Number:

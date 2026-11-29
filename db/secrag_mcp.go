@@ -13,9 +13,11 @@ const (
 )
 
 // secragDefaultAgents are the built-in agent roles that receive direct visibility
-// to the local cybersecurity knowledge base (secrag MCP) on first seed.
+// to the local security reference knowledge base (secrag MCP) on first seed.
+// mainagent is intentionally excluded: it only observes the task graph and steers
+// the planner/workers for the operator, so loading security KB schemas on every
+// conversational turn adds unnecessary prompt bloat and false-positive risk.
 var secragDefaultAgents = []string{
-	"mainagent",
 	"planner",
 	"worker",
 	"auto",

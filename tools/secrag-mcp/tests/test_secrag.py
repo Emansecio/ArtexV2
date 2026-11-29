@@ -1945,3 +1945,153 @@ def test_dual_lane_tactical_ranking_prevents_cve_stubs_drowning_bounty_writeups(
     assert "idor" in expand_fts5_synonyms(["BOLA", "api"])
     assert "takeover" in expand_fts5_synonyms(["ATO", "oauth"])
     store.close()
+
+
+def test_secrag_stage1c_and_fk_indexes_query_plans(tmp_path):
+    """R2-SECRAG-01 & R2-SECRAG-02: Stage 1c and FK cascades use indexes, never full table scans."""
+    from secrag.retriever import HybridRetriever
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    doc_id, _, _ = store.upsert_document(
+        source="cisa-kev",
+        category="cve",
+        rel_path="CVE-2024-55555.md",
+        title="CVE-2024-55555",
+        url="",
+        tags=["kev"],
+        cves=["CVE-2024-55555"],
+        full_text="CVE-2024-55555 remote code execution advisory.",
+        sections_with_chunks=[
+            (
+                "Summary",
+                "KEV > CVE-2024-55555",
+                "CVE-2024-55555 remote code execution advisory.",
+                ["CVE-2024-55555 remote code execution advisory."],
+            )
+        ],
+        cve_entries=[("CVE-2024-55555", "CRITICAL", True, "RCE in target service")],
+    )
+    store.conn.commit()
+
+    # 1. Both indexes exist in schema.
+    idx_names = {
+        r["name"]
+        for r in store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+    }
+    assert "idx_chunks_section" in idx_names
+    assert "idx_cve_doc" in idx_names
+
+    sec_row = store.conn.execute(
+        "SELECT id FROM sections WHERE doc_id = ? LIMIT 1", (doc_id,)
+    ).fetchone()
+    assert sec_row is not None
+    sec_id = int(sec_row["id"])
+
+    def plan_details(sql: str, params: tuple) -> str:
+        rows = store.conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+        return " | ".join(str(r["detail"]) for r in rows)
+
+    # 2. Stage 1c query uses an index with idx_chunks_section present.
+    stage1c_sql = "SELECT id FROM chunks WHERE doc_id = ? AND section_id = ? ORDER BY id ASC LIMIT 1"
+    p_stage1c = plan_details(stage1c_sql, (doc_id, sec_id))
+    assert "SEARCH chunks USING" in p_stage1c and "SCAN" not in p_stage1c, p_stage1c
+
+    # 3. FK cascade lookups on chunks(section_id) and cve_index(doc_id) use their indexes.
+    p_sec = plan_details("SELECT id FROM chunks WHERE section_id = ?", (sec_id,))
+    assert "idx_chunks_section" in p_sec and "SCAN" not in p_sec, p_sec
+
+    p_cve = plan_details("SELECT cve_id FROM cve_index WHERE doc_id = ?", (doc_id,))
+    assert "idx_cve_doc" in p_cve and "SCAN" not in p_cve, p_cve
+
+    # 4. End-to-end HybridRetriever Stage 1c search returns the CVE document.
+    retr = HybridRetriever(store=store, embedder=_DummyEmbedder(), reranker=None)
+    retr.reranker.enabled = False
+    res = retr.search("CVE-2024-55555", top_k=3)
+    assert res["results"] and res["results"][0]["title"] == "CVE-2024-55555"
+
+    # 5. Even on a legacy read-only DB without idx_chunks_section, Stage 1c still seeks via idx_chunks_doc.
+    store.conn.execute("DROP INDEX idx_chunks_section")
+    store.conn.commit()
+    legacy_ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        rows = legacy_ro.conn.execute(f"EXPLAIN QUERY PLAN {stage1c_sql}", (doc_id, sec_id)).fetchall()
+        p_legacy = " | ".join(str(r["detail"]) for r in rows)
+        assert "idx_chunks_doc" in p_legacy and "SCAN" not in p_legacy, p_legacy
+    finally:
+        legacy_ro.close()
+
+    # Re-create index via _init_schema and verify cascading deletes work cleanly.
+    store._init_schema()
+    store.conn.execute("DELETE FROM sections WHERE id = ?", (sec_id,))
+    assert store.conn.execute("SELECT COUNT(*) FROM chunks WHERE section_id = ?", (sec_id,)).fetchone()[0] == 0
+    store.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    assert store.conn.execute("SELECT COUNT(*) FROM cve_index WHERE doc_id = ?", (doc_id,)).fetchone()[0] == 0
+    store.conn.commit()
+    store.close()
+
+
+def test_secrag_stage1c_respects_category_filter(tmp_path):
+    """R3-SECRAG-01: Stage 1c CVE lookup must respect explicit category filters."""
+    from secrag.retriever import HybridRetriever
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    store.upsert_document(
+        source="cisa-kev",
+        category="cve",
+        rel_path="CVE-2024-3094.md",
+        title="CVE-2024-3094 KEV Advisory",
+        url="",
+        tags=["kev"],
+        cves=["CVE-2024-3094"],
+        full_text="CVE-2024-3094 XZ Utils backdoor advisory.",
+        sections_with_chunks=[
+            (
+                "Summary",
+                "KEV > CVE-2024-3094",
+                "CVE-2024-3094 XZ Utils backdoor advisory.",
+                ["CVE-2024-3094 XZ Utils backdoor advisory."],
+            )
+        ],
+        cve_entries=[("CVE-2024-3094", "CRITICAL", True, "XZ Utils backdoor")],
+    )
+    store.upsert_document(
+        source="vulhub-pocs",
+        category="exploits",
+        rel_path="CVE-2024-3094-poc.md",
+        title="CVE-2024-3094 Exploit PoC",
+        url="",
+        tags=["poc"],
+        cves=["CVE-2024-3094"],
+        full_text="CVE-2024-3094 exploit reproduction steps.",
+        sections_with_chunks=[
+            (
+                "Exploit",
+                "Vulhub > CVE-2024-3094",
+                "CVE-2024-3094 exploit reproduction steps.",
+                ["CVE-2024-3094 exploit reproduction steps."],
+            )
+        ],
+        cve_entries=[("CVE-2024-3094", "CRITICAL", False, "XZ Utils PoC")],
+    )
+    store.conn.commit()
+
+    retr = HybridRetriever(store=store, embedder=_DummyEmbedder(), reranker=None)
+    retr.reranker.enabled = False
+
+    # Explicit category="exploits" must return only exploits, never leaking cve docs.
+    res_exp = retr.search("CVE-2024-3094", category="exploits", top_k=5)
+    assert res_exp["results"], "expected exploit match"
+    assert all(r["category"] == "exploits" for r in res_exp["results"]), res_exp["results"]
+    assert res_exp["results"][0]["title"] == "CVE-2024-3094 Exploit PoC"
+
+    # Explicit category with zero matching docs must return empty results.
+    res_det = retr.search("CVE-2024-3094", category="detection", top_k=5)
+    assert res_det["results"] == [], res_det["results"]
+
+    # Unfiltered query still surfaces KEV advisory.
+    res_all = retr.search("CVE-2024-3094", top_k=5)
+    assert any(r["category"] == "cve" for r in res_all["results"])
+
+    store.close()

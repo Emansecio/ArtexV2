@@ -21,7 +21,7 @@ func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	var id int64
 	err := d.QueryRowContext(context.Background(),
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
-		level, tag, text,
+		utf8Clean(level), utf8Clean(tag), utf8Clean(text),
 	).Scan(&id)
 	return id, err
 }
@@ -48,7 +48,7 @@ func (d *DB) InsertLogsBatch(entries []DBLog) ([]int64, error) {
 		}
 		base := i*3 + 1
 		fmt.Fprintf(&sb, "($%d,$%d,$%d)", base, base+1, base+2)
-		args = append(args, e.Level, e.Tag, e.Text)
+		args = append(args, utf8Clean(e.Level), utf8Clean(e.Tag), utf8Clean(e.Text))
 	}
 	sb.WriteString(" RETURNING id")
 	rows, err := d.QueryContext(context.Background(), sb.String(), args...)

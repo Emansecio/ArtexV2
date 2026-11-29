@@ -137,11 +137,39 @@ func TestTerminalTextNonAbortReasons(t *testing.T) {
 	}
 }
 
+func TestTerminalTextWaitingForOperatorNotReportedAsInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(AbortWaitingForOperator)
+	trace := &runTrace{startedAt: time.Now().Add(-2 * time.Minute)}
+	trace.start("tu_op", "ask_operator", `{"question":"Need 2FA code"}`)
+	trace.done("tu_op")
+	term := &harness.Terminal{
+		Reason: harness.ReasonAbortedTools,
+		Err:    context.Canceled,
+		Turns:  21,
+		Usage:  llm.Usage{InputTokens: 814592, OutputTokens: 15792},
+	}
+	summary, detail := terminalText(ctx, term, trace)
+	if !strings.Contains(summary, "waiting for operator input") || strings.Contains(summary, "\n") {
+		t.Fatalf("unexpected summary: %q", summary)
+	}
+	for _, want := range []string{"waiting_for_operator", "21 model turns", "814592"} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("detail missing %q:\n%s", want, detail)
+		}
+	}
+	for _, forbid := range []string{"run interrupted", "aborted_tools", "work_paused_by_user", "context canceled", "Last tool before interruption"} {
+		if strings.Contains(detail, forbid) {
+			t.Errorf("detail unexpectedly contains %q:\n%s", forbid, detail)
+		}
+	}
+}
+
 func TestAbortCausesAreWellFormed(t *testing.T) {
 	all := []*AbortCause{
 		AbortPausedByUser, AbortPausedByOrchestrator, AbortTaskDeleted, AbortPausedOnReload,
 		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortWorkPausedByUser,
-		AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
+		AbortWaitingForOperator, AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
 		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,
 		AbortShutdown, AbortRunHardTimeout,
 	}

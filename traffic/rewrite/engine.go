@@ -5,9 +5,12 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Request is the request side of an exchange.
@@ -336,7 +339,7 @@ func (w *work) exec(a *compiledAction) string {
 		before := w.st.req.URL.RequestURI()
 		after := a.value
 		if a.typ == ActionReplaceURL {
-			out, ok := expandReplace(a.re, []byte(before), a.value)
+			out, ok := a.repl.replace([]byte(before))
 			if !ok {
 				return ErrClassExpansion
 			}
@@ -361,7 +364,7 @@ func (w *work) exec(a *compiledAction) string {
 			next = []string{a.value}
 		case ActionReplaceHeader:
 			for _, v := range old {
-				out, ok := expandReplace(a.re, []byte(v), a.value)
+				out, ok := a.repl.replace([]byte(v))
 				if !ok {
 					return ErrClassExpansion
 				}
@@ -381,7 +384,7 @@ func (w *work) exec(a *compiledAction) string {
 		body := w.x.body(&w.st)
 		next := []byte(a.value)
 		if a.typ == ActionReplaceBody {
-			out, ok := expandReplace(a.re, *body, a.value)
+			out, ok := a.repl.replace(*body)
 			if !ok {
 				return ErrClassExpansion
 			}
@@ -442,25 +445,269 @@ func (w *work) note(a *compiledAction, before []byte, hadBefore bool, after []by
 	w.lines = append(w.lines, l)
 }
 
-// expandReplace is regexp.ReplaceAll bounded by MaxExpansion. It returns src
-// itself when nothing matches, and never writes to src.
-func expandReplace(re *regexp.Regexp, src []byte, template string) ([]byte, bool) {
-	matches := re.FindAllSubmatchIndex(src, -1)
-	if len(matches) == 0 {
-		return src, true
+// regexLeftContext reports whether pat contains any zero-width assertion that
+// inspects text to the left of the match start (^, \A, (?m)^, \b, \B), and
+// whether every match must begin at byte offset 0 (\A or non-multiline ^).
+func regexLeftContext(pat string) (hasLeft, mustBeginText bool) {
+	parsed, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return true, false
 	}
-	var dst []byte
-	last := 0
-	for _, m := range matches {
-		dst = append(dst, src[last:m[0]]...)
-		dst = re.Expand(dst, []byte(template), src, m)
-		last = m[1]
-		if len(dst) > MaxExpansion {
-			return nil, false
+	parsed = parsed.Simplify()
+	if prog, err := syntax.Compile(parsed); err == nil {
+		if prog.StartCond()&syntax.EmptyBeginText != 0 {
+			return true, true
 		}
 	}
-	if dst = append(dst, src[last:]...); len(dst) > MaxExpansion {
+	var walk func(*syntax.Regexp) bool
+	walk = func(r *syntax.Regexp) bool {
+		switch r.Op {
+		case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return true
+		}
+		for _, sub := range r.Sub {
+			if walk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(parsed), false
+}
+
+// compiledReplace holds precompiled state for bounded regex replacement so
+// rule execution never re-parses or re-compiles regexes per request or header.
+type compiledReplace struct {
+	re            *regexp.Regexp
+	reNext        *regexp.Regexp
+	template      string
+	tmpl          []byte
+	subexpNames   []string
+	hasDollar     bool
+	hasLeft       bool
+	mustBeginText bool
+}
+
+func prepareReplace(re *regexp.Regexp, template string) (compiledReplace, error) {
+	cr := compiledReplace{
+		re:        re,
+		template:  template,
+		hasDollar: strings.Contains(template, "$"),
+	}
+	cr.hasLeft, cr.mustBeginText = regexLeftContext(re.String())
+	if cr.hasDollar {
+		cr.subexpNames = re.SubexpNames()
+		cr.tmpl = []byte(template)
+	}
+	if cr.hasLeft && !cr.mustBeginText {
+		reNext, err := regexp.Compile(`(?s:\A.+?)(` + re.String() + `)`)
+		if err != nil {
+			return compiledReplace{}, err
+		}
+		cr.reNext = reNext
+	}
+	return cr, nil
+}
+
+// expandReplace is regexp.ReplaceAll bounded by MaxExpansion. It scans matches
+// incrementally one at a time so patterns with many capture groups cannot
+// materialize huge [][]int match tables before MaxExpansion aborts. It returns
+// src itself when nothing matches, and never writes to src.
+func expandReplace(re *regexp.Regexp, src []byte, template string) ([]byte, bool) {
+	cr, err := prepareReplace(re, template)
+	if err != nil {
 		return nil, false
 	}
+	return cr.replace(src)
+}
+
+func (cr *compiledReplace) replace(src []byte) ([]byte, bool) {
+	var dst []byte
+	matched := false
+	lastMatchEnd := 0
+	searchPos := 0
+	for searchPos <= len(src) {
+		var m []int
+		if searchPos == 0 {
+			if cr.hasDollar {
+				m = cr.re.FindSubmatchIndex(src)
+			} else {
+				m = cr.re.FindIndex(src)
+			}
+		} else if cr.mustBeginText {
+			break
+		} else if !cr.hasLeft {
+			if cr.hasDollar {
+				m = cr.re.FindSubmatchIndex(src[searchPos:])
+			} else {
+				m = cr.re.FindIndex(src[searchPos:])
+			}
+			for i := range m {
+				if m[i] >= 0 {
+					m[i] += searchPos
+				}
+			}
+		} else {
+			_, prevWidth := utf8.DecodeLastRune(src[:searchPos])
+			base := searchPos - prevWidth
+			full := cr.reNext.FindSubmatchIndex(src[base:])
+			if len(full) >= 4 {
+				m = full[2:]
+				for i := range m {
+					if m[i] >= 0 {
+						m[i] += base
+					}
+				}
+			}
+		}
+		if len(m) == 0 {
+			break
+		}
+		matched = true
+		litLen := m[0] - lastMatchEnd
+		if litLen > MaxExpansion-len(dst) {
+			return nil, false
+		}
+		dst = append(dst, src[lastMatchEnd:m[0]]...)
+		if m[1] > lastMatchEnd || m[0] == 0 {
+			if !cr.hasDollar {
+				if len(cr.template) > MaxExpansion-len(dst) {
+					return nil, false
+				}
+				dst = append(dst, cr.template...)
+			} else {
+				rem := int64(MaxExpansion - len(dst))
+				if _, ok := expandedLen(cr.subexpNames, cr.template, m, rem); !ok {
+					return nil, false
+				}
+				dst = cr.re.Expand(dst, cr.tmpl, src, m)
+				if len(dst) > MaxExpansion {
+					return nil, false
+				}
+			}
+		}
+		lastMatchEnd = m[1]
+		_, width := utf8.DecodeRune(src[searchPos:])
+		if searchPos+width > m[1] {
+			searchPos += width
+		} else if searchPos+1 > m[1] {
+			searchPos++
+		} else {
+			searchPos = m[1]
+		}
+	}
+	if !matched {
+		return src, true
+	}
+	if len(src)-lastMatchEnd > MaxExpansion-len(dst) {
+		return nil, false
+	}
+	dst = append(dst, src[lastMatchEnd:]...)
 	return dst, true
+}
+
+// expandedLen computes the exact byte length re.Expand would append for
+// template against match, returning false as soon as the projected length
+// exceeds limit. Mirrors stdlib regexp.(*Regexp).expand + extract with zero
+// allocations.
+func expandedLen(subexpNames []string, template string, match []int, limit int64) (int64, bool) {
+	if limit < 0 {
+		return 0, false
+	}
+	var total int64
+	add := func(n int64) bool {
+		if n > limit-total {
+			return false
+		}
+		total += n
+		return true
+	}
+	for len(template) > 0 {
+		before, after, ok := strings.Cut(template, "$")
+		if !ok {
+			if !add(int64(len(template))) {
+				return 0, false
+			}
+			return total, true
+		}
+		if !add(int64(len(before))) {
+			return 0, false
+		}
+		template = after
+		if template != "" && template[0] == '$' {
+			if !add(1) {
+				return 0, false
+			}
+			template = template[1:]
+			continue
+		}
+		name, num, rest, ok := extractExpandName(template)
+		if !ok {
+			if !add(1) {
+				return 0, false
+			}
+			continue
+		}
+		template = rest
+		if num >= 0 {
+			if 2*num+1 < len(match) && match[2*num] >= 0 {
+				if !add(int64(match[2*num+1] - match[2*num])) {
+					return 0, false
+				}
+			}
+		} else {
+			for i, namei := range subexpNames {
+				if name == namei && 2*i+1 < len(match) && match[2*i] >= 0 {
+					if !add(int64(match[2*i+1] - match[2*i])) {
+						return 0, false
+					}
+					break
+				}
+			}
+		}
+	}
+	return total, true
+}
+
+func extractExpandName(str string) (name string, num int, rest string, ok bool) {
+	if str == "" {
+		return
+	}
+	brace := false
+	if str[0] == '{' {
+		brace = true
+		str = str[1:]
+	}
+	i := 0
+	for i < len(str) {
+		r, size := utf8.DecodeRuneInString(str[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return
+	}
+	name = str[:i]
+	if brace {
+		if i >= len(str) || str[i] != '}' {
+			return
+		}
+		i++
+	}
+	num = 0
+	for j := 0; j < len(name); j++ {
+		if name[j] < '0' || '9' < name[j] || num >= 1e8 {
+			num = -1
+			break
+		}
+		num = num*10 + int(name[j]) - '0'
+	}
+	if name[0] == '0' && len(name) > 1 {
+		num = -1
+	}
+	rest = str[i:]
+	ok = true
+	return
 }

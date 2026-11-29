@@ -19,12 +19,14 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useStreamDelta } from "@/lib/delta-store";
 import { intlLocale, t } from "@/i18n";
+import { LLMErrorDiagnostic } from "@/components/llm-error-diagnostic";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ApprovalDetail } from "@/components/approval-records";
 import { reportsBashExit127 } from "@/lib/bash-exit-status";
+import { isDiagnosableTranscriptError } from "@/lib/llm-error";
 import type { Activity, InterceptPending } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
@@ -187,7 +189,7 @@ function toolInputText(tool: string, raw: string): string {
 // InterceptCard renders an inline intercept_request approval card. The pending_id
 // is extracted from the summary (format: "tool X requests approval (#N)") so buttons are
 // available immediately without waiting for the detail load.
-function InterceptCard({
+const InterceptCard = React.memo(function InterceptCard({
   step,
   getDetail,
 }: {
@@ -355,22 +357,23 @@ function InterceptCard({
       ) : null}
     </div>
   );
-}
+});
 
 // ToolBlock renders ONE tool call: the command and its result bound into a single
 // row (collapsed shows the command + a status/result preview; expand shows the
 // full input AND output together). Lazy-loads both details on expand.
-function ToolBlock({
-  group,
-  getDetail,
-  showWorker,
-  focused = false,
-}: {
-  group: Extract<Group, { type: "tool" }>;
-  getDetail: (seq: number) => Promise<string>;
-  showWorker?: boolean;
-  focused?: boolean;
-}) {
+const ToolBlock = React.memo(
+  function ToolBlock({
+    group,
+    getDetail,
+    showWorker,
+    focused = false,
+  }: {
+    group: Extract<Group, { type: "tool" }>;
+    getDetail: (seq: number) => Promise<string>;
+    showWorker?: boolean;
+    focused?: boolean;
+  }) {
   const [open, setOpen] = React.useState(focused);
   const targetRef = React.useRef<HTMLElement>(null);
   const [detail, setDetail] = React.useState<{ text: string; bashExit127: boolean } | null>(null);
@@ -498,19 +501,28 @@ function ToolBlock({
       )}
     </section>
   );
-}
+},
+  (prev, next) =>
+    prev.group.worker === next.group.worker &&
+    prev.group.use === next.group.use &&
+    prev.group.result === next.group.result &&
+    prev.getDetail === next.getDetail &&
+    prev.showWorker === next.showWorker &&
+    prev.focused === next.focused,
+);
 
 // MessageBlock renders a coalesced agent message (merged streaming text/thinking/
 // result fragments into one block) so the conversation reads as messages, not rows.
-function MessageBlock({
-  group,
-  getDetail,
-  showWorker,
-}: {
-  group: Extract<Group, { type: "msg" }>;
-  getDetail: (seq: number) => Promise<string>;
-  showWorker?: boolean;
-}) {
+const MessageBlock = React.memo(
+  function MessageBlock({
+    group,
+    getDetail,
+    showWorker,
+  }: {
+    group: Extract<Group, { type: "msg" }>;
+    getDetail: (seq: number) => Promise<string>;
+    showWorker?: boolean;
+  }) {
   const [open, setOpen] = React.useState(false);
   const [detail, setDetail] = React.useState<string | null>(null);
   // like ToolBlock: keyed by the group's step seqs so streamed steps arriving
@@ -567,7 +579,14 @@ function MessageBlock({
       )}
     </div>
   );
-}
+},
+  (prev, next) =>
+    prev.group.worker === next.group.worker &&
+    prev.group.steps.length === next.group.steps.length &&
+    prev.group.steps.every((s, i) => s === next.group.steps[i]) &&
+    prev.getDetail === next.getDetail &&
+    prev.showWorker === next.showWorker,
+);
 
 // UserRow renders a right-aligned chat bubble: either a human turn (the message you
 // sent the main agent) or, in a worker session, the LLM-generated intent that leads
@@ -602,14 +621,21 @@ function parseUserBody(body: string): { text: string; attachments: MsgAttachment
   return { text: body, attachments: [] };
 }
 
-function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: (seq: number) => Promise<string> }) {
+const UserRow = React.memo(function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: (seq: number) => Promise<string> }) {
   const Icon = intent ? CrosshairIcon : UserIcon;
   const [ref, inView] = useInView();
   // Optimistic echoes carry their detail inline; persisted rows lazy-load it on scroll.
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
   const [full, setFull] = React.useState<string | null>(inline);
   React.useEffect(() => {
-    if (inline) return; // already have the body (optimistic echo)
+    if (inline) {
+      setFull(inline);
+      return;
+    }
+    if (step.seq <= 0) {
+      setFull(step.summary);
+      return;
+    }
     if (!inView) return; // fetch the full message only when the bubble nears view
     let live = true;
     getDetail(step.seq)
@@ -662,12 +688,12 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
       </div>
     </div>
   );
-}
+});
 
 // AnswerBlock renders the agent's FINAL answer (kind="result") in full — never
 // collapsed. The summary is a truncated first line, so the full text is pulled
 // from the detail and shown inline.
-function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
+const AnswerBlock = React.memo(function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
   const [ref, inView] = useInView();
   const [full, setFull] = React.useState<string | null>(() => step.detail || null);
   React.useEffect(() => {
@@ -688,8 +714,11 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
       live = false;
     };
   }, [inView, step.seq, step.detail, getDetail, step.summary]);
+  const body = full ?? step.summary;
+  const showDiag = isDiagnosableTranscriptError(body, step.is_error);
   return (
-    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
+    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1.5">
+      {showDiag && <LLMErrorDiagnostic raw={body} collapsibleRaw={false} />}
       <div
         className={
           "min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 " +
@@ -697,21 +726,21 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
         }
       >
         {step.is_error ? (
-          <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
+          <span className="whitespace-pre-wrap">{body}</span>
         ) : (
-          <Markdown text={full ?? step.summary} />
+          <Markdown text={body} />
         )}
       </div>
       <ActivityTime ts={step.ts} />
     </div>
   );
-}
+});
 
 // ExecView renders an agent execution replay (planner / worker / main agent) in
 // the compact, grouped, expand-to-detail format — thinking, tool calls/results,
 // and (for the main agent) the human turns. Worker lane chips show only when the
 // view actually mixes agents.
-function ExecView({
+const ExecView = React.memo(function ExecView({
   activity,
   taskId,
   chat,
@@ -769,7 +798,7 @@ function ExecView({
       ))}
     </div>
   );
-}
+});
 
 // Transcript renders a session's activity as a compact grouped execution replay:
 // human turns, thinking, tool calls (command+result paired), and messages — for
@@ -852,7 +881,7 @@ function StreamingBubble({ streamSessionKey }: { streamSessionKey?: string | nul
   );
 }
 
-export function Transcript({
+export const Transcript = React.memo(function Transcript({
   activity,
   live,
   taskId,
@@ -897,4 +926,4 @@ export function Transcript({
       )}
     </div>
   );
-}
+});

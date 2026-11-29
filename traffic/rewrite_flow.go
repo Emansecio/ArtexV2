@@ -186,13 +186,17 @@ func (t *snapTable) reserve(k flowKey, e *reqSnap) bool {
 	t.slots[k] = e
 	t.entries++
 	t.bytes += e.cost
-	if t.wake != nil {
+	t.wakeSweeper()
+	return true
+}
+
+func (t *snapTable) wakeSweeper() {
+	if t != nil && t.wake != nil {
 		select {
 		case t.wake <- struct{}{}:
 		default:
 		}
 	}
-	return true
 }
 
 func (t *snapTable) fitsLocked(cost int64) bool {
@@ -367,7 +371,9 @@ func (t *Traffic) sweepSnapshots() {
 		case <-tickC:
 			tickC = nil
 			t.snaps.tick()
-			if entries, tombs := t.snaps.counts(); entries > 0 || tombs > 0 {
+			t.sink.sweepFinishedStreams()
+			t.sink.sweepFinishedBypass()
+			if entries, tombs := t.snaps.counts(); entries > 0 || tombs > 0 || t.sink.hasStreams() || t.sink.hasBypass() {
 				arm()
 			}
 		}
@@ -487,17 +493,59 @@ func takeReplayNonce(h http.Header) (nonce string, present bool) {
 	return nonce, present
 }
 
+func (s *sink) markBypass(f *mproxy.Flow) {
+	s.bypass.Store(keyOf(f), f.Done())
+	if s.t != nil && s.t.snaps != nil {
+		s.t.snaps.wakeSweeper()
+	}
+}
+
+func (s *sink) sweepFinishedBypass() {
+	if s == nil {
+		return
+	}
+	s.bypass.Range(func(k, v any) bool {
+		done, ok := v.(<-chan struct{})
+		if !ok || doneClosed(done) {
+			s.bypass.Delete(k)
+		}
+		return true
+	})
+}
+
+func (s *sink) hasBypass() bool {
+	if s == nil {
+		return false
+	}
+	found := false
+	s.bypass.Range(func(_, v any) bool {
+		if done, ok := v.(<-chan struct{}); ok && done != nil {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // Request runs the request phase. The result goes on the flow only once the
 // request's snapshot slot is reserved; without one the request leaves as the
 // client sent it. Rules fail open: a panic leaves the request unchanged.
 func (s *sink) Request(f *mproxy.Flow) {
-	if s.t == nil || f.Request == nil || f.Request.URL == nil {
+	if f == nil || f.Request == nil {
 		return
 	}
-	// Strip the internal replay bypass header unconditionally before forwarding
-	// or running rules; honour it only when its value matches a registered nonce.
-	if nonce, present := takeReplayNonce(f.Request.Header); present && consumeReplayNonce(nonce) {
-		s.bypass.Store(keyOf(f), struct{}{})
+	// Strip the internal replay bypass header unconditionally even when Request
+	// is invoked directly without Requestheaders (e.g. unit tests); honour it
+	// only when its value matches a live registered nonce.
+	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.URL != nil && consumeReplayNonce(nonce) {
+		s.markBypass(f)
+		return
+	}
+	if s.t == nil || f.Request.URL == nil {
+		return
+	}
+	if _, bypassed := s.bypass.Load(keyOf(f)); bypassed {
 		return
 	}
 	set := s.t.rewriteRules.Load()
@@ -544,7 +592,9 @@ func (s *sink) Response(f *mproxy.Flow) {
 		return
 	}
 	if _, bypassed := s.bypass.LoadAndDelete(keyOf(f)); bypassed {
-		s.t.record(f)
+		if s.t != nil {
+			s.t.record(f)
+		}
 		return
 	}
 	snap := s.t.snaps.take(keyOf(f))
@@ -683,16 +733,20 @@ func (s *sink) applyStreamResponse(f *mproxy.Flow, res rewrite.Result) {
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	if f != nil {
 		s.bypass.Delete(keyOf(f))
-		if snap := s.t.snaps.take(keyOf(f)); snap != nil && snap.requestRewritten() {
-			ids := snap.appliedRuleIDs()
-			for _, id := range ids {
-				snap.rules.NoteError(id, rewrite.ErrClassTransport)
+		if s.t != nil {
+			if snap := s.t.snaps.take(keyOf(f)); snap != nil && snap.requestRewritten() {
+				ids := snap.appliedRuleIDs()
+				for _, id := range ids {
+					snap.rules.NoteError(id, rewrite.ErrClassTransport)
+				}
+				log.Printf("[traffic] a request to %s rewritten by rules %v failed (class %s); the host stays intercepted", snap.host, ids, rewrite.ErrClassTransport)
+				return
 			}
-			log.Printf("[traffic] a request to %s rewritten by rules %v failed (class %s); the host stays intercepted", snap.host, ids, rewrite.ErrClassTransport)
-			return
 		}
 	}
-	s.t.maybePassthrough(f, err)
+	if s.t != nil {
+		s.t.maybePassthrough(f, err)
+	}
 }
 
 // StreamResponseModifier passes every body through as received, nil included,
@@ -705,10 +759,13 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 			out = in
 		}
 	}()
-	if s == nil || s.t == nil || f == nil || !f.Stream || f.SSE != nil {
+	if s == nil || f == nil || !f.Stream || f.SSE != nil {
 		return in
 	}
 	s.bypass.Delete(keyOf(f))
+	if s.t == nil {
+		return in
+	}
 	snap := s.t.snaps.take(keyOf(f))
 	if snap == nil {
 		return in
@@ -723,7 +780,7 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 func (t *Traffic) spillTrace(lines []rewrite.TraceLine) []storedBody {
 	out := make([]storedBody, len(lines))
 	for i, l := range lines {
-		out[i] = t.spill(l.After, "")
+		out[i] = t.spillNoIndex(l.After, "")
 	}
 	return out
 }

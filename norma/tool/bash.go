@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -33,10 +35,11 @@ var disallowedAutoBackground = []string{"sleep"}
 func NewBash() CoreTool {
 	props := map[string]any{
 		"command":    map[string]any{"type": "string", "description": "The shell command to execute."},
+		"workdir":    map[string]any{"type": "string", "description": "Optional directory to run the command in (absolute or relative to the working directory). Defaults to the working directory."},
 		"timeout_ms": map[string]any{"type": "integer", "description": "Timeout in ms (default 120000, max 600000)."},
 	}
 	desc := "Executes a shell command in the working directory and returns combined stdout and stderr. Use for running tests, builds, package managers, and git. Prefer the dedicated file tools for file work."
-	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input."
+	prompt := "Each Bash call starts a fresh shell in the working directory — cd does not persist across calls; pass workdir or prefix commands with `cd <dir> && ...`. Chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. When redirecting heredoc output, place the redirect on the opening line (e.g. `python3 - <<'PY' > out.txt`) and keep the closing delimiter (`PY`) alone on its own line. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input."
 	if !BackgroundTasksDisabled() {
 		props["run_in_background"] = map[string]any{
 			"type":        "boolean",
@@ -75,6 +78,7 @@ func bashPermissions(_ context.Context, input json.RawMessage, _ permission.Cont
 func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
 		Command         string `json:"command"`
+		Workdir         string `json:"workdir"`
 		TimeoutMS       int    `json:"timeout_ms"`
 		RunInBackground bool   `json:"run_in_background"`
 	}
@@ -83,6 +87,21 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	}
 	if strings.TrimSpace(in.Command) == "" {
 		return Errorf("Error: command is required"), nil
+	}
+	effectiveDir := ""
+	if tc != nil {
+		effectiveDir = tc.WorkingDir
+	}
+	if wd := strings.TrimSpace(in.Workdir); wd != "" {
+		if !filepath.IsAbs(wd) && effectiveDir != "" {
+			wd = filepath.Join(effectiveDir, wd)
+		}
+		wd = filepath.Clean(wd)
+		fi, err := os.Stat(wd)
+		if err != nil || !fi.IsDir() {
+			return Errorf(fmt.Sprintf("Error: workdir %q does not exist or is not a directory", in.Workdir)), nil
+		}
+		effectiveDir = wd
 	}
 	timeout := 120 * time.Second
 	if in.TimeoutMS > 0 {
@@ -94,16 +113,16 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 
 	// Background-capable path: requires a task manager on the context.
 	if tc != nil && tc.Tasks != nil && !BackgroundTasksDisabled() {
-		return runBashManaged(ctx, tc, in.Command, timeout, in.RunInBackground)
+		return runBashManaged(ctx, tc, effectiveDir, in.Command, timeout, in.RunInBackground)
 	}
 	// Fallback: synchronous execution (unchanged legacy behavior).
-	return runBashSync(ctx, tc, in.Command, timeout)
+	return runBashSync(ctx, tc, effectiveDir, in.Command, timeout)
 }
 
 // runBashManaged runs the command through the task manager, supporting explicit
 // background launch and timeout auto-backgrounding.
-func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeout time.Duration, explicitBG bool) (Result, error) {
-	spec := SpawnSpec{Command: command, Kind: KindBash, WorkingDir: tc.WorkingDir, Description: short(command), Env: tc.Env}
+func runBashManaged(ctx context.Context, tc *ToolContext, workDir, command string, timeout time.Duration, explicitBG bool) (Result, error) {
+	spec := SpawnSpec{Command: command, Kind: KindBash, WorkingDir: workDir, Description: short(command), Env: tc.Env}
 
 	if explicitBG {
 		t, err := tc.Tasks.Spawn(spec)
@@ -126,16 +145,17 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 	if finished {
 		info, _ := tc.Tasks.Get(t.ID)
 		tc.Tasks.Forget(t.ID)
+		body := CollapseRepeatedLines(output)
 		if info.Status == TaskFailed {
-			if strings.TrimSpace(output) == "" {
-				output = "(no output)"
+			if strings.TrimSpace(body) == "" {
+				body = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, CollapseRepeatedLines(output)), info.ExitCode)), nil
+			return Errorf(Capture(tc, fmt.Sprintf("%s\n\n[exit code %d]", body, info.ExitCode))), nil
 		}
-		if strings.TrimSpace(output) == "" {
-			output = "(command produced no output)"
+		if strings.TrimSpace(body) == "" {
+			body = "(command produced no output)"
 		}
-		return Text(Capture(tc, CollapseRepeatedLines(output))), nil
+		return Text(Capture(tc, body)), nil
 	}
 
 	// Timed out while still running.
@@ -145,22 +165,24 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 			"Command still running after %s; moved to background as %s. Output file: %s\nUse TaskOutput{task_id:%q} to read its output; you are notified when it completes.",
 			timeout, t.ID, t.OutputPath, t.ID)), nil
 	}
-	out, _ := tc.Tasks.Output(t.ID, 0)
 	tc.Tasks.Kill(t.ID)
+	<-t.done
+	out, _ := tc.Tasks.FullOutput(t.ID)
 	tc.Tasks.Forget(t.ID)
-	return Errorf(Capture(tc, CollapseRepeatedLines(out)) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+	body := CollapseRepeatedLines(out)
+	return Errorf(Capture(tc, body+fmt.Sprintf("\n\n[command timed out after %s]", timeout))), nil
 }
 
 // runBashSync is the original blocking implementation, used when no task manager
 // is available (background execution disabled).
-func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout time.Duration) (Result, error) {
+func runBashSync(ctx context.Context, tc *ToolContext, workDir, command string, timeout time.Duration) (Result, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	shell, flags := shellCmd()
 	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
+	cmd.Dir = workDir
 	if tc != nil {
-		cmd.Dir = tc.WorkingDir
 		cmd.Env = withEnv(tc.Env)
 	} else {
 		cmd.Env = withEnv(nil)
@@ -170,20 +192,21 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	cmd.Stderr = &buf
 	err := cmd.Run()
 
-	out := Capture(tc, CollapseRepeatedLines(buf.String()))
+	body := CollapseRepeatedLines(buf.String())
 	if cctx.Err() == context.DeadlineExceeded {
-		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+		return Errorf(Capture(tc, body+fmt.Sprintf("\n\n[command timed out after %s]", timeout))), nil
 	}
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			if out == "" {
-				out = "(no output)"
+			if strings.TrimSpace(body) == "" {
+				body = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, ee.ExitCode())), nil
+			return Errorf(Capture(tc, fmt.Sprintf("%s\n\n[exit code %d]", body, ee.ExitCode()))), nil
 		}
-		return Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, err)), nil
+		return Errorf(Capture(tc, fmt.Sprintf("%s\n\n[failed to run: %v]", body, err))), nil
 	}
+	out := Capture(tc, body)
 	if strings.TrimSpace(out) == "" {
 		out = "(command produced no output)"
 	}

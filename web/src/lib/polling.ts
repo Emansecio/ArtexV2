@@ -114,3 +114,37 @@ export function setVisibleInterval(
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
   };
 }
+
+export interface LatestRequestGate {
+  begin(opts?: { background?: boolean }): number | null;
+  isCurrent(seq: number): boolean;
+  finish(seq: number): boolean;
+  reset(): void;
+}
+
+// Coordinates overlapping background polls and explicit post-mutation refreshes:
+// background polls skip while the current request is still in flight, whereas
+// explicit refreshes always start a new sequence that supersedes older responses.
+export function createLatestRequestGate(): LatestRequestGate {
+  let currentSeq = 0;
+  let activeSeq: number | null = null;
+  return {
+    begin(opts) {
+      if (opts?.background && activeSeq === currentSeq) return null;
+      currentSeq += 1;
+      activeSeq = currentSeq;
+      return currentSeq;
+    },
+    isCurrent(seq) {
+      return seq === currentSeq;
+    },
+    finish(seq) {
+      if (activeSeq === seq) activeSeq = null;
+      return seq === currentSeq;
+    },
+    reset() {
+      currentSeq += 1;
+      activeSeq = null;
+    },
+  };
+}

@@ -69,8 +69,8 @@ func (m *Manager) exchangeDevin(ctx context.Context, code, verifier string) (*Cr
 		return nil, &TransientError{Err: fmt.Errorf("devin token response read failed: %w", err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, &TransientError{Err: fmt.Errorf("devin oauth failed (%d)", resp.StatusCode)}
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return nil, transientHTTPError("devin oauth", resp, "", "")
 		}
 		return nil, fmt.Errorf("devin oauth failed (%d)", resp.StatusCode)
 	}

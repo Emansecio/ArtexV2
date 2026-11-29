@@ -32,6 +32,250 @@ var wsUpgrader = websocket.Upgrader{
 	},
 }
 
+const (
+	wsQueueCap             = 512
+	maxCoalescedDeltaBytes = 256 * 1024
+)
+
+type wsDeltaKey struct {
+	channel     string
+	worker      string
+	hasIntentID bool
+	intentID    int64
+	hasMainSeg  bool
+	mainSeg     int
+	kind        string
+}
+
+func makeWSDeltaKey(ch string, df DeltaFrame) wsDeltaKey {
+	k := wsDeltaKey{
+		channel: ch,
+		worker:  df.Worker,
+		kind:    df.Kind,
+	}
+	if df.IntentID != nil {
+		k.hasIntentID = true
+		k.intentID = *df.IntentID
+	}
+	if df.MainSeg != nil {
+		k.hasMainSeg = true
+		k.mainSeg = *df.MainSeg
+	}
+	return k
+}
+
+// wsSendQueue is a single bounded FIFO queue for outbound WebSocket frames with
+// in-place coalescing for consecutive deltas. Keeping deltas and non-delta
+// frames (activity, status, etc.) in one FIFO queue guarantees a finalizing
+// activity never reorders with or overtakes deltas from the same or next turn.
+type wsSendQueue struct {
+	mu          sync.Mutex
+	queue       []wsOutbound
+	head        int                // logical index of queue[0]
+	activeDelta map[wsDeltaKey]int // delta key -> logical index (>= head) in queue
+	resync      map[string]struct{}
+	notifyCh    chan struct{}
+}
+
+func newWSSendQueue() *wsSendQueue {
+	return &wsSendQueue{
+		queue:       make([]wsOutbound, 0, 16),
+		activeDelta: make(map[wsDeltaKey]int, 8),
+		resync:      make(map[string]struct{}),
+		notifyCh:    make(chan struct{}, 1),
+	}
+}
+
+func (q *wsSendQueue) notify() <-chan struct{} { return q.notifyCh }
+
+func (q *wsSendQueue) signal() {
+	select {
+	case q.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (q *wsSendQueue) invalidateChannelLocked(ch string) {
+	if ch == "" {
+		return
+	}
+	for k := range q.activeDelta {
+		if k.channel == ch {
+			delete(q.activeDelta, k)
+		}
+	}
+}
+
+// purgeChannelLocked drops queued stale data frames belonging to ch (keeping
+// "subscribed" control ACKs) and compacts q.queue while keeping q.activeDelta
+// logical indices valid for all remaining channels. Caller must hold q.mu.
+func (q *wsSendQueue) purgeChannelLocked(ch string) {
+	if ch == "" {
+		return
+	}
+	q.invalidateChannelLocked(ch)
+	if len(q.queue) == 0 {
+		return
+	}
+	hasActive := len(q.activeDelta) > 0
+	var remapBuf [wsQueueCap]int
+	var remap []int
+	if hasActive {
+		if len(q.queue) <= len(remapBuf) {
+			remap = remapBuf[:len(q.queue)]
+		} else {
+			remap = make([]int, len(q.queue))
+		}
+	}
+	write := 0
+	for read, item := range q.queue {
+		if item.Channel == ch && item.Event != "subscribed" {
+			if hasActive {
+				remap[read] = -1
+			}
+			continue
+		}
+		if write != read {
+			q.queue[write] = item
+		}
+		if hasActive {
+			remap[read] = write
+		}
+		write++
+	}
+	if write == len(q.queue) {
+		return
+	}
+	clear(q.queue[write:])
+	q.queue = q.queue[:write]
+	if len(q.queue) == 0 {
+		q.head = 0
+		clear(q.activeDelta)
+		return
+	}
+	if hasActive {
+		for k, idx := range q.activeDelta {
+			pos := idx - q.head
+			if pos < 0 || pos >= len(remap) || remap[pos] < 0 {
+				delete(q.activeDelta, k)
+				continue
+			}
+			q.activeDelta[k] = q.head + remap[pos]
+		}
+	}
+}
+
+func (q *wsSendQueue) markResync(ch string) {
+	if ch == "" {
+		return
+	}
+	q.mu.Lock()
+	q.purgeChannelLocked(ch)
+	q.resync[ch] = struct{}{}
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *wsSendQueue) enqueue(msg wsOutbound) {
+	q.mu.Lock()
+	if msg.Event == "delta" {
+		if df, ok := msg.Data.(DeltaFrame); ok {
+			k := makeWSDeltaKey(msg.Channel, df)
+			if idx, exists := q.activeDelta[k]; exists && !df.Reset {
+				pos := idx - q.head
+				if idx >= q.head && pos < len(q.queue) {
+					cur := q.queue[pos]
+					prev := cur.Data.(DeltaFrame)
+					if len(prev.Text)+len(df.Text) > maxCoalescedDeltaBytes {
+						if msg.Channel != "" {
+							q.purgeChannelLocked(msg.Channel)
+							q.resync[msg.Channel] = struct{}{}
+						} else {
+							delete(q.activeDelta, k)
+							q.queue[pos] = wsOutbound{Channel: msg.Channel, Event: "resync"}
+						}
+					} else {
+						prev.Text += df.Text
+						cur.Data = prev
+						q.queue[pos] = cur
+					}
+					q.mu.Unlock()
+					q.signal()
+					return
+				}
+				delete(q.activeDelta, k)
+			}
+			if len(q.queue) >= wsQueueCap {
+				if msg.Channel != "" {
+					q.purgeChannelLocked(msg.Channel)
+					q.resync[msg.Channel] = struct{}{}
+				} else {
+					delete(q.activeDelta, k)
+				}
+				q.mu.Unlock()
+				q.signal()
+				return
+			}
+			q.queue = append(q.queue, msg)
+			q.activeDelta[k] = q.head + len(q.queue) - 1
+			q.mu.Unlock()
+			q.signal()
+			return
+		}
+	}
+	// Any non-delta frame on a channel closes active delta coalescing slots for
+	// that channel so subsequent deltas append after it and cannot leapfrog.
+	q.invalidateChannelLocked(msg.Channel)
+	if len(q.queue) >= wsQueueCap {
+		if msg.Channel != "" && (msg.Event == "activity" || msg.Event == "status" || msg.Event == "resync") {
+			q.purgeChannelLocked(msg.Channel)
+			q.resync[msg.Channel] = struct{}{}
+			q.mu.Unlock()
+			q.signal()
+			return
+		}
+		q.mu.Unlock()
+		return
+	}
+	q.queue = append(q.queue, msg)
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *wsSendQueue) drain(dst []wsOutbound, maxBatch int) []wsOutbound {
+	q.mu.Lock()
+	n := len(q.queue)
+	if n > maxBatch {
+		n = maxBatch
+	}
+	if n > 0 {
+		dst = append(dst, q.queue[:n]...)
+		if n == len(q.queue) {
+			clear(q.queue)
+			q.queue = q.queue[:0]
+			q.head = 0
+			clear(q.activeDelta)
+		} else {
+			clear(q.queue[:n])
+			rem := copy(q.queue, q.queue[n:])
+			clear(q.queue[rem:])
+			q.queue = q.queue[:rem]
+			q.head += n
+			for k, idx := range q.activeDelta {
+				if idx < q.head {
+					delete(q.activeDelta, k)
+				}
+			}
+		}
+	}
+	for ch := range q.resync {
+		dst = append(dst, wsOutbound{Channel: ch, Event: "resync"})
+		delete(q.resync, ch)
+	}
+	q.mu.Unlock()
+	return dst
+}
+
 // wsStream provides a single multiplexed WebSocket endpoint (/api/ws) carrying
 // live task activities/deltas, conversation deltas/activities, side-question
 // snapshots, and server logs without saturating HTTP/1.1 browser connection limits.
@@ -48,107 +292,14 @@ func (s *Server) wsStream(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	conn.SetReadLimit(64 * 1024)
 
-	outCh := make(chan wsOutbound, 512)
 	doneCh := make(chan struct{})
 	var closeOnce sync.Once
 	shutdown := func() { closeOnce.Do(func() { close(doneCh); _ = conn.Close() }) }
 	defer shutdown()
 
-	// Lossless coalescing queue for high-frequency token deltas: under backpressure
-	// (slow socket or multi-worker bursts), consecutive deltas for the same
-	// (channel, worker, intent_id, kind) are concatenated instead of dropped.
-	var deltaMu sync.Mutex
-	deltaOrder := make([]string, 0, 8)
-	deltaMap := make(map[string]wsOutbound, 8)
-	resyncMap := make(map[string]struct{})
-	deltaNotify := make(chan struct{}, 1)
-	pingDelta := func() {
-		select {
-		case deltaNotify <- struct{}{}:
-		default:
-		}
-	}
-
-	deltaKey := func(ch string, df DeltaFrame) string {
-		var iid string
-		if df.IntentID != nil {
-			iid = strconv.FormatInt(*df.IntentID, 10)
-		}
-		return ch + "\x00" + df.Worker + "\x00" + iid + "\x00" + df.Kind
-	}
-
-	markResync := func(ch string) {
-		if ch == "" {
-			return
-		}
-		deltaMu.Lock()
-		resyncMap[ch] = struct{}{}
-		deltaMu.Unlock()
-		pingDelta()
-	}
-
-	const maxCoalescedDeltaBytes = 256 * 1024
-	enqueue := func(msg wsOutbound) {
-		if msg.Event == "delta" {
-			if df, ok := msg.Data.(DeltaFrame); ok {
-				k := deltaKey(msg.Channel, df)
-				deltaMu.Lock()
-				if cur, exists := deltaMap[k]; exists && !df.Reset {
-					prev := cur.Data.(DeltaFrame)
-					if len(prev.Text)+len(df.Text) > maxCoalescedDeltaBytes {
-						delete(deltaMap, k)
-						for i, okKey := range deltaOrder {
-							if okKey == k {
-								deltaOrder = append(deltaOrder[:i], deltaOrder[i+1:]...)
-								break
-							}
-						}
-						resyncMap[msg.Channel] = struct{}{}
-					} else {
-						prev.Text += df.Text
-						cur.Data = prev
-						deltaMap[k] = cur
-					}
-				} else {
-					if !exists {
-						deltaOrder = append(deltaOrder, k)
-					}
-					deltaMap[k] = msg
-				}
-				deltaMu.Unlock()
-				pingDelta()
-				return
-			}
-		}
-		select {
-		case outCh <- msg:
-		case <-doneCh:
-		default:
-			// Backpressure on reliable channel: mark channel for client resync so
-			// activity rows are never silently lost.
-			if msg.Channel != "" && (msg.Event == "activity" || msg.Event == "status" || msg.Event == "resync") {
-				markResync(msg.Channel)
-			}
-		}
-	}
-
-	drainCoalesced := func(dst []wsOutbound) []wsOutbound {
-		deltaMu.Lock()
-		for _, k := range deltaOrder {
-			if m, ok := deltaMap[k]; ok {
-				dst = append(dst, m)
-				delete(deltaMap, k)
-			}
-		}
-		deltaOrder = deltaOrder[:0]
-		clear(deltaMap)
-		for ch := range resyncMap {
-			dst = append(dst, wsOutbound{Channel: ch, Event: "resync"})
-			delete(resyncMap, ch)
-		}
-		deltaMu.Unlock()
-		return dst
-	}
+	sendQ := newWSSendQueue()
+	enqueue := sendQ.enqueue
+	markResync := sendQ.markResync
 
 	var subsMu sync.Mutex
 	subs := map[string]func(){}
@@ -373,9 +524,9 @@ func (s *Server) wsStream(w http.ResponseWriter, r *http.Request) {
 		enqueue(wsOutbound{Channel: chName, Event: "subscribed"})
 	}
 
-	// Single writer goroutine: drains reliable + coalesced delta queues into
-	// batched WebSocket frames (up to 64 messages per write) to cut syscalls and
-	// permessage-deflate flushes under multi-worker streaming load.
+	// Single writer goroutine: drains the FIFO send queue into batched WebSocket
+	// frames (up to 64 messages per write) to cut syscalls and permessage-deflate
+	// flushes under multi-worker streaming load while preserving exact ordering.
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
@@ -404,40 +555,28 @@ func (s *Server) wsStream(w http.ResponseWriter, r *http.Request) {
 			batch = batch[:0]
 			return err == nil
 		}
-		drainOutCh := func() {
-			for len(batch) < 64 {
-				select {
-				case m := <-outCh:
-					// Flush any coalesced deltas enqueued before this outCh frame
-					// so a finalizing activity/status never overtakes its deltas.
-					batch = drainCoalesced(batch)
-					batch = append(batch, m)
-				default:
-					return
-				}
-			}
-		}
 		for {
 			select {
 			case <-doneCh:
 				return
 			case <-s.ctx.Done():
 				return
-			case msg := <-outCh:
-				// Flush any coalesced deltas BEFORE appending an outCh activity/status
-				// frame so the UI never processes a stale delta after the activity
-				// that finalized and cleared it.
-				batch = drainCoalesced(batch)
-				batch = append(batch, msg)
-				drainOutCh()
-				if !flushBatch() {
-					return
-				}
-			case <-deltaNotify:
-				batch = drainCoalesced(batch)
-				drainOutCh()
-				if !flushBatch() {
-					return
+			case <-sendQ.notify():
+				for {
+					batch = sendQ.drain(batch[:0], 64)
+					if len(batch) == 0 {
+						break
+					}
+					if !flushBatch() {
+						return
+					}
+					select {
+					case <-doneCh:
+						return
+					case <-s.ctx.Done():
+						return
+					default:
+					}
 				}
 			case <-ping.C:
 				if !s.sessionOK(tok) {

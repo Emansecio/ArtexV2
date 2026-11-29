@@ -246,7 +246,7 @@ export function ReplayPanel({
             checked={form.applyRules}
             onCheckedChange={(checked) => update({ applyRules: checked === true })}
           />
-          <span>{t("Apply capture rewrite rules")}</span>
+          <span>{t("Apply traffic rewrite rules")}</span>
         </label>
       </div>
 

@@ -36,7 +36,8 @@ type ChatAgent struct {
 	guard          *guard.Guard // optional; nil disables intercept hooks for chat
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	maxTokensFn    func() int                  // resolver: per-reply output cap (nil/0 = send no cap)
+	midStreamFn    func() (int, time.Duration) // resolver: Stream retry knob for harness mid-stream retries
 	summaryProv    llm.Provider
 }
 
@@ -61,6 +62,10 @@ func (c *ChatAgent) SetNoaEnabled(fn func() bool) { c.noaEnabledFn = fn }
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
 func (c *ChatAgent) SetMaxTokens(fn func() int) { c.maxTokensFn = fn }
+
+// SetMidStreamRetry wires a resolver for harness mid-stream retries (following
+// the Stream retry rule: 0=default, <0=off, >0=custom; interval>0=fixed).
+func (c *ChatAgent) SetMidStreamRetry(fn func() (int, time.Duration)) { c.midStreamFn = fn }
 
 func (c *ChatAgent) maxTokens() int {
 	if c.maxTokensFn == nil {
@@ -170,6 +175,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	def = deferBuiltinTools(tools, def, chatDeferredBuiltins)
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	midRetries, midBackoff, midFixed := resolveMidStreamRetry(c.midStreamFn)
+	toolOutDir := SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SummaryProvider: c.summaryProv,
@@ -198,19 +205,22 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:            sessionWorkDir,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
+		Compaction:            compactionConfigWithSpill(c.window, toolOutDir),
 		Todos:                 actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir, or to the
 		// session's spill directory (spill.go).
 		// the truncation cap uses the SDK default (30000 chars of tool.Capture).
-		ToolOutputDir:      SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir),
+		ToolOutputDir:      toolOutDir,
 		MaxToolOutputChars: maxToolOutputChars(),
 		// hitting the budget (steps) → the SDK runs wrap-up: output a one-line summary. The prompt and
 		// wrap-up rounds are editable in the backend per agent key
 		// (each custom agent gets its own copy; empty/0 uses the generic default: 10 rounds).
 		Settlement:   wrapupSettlement(agentKey, nil),
-		NonStreaming: c.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:    c.maxTokens(),    // 0 = send no cap, the server's default decides
+		NonStreaming:          c.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:             c.maxTokens(),    // 0 = send no cap, the server's default decides
+		MidStreamRetries:      midRetries,
+		MidStreamRetryBackoff: midBackoff,
+		MidStreamRetryFixed:   midFixed,
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
@@ -242,7 +252,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
 	// revealed tools stay callable across the fresh session.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
+	text, _, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey
 			emit(r)

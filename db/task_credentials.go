@@ -79,8 +79,12 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`,
 		taskID, in.Domain, in.Username, pass, in.Source, in.Note).
 		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return TaskCredential{}, err
+	}
+	d.BumpGraphVersion()
 	c.Password = in.Password
-	return c, err
+	return c, nil
 }
 
 // TaskCredentials lists a task's credentials, oldest first (the user-declared
@@ -117,6 +121,7 @@ func (d *DB) DeleteTaskCredential(taskID, id int64) error {
 	if n, _ := tag.RowsAffected(); n == 0 {
 		return errors.New("credential not found")
 	}
+	d.BumpGraphVersion()
 	return nil
 }
 

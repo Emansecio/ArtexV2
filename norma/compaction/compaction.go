@@ -23,12 +23,20 @@ package compaction
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
 
 	"github.com/Autumn-27/norma/llm"
 )
+
+var microSpillSeq atomic.Int64
 
 // Summarizer condenses messages into a digest. Injected so the host controls
 // which model summarizes (and so tests can mock).
@@ -53,6 +61,17 @@ type Config struct {
 	// MicroBatchInterval, when > 1, defers MicroCompact mutation until at least N
 	// newly clearable results accumulate, preserving prompt-cache prefixes between batches.
 	MicroBatchInterval int
+	// MicroStaleMaxChars, when > 0, allows MicroCompact to run even below
+	// MicroThresholdRatio once clearable results outside MicroKeepRecent accumulate
+	// at least this many raw characters (still respecting MicroBatchInterval).
+	MicroStaleMaxChars int
+	// MicroSpillDir, when non-empty, persists large (>=1500 chars) unspilled
+	// tool_result bodies to disk before clearing them so the model can still
+	// inspect them via Read if needed.
+	MicroSpillDir string
+	// OnMicroSpill is invoked once per MicroCompact pass that wrote at least one
+	// spill file in MicroSpillDir (e.g. to grant executor read permissions).
+	OnMicroSpill func(dir string)
 	// ExtraCompactableTools registers additional tool names eligible for MicroCompact.
 	ExtraCompactableTools []string
 	// CustomSummaryPrompt optionally overrides the default AutoCompact summary prompt.
@@ -256,15 +275,21 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 		return msgs
 	}
 	tok := c.count(msgs, lastInputTokens)
-	if tok <= c.microThreshold() {
+	overRatio := tok > c.microThreshold()
+	overStale := !overRatio && c.cfg.MicroStaleMaxChars > 0 && c.staleCompactableChars(msgs) >= c.cfg.MicroStaleMaxChars
+	needAuto := tok >= c.autoThreshold() || c.predictiveOver(tok)
+	needSpec := !needAuto && c.cfg.SpeculativePreCompact && !c.tripped && c.summarize != nil && tok >= int(float64(c.autoThreshold())*0.90)
+	if !overRatio && !overStale && !needAuto && !needSpec {
 		return msgs
 	}
 	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
 	// re-estimate when it actually changed the array; otherwise the gate count
 	// (which prefers the accurate last-response size) still holds.
-	if out, changed := c.microCompact(msgs); changed {
-		msgs = out
-		tok = c.count(msgs, 0)
+	if overRatio || overStale {
+		if out, changed := c.microCompact(msgs); changed {
+			msgs = out
+			tok = c.count(msgs, 0)
+		}
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
@@ -460,6 +485,7 @@ func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) (
 		return msgs, false
 	}
 	changed := false
+	wroteSpill := false
 	out := append([]llm.Message(nil), msgs...)
 	for i := start; i < len(out); i++ {
 		var nc []llm.ContentBlock
@@ -469,7 +495,10 @@ func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) (
 					nc = append([]llm.ContentBlock(nil), out[i].Content...)
 				}
 				replacement := microClearedMessage
-				if path := extractPersistedPath(b.Content); path != "" {
+				if path := extractPersistedPath(b.Content, c.cfg.MicroSpillDir); path != "" {
+					replacement = microClearedSpillPrefix + path + "]"
+				} else if path := c.spillClearedResult(b.ToolUseID, b.Content); path != "" {
+					wroteSpill = true
 					replacement = microClearedSpillPrefix + path + "]"
 				}
 				nc[j].Content = []llm.ContentBlock{llm.TextBlock(replacement)}
@@ -480,10 +509,96 @@ func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) (
 			out[i].Content = nc
 		}
 	}
+	if wroteSpill && c.cfg.OnMicroSpill != nil {
+		c.cfg.OnMicroSpill(c.cfg.MicroSpillDir)
+	}
 	if !changed {
 		return msgs, false
 	}
 	return out, true
+}
+
+const microSpillMinChars = 1500
+
+func (c *Compactor) staleCompactableChars(msgs []llm.Message) int {
+	start := llm.LastBoundaryIndex(msgs) + 1
+	var ids []string
+	for _, m := range msgs[start:] {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse && c.isCompactableUse(b) {
+				ids = append(ids, b.ID)
+			}
+		}
+	}
+	keep := c.cfg.MicroKeepRecent
+	if keep <= 0 {
+		keep = microKeepRecent
+	}
+	if len(ids) <= keep {
+		return 0
+	}
+	clearSet := make(map[string]bool, len(ids)-keep)
+	for _, id := range ids[:len(ids)-keep] {
+		clearSet[id] = true
+	}
+	total := 0
+	for i := start; i < len(msgs); i++ {
+		for _, b := range msgs[i].Content {
+			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
+				total += blockChars(b)
+			}
+		}
+	}
+	return total
+}
+
+func (c *Compactor) spillClearedResult(toolUseID string, blocks []llm.ContentBlock) string {
+	if c.cfg.MicroSpillDir == "" {
+		return ""
+	}
+	var sb strings.Builder
+	for _, blk := range blocks {
+		if blk.Type != llm.BlockText || blk.Text == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(blk.Text)
+	}
+	if sb.Len() < microSpillMinChars {
+		return ""
+	}
+	abs, err := filepath.Abs(c.cfg.MicroSpillDir)
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return ""
+	}
+	name := fmt.Sprintf("mc-%s-%d-%d.txt", sanitizeSpillID(toolUseID), time.Now().Unix(), microSpillSeq.Add(1))
+	path := filepath.Join(abs, name)
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		return ""
+	}
+	return path
+}
+
+func sanitizeSpillID(id string) string {
+	var b strings.Builder
+	b.Grow(len(id))
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "result"
+	}
+	if b.Len() > 64 {
+		return b.String()[:64]
+	}
+	return b.String()
 }
 
 func isCleared(blocks []llm.ContentBlock) bool {
@@ -494,27 +609,92 @@ func isCleared(blocks []llm.ContentBlock) bool {
 	return t == microClearedMessage || strings.HasPrefix(t, microClearedSpillPrefix)
 }
 
-func extractPersistedPath(blocks []llm.ContentBlock) string {
-	const startMarker = "Full output saved to"
-	const endMarker = "</persisted-output>"
+func extractPersistedPath(blocks []llm.ContentBlock, spillDir string) string {
+	const (
+		openMarker    = "<persisted-output>[Output too large: "
+		savedMarker   = "Full output saved to "
+		endMarker     = "</persisted-output>"
+		untrustedEnd  = "\n<<<END_UNTRUSTED_OUTPUT "
+		untrustedTail = ">>>>"
+	)
+	if strings.TrimSpace(spillDir) == "" {
+		return ""
+	}
+	absSpill, err := filepath.Abs(spillDir)
+	if err != nil {
+		return ""
+	}
+	absSpill = filepath.Clean(absSpill)
 	for _, blk := range blocks {
-		if blk.Type != llm.BlockText {
+		if blk.Type != llm.BlockText || blk.Text == "" {
 			continue
 		}
-		i := strings.Index(blk.Text, startMarker)
-		if i < 0 {
+		text := blk.Text
+		// Strip a genuine trailing UNTRUSTED_OUTPUT closing frame if present.
+		if strings.HasSuffix(text, untrustedTail) {
+			if idx := strings.LastIndex(text, untrustedEnd); idx >= 0 {
+				nonce := text[idx+len(untrustedEnd) : len(text)-len(untrustedTail)]
+				if isHexNonce(nonce) {
+					text = text[:idx]
+				}
+			}
+		}
+		if !strings.HasSuffix(text, endMarker) {
 			continue
 		}
-		rest := blk.Text[i+len(startMarker):]
-		j := strings.Index(rest, endMarker)
-		if j < 0 {
+		body := text[:len(text)-len(endMarker)]
+		openIdx := strings.LastIndex(body, openMarker)
+		if openIdx < 0 {
 			continue
 		}
-		if path := strings.TrimSpace(rest[:j]); path != "" {
-			return path
+		trailer := body[openIdx+len(openMarker):]
+		if strings.ContainsAny(trailer, "\r\n<>[]") {
+			continue
 		}
+		savedIdx := strings.LastIndex(trailer, savedMarker)
+		if savedIdx < 0 {
+			continue
+		}
+		rawPath := strings.Trim(trailer[savedIdx+len(savedMarker):], " ")
+		if !isSafePersistedPath(rawPath) {
+			continue
+		}
+		clean := filepath.Clean(rawPath)
+		if !filepath.IsAbs(clean) {
+			continue
+		}
+		rel, err := filepath.Rel(absSpill, clean)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return clean
 	}
 	return ""
+}
+
+func isHexNonce(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePersistedPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) || r == '[' || r == ']' || r == '<' || r == '>' {
+			return false
+		}
+	}
+	return true
 }
 
 // --- AutoCompact: non-destructive boundary + summary ---

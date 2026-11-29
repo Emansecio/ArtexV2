@@ -97,7 +97,7 @@ Never weaken or bypass any of these invariants:
    - Every schema change requires a new numbered migration (`0017_<name>.sql`, etc.) using
      idempotent DDL (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`).
    - Always update `db/schema.sql` to match the final schema so fresh databases match migrated ones.
-   - Never modify already-shipped migration files (`0001`..`0016`).
+   - Never modify already-shipped migration files (`0001`..`0022`).
 2. **Graph Cache Coherence (`db/`)**:
    - Always bump `graphVer` *after* transactional mutations to exploration/asset graph tables so
      cached snapshots never serve stale state.
@@ -133,13 +133,16 @@ Never weaken or bypass any of these invariants:
 6. **Failover Contract (`llmpool/`)**:
    - LLM providers must return `*llm.HTTPStatusError` (with status code and retryability metadata)
      for HTTP failures so `llmpool` rotation and failover work uniformly.
-7. **OAuth Manager (`oauth/manager.go`, `oauth/antigravity.go`, `oauth/devin.go`)**:
+7. **OAuth Manager (`oauth/manager.go`, `oauth/antigravity.go`, `oauth/claude_cli.go`, `oauth/devin.go`)**:
    - In `loadLocked`, only set `m.loaded[provider] = true` when `err == nil` (never cache transient
      DB errors).
    - Always guard `pl.cb != nil` before invoking pending login callbacks.
-   - Keep CLI-based OAuth flows (`agy acp --login`) bounded with a single reaper goroutine and
-     proper process cleanup.
-   - Ensure `llm.ShutdownAntigravityPool()` remains wired into `cmd/artex/main.go` graceful shutdown.
+   - Keep CLI-based OAuth flows (`agy acp --login`, `claude auth login --claudeai`) bounded with a
+     single reaper goroutine and proper process cleanup.
+   - Never read Keychain or private `~/.claude/.credentials.json` files for `claude-cli`; delegate
+     auth strictly to `claude auth status --json` / `login` / `logout`.
+   - Ensure `llm.ShutdownAntigravityPool()` and `llm.ShutdownClaudeCLIPool()` remain wired into
+     `cmd/artex/main.go` graceful shutdown.
 
 ---
 
@@ -185,13 +188,15 @@ ARTEX_OUTPUT=./artex ./build.sh
 
 ### Restarting `/Applications/Artex.app` After Rebuilding
 
-`Artex.app` checks `http://127.0.0.1:8797/api/health` on launch and reuses any already-running
-`./artex` process. After rebuilding `./artex`, **always stop the old process first**:
+`Artex.app` (pinned in the Dock at `/Applications/Artex.app`) checks `http://127.0.0.1:8797/api/health` on launch and reuses any already-running `./artex` process. When shipping changes:
 
-```bash
-pkill -TERM -f "/ArtexV2/artex" || true
-open /Applications/Artex.app
-```
+1. Close any running `Artex.app` and stop any old `./artex` process first:
+   ```bash
+   osascript -e 'tell application "Artex" to quit' 2>/dev/null || true
+   pkill -TERM -f "/ArtexV2/artex" || true
+   ```
+2. Build the Release binary (`ARTEX_OUTPUT=./artex ./build.sh`), and if `desktop/macos/` changed, rebuild and replace `/Applications/Artex.app` via `desktop/macos/build_app.sh`.
+3. Open `/Applications/Artex.app` (as launched from the Dock) and confirm it is running the freshly built release: compare `CFBundleShortVersionString`/`CFBundleVersion` and binary modification timestamps of `/Applications/Artex.app/Contents/MacOS/Artex` and `./artex` against what was just built. If they do not match, diagnose why and fix before reporting completion.
 
 ### Deep Multi-Layer Audits
 
@@ -200,7 +205,17 @@ For major refactors or release readiness, run the iterative 4-layer audit workfl
 
 ---
 
-## 9. Git & Hygiene Rules
+## 9. Implementation Philosophy & Post-Change Review
+
+- **Simplicity & strict scope**: Implement what was discussed using the simplest code possible — simple means easy to read and maintain, not necessarily shorter. Do not make out-of-scope changes: if you spot unrelated issues, report them instead of modifying them.
+- **Post-change review**: When finished, review all your changes for bugs, dead code, bottlenecks, edge cases, error handling, regressions, and unnecessary cost on hot paths.
+- **Residue cleanup**: When something is replaced or modified, remove leftover residues — unused functions, types, imports, flags, files, and stale comments. Before deleting anything, search the repository to confirm nothing else depends on it.
+- **Measure before optimizing**: Do not optimize without measuring first.
+- **Verification**: Run tests, build, and lint for the affected areas, add tests for new behavior, and fix anything that fails before finishing.
+
+---
+
+## 10. Git & Hygiene Rules
 
 - **Never commit secrets or local state**: `secret.key`, `jwt.key`, `.env`, `data/`, `artex`,
   `tools/patchright-mcp/node_modules/`, and temporary artifacts must stay untracked / `.gitignore`d.
@@ -208,3 +223,10 @@ For major refactors or release readiness, run the iterative 4-layer audit workfl
   test to make CI green.
 - **Keep docs synchronized**: When adding a provider, migration, MCP server, or environment flag,
   update [`README.md`](README.md) and this `AGENTS.md` in the same change.
+
+## 11. Working principles
+
+- **Think before coding:** ask when unsure; don't silently pick one interpretation and run with it.
+- **Simplicity first:** minimum code; any overengineering shows at a glance.
+- **Surgical edits:** touch only what's required; don't fix up neighboring code on the way by.
+- **Goal-driven:** translate fuzzy instructions into verifiable targets before starting.

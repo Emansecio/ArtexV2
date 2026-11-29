@@ -147,6 +147,7 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.resumeDeferredPendingChatTurns()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -225,6 +226,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	_ = pg.DeletePendingChatTurn("conv:" + strconv.FormatInt(c.ID, 10))
 	s.removeConversationSpill(c.ID)
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
@@ -248,8 +250,10 @@ type conversationDeleteItem struct {
 
 func (s *Server) cancelConversation(id int64) {
 	busyKey := s.convBusyKey(id)
+	scopeKey := "conv:" + strconv.FormatInt(id, 10)
 	s.chatMu.Lock()
 	cancel := s.chatCancel[busyKey]
+	delete(s.deferredPendingTurns, scopeKey)
 	s.chatMu.Unlock()
 	if cancel != nil {
 		cancel(agent.AbortChatStoppedByUser)
@@ -299,6 +303,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
 		deletedSet[id] = struct{}{}
+		_ = pg.DeletePendingChatTurn("conv:" + strconv.FormatInt(id, 10))
 		s.removeConversationSpill(id)
 	}
 	items := make([]conversationDeleteItem, 0, len(ids))
@@ -503,10 +508,24 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	busyKey := s.convBusyKey(c.ID)
+	scopeKey := "conv:" + strconv.FormatInt(c.ID, 10)
 	s.chatMu.Lock()
 	cancel := s.chatCancel[busyKey]
+	busy := s.chatBusy[busyKey]
+	_, hadDeferred := s.deferredPendingTurns[scopeKey]
+	delete(s.deferredPendingTurns, scopeKey)
+	clearDeferredDB := cancel == nil && !busy && hadDeferred && s.m != nil && s.m.pg != nil
+	if clearDeferredDB {
+		if s.chatBusy == nil {
+			s.chatBusy = map[string]bool{}
+		}
+		s.chatBusy[busyKey] = true
+	}
 	s.chatMu.Unlock()
 	if cancel == nil {
+		if clearDeferredDB {
+			s.finishDiscardPendingTurn(scopeKey, busyKey)
+		}
 		writeJSON(w, 200, map[string]any{"status": "idle"}) // nothing running
 		return
 	}
@@ -555,7 +574,8 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 409, "This conversation is still processing the previous message; please wait")
 		return
 	}
-	s.chatBusy[busyKey] = true
+	ctx, cancel := s.registerConversationCancelLocked(c.ID, busyKey)
+	delete(s.deferredPendingTurns, "conv:"+strconv.FormatInt(c.ID, 10))
 	s.chatMu.Unlock()
 
 	// persist + float the human turn; auto-title the thread from the first message.
@@ -594,31 +614,50 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
+	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: msg})
+	agentMsg := composeAgentMessage(agentMessage, req.Attachments, baseDir)
+	s.launchConversationTurn(ctx, cancel, c, agentMsg, agentMsg, busyKey)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
-// runConversation runs ONE agent turn on a conversation in a background goroutine
-// (each conversation is independent → parallel). Steps stream to
-// conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
-// busyKey clears when the run ends (best-effort in-flight marker).
-func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	// Only the human-message handler supplies this field, before adding the
-	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
-	if len(userMessage) == 1 {
-		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
-	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+func (s *Server) launchConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, persistedMsg, runMsg, busyKey string) {
+	s.persistPendingConversationTurn(ctx, c, persistedMsg)
+	go s.runConversationTurnWithPersist(ctx, cancel, c, persistedMsg, runMsg, busyKey, true)
+}
+
+func (s *Server) runConversationResume(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, persistedMsg, runMsg, busyKey string) {
+	s.launchConversationTurn(ctx, cancel, c, persistedMsg, runMsg, busyKey)
 }
 
 // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
-// run ends (clearing busyKey). runConversation wraps it in a goroutine for the
-// fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
-// for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
-	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+// run ends (clearing busyKey). launchConversationTurn runs the same path in a
+// goroutine for fire-and-forget chat/retest requests; the P3 trigger queue calls
+// it directly so it can wait for completion before starting the next queued fire.
+func (s *Server) runConversationSync(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+	s.runConversationTurnWithPersist(ctx, cancel, c, msg, msg, busyKey, false)
+}
+
+// registerConversationCancelLocked creates and registers the per-run cancel
+// handle alongside chatBusy so a concurrent Stop or Delete cannot observe
+// chatBusy==true with chatCancel==nil. Caller MUST hold s.chatMu.
+func (s *Server) registerConversationCancelLocked(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
+	return s.registerConversationCancelWithBaseLocked(s.ctx, id, busyKey)
+}
+
+func (s *Server) registerConversationCancelWithBaseLocked(baseCtx context.Context, id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(baseCtx, id))
+	if s.chatBusy == nil {
+		s.chatBusy = map[string]bool{}
+	}
+	if s.chatCancel == nil {
+		s.chatCancel = map[string]context.CancelCauseFunc{}
+	}
+	s.chatBusy[busyKey] = true
+	s.chatCancel[busyKey] = cancel
+	return ctx, cancel
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -628,18 +667,53 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	// just this session. Registered under chatMu so the stop handler can find it.
 	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
 	s.chatMu.Lock()
+	if s.chatCancel == nil {
+		s.chatCancel = map[string]context.CancelCauseFunc{}
+	}
 	s.chatCancel[busyKey] = cancel
 	s.chatMu.Unlock()
 	return ctx, cancel
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+	s.runConversationTurnWithPersist(ctx, cancel, c, msg, msg, busyKey, false)
+}
+
+func (s *Server) persistPendingConversationTurn(ctx context.Context, c *db.Conversation, persistedMsg string) bool {
+	trackPending := s.m != nil && s.m.pg != nil && c != nil && c.AgentKey != db.FindingRetestAgentKey
+	if !trackPending {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	if err := s.m.pg.UpsertPendingChatTurn(db.PendingChatTurn{
+		ScopeKey: "conv:" + strconv.FormatInt(c.ID, 10),
+		ConvID:   c.ID,
+		AgentMsg: persistedMsg,
+	}); err != nil {
+		log.Printf("[conv %d] persist pending turn: %v", c.ID, err)
+	}
+	return true
+}
+
+func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, persistedMsg, msg, busyKey string, alreadyPersisted bool) {
 	convChan := "conv:" + strconv.FormatInt(c.ID, 10)
+	trackPending := s.m != nil && s.m.pg != nil && c.AgentKey != db.FindingRetestAgentKey
+	if trackPending && !alreadyPersisted {
+		s.persistPendingConversationTurn(ctx, c, persistedMsg)
+	}
 	if s.deltaHub != nil {
 		s.deltaHub.Publish(convChan, DeltaMsg{Event: "status", Data: map[string]bool{"running": true}})
 	}
 	defer func() {
+		keep := shouldKeepPendingTurn(ctx, s.ctx)
 		cancel(agent.AbortChatTurnFinished)
+		if trackPending && !keep {
+			if err := s.m.pg.DeletePendingChatTurn(convChan); err != nil {
+				log.Printf("[conv %d] delete pending turn: %v", c.ID, err)
+			}
+		}
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
@@ -786,7 +860,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
@@ -991,11 +1065,18 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 // turn, and runs it synchronously (blocks until the run ends). recover keeps a
 // panic from killing the drain loop and wedging the agent's queue.
 func (s *Server) runTriggeredRun(item triggeredRun) {
+	s.runTriggeredRunWithContext(s.ctx, item)
+}
+
+func (s *Server) runTriggeredRunWithContext(baseCtx context.Context, item triggeredRun) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
+	if baseCtx != nil && baseCtx.Err() != nil {
+		return
+	}
 	pg := s.m.pg
 	c, err := pg.CreateConversationGated(item.agentKey, firstLine(item.title, 60), nil, item.targetGate)
 	if err != nil {
@@ -1008,9 +1089,10 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	}
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
-	s.chatBusy[busyKey] = true
+	ctx, cancel := s.registerConversationCancelWithBaseLocked(baseCtx, c.ID, busyKey)
+	delete(s.deferredPendingTurns, "conv:"+strconv.FormatInt(c.ID, 10))
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	s.runConversationSync(ctx, cancel, c, msg, busyKey)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

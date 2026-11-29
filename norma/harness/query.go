@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -117,6 +118,24 @@ type QueryInput struct {
 	// findings instead of ending abruptly. The run still finishes with the budget's
 	// reason (ReasonMaxTurns/ReasonTimeout), never ReasonCompleted. Nil = off.
 	Settlement *Settlement
+
+	// MidStreamRetries bounds automatic same-turn retries when a model call fails
+	// with a transient transport/stream error (e.g. 504 stream idle timeout, EOF,
+	// 502/503/429) BEFORE any tool_use block was dispatched on that turn.
+	// 0 disables turn-level mid-stream retries.
+	MidStreamRetries int
+	// MidStreamRetryBackoff is the base backoff before the first mid-stream retry
+	// (0 defaults to 2s, doubling per attempt, capped at 15s).
+	MidStreamRetryBackoff time.Duration
+	// MidStreamRetryFixed, when true with MidStreamRetryBackoff > 0, waits the
+	// fixed MidStreamRetryBackoff between mid-stream retries instead of doubling.
+	MidStreamRetryFixed bool
+
+	// DetectSoftRefusal, when true, classifies zero-tool-call prose policy
+	// refusals (HTTP 200 / end_turn) and hard refusal stops, triggering pool
+	// failover via ReportTurnSoftRefusal and ending with ReasonRefusal when no
+	// alternate model remains. Off by default for generic SDK callers.
+	DetectSoftRefusal bool
 }
 
 // Settlement configures the wrap-up phase that runs when a budget is hit.
@@ -211,9 +230,46 @@ func (d *QueryDeps) withDefaults(in QueryInput) {
 	}
 }
 
+type promptBudgetKey struct{}
+
+// PromptBudget carries per-Prompt budget overrides via context so a caller
+// running a follow-up Prompt on an existing Session (such as a clean-slate
+// checkpoint retry) can enforce remaining wall-clock and turn budgets without
+// exceeding the original run's limits.
+type PromptBudget struct {
+	MaxDuration time.Duration
+	MaxTurns    int
+	Settlement  *Settlement
+}
+
+// WithPromptBudget attaches per-Prompt budget overrides to ctx for harness.Query.
+func WithPromptBudget(ctx context.Context, b PromptBudget) context.Context {
+	return context.WithValue(ctx, promptBudgetKey{}, b)
+}
+
+func applyPromptBudget(ctx context.Context, in *QueryInput) {
+	if ctx == nil {
+		return
+	}
+	b, ok := ctx.Value(promptBudgetKey{}).(PromptBudget)
+	if !ok {
+		return
+	}
+	if b.MaxDuration > 0 {
+		in.MaxDuration = b.MaxDuration
+	}
+	if b.MaxTurns > 0 {
+		in.MaxTurns = b.MaxTurns
+	}
+	if b.Settlement != nil {
+		in.Settlement = b.Settlement
+	}
+}
+
 // Query runs the agent loop and returns its event stream. The final event is
 // always KindResult carrying a Terminal (unless the consumer stops early).
 func Query(ctx context.Context, in QueryInput, deps QueryDeps) iter.Seq2[Event, error] {
+	applyPromptBudget(ctx, &in)
 	deps.withDefaults(in)
 	if in.UntrustedOutputBoundary {
 		in.System, in.DynamicBoundary = WithUntrustedNote(in.System, in.DynamicBoundary)
@@ -409,6 +465,9 @@ func (l *loop) run() {
 		defer stopTool()
 	}
 	iterations := 0
+	midStreamRetries := 0
+	failoverHops := 0
+	turnCtx := llm.WithFailedProviderTracker(l.ctx)
 	for {
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
@@ -425,12 +484,18 @@ func (l *loop) run() {
 
 		// Non-destructive proactive compaction (MicroCompact → AutoCompact).
 		if l.in.Compactor != nil {
-			l.messages = l.in.Compactor.Pre(l.ctx, l.messages, l.lastInputTokens)
+			prev := l.messages
+			prevBoundaries := countBoundaries(prev)
+			next := l.in.Compactor.Pre(l.ctx, prev, l.lastInputTokens)
+			if len(next) != len(prev) || (len(next) > 0 && &next[0] != &prev[0]) || countBoundaries(next) > prevBoundaries {
+				l.lastInputTokens = 0
+			}
+			l.messages = next
 			l.recordNewBoundary()
 		}
 
 		usageBefore := l.usage
-		asst, exec, stopReason, streamErr, consumerStopped, aborted := l.streamAndExecute(schemas)
+		asst, exec, stopReason, streamErr, consumerStopped, aborted, sawMidStream, sawText := l.streamAndExecute(turnCtx, schemas)
 		if consumerStopped {
 			return
 		}
@@ -439,8 +504,9 @@ func (l *loop) run() {
 				l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
 				return
 			}
+			isOverflow := l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr)
 			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
-			if l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr) && !l.hasAttemptedReactiveCompact {
+			if isOverflow && !l.hasAttemptedReactiveCompact {
 				l.hasAttemptedReactiveCompact = true
 				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
 					l.messages = msgs
@@ -452,9 +518,81 @@ func (l *loop) run() {
 				l.finish(ReasonPromptTooLong, streamErr, "")
 				return
 			}
+			// Mid-stream failover & transient recovery: while no tool has been
+			// dispatched (!exec.hasTools()) and l.messages is still unmodified,
+			// an explicit provider failover marked by llmpool (untried backup
+			// ready) hops immediately (0 delay) even if partial prose had streamed
+			// before the drop — KindTurnRetry instructs hosts (captureRunSession)
+			// to discard buffered partial text. Same-provider retries keep the
+			// stricter !sawText guard so single-provider streams never duplicate
+			// already-streamed prose.
+			if sawMidStream && !exec.hasTools() && !isOverflow && l.toolCtx.Err() == nil {
+				maxFailoverHops := max(l.in.MidStreamRetries, 5)
+				if llm.ConsumeProviderFailover(turnCtx) && failoverHops < maxFailoverHops {
+					failoverHops++
+					if !l.emit(Event{Kind: KindTurnRetry}) {
+						return
+					}
+					continue
+				}
+				if !sawText && l.in.MidStreamRetries > 0 && midStreamRetries < l.in.MidStreamRetries &&
+					isRetryableMidStreamError(streamErr) {
+					wait := midStreamRetryDelay(l.in.MidStreamRetryBackoff, l.in.MidStreamRetryFixed, midStreamRetries, streamErr)
+					midStreamRetries++
+					if !l.emit(Event{Kind: KindTurnRetry}) {
+						return
+					}
+					timer := time.NewTimer(wait)
+					select {
+					case <-l.toolCtx.Done():
+						timer.Stop()
+						if l.ctx.Err() != nil {
+							l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
+							return
+						}
+						l.finish(ReasonModelError, streamErr, "")
+						return
+					case <-timer.C:
+					}
+					continue
+				}
+			}
 			l.finish(ReasonModelError, streamErr, "")
 			return
 		}
+		if len(asst.ToolUses()) == 0 && !exec.hasTools() && !l.settling && l.toolCtx.Err() == nil {
+			hardRefusal := stopReason == "refusal" || stopReason == "content_filter"
+			asstText := strings.TrimSpace(asst.Text())
+			softRefusal := l.in.DetectSoftRefusal && llm.IsSoftRefusalText(asstText)
+			if (hardRefusal && asstText == "") || (l.in.DetectSoftRefusal && (hardRefusal || softRefusal)) {
+				maxFailoverHops := max(l.in.MidStreamRetries, 5)
+				shouldRetry := llm.ConsumeProviderFailover(turnCtx)
+				if !shouldRetry && (softRefusal || (hardRefusal && l.in.DetectSoftRefusal)) {
+					snippet := asstText
+					if r := []rune(snippet); len(r) > 240 {
+						snippet = string(r[:240])
+					}
+					if llm.ReportTurnSoftRefusal(turnCtx, snippet) {
+						_ = llm.ConsumeProviderFailover(turnCtx)
+						shouldRetry = true
+					}
+				}
+				if shouldRetry && failoverHops < maxFailoverHops {
+					failoverHops++
+					if !l.emit(Event{Kind: KindTurnRetry}) {
+						return
+					}
+					continue
+				}
+				if l.in.DetectSoftRefusal {
+					l.finish(ReasonRefusal, nil, asst.Text())
+					return
+				}
+			}
+		}
+		midStreamRetries = 0
+		failoverHops = 0
+		turnCtx = llm.WithFailedProviderTracker(l.ctx)
 		l.hasAttemptedReactiveCompact = false
 		l.messages = append(l.messages, asst)
 		turnUsage := usageDelta(usageBefore, l.usage)
@@ -822,7 +960,7 @@ func (l *loop) reasoningEffort() string {
 	return ""
 }
 
-func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
+func (l *loop) streamAndExecute(turnCtx context.Context, schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted, sawMidStream, sawText bool) {
 	l.maybeInjectTodoReminder()
 	msgs := l.requestMessages()
 	if l.in.SystemReminder != "" {
@@ -842,7 +980,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		SessionID:          l.in.SessionID,
 	}
 	if l.in.NonStreaming {
-		return l.completeAndExecute(req)
+		return l.completeAndExecute(turnCtx, req)
 	}
 	exec = newStreamExec(l)
 	acc := llm.NewAccumulator()
@@ -852,6 +990,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		id    string
 		name  string
 		input strings.Builder
+		ready bool
 	}
 	pending := map[int]*pendingTool{}
 	finalized := map[int]bool{}
@@ -870,7 +1009,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			}
 		}
 		raw := strings.TrimSpace(pt.input.String())
-		if raw == "" || !jsonValid(raw) {
+		if raw == "" {
 			raw = "{}"
 		}
 		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: pt.id, Name: pt.name, Input: []byte(raw)}
@@ -881,6 +1020,18 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			return false
 		}
 		return exec.drain()
+	}
+	flushReadyTools := func() bool {
+		for len(pendingOrder) > 0 {
+			pt := pending[pendingOrder[0]]
+			if pt == nil || !pt.ready {
+				break
+			}
+			if !finalizeToolIndex(pendingOrder[0]) {
+				return false
+			}
+		}
+		return true
 	}
 	finalizeAllTools := func() bool {
 		for len(pendingOrder) > 0 {
@@ -893,7 +1044,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 
 	defer exec.close()
 
-	for ev, e := range l.deps.CallModel(l.ctx, req) {
+	for ev, e := range l.deps.CallModel(turnCtx, req) {
 		if e != nil {
 			err = e
 			break
@@ -902,6 +1053,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		// in-flight calls — interleaved parallel tool_calls carry distinct ToolIndex
 		// values, and SEToolUseSignature may arrive before or after arguments.
 		if ev.Type == llm.SEToolInputJSON || ev.Type == llm.SEToolUseSignature {
+			sawMidStream = true
 			if ev.Type == llm.SEToolInputJSON {
 				if pt, ok := pending[ev.ToolIndex]; ok {
 					pt.input.WriteString(ev.Text)
@@ -913,33 +1065,54 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			continue
 		}
 		if ev.Type == llm.SEToolUseStop {
-			// Dispatch this specific tool_use immediately upon content_block_stop /
-			// function_call_arguments.done without waiting for message_stop.
-			if !finalizeToolIndex(ev.ToolIndex) {
-				return asst, exec, "", nil, true, false
+			sawMidStream = true
+			// Mark this tool ready and dispatch strictly from the front of
+			// pendingOrder so parallel interleaved tool calls never bypass
+			// streamExec's FIFO exclusivity barrier.
+			if pt, ok := pending[ev.ToolIndex]; ok {
+				pt.ready = true
+			}
+			if !flushReadyTools() {
+				return asst, exec, "", nil, true, false, sawMidStream, sawText
 			}
 			acc.Add(ev)
 			continue
 		}
 		if ev.Type == llm.SEToolUseStart {
+			sawMidStream = true
 			// If a provider/test reuses the same ToolIndex (e.g. default 0), finalize
-			// the previous call at that index immediately. For distinct indices
-			// (OpenAI parallel tool_calls), eagerly finalize any earlier call whose
-			// JSON is already syntactically complete so streaming overlap still fires,
-			// while leaving incomplete interleaved calls open for subsequent deltas.
+			// in front-to-back order up to that index so FIFO order is preserved.
+			// For distinct indices (OpenAI parallel tool_calls), eagerly finalize only
+			// completed calls from the front of pendingOrder and stop at the first
+			// incomplete entry.
 			if _, exists := pending[ev.ToolIndex]; exists {
-				if !finalizeToolIndex(ev.ToolIndex) {
-					return asst, exec, "", nil, true, false
+				for len(pendingOrder) > 0 {
+					idx := pendingOrder[0]
+					if !finalizeToolIndex(idx) {
+						return asst, exec, "", nil, true, false, sawMidStream, sawText
+					}
+					if idx == ev.ToolIndex {
+						break
+					}
+				}
+				if !flushReadyTools() {
+					return asst, exec, "", nil, true, false, sawMidStream, sawText
 				}
 			} else {
-				for _, idx := range slices.Clone(pendingOrder) {
-					if pt := pending[idx]; pt != nil {
-						raw := strings.TrimSpace(pt.input.String())
-						if strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") && jsonValid(raw) {
-							if !finalizeToolIndex(idx) {
-								return asst, exec, "", nil, true, false
-							}
+				for len(pendingOrder) > 0 {
+					idx := pendingOrder[0]
+					pt := pending[idx]
+					if pt == nil {
+						pendingOrder = pendingOrder[1:]
+						continue
+					}
+					raw := strings.TrimSpace(pt.input.String())
+					if pt.ready || (strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") && jsonValid(raw)) {
+						if !finalizeToolIndex(idx) {
+							return asst, exec, "", nil, true, false, sawMidStream, sawText
 						}
+					} else {
+						break
 					}
 				}
 			}
@@ -950,17 +1123,24 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			continue
 		}
 		if !finalizeAllTools() {
-			return asst, exec, "", nil, true, false
+			return asst, exec, "", nil, true, false, sawMidStream, sawText
 		}
 		switch ev.Type {
 		case llm.SETextDelta:
-			if ev.Text != "" && !l.emit(Event{Kind: KindText, Text: ev.Text}) {
-				return asst, exec, "", nil, true, false
+			sawMidStream = true
+			if ev.Text != "" {
+				sawText = true
+				if !l.emit(Event{Kind: KindText, Text: ev.Text}) {
+					return asst, exec, "", nil, true, false, sawMidStream, sawText
+				}
 			}
 		case llm.SEThinkingDelta:
+			sawMidStream = true
 			if ev.Text != "" && !l.emit(Event{Kind: KindThinking, Text: ev.Text}) {
-				return asst, exec, "", nil, true, false
+				return asst, exec, "", nil, true, false, sawMidStream, sawText
 			}
+		case llm.SEThinkingSignature, llm.SERedactedThinking:
+			sawMidStream = true
 		}
 		acc.Add(ev)
 	}
@@ -968,10 +1148,10 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		l.usage.Add(acc.Usage)
 		asst = acc.Message()
 		stopReason = acc.StopReason
-		return asst, exec, stopReason, err, false, false
+		return asst, exec, stopReason, err, false, false, sawMidStream, sawText
 	}
 	if !finalizeAllTools() {
-		return asst, exec, "", nil, true, false
+		return asst, exec, "", nil, true, false, sawMidStream, sawText
 	}
 	l.usage.Add(acc.Usage)
 	asst = acc.Message()
@@ -979,9 +1159,9 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	// Drain tools to completion (or synthesize on abort).
 	cs, ab := exec.finish()
 	if cs {
-		return asst, exec, stopReason, nil, true, false
+		return asst, exec, stopReason, nil, true, false, sawMidStream, sawText
 	}
-	return asst, exec, stopReason, nil, false, ab
+	return asst, exec, stopReason, nil, false, ab, sawMidStream, sawText
 }
 
 // completeAndExecute is the non-streaming counterpart of streamAndExecute's body.
@@ -991,12 +1171,12 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 // oblivious to which path produced it. Usage is folded into l.usage exactly as
 // the streaming accumulator does, so the loop's per-turn usage delta, KindUsage
 // emission, and recorder all see identical numbers.
-func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
+func (l *loop) completeAndExecute(turnCtx context.Context, req llm.CompletionRequest) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted, sawMidStream, sawText bool) {
 	exec = newStreamExec(l)
 	defer exec.close()
-	msg, sr, usage, cerr := l.deps.CallModelSync(l.ctx, req)
+	msg, sr, usage, cerr := l.deps.CallModelSync(turnCtx, req)
 	if cerr != nil {
-		return asst, exec, "", cerr, false, false
+		return asst, exec, "", cerr, false, false, false, false
 	}
 	l.usage.Add(usage)
 	asst = msg
@@ -1005,11 +1185,11 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 		switch b.Type {
 		case llm.BlockThinking:
 			if b.Thinking != "" && !l.emit(Event{Kind: KindThinking, Text: b.Thinking}) {
-				return asst, exec, stopReason, nil, true, false
+				return asst, exec, stopReason, nil, true, false, false, false
 			}
 		case llm.BlockText:
 			if b.Text != "" && !l.emit(Event{Kind: KindText, Text: b.Text}) {
-				return asst, exec, stopReason, nil, true, false
+				return asst, exec, stopReason, nil, true, false, false, false
 			}
 		case llm.BlockToolUse:
 			block := b
@@ -1017,22 +1197,45 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 			// not sit on the critical path of tool startup.
 			exec.add(block)
 			if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
-				return asst, exec, stopReason, nil, true, false
+				return asst, exec, stopReason, nil, true, false, false, false
 			}
 			if !exec.drain() { // surface any results ready so far (FIFO)
-				return asst, exec, stopReason, nil, true, false
+				return asst, exec, stopReason, nil, true, false, false, false
 			}
 		}
 	}
 	// Drain tools to completion (or synthesize on abort).
 	cs, ab := exec.finish()
 	if cs {
-		return asst, exec, stopReason, nil, true, false
+		return asst, exec, stopReason, nil, true, false, false, false
 	}
-	return asst, exec, stopReason, nil, false, ab
+	return asst, exec, stopReason, nil, false, ab, false, false
 }
 
 func jsonValid(s string) bool {
 	s = strings.TrimSpace(s)
 	return s != "" && json.Valid([]byte(s))
+}
+
+func isRetryableMidStreamError(err error) bool {
+	return llm.IsTransientError(err)
+}
+
+func midStreamRetryDelay(base time.Duration, fixed bool, attempt int, err error) time.Duration {
+	if fixed && base > 0 {
+		return llm.ClampRetryAfter(base, llm.RetryAfterOf(err), 15*time.Second)
+	}
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	wait := base << min(attempt, 4)
+	if wait > 15*time.Second {
+		wait = 15 * time.Second
+	}
+	if base >= 100*time.Millisecond {
+		if half := wait / 2; half > 0 {
+			wait = half + time.Duration(rand.Int64N(int64(half)+1))
+		}
+	}
+	return llm.ClampRetryAfter(wait, llm.RetryAfterOf(err), 15*time.Second)
 }

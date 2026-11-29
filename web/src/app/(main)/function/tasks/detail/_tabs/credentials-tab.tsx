@@ -26,22 +26,31 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   const [password, setPassword] = React.useState("");
   const [note, setNote] = React.useState("");
   const [adding, setAdding] = React.useState(false);
+  const reqSeqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
-    api
+    const seq = ++reqSeqRef.current;
+    return api
       .taskCredentials(taskId)
       .then((r) => {
+        if (seq !== reqSeqRef.current) return;
         setItems(r);
         setError("");
       })
-      .catch((e) => setError((e as Error).message));
+      .catch((e) => {
+        if (seq !== reqSeqRef.current) return;
+        setError((e as Error).message);
+      });
   }, [taskId]);
 
   React.useEffect(() => {
-    load();
+    void load();
     // Agent runs can record credentials mid-task; a light poll keeps the tab current.
-    const stopPolling = setVisibleInterval(load, 15000);
-    return stopPolling;
+    const stopPolling = setVisibleInterval(() => load(), 15000);
+    return () => {
+      stopPolling();
+      reqSeqRef.current += 1;
+    };
   }, [load]);
 
   async function add() {

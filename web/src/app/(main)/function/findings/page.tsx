@@ -76,7 +76,7 @@ import {
   VERIFICATION_META,
   VERIFICATION_STATUSES,
 } from "./_components/findings-table";
-import { setVisibleInterval } from "@/lib/polling";
+import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import { t } from "@/i18n";
 
 const FINDING_LIST_PREFERENCE_KEY = "artex_finding_list_preferences";
@@ -337,15 +337,13 @@ export default function FindingsPage() {
     }
   }
 
-  const flatRequest = React.useRef(0);
+  const [flatLoadGate] = React.useState(createLatestRequestGate);
   const assetTreeRequest = React.useRef(0);
   const groupRequests = React.useRef<Record<string, number>>({});
   const groupsRequest = React.useRef(0);
-  const flatStateRef = React.useRef(flat);
   const expandedGroupsRef = React.useRef(expandedGroups);
   const groupFindingsRef = React.useRef(groupFindings);
   const visibleGroupKeysRef = React.useRef<Set<string>>(new Set());
-  flatStateRef.current = flat;
   expandedGroupsRef.current = expandedGroups;
   groupFindingsRef.current = groupFindings;
   visibleGroupKeysRef.current = new Set(groups.map(findingGroupKey));
@@ -354,10 +352,11 @@ export default function FindingsPage() {
   const activeAssetScope = view === "asset" ? assetScope : null;
 
   // loadFlat fetches the flat view's current page; the task filter goes to the backend, sharing the same filter set as the grouped view.
-  const loadFlat = React.useCallback(async () => {
+  const loadFlat = React.useCallback(async (opts?: { background?: boolean }) => {
     const requestFilter = filterFingerprint;
     if (activeFilterFingerprint.current !== requestFilter) return;
-    const request = ++flatRequest.current;
+    const seq = flatLoadGate.begin(opts);
+    if (seq === null) return;
     setFlat((current) => ({ ...current, loading: true }));
     try {
       const result = await api.findingsPage({
@@ -373,16 +372,19 @@ export default function FindingsPage() {
         sort,
         assetScope: activeAssetScope ?? undefined,
       });
-      if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      if (!flatLoadGate.isCurrent(seq) || activeFilterFingerprint.current !== requestFilter) return;
       setFlat({ items: result.items, total: result.total, loaded: true, loading: false });
     } catch {
-      if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
+      if (!flatLoadGate.isCurrent(seq) || activeFilterFingerprint.current !== requestFilter) return;
       // Polling keeps the last successful snapshot visible.
       setFlat((current) => ({ ...current, loading: false }));
+    } finally {
+      flatLoadGate.finish(seq);
     }
   }, [
     activeAssetScope,
     filterFingerprint,
+    flatLoadGate,
     flatPage,
     flatPageSize,
     severity,
@@ -600,23 +602,30 @@ export default function FindingsPage() {
   React.useEffect(() => {
     if (!preferencesHydrated) return;
     void activeRetestFingerprint; // including the non-polling asset view, refresh triage status after a retest finishes.
-    const refresh = () => {
+    const refresh = (opts?: { background?: boolean }) => {
       if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
-        return;
+        return loadFlat(opts);
       }
-      void refreshGroups();
+      const pending: Promise<unknown>[] = [refreshGroups()];
       for (const key of expandedGroupsRef.current) {
         if (!visibleGroupKeysRef.current.has(key)) continue;
         const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+        if (state?.loaded && !state.loading) pending.push(loadGroup(key, state.page, state.pageSize));
       }
+      return Promise.allSettled(pending);
     };
-    refresh();
-    if (view === "asset") return;
-    const stopPolling = setVisibleInterval(refresh, 5000);
-    return stopPolling;
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+    void refresh();
+    if (view === "asset") {
+      return () => {
+        flatLoadGate.reset();
+      };
+    }
+    const stopPolling = setVisibleInterval(() => refresh({ background: true }), 5000);
+    return () => {
+      stopPolling();
+      flatLoadGate.reset();
+    };
+  }, [activeRetestFingerprint, flatLoadGate, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -633,7 +642,7 @@ export default function FindingsPage() {
   // current page, so they stay exact.
   React.useEffect(() => {
     let alive = true;
-    const load = () => {
+    const load = () =>
       api
         .findingStats()
         .then((s) => {
@@ -645,8 +654,7 @@ export default function FindingsPage() {
         .catch(() => {
           // Keep the previous aggregate snapshot until the next poll.
         });
-    };
-    load();
+    void load();
     const stopPolling = setVisibleInterval(load, 5000);
     return () => {
       alive = false;
@@ -724,6 +732,20 @@ export default function FindingsPage() {
     [refreshAfterMutation, reportState, setFindings],
   );
 
+  const refreshAfterBulkMutation = React.useCallback(() => {
+    if (view === "flat" || view === "asset") {
+      void loadFlat();
+      if (view === "asset") void loadAssetTree();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeysRef.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded) void loadGroup(key, state.page, state.pageSize);
+    }
+  }, [loadAssetTree, loadFlat, loadGroup, refreshGroups, view]);
+
   // applyBulkStatus sets the same triage status on every selected finding, then
   // reloads the current view so rows hidden by the status filter disappear.
   const applyBulkStatus = React.useCallback(
@@ -735,8 +757,7 @@ export default function FindingsPage() {
         setSelectedIds(new Set());
         const label = statusMeta("finding", next).label;
         toast.success(t('Marked {count} findings as "{label}"', { count: r.updated, label }));
-        void loadFlat();
-        if (view === "asset") void loadAssetTree();
+        refreshAfterBulkMutation();
         api
           .findingStats()
           .then(setStats)
@@ -749,7 +770,7 @@ export default function FindingsPage() {
         setBulkBusy(false);
       }
     },
-    [bulkBusy, loadAssetTree, loadFlat, selectedIds, view],
+    [bulkBusy, refreshAfterBulkMutation, selectedIds],
   );
 
   const applyBulkReportState = React.useCallback(
@@ -761,8 +782,7 @@ export default function FindingsPage() {
         setSelectedIds(new Set());
         const label = REPORT_STATE_META[next].label;
         toast.success(t('Set report stage of {count} findings to "{label}"', { count: r.updated, label }));
-        void loadFlat();
-        if (view === "asset") void loadAssetTree();
+        refreshAfterBulkMutation();
         api
           .findingStats()
           .then(setStats)
@@ -775,7 +795,7 @@ export default function FindingsPage() {
         setBulkBusy(false);
       }
     },
-    [bulkBusy, loadAssetTree, loadFlat, selectedIds, view],
+    [bulkBusy, refreshAfterBulkMutation, selectedIds],
   );
 
   // The inline expanded detailed-report cache is keyed by the globally stable row key. report is long-form
@@ -787,7 +807,18 @@ export default function FindingsPage() {
   const [edit, setEdit] = React.useState<FindingEdit | null>(null);
   const [saving, setSaving] = React.useState(false);
 
-  // toggle expands/collapses a row; a fresh expand initializes the edit buffer and (if not yet fetched) pulls the report cache once by finding_id.
+  const fetchReport = React.useCallback((f: Finding) => {
+    if (!f.finding_id) return;
+    const key = findingRowKey(f);
+    const fid = f.finding_id;
+    setReports((r) => ({ ...r, [key]: { status: "loading", text: "" } }));
+    api
+      .getFinding(fid)
+      .then((full) => setReports((r) => ({ ...r, [key]: { status: "done", text: full.report ?? "" } })))
+      .catch(() => setReports((r) => ({ ...r, [key]: { status: "error", text: "" } })));
+  }, []);
+
+  // toggle expands/collapses a row; a fresh expand initializes the edit buffer and (if not yet fetched or previously failed) pulls the report cache by finding_id.
   const toggleRow = React.useCallback(
     (f: Finding) => {
       const key = findingRowKey(f);
@@ -798,15 +829,10 @@ export default function FindingsPage() {
         return;
       }
       setEdit({ name: f.name ?? "", vulnclass: f.vulnclass, severity: f.severity });
-      if (!f.finding_id || reports[key]) return;
-      const fid = f.finding_id;
-      setReports((r) => ({ ...r, [key]: { status: "loading", text: "" } }));
-      api
-        .getFinding(fid)
-        .then((full) => setReports((r) => ({ ...r, [key]: { status: "done", text: full.report ?? "" } })))
-        .catch(() => setReports((r) => ({ ...r, [key]: { status: "error", text: "" } })));
+      if (!f.finding_id || (reports[key] && reports[key].status !== "error")) return;
+      fetchReport(f);
     },
-    [expanded, reports],
+    [expanded, fetchReport, reports],
   );
 
   // saveEdit saves the expanded row's name/category/severity, writes back to the local list and refreshes stats (the category dropdown / severity counts may change).
@@ -1001,6 +1027,7 @@ export default function FindingsPage() {
     expandedKey: expanded,
     onToggleRow: toggleRow,
     reports,
+    onRetryReport: fetchReport,
     edit,
     onEditChange: setEdit,
     saving,

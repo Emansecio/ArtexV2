@@ -3,6 +3,8 @@ package db
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -203,5 +205,123 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	}
 	if assets[0].Source != "agent" || assets[0].SourceSummary == "" || assets[0].SourceNodeID == nil || *assets[0].SourceNodeID != intentID {
 		t.Fatalf("unexpected intent provenance: %+v", assets[0])
+	}
+}
+
+func TestHostsByTaskWithSourcesUsesGINIndexAndResolvesAllSources(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	source, err := d.CreateTask("db3-03 source", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := d.CreateTaskWithOptions("db3-03 current", "goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}})
+	if err != nil {
+		_ = d.DeleteTask(source.ID)
+		t.Fatal(err)
+	}
+	unrelated, err := d.CreateTask("db3-03 unrelated", "goal", nil, 0, 0)
+	if err != nil {
+		_ = d.DeleteTask(current.ID)
+		_ = d.DeleteTask(source.ID)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupErr(t, "current", d.DeleteTask(current.ID))
+		cleanupErr(t, "source", d.DeleteTask(source.ID))
+		cleanupErr(t, "unrelated", d.DeleteTask(unrelated.ID))
+	})
+
+	suffix := time.Now().UnixNano()
+	curDomain := fmt.Sprintf("cur-%d.example.test", suffix)
+	srcDomain := fmt.Sprintf("src-%d.example.test", suffix)
+	anchorDomain := fmt.Sprintf("anc-%d.example.test", suffix)
+	scopeRoot := fmt.Sprintf("scope-%d.test", suffix)
+	scopeSub := "api." + scopeRoot
+	otherDomain := fmt.Sprintf("other-%d.example.test", suffix)
+
+	var createdIDs []int64
+	addID := func(id int64, err error) int64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdIDs = append(createdIDs, id)
+		return id
+	}
+	addID(d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: curDomain, TaskID: current.ID}))
+	addID(d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: srcDomain, TaskID: source.ID}))
+	anchorID := addID(d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: anchorDomain}))
+	addID(d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: scopeRoot}))
+	addID(d.Assets().UpsertSubdomain(UpsertSubdomainReq{Domain: scopeSub}))
+	addID(d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: otherDomain, TaskID: unrelated.ID}))
+	t.Cleanup(func() {
+		_, err := d.Assets().DeleteByIDs(createdIDs)
+		cleanupErr(t, "assets", err)
+	})
+
+	srcOrigin, err := d.Exploration(source.ExplorationID).OriginFactID()
+	if err != nil || srcOrigin == 0 {
+		t.Fatalf("source origin: id=%d err=%v", srcOrigin, err)
+	}
+	if err := d.Exploration(source.ExplorationID).Anchor(srcOrigin, anchorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_scope(task_id, kind, domain, source, reason) VALUES ($1,'root_domain',$2,'manual','test')`, current.ID, scopeRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	hosts, err := d.Assets().HostsByTaskWithSources(current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{anchorDomain, scopeSub, curDomain, scopeRoot, srcDomain}
+	slices.Sort(want)
+	if !slices.Equal(hosts, want) {
+		t.Fatalf("HostsByTaskWithSources=%v, want %v", hosts, want)
+	}
+
+	// Missing task ID must return empty cleanly (COALESCE prevents NULL overlap issues).
+	empty, err := d.Assets().HostsByTaskWithSources(1 << 62)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("HostsByTaskWithSources(missing)=%v err=%v, want empty", empty, err)
+	}
+
+	// Verify the rewritten context_assets branch uses idx_av2_task_ids instead of
+	// forcing a sequential scan on assets.
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`SET LOCAL enable_indexscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	planRows, err := tx.Query(`EXPLAIN WITH `+directTaskContextCTE+`
+SELECT a.id
+FROM assets a
+WHERE a.task_ids && COALESCE((SELECT array_agg(task_id) FROM context_tasks), '{}'::bigint[])`, current.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planRows.Close()
+	var planLines []string
+	for planRows.Next() {
+		var line string
+		if err := planRows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		planLines = append(planLines, line)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "idx_av2_task_ids") {
+		t.Fatalf("expected EXPLAIN plan to use idx_av2_task_ids, got:\n%s", plan)
 	}
 }

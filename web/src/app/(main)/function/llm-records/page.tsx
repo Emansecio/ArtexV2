@@ -12,6 +12,7 @@ import {
   CopyIcon,
   CheckIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import {
   AlertDialog,
@@ -24,6 +25,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
+import { LLMErrorDiagnostic } from "@/components/llm-error-diagnostic";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -119,6 +121,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 const PAGE_SIZES = [25, 50, 100];
+const ALL_TASKS = "__all__";
 
 export default function LLMRecordsPage() {
   const [page, setPage] = React.useState(0);
@@ -126,6 +129,7 @@ export default function LLMRecordsPage() {
   const [session, setSession] = React.useState("");
   const [sessionQ, setSessionQ] = React.useState("");
   const [model, setModel] = React.useState("");
+  const [modelQ, setModelQ] = React.useState("");
 
   const [records, setRecords] = React.useState<LLMRecordItem[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -152,12 +156,20 @@ export default function LLMRecordsPage() {
   const showRaw = rawView && hasRaw;
   // The raw request body is JSON; pretty-printing only reflows it without changing meaning, for readability.
   // The raw response is SSE frames; tryFormatJSON returns failed parses as-is, so one shared function serves both.
-  const reqText = showRaw
-    ? detail?.raw_request && tryFormatJSON(detail.raw_request)
-    : detail?.request_body && tryFormatJSON(detail.request_body);
-  const respText = showRaw
-    ? detail?.raw_response
-    : detail?.response_body && tryFormatJSON(detail.response_body);
+  const reqText = React.useMemo(
+    () =>
+      showRaw
+        ? detail?.raw_request && tryFormatJSON(detail.raw_request)
+        : detail?.request_body && tryFormatJSON(detail.request_body),
+    [showRaw, detail],
+  );
+  const respText = React.useMemo(
+    () =>
+      showRaw
+        ? detail?.raw_response
+        : detail?.response_body && tryFormatJSON(detail.response_body),
+    [showRaw, detail],
+  );
 
   // Per-task delete (task picker + confirm dialog)
   const [tasks, setTasks] = React.useState<LLMTask[]>([]);
@@ -195,21 +207,28 @@ export default function LLMRecordsPage() {
 
   // Debounce session filter.
   React.useEffect(() => {
-    const t = setTimeout(() => setSessionQ(session.trim()), 300);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setSessionQ(session.trim()), 300);
+    return () => clearTimeout(timer);
   }, [session]);
+
+  // Debounce model filter.
+  React.useEffect(() => {
+    const timer = setTimeout(() => setModelQ(model.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [model]);
 
   // Reset page on filter change.
   React.useEffect(() => {
     setPage(0);
-  }, [sessionQ, model, size, pickedTask]);
+  }, [sessionQ, modelQ, size, pickedTask]);
 
   // Load list.
   React.useEffect(() => {
     let alive = true;
+    void reloadTick;
     setLoading(true);
     api
-      .llmRecords({ model: model || undefined, session: sessionQ || undefined, task: pickedTask || undefined, page, size })
+      .llmRecords({ model: modelQ || undefined, session: sessionQ || undefined, task: pickedTask || undefined, page, size })
       .then((r) => {
         if (!alive) return;
         setRecords(r.records ?? []);
@@ -217,12 +236,19 @@ export default function LLMRecordsPage() {
       })
       .catch(() => {})
       .finally(() => alive && setLoading(false));
+    return () => { alive = false; };
+  }, [page, size, sessionQ, modelQ, pickedTask, reloadTick]);
+
+  // Load task options only on mount and explicit reload (e.g. after bulk delete).
+  React.useEffect(() => {
+    let alive = true;
+    void reloadTick;
     api
       .llmTasks()
       .then((r) => { if (alive) setTasks(r.tasks ?? []); })
-      .catch(() => {});
+      .catch(() => { /* ignore transient task-list fetch errors */ });
     return () => { alive = false; };
-  }, [page, size, sessionQ, model, pickedTask, reloadTick]);
+  }, [reloadTick]);
 
   // Delete every LLM record for the picked task, then refetch.
   const confirmDelete = () => {
@@ -235,9 +261,11 @@ export default function LLMRecordsPage() {
         setDetail(null);
         setPickedTask("");
         setPage(0);
-        setReloadTick((t) => t + 1);
+        setReloadTick((tick) => tick + 1);
       })
-      .catch(() => {})
+      .catch((error) => {
+        toast.error(t("Delete failed: {error}", { error: (error as Error).message }));
+      })
       .finally(() => setDeleting(false));
   };
 
@@ -290,20 +318,24 @@ export default function LLMRecordsPage() {
           value={model}
           onChange={(e) => setModel(e.target.value)}
         />
-        <Select value={pickedTask} onValueChange={setPickedTask}>
+        <Select
+          value={pickedTask || ALL_TASKS}
+          onValueChange={(value) => setPickedTask(value === ALL_TASKS ? "" : value)}
+        >
           <SelectTrigger size="sm" className="w-56">
             <SelectValue placeholder={t("Select a task…")} />
           </SelectTrigger>
           <SelectContent>
+            <SelectItem value={ALL_TASKS}>{t("All tasks")}</SelectItem>
             {tasks.length === 0 ? (
               <SelectItem value="__none__" disabled>
                 {t("No task records yet")}
               </SelectItem>
             ) : (
-              tasks.map((t) => (
-                <SelectItem key={t.task_id} value={t.task_id}>
-                  <span className="font-mono">#{t.task_id}</span>
-                  <span className="ml-2 text-muted-foreground"> ({t.count})</span>
+              tasks.map((task) => (
+                <SelectItem key={task.task_id} value={task.task_id}>
+                  <span className="font-mono">#{task.task_id}</span>
+                  <span className="ml-2 text-muted-foreground"> ({task.count})</span>
                 </SelectItem>
               ))
             )}
@@ -334,7 +366,10 @@ export default function LLMRecordsPage() {
         </Select>
 
         {/* Recording on/off — off means no LLM calls are recorded */}
-        <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
+        <div
+          className="flex items-center gap-2 rounded-md border px-2.5 py-1"
+          title={t("Save full LLM prompts, responses, tokens, and errors for debugging")}
+        >
           <Switch
             id="llm-rec-toggle"
             size="sm"
@@ -349,7 +384,7 @@ export default function LLMRecordsPage() {
               recEnabled ? "text-foreground" : "text-muted-foreground",
             )}
           >
-            {recEnabled ? t("Recording") : t("Off")}
+            {recEnabled ? t("Recording LLM calls") : t("Recording off")}
           </label>
         </div>
 
@@ -410,7 +445,7 @@ export default function LLMRecordsPage() {
                     <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
                       {!recKnown || recEnabled
                         ? t("No LLM call records yet")
-                        : t("LLM call recording is off. Turn on the Recording toggle above to start capturing calls.")}
+                        : t("LLM call recording is off. Turn on the toggle above to capture prompts, responses, and errors.")}
                     </TableCell>
                   </TableRow>
                 ) : (
@@ -552,12 +587,19 @@ export default function LLMRecordsPage() {
                       {t("Loading…")}
                     </div>
                   ) : (
-                    <pre className={cn(
-                      "p-3 font-mono text-xs break-all whitespace-pre-wrap",
-                      selected.status !== "ok" && "text-red-600 dark:text-red-400",
-                    )}>
-                      {respText || t("(empty)")}
-                    </pre>
+                    <>
+                      {selected.status !== "ok" && respText && (
+                        <div className="p-2 pb-0">
+                          <LLMErrorDiagnostic raw={respText} compact collapsibleRaw={false} />
+                        </div>
+                      )}
+                      <pre className={cn(
+                        "p-3 font-mono text-xs break-all whitespace-pre-wrap",
+                        selected.status !== "ok" && "text-red-600 dark:text-red-400",
+                      )}>
+                        {respText || t("(empty)")}
+                      </pre>
+                    </>
                   )}
                 </div>
               </div>

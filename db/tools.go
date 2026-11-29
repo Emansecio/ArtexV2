@@ -128,6 +128,28 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	return err
 }
 
+// RefreshToolDefaultsIfUnchanged updates a system tool's description and schema
+// ONLY when its stored description still matches oldDesc verbatim, preserving
+// operator customizations, agent bindings, and enabled state.
+func (d *DB) RefreshToolDefaultsIfUnchanged(key, oldDesc, newDesc string, schema json.RawMessage) (bool, error) {
+	if len(schema) == 0 {
+		schema = json.RawMessage("{}")
+	}
+	res, err := d.Exec(
+		`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system AND description=$4`,
+		key, newDesc, schema, oldDesc,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		d.dropToolCache()
+		return true, nil
+	}
+	return false, nil
+}
+
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
 	var agents []byte

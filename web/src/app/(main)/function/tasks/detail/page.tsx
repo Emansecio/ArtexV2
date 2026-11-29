@@ -13,7 +13,7 @@ import {
   BrainIcon,
   BugIcon,
   CheckIcon,
-  CircleAlertIcon,
+  CpuIcon,
   FileTextIcon,
   GitForkIcon,
   KeyRoundIcon,
@@ -29,9 +29,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { LLMErrorDiagnostic } from "@/components/llm-error-diagnostic";
+import { RoleLLMSelectors, type TaskAgentRole } from "@/components/role-llm-selectors";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -44,6 +45,8 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Popover,
   PopoverContent,
@@ -59,10 +62,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { parseTaskMaxWorkersInput } from "@/lib/task-workers";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { SessionsTab } from "./_tabs/sessions-tab";
-import { setVisibleInterval } from "@/lib/polling";
+import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 
 const AssetsTab = dynamic(() => import("./_tabs/assets-tab").then((m) => m.AssetsTab), { ssr: false });
 const BroadcastTab = dynamic(() => import("./_tabs/broadcast-tab").then((m) => m.BroadcastTab), { ssr: false });
@@ -178,6 +182,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const [open, setOpen] = React.useState(false);
   const [profileIDs, setProfileIDs] = React.useState<string[]>(() => taskProfileIDs(task));
   const [llmRotate, setLLMRotate] = React.useState(task.llm_rotate ?? false);
+  const [roleOverrides, setRoleOverrides] = React.useState<Record<string, number>>(() => ({ ...(task.role_llm_profiles ?? {}) }));
   const [activeProfileID, setActiveProfileID] = React.useState(
     task.active_llm_profile_id ? String(task.active_llm_profile_id) : (taskProfileIDs(task)[0] ?? ""),
   );
@@ -185,6 +190,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const popoverContentRef = React.useRef<HTMLDivElement>(null);
 
   const chain = taskProfileIDs(task);
+  const roleOverrideCount = Object.values(task.role_llm_profiles ?? {}).filter((id) => id > 0).length;
   const exhausted = task.llm_failover_state === "chain_exhausted";
   // The chain can be edited in any state, terminal included: after the task ends the main agent conversation still uses this chain,
   // and a broken model on it must be replaceable, or a completed task could no longer be interacted with.
@@ -195,19 +201,31 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   let activeID = chain[0] ?? "";
   if (exhausted) activeID = "";
   if (task.active_llm_profile_id) activeID = String(task.active_llm_profile_id);
+  const rotating = Boolean(task.llm_rotate && chain.length > 0);
   const activeProfile = profiles.find((profile) => profile.id === activeID);
   const currentLabel = exhausted
     ? t("Configuration chain exhausted")
-    : task.llm_rotate
+    : rotating
       ? t("Worker rotation ({count})", { count: chain.length })
-      : (activeProfile?.name ?? (activeID ? t("Config #{id}", { id: activeID }) : t("Follow default config")));
+      : (activeProfile?.name ??
+        (activeID
+          ? t("Config #{id}", { id: activeID })
+          : roleOverrideCount > 0
+            ? t("{count} role overrides", { count: roleOverrideCount })
+            : t("Follow default config")));
+  const labelShowsRoleOverrides = !exhausted && !rotating && !activeID && roleOverrideCount > 0;
   const activeIndex = chain.indexOf(activeID);
   const backupCount = activeIndex >= 0 ? Math.max(0, chain.length - activeIndex - 1) : 0;
-  const currentTitle = [currentLabel, activeProfile?.model, backupCount > 0 ? t("{count} backups", { count: backupCount }) : ""]
+  const currentTitle = [
+    currentLabel,
+    activeProfile?.model,
+    backupCount > 0 ? t("{count} backups", { count: backupCount }) : "",
+    roleOverrideCount > 0 && !labelShowsRoleOverrides ? t("{count} role overrides", { count: roleOverrideCount }) : "",
+  ]
     .filter(Boolean)
     .join(" · ");
   let editorDescription = t(
-    "Rotation changes apply to new worker intents. Profile changes apply to subsequent LLM calls; in-flight calls keep their provider. Saving resets exhausted profiles.",
+    "Per-role overrides take precedence over the task chain and global defaults. Profile changes apply to subsequent LLM calls; in-flight calls keep their provider.",
   );
   if (terminal) editorDescription = t("The task has ended; changes only affect subsequent main agent conversations.");
   let saveLabel = t("Save");
@@ -218,6 +236,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     const next = taskProfileIDs(task);
     setLLMRotate(task.llm_rotate ?? false);
     setProfileIDs(next);
+    setRoleOverrides({ ...(task.role_llm_profiles ?? {}) });
     setActiveProfileID(task.active_llm_profile_id ? String(task.active_llm_profile_id) : (next[0] ?? ""));
   }, [task]);
 
@@ -231,6 +250,15 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     setActiveProfileID((current) => (next.includes(current) ? current : (next[0] ?? "")));
   };
 
+  const handleRoleChange = (role: TaskAgentRole, profileId: number | null) => {
+    setRoleOverrides((prev) => {
+      const next = { ...prev };
+      if (profileId && profileId > 0) next[role] = profileId;
+      else delete next[role];
+      return next;
+    });
+  };
+
   const save = async () => {
     setSaving(true);
     try {
@@ -239,6 +267,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         profileIDs.map(Number),
         activeProfileID ? Number(activeProfileID) : undefined,
         llmRotate,
+        roleOverrides,
       );
       if (result.switch_event) {
         toast.info(result.switch_event.summary, { id: `task-${task.id}-llm-${result.switch_event.seq}` });
@@ -269,26 +298,39 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         >
           <BrainIcon data-icon="inline-start" />
           <span className="hidden max-w-36 truncate lg:inline">{currentLabel}</span>
-          {!task.llm_rotate && backupCount > 0 && <span className="hidden text-muted-foreground xl:inline">+{backupCount}</span>}
+          {!rotating && backupCount > 0 && <span className="hidden text-muted-foreground xl:inline">+{backupCount}</span>}
+          {roleOverrideCount > 0 && !labelShowsRoleOverrides && (
+            <span
+              className={
+                exhausted
+                  ? "hidden rounded bg-background/20 px-1 text-[10px] font-medium text-current xl:inline"
+                  : "hidden rounded bg-primary/15 px-1 text-[10px] font-medium text-primary xl:inline"
+              }
+            >
+              {roleOverrideCount}r
+            </span>
+          )}
         </Button>
       </PopoverTrigger>
-      <PopoverContent ref={popoverContentRef} align="start" className="w-[min(28rem,calc(100vw-2rem))] gap-4 p-4">
+      <PopoverContent
+        ref={popoverContentRef}
+        align="end"
+        className="max-h-[82vh] w-[min(30rem,calc(100vw-2rem))] gap-4 overflow-y-auto p-4"
+      >
         <PopoverHeader>
           <PopoverTitle>
-            {task.llm_rotate ? t("Task LLM config chain · Worker rotation on") : t("Task LLM config chain")}
+            {rotating ? t("Task LLM config chain · Worker rotation on") : t("Task LLM config chain")}
           </PopoverTitle>
           <PopoverDescription>{editorDescription}</PopoverDescription>
         </PopoverHeader>
 
         {exhausted && (
-          <Alert variant="destructive">
-            <CircleAlertIcon />
-            <AlertTitle>{t("Configuration chain quota exhausted")}</AlertTitle>
-            <AlertDescription>
-              {task.llm_failover_reason ??
-                t("All selected configs were judged to be out of quota. Saving the chain resets the failure state.")}
-            </AlertDescription>
-          </Alert>
+          <LLMErrorDiagnostic
+            raw={
+              task.llm_failover_reason ??
+              t("All selected configs were judged to be out of quota. Saving the chain resets the failure state.")
+            }
+          />
         )}
 
         <TaskLLMProfileChain
@@ -296,6 +338,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           value={profileIDs}
           rotate={llmRotate}
           onRotateChange={setLLMRotate}
+          hasWorkerRoleOverride={(roleOverrides.worker ?? 0) > 0}
           onValueChange={handleProfileIDsChange}
           activeProfileId={activeProfileID}
           onActiveProfileChange={setActiveProfileID}
@@ -304,6 +347,20 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           portalContainer={popoverContentRef}
         />
 
+        <Separator />
+
+        <div className="grid gap-2">
+          <div className="text-xs font-medium">{t("Models by role (overrides task chain & globals)")}</div>
+          <RoleLLMSelectors
+            profiles={profiles}
+            value={roleOverrides}
+            onChange={handleRoleChange}
+            inheritLabel={profileIDs.length > 0 ? t("Follow task chain") : t("Follow global role / active model")}
+            disabled={saving}
+            compact
+          />
+        </div>
+
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
             {t("Close")}
@@ -311,6 +368,119 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           <Button type="button" size="sm" onClick={save} disabled={saving}>
             {saving && <Spinner data-icon="inline-start" />}
             {saveLabel}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function TaskWorkersControl({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const effective = task.effective_workers && task.effective_workers > 0 ? task.effective_workers : task.max_workers || 3;
+  const isCustom = (task.max_workers ?? 0) > 0;
+  const terminal = ["done", "failed", "timeout"].includes(task.status);
+
+  React.useEffect(() => {
+    if (terminal) setOpen(false);
+  }, [terminal]);
+
+  const handleOpenChange = (next: boolean) => {
+    const allowOpen = next && !terminal;
+    setOpen(allowOpen);
+    if (allowOpen) setDraft(isCustom ? String(task.max_workers) : "");
+  };
+
+  const applyWorkers = async (nextWorkers: number) => {
+    if (terminal || saving) return;
+    setSaving(true);
+    try {
+      const res = await api.updateTaskWorkers(task.id, nextWorkers);
+      toast.success(
+        res.max_workers > 0
+          ? t("Parallel workers set to {count}", { count: res.effective_workers })
+          : t("Parallel workers reset to global default ({count})", { count: res.effective_workers }),
+      );
+      setOpen(false);
+      onUpdated();
+    } catch (error) {
+      toast.error(t("Update failed: {error}", { error: (error as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveDraft = () => {
+    if (terminal || saving) return;
+    const parsed = parseTaskMaxWorkersInput(draft);
+    if (!parsed.ok) {
+      toast.error(t("Enter a worker count of at least 1, or leave empty for global default"));
+      return;
+    }
+    void applyWorkers(parsed.value);
+  };
+
+  return (
+    <Popover open={open && !terminal} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-label={t("Parallel workers")}
+          title={
+            isCustom
+              ? t("Parallel workers: {count} (custom for this task)", { count: effective })
+              : t("Parallel workers: {count} (global default)", { count: effective })
+          }
+          disabled={terminal}
+        >
+          <CpuIcon data-icon="inline-start" />
+          <span className="tabular-nums">{effective}w</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-72 gap-3 p-4">
+        <PopoverHeader>
+          <PopoverTitle>{t("Parallel workers")}</PopoverTitle>
+          <PopoverDescription>
+            {t("Scale live without restarting. Raising spawns workers immediately; lowering lets busy workers finish their current intent cleanly.")}
+          </PopoverDescription>
+        </PopoverHeader>
+        <div className="grid gap-1.5">
+          <Label htmlFor="task-max-workers">{t("Concurrent workers for this task")}</Label>
+          <Input
+            id="task-max-workers"
+            type="text"
+            inputMode="numeric"
+            placeholder={isCustom ? t("Use global default") : t("Global default ({count})", { count: effective })}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                saveDraft();
+              }
+            }}
+            disabled={saving || terminal}
+          />
+          <p className="text-[11px] text-muted-foreground">
+            {t("No hard upper cap — choose according to your LLM provider rate limits and machine resources.")}
+          </p>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => void applyWorkers(0)}
+            disabled={saving || terminal || !isCustom}
+          >
+            {t("Use global default")}
+          </Button>
+          <Button type="button" size="sm" onClick={saveDraft} disabled={saving || terminal}>
+            {saving && <Spinner data-icon="inline-start" />}
+            {t("Apply")}
           </Button>
         </div>
       </PopoverContent>
@@ -395,49 +565,58 @@ function TaskDetailInner() {
     };
   }, [id]);
 
-  const taskLoadInFlight = React.useRef<string | null>(null);
+  const [loadGate] = React.useState(createLatestRequestGate);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id intentionally resets task state and invalidates in-flight loads.
   React.useEffect(() => {
+    loadGate.reset();
     setTask(null);
     setLoaded(false);
     setPaused(false);
     setInterceptPendingCount(0);
-    taskLoadInFlight.current = null;
-  }, [id]);
-  const load = React.useCallback(() => {
-    if (!id) {
-      setLoaded(true);
-      return Promise.resolve();
-    }
-    if (taskLoadInFlight.current === id) return Promise.resolve();
-    taskLoadInFlight.current = id;
-    return Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== id) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = at.paused;
-        }
-        setTask(base);
-        setPaused(at?.paused ?? base.paused ?? false);
-      })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
-      })
-      .finally(() => {
-        if (taskLoadInFlight.current === id) {
-          taskLoadInFlight.current = null;
-          setLoaded(true);
-        }
-      });
-  }, [id]);
+    return () => {
+      loadGate.reset();
+    };
+  }, [id, loadGate]);
+  const load = React.useCallback(
+    (opts?: { background?: boolean }) => {
+      if (!id) {
+        setLoaded(true);
+        return Promise.resolve();
+      }
+      const seq = loadGate.begin(opts);
+      if (seq === null) return Promise.resolve();
+      return Promise.all([api.task(id), api.stats(id).catch(() => null)])
+        .then(([task, s]) => {
+          if (!loadGate.isCurrent(seq)) return;
+          const base = { ...task };
+          const at = s?.active_task;
+          if (at) {
+            base.in_flight = at.in_flight;
+            base.goals_total = at.goals_total;
+            base.goals_met = at.goals_met;
+            base.engine_mode = s?.engine_mode ?? at.engine_mode;
+            base.paused = at.paused;
+          }
+          setTask(base);
+          setPaused(at?.paused ?? base.paused ?? false);
+        })
+        .catch(() => {
+          // Keep the last rendered task state during a transient poll failure.
+        })
+        .finally(() => {
+          if (loadGate.finish(seq)) {
+            setLoaded(true);
+          }
+        });
+    },
+    [id, loadGate],
+  );
+  const refreshTask = React.useCallback(() => {
+    void load();
+  }, [load]);
   React.useEffect(() => {
     void load();
-    const stopPolling = setVisibleInterval(load, 5000, { topics: ["tasks", "stats"] });
+    const stopPolling = setVisibleInterval(() => load({ background: true }), 5000, { topics: ["tasks", "stats"] });
     return stopPolling;
   }, [load]);
 
@@ -540,7 +719,8 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <TaskWorkersControl task={task} onUpdated={refreshTask} />
+          <TaskLLMControl task={task} profiles={profiles} onUpdated={refreshTask} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
             <AlertDialog>
@@ -648,41 +828,41 @@ function TaskDetailInner() {
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="agents" className="mt-0">
           {activeView === "broadcast" ? (
-            <BroadcastTab taskId={id} />
+            <BroadcastTab key={id} taskId={id} />
           ) : (
             <SessionsTab taskId={id} taskPaused={task?.status === "paused"} />
           )}
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
           {activeView === "retests" ? (
             <RetestsTab key={id} taskId={id} />
           ) : activeView === "report" ? (
-            <ReportTab taskId={id} />
+            <ReportTab key={id} taskId={id} />
           ) : (
-            <FindingsTab taskId={id} />
+            <FindingsTab key={id} taskId={id} />
           )}
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           {activeView === "coverage" ? (
-            <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+            <CoverageGraphTab key={id} taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
           ) : (
-            <GraphTab taskId={id} />
+            <GraphTab key={id} taskId={id} />
           )}
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
           {activeView === "credentials" ? (
-            <CredentialsTab taskId={id} />
+            <CredentialsTab key={id} taskId={id} />
           ) : activeView === "scope" ? (
-            <TaskScopeRulesSection taskId={id} />
+            <TaskScopeRulesSection key={id} taskId={id} />
           ) : (
-            <AssetsTab taskId={id} />
+            <AssetsTab key={id} taskId={id} />
           )}
         </TabsContent>
         <TabsContent value="approvals" className="mt-0">
-          <InterceptTab taskId={id} />
+          <InterceptTab key={id} taskId={id} />
         </TabsContent>
       </div>
     </Tabs>

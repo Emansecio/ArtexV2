@@ -460,12 +460,13 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			// event was yielded — a retry only happens when nothing was, so the
 			// consumer never sees duplicated content across attempts.
 			scan := newSSEScannerWithIdleTimeout(resp.Body, p.cfg.streamIdleTimeout())
-			started := map[int]bool{}
+			toolState := newOpenAIToolStreamState()
 			stopped := map[int]bool{}
 			var startedOrder []int
 			var stopReason string
 			var usage Usage
 			emitted := false
+			sawDone := false
 			consumerStopped := false
 			var streamErr error
 			emitToolStops := func() bool {
@@ -496,9 +497,10 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 					continue
 				}
 				if data == "[DONE]" {
+					sawDone = true
 					break
 				}
-				evs, sr, u, ok, ferr := parseOpenAIFrame(data, started)
+				evs, sr, u, ok, ferr := parseOpenAIFrame(data, toolState)
 				if ferr != nil {
 					streamErr = ferr
 					break
@@ -534,6 +536,12 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			}
 			if streamErr != nil {
 				yield(StreamEvent{}, streamErr)
+				return
+			}
+			// Stream hit clean EOF before [DONE] and without any finish_reason:
+			// surface ErrUnexpectedEOF instead of fabricating a clean completion.
+			if !sawDone && stopReason == "" {
+				yield(StreamEvent{}, fmt.Errorf("openai: stream ended unexpectedly before [DONE]: %w", io.ErrUnexpectedEOF))
 				return
 			}
 			// Empty completion: re-request a few times before surfacing it. Safe
@@ -624,15 +632,18 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
 		} `json:"usage"`
 		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
+			Message string        `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("openai: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
-		return Message{}, "", Usage{}, fmt.Errorf("openai: %s", r.Error.Message)
+		errCode := string(r.Error.Code)
+		status := openAIErrorStatus(r.Error.Type, errCode)
+		return Message{}, "", Usage{}, providerPayloadError("openai", status, r.Error.Type, errCode, r.Error.Message, truncate(string(raw), 500))
 	}
 	var usage Usage
 	if r.Usage != nil {
@@ -714,7 +725,70 @@ func pickReasoning(fields ...string) string {
 	return ""
 }
 
-func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool, frameErr error) {
+type openAIWireTool struct {
+	id     string
+	outIdx int
+}
+
+// openAIToolStreamState tracks active streaming tool calls and resolves wire
+// indices to unique, collision-free ToolIndex values. Gateways such as Gemini's
+// OpenAI-compatible endpoint and Ollama may omit "index" or reuse index 0 across
+// parallel tool calls with distinct IDs.
+type openAIToolStreamState struct {
+	byWire map[int]openAIWireTool
+	byID   map[string]int
+	used   map[int]bool
+	next   int
+}
+
+func newOpenAIToolStreamState() *openAIToolStreamState {
+	return &openAIToolStreamState{
+		byWire: map[int]openAIWireTool{},
+		byID:   map[string]int{},
+		used:   map[int]bool{},
+	}
+}
+
+func (s *openAIToolStreamState) alloc(preferred int) int {
+	if preferred >= 0 && !s.used[preferred] {
+		s.used[preferred] = true
+		return preferred
+	}
+	for s.used[s.next] {
+		s.next++
+	}
+	idx := s.next
+	s.used[idx] = true
+	s.next++
+	return idx
+}
+
+func (s *openAIToolStreamState) resolve(tc oaToolCall) (outIdx int, isNew bool) {
+	if tc.ID != "" {
+		if existing, ok := s.byID[tc.ID]; ok {
+			s.byWire[tc.Index] = openAIWireTool{id: tc.ID, outIdx: existing}
+			return existing, false
+		}
+		outIdx = s.alloc(tc.Index)
+		s.byID[tc.ID] = outIdx
+		s.byWire[tc.Index] = openAIWireTool{id: tc.ID, outIdx: outIdx}
+		return outIdx, true
+	}
+	if cur, ok := s.byWire[tc.Index]; ok {
+		return cur.outIdx, false
+	}
+	if tc.Function.Name != "" {
+		outIdx = s.alloc(tc.Index)
+		s.byWire[tc.Index] = openAIWireTool{id: "", outIdx: outIdx}
+		return outIdx, true
+	}
+	return tc.Index, false
+}
+
+func parseOpenAIFrame(data string, toolState *openAIToolStreamState) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool, frameErr error) {
+	if toolState == nil {
+		toolState = newOpenAIToolStreamState()
+	}
 	var f struct {
 		Choices []struct {
 			Delta struct {
@@ -737,22 +811,18 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
 		} `json:"usage"`
 		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
+			Message string        `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
 		return nil, "", Usage{}, false, nil
 	}
 	if f.Error != nil {
-		msg := f.Error.Message
-		if msg == "" {
-			msg = f.Error.Type
-		}
-		if msg == "" {
-			msg = truncate(data, 500)
-		}
-		return nil, "", Usage{}, false, fmt.Errorf("openai: %s", msg)
+		errCode := string(f.Error.Code)
+		status := openAIErrorStatus(f.Error.Type, errCode)
+		return nil, "", Usage{}, false, providerPayloadError("openai", status, f.Error.Type, errCode, f.Error.Message, truncate(data, 500))
 	}
 	if f.Usage != nil {
 		cached := f.Usage.PromptTokensDetails.CachedTokens
@@ -782,22 +852,22 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		evs = append(evs, StreamEvent{Type: SETextDelta, Text: ch.Delta.Refusal})
 	}
 	for _, tc := range ch.Delta.ToolCalls {
-		if !started[tc.Index] && (tc.ID != "" || tc.Function.Name != "") {
-			started[tc.Index] = true
-			evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name, ToolIndex: tc.Index})
+		outIdx, isNew := toolState.resolve(tc)
+		if isNew {
+			evs = append(evs, StreamEvent{Type: SEToolUseStart, ToolID: tc.ID, ToolName: tc.Function.Name, ToolIndex: outIdx})
 		}
 		if tc.Function.Arguments != "" {
-			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: tc.Function.Arguments, ToolIndex: tc.Index})
+			evs = append(evs, StreamEvent{Type: SEToolInputJSON, Text: tc.Function.Arguments, ToolIndex: outIdx})
 		}
 		// Gemini attaches thought_signature to the delta that completes this
 		// tool call, after its arguments — mirrors how SEThinkingSignature
-		// trails a thinking block's deltas. Carry tc.Index: with parallel calls
+		// trails a thinking block's deltas. Carry outIdx: with parallel calls
 		// a frame for index 0 can arrive after call 1 has started, and routing
 		// the signature to "whichever started last" would put it on the wrong
 		// call — producing exactly the missing-thought_signature rejection this
 		// plumbing exists to prevent.
 		if sig := thoughtSignature(tc); sig != "" {
-			evs = append(evs, StreamEvent{Type: SEToolUseSignature, Text: sig, ToolIndex: tc.Index})
+			evs = append(evs, StreamEvent{Type: SEToolUseSignature, Text: sig, ToolIndex: outIdx})
 		}
 	}
 	if ch.FinishReason != "" {

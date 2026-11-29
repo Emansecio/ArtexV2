@@ -124,6 +124,65 @@ func TestActivityPageSessions(t *testing.T) {
 	}
 }
 
+// TestActivityPageSystemSession verifies R8-WEB-01: ActivitySessionFilter{System: true}
+// reverse-paginates only worker='system' and kind IN ('llm_switch','llm_failover')
+// rows without scanning non-system traffic into the response.
+func TestActivityPageSystemSession(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("test", "system paged history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	appendAct := func(a Activity) int64 {
+		t.Helper()
+		id, err := es.AppendActivity(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Interleave regular rows with system/failover/switch events.
+	for range 10 {
+		appendAct(Activity{Worker: "mainagent", Kind: "text", Summary: "noise"})
+	}
+	id1 := appendAct(Activity{Worker: "system", Kind: "info", Summary: "sys-1"})
+	for range 10 {
+		appendAct(Activity{Worker: "planner", Kind: "text", Summary: "noise"})
+	}
+	id2 := appendAct(Activity{Worker: "mainagent", Kind: "llm_switch", Summary: "switch-2"})
+	for range 10 {
+		appendAct(Activity{Worker: "work#1", Kind: "tool_call", Summary: "noise"})
+	}
+	id3 := appendAct(Activity{Worker: "work#1", Kind: "llm_failover", Summary: "failover-3"})
+	id4 := appendAct(Activity{Worker: "system", Kind: "result", Summary: "sys-4"})
+	appendAct(Activity{Worker: "work#2", Kind: "text", Summary: "tail-noise"})
+
+	page1, hasMore1, err := es.ActivityPage(ActivitySessionFilter{System: true}, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasMore1 || len(page1) != 2 || page1[0].ID != id3 || page1[1].ID != id4 {
+		t.Fatalf("page1 = (%v, hasMore=%v), want ids [%d, %d] with hasMore=true", page1, hasMore1, id3, id4)
+	}
+
+	page2, hasMore2, err := es.ActivityPage(ActivitySessionFilter{System: true}, page1[0].ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasMore2 || len(page2) != 2 || page2[0].ID != id1 || page2[1].ID != id2 {
+		t.Fatalf("page2 = (%v, hasMore=%v), want ids [%d, %d] with hasMore=false", page2, hasMore2, id1, id2)
+	}
+}
+
 // TestListByKindPage covers the paged worker(intent) list that lets the session list
 // reach past the old fixed 300 cap (docs §8 / §11.1 item 10).
 func TestListByKindPage(t *testing.T) {

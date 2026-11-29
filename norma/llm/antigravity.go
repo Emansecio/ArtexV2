@@ -1065,9 +1065,16 @@ func agyQuotaNoticeError(text string) error {
 		strings.Contains(text, "code 429") ||
 		strings.Contains(text, "Quota reached") ||
 		strings.Contains(text, "quota reached") {
+		if transientQuotaLimit.MatchString(text) {
+			return &HTTPStatusError{
+				Prefix:     "antigravity-cli",
+				StatusCode: http.StatusTooManyRequests,
+				Body:       "Antigravity CLI rate limited: " + strings.TrimSpace(text),
+			}
+		}
 		return &HTTPStatusError{
 			Prefix:     "antigravity-cli",
-			StatusCode: http.StatusTooManyRequests,
+			StatusCode: http.StatusPaymentRequired,
 			Body:       "Antigravity CLI quota exhausted: " + strings.TrimSpace(text),
 		}
 	}

@@ -239,6 +239,21 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+export function encodePathSegments(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // sseUrl builds a URL for Server-Sent Events streams.
 //
 // Production (static export / Docker): the Go backend serves the web UI *and* the
@@ -360,6 +375,8 @@ export const api = {
     goal: string;
     llmProfileIds?: number[];
     llmRotate?: boolean;
+    roleLlmProfiles?: Record<string, number>;
+    maxWorkers?: number;
     sourceTaskIds?: string[];
     companyIds?: number[];
     timeoutSeconds?: number;
@@ -376,6 +393,8 @@ export const api = {
       goal: input.goal,
       llm_profile_ids: input.llmProfileIds ?? [],
       llm_rotate: input.llmRotate ?? false,
+      role_llm_profiles: input.roleLlmProfiles ?? {},
+      max_workers: input.maxWorkers ?? 0,
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
@@ -413,19 +432,31 @@ export const api = {
     input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
-  updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number, llmRotate?: boolean) =>
+  updateTaskLLMProfiles: (
+    id: string,
+    llmProfileIds: number[],
+    activeLLMProfileId?: number,
+    llmRotate?: boolean,
+    roleLlmProfiles?: Record<string, number>,
+  ) =>
     put<{
       id: string;
       llm_profile_ids: number[];
       llm_rotate: boolean;
       active_llm_profile_id?: number;
       llm_failover_state: string;
+      role_llm_profiles?: Record<string, number>;
       reopened_intents: number;
       switch_event?: Activity;
     }>(`/tasks/${id}/llm`, {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
       llm_rotate: llmRotate,
+      ...(roleLlmProfiles !== undefined ? { role_llm_profiles: roleLlmProfiles } : {}),
+    }),
+  updateTaskWorkers: (id: string, maxWorkers: number) =>
+    put<{ id: string; max_workers: number; effective_workers: number }>(`/tasks/${id}/workers`, {
+      max_workers: maxWorkers,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
@@ -582,14 +613,7 @@ export const api = {
       if (!r.ok) throw new Error(t("Download failed: {error}", { error: r.status }));
       blob = await r.blob();
     }
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objUrl);
+    downloadBlob(blob, path.split("/").pop() || "download");
   },
 
   // ---- assets ----
@@ -699,14 +723,7 @@ export const api = {
     const disp = r.headers.get("Content-Disposition") ?? "";
     const m = disp.match(/filename="?([^"]+)"?/);
     const filename = m?.[1] ?? `findings-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, filename);
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
@@ -772,12 +789,7 @@ export const api = {
       throw new Error(error.error ?? t("Download failed"));
     }
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `evidence-${bindingId}-${side}.bin`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(blob, `evidence-${bindingId}-${side}.bin`);
   },
   // Vulnerability lineage: the subgraph (nodes + edges) from the vulnerability node back to the task's initial node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
@@ -863,17 +875,18 @@ export const api = {
     }));
   },
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
-  // Reverse-paginated session history. session = "main" | "plan" | "intent:<id>".
+  // Reverse-paginated session history. session = "main" | "plan" | "system" | "intent:<id>".
   // before=0 → latest page; before=<id> → the older page ending before that id.
   // snapshotCursor is the TASK-level max id at query time — open the task SSE at
   // since=snapshotCursor so history (id≤cursor) and the live tail (id>cursor) meet
   // gap-free. hasMore = still-older steps exist (drives scroll-up loading).
-  activityHistory: (task: string, session: string, before = 0, limit = 200) => {
+  activityHistory: (task: string, session: string, before = 0, limit = 200, signal?: AbortSignal) => {
     const q = new URLSearchParams({ session, limit: String(limit) });
     if (task) q.set("task", task);
     if (before > 0) q.set("before", String(before));
-    return get<{ items: Activity[]; snapshot_cursor: number; earliest_cursor: number; has_more: boolean }>(
+    return http<{ items: Activity[]; snapshot_cursor: number; earliest_cursor: number; has_more: boolean }>(
       `/exploration/activity/history?${q.toString()}`,
+      signal ? { signal } : undefined,
     ).then((r) => ({
       items: arr(r.items),
       snapshotCursor: r.snapshot_cursor ?? 0,
@@ -1023,14 +1036,7 @@ export const api = {
     const matched = Number(r.headers.get("X-ARTEX-HAR-Matched") ?? "0") || 0;
     const truncated = r.headers.get("X-ARTEX-HAR-Truncated") === "true";
     const truncatedReason = r.headers.get("X-ARTEX-HAR-Truncated-Reason") ?? undefined;
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = "artex-traffic.har";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objectUrl);
+    downloadBlob(blob, "artex-traffic.har");
     return { exported, matched, truncated, truncatedReason };
   },
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
@@ -1219,6 +1225,7 @@ export const api = {
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
     id?: number; // omit/0 = create; set = update that profile
+    source_profile_id?: number; // optional: reuse stored API key/proxy from an existing profile with the exact same endpoint
     name: string;
     format: string;
     model: string;
@@ -1479,10 +1486,13 @@ export const api = {
   createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
   skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
-    get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
+    get<{ content: string; file: string }>(
+      `/skills/${encodeURIComponent(name)}/files/${encodePathSegments(file)}`,
+    ).then((r) => r.content),
   writeSkillFile: (name: string, file: string, content: string) =>
-    put<{ ok: boolean }>(`/skills/${name}/files/${file}`, { content }),
-  deleteSkillPath: (skill: string, path: string) => del<{ deleted: string }>(`/skills/${skill}/files/${path}`),
+    put<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}/files/${encodePathSegments(file)}`, { content }),
+  deleteSkillPath: (skill: string, path: string) =>
+    del<{ deleted: string }>(`/skills/${encodeURIComponent(skill)}/files/${encodePathSegments(path)}`),
   skillUsage: (name: string, limit = 50) =>
     get<{ calls: SkillCall[] }>(`/skills/${name}/usage?limit=${limit}`).then((r) => arr(r.calls)),
   missingSkills: (limit = 20) =>

@@ -258,7 +258,7 @@ export default function NotifyPage() {
     try {
       await api.setSettings({ notify_enabled: on });
       setMeta((m) => (m ? { ...m, enabled: on } : m));
-      toast.success(on ? t("Push enabled") : t("Push paused"));
+      toast.success(on ? t("Notifications enabled") : t("Notifications paused"));
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     } finally {
@@ -304,19 +304,19 @@ export default function NotifyPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t("Notifications")}</h1>
           <p className="text-muted-foreground text-sm">
-            {t("Push findings to DingTalk / Feishu / WeCom and other channels · each channel has its own delivery timing and filter rules")}
+            {t("Send findings to Telegram, email, webhooks, or team chat · each channel has its own timing and filters")}
           </p>
         </div>
         {meta && (
           // A div, not a label: the Switch carries its own aria-label, and wrapping it in a label
           // would associate it with no native control while making the text look like it should toggle.
           <div className="flex shrink-0 items-center gap-2 text-sm">
-            <span className="text-muted-foreground">{t("Master switch")}</span>
+            <span className="text-muted-foreground">{t("Send notifications")}</span>
             <Switch
               checked={meta.enabled}
               disabled={globalSaving}
               onCheckedChange={toggleGlobal}
-              aria-label={t("Push master switch")}
+              aria-label={t("Enable notifications")}
             />
           </div>
         )}
@@ -646,7 +646,7 @@ export default function NotifyPage() {
                       onCheckedChange={(v) => setF({ onStatusChange: v })}
                       aria-label={t("Include status changes")}
                     />
-                    {t("Also push when a finding's status changes (realtime mode only)")}
+                    {t("Also notify when a finding's status changes (realtime channels only)")}
                   </div>
                 </div>
               </div>

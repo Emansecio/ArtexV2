@@ -313,6 +313,7 @@ class KnowledgeStore:
             );
 
             CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_chunks_section ON chunks(section_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source);
             CREATE INDEX IF NOT EXISTS idx_chunks_category ON chunks(category);
             CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(embedded) WHERE embedded = 0;
@@ -359,6 +360,7 @@ class KnowledgeStore:
             );
 
             CREATE INDEX IF NOT EXISTS idx_cve_lookup ON cve_index(cve_id);
+            CREATE INDEX IF NOT EXISTS idx_cve_doc ON cve_index(doc_id);
 
             CREATE TABLE IF NOT EXISTS deleted_vectors (
                 chunk_id INTEGER PRIMARY KEY
@@ -1283,20 +1285,27 @@ class KnowledgeStore:
             "outline": outline[:30],
         }
 
-    def lookup_cve(self, cve_id: str, limit: int = 15) -> dict:
+    def lookup_cve(self, cve_id: str, limit: int = 15, category: Optional[str] = None) -> dict:
         raw = (cve_id or "").strip().upper()
         m = CVE_PARSE_RE.search(raw)
         if not m:
             return {"cve_id": raw, "is_kev": False, "match_count": 0, "matches": []}
         norm = f"CVE-{m.group(1)}-{m.group(2)}"
+        cat = (category or "").strip().lower() or None
+
+        where_cat = " AND d.category = ?" if cat else ""
+        sql_params: list = [norm]
+        if cat:
+            sql_params.append(cat)
+        sql_params.append(limit)
 
         rows = self.conn.execute(
-            """
+            f"""
             SELECT ci.cve_id, ci.doc_id, ci.source, ci.severity, ci.is_kev, ci.summary,
                    d.category, d.title, d.rel_path, d.url
             FROM cve_index ci
             JOIN documents d ON d.id = ci.doc_id
-            WHERE ci.cve_id = ?
+            WHERE ci.cve_id = ?{where_cat}
             ORDER BY ci.is_kev DESC,
                      CASE ci.source
                          WHEN 'cisa-kev' THEN 1
@@ -1314,7 +1323,7 @@ class KnowledgeStore:
                      END ASC
             LIMIT ?
             """,
-            (norm, limit),
+            sql_params,
         ).fetchall()
 
         # Batch-load the first section mentioning this CVE per matched document,
@@ -1369,7 +1378,7 @@ class KnowledgeStore:
 
         # Also check FTS5 mentions not yet in cve_index (exact canonical CVE token only)
         if len(matches) < limit:
-            fts_hits = self.fts_search(norm, limit=limit)
+            fts_hits = self.fts_search(norm, category=cat, limit=limit)
             cids = [cid for cid, _ in fts_hits]
             chunks = self.get_chunks_by_ids(cids)
             for cid in cids:

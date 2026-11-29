@@ -1,8 +1,11 @@
 package tool
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,10 +102,20 @@ type ripgrepReq struct {
 	offset                           int
 }
 
+// maxRipgrepOutputBytes bounds stdout buffered from a ripgrep subprocess so a
+// broad pattern cannot exhaust memory. Overridable in tests.
+var maxRipgrepOutputBytes int64 = 16 << 20
+
 // runWithRipgrep runs the query through the rg binary and formats the result.
-// Returns ok=false when rg failed for a real reason (not "no matches"), so the
-// caller falls back to the Go implementation.
-func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
+// Returns ok=false when rg failed for a real reason (not "no matches" and not
+// context cancellation), so the caller falls back to the Go implementation.
+func runWithRipgrep(ctx context.Context, rg string, r ripgrepReq, tc *ToolContext) (Result, error, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err, true
+	}
 	args := []string{"--color", "never"}
 	if r.ignoreCase {
 		args = append(args, "-i")
@@ -145,19 +158,57 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	// `-e pattern --` keeps a pattern/path starting with '-' from being read as a flag.
 	args = append(args, "-e", r.pattern, "--", target)
 
-	cmd := exec.Command(rg, args...)
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, rg, args...)
 	cmd.Dir = dir
-	out, err := cmd.Output()
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
-			return Text("No matches found"), true // rg exit 1 = no matches
+		return Result{}, nil, false
+	}
+	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err(), true
 		}
-		return Result{}, false // real failure → Go fallback
+		return Result{}, nil, false
+	}
+	capBytes := maxRipgrepOutputBytes
+	if capBytes <= 0 {
+		capBytes = 16 << 20
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdout, capBytes+1))
+	truncated := int64(len(out)) > capBytes
+	if truncated {
+		out = out[:capBytes]
+		if nl := bytes.LastIndexByte(out, '\n'); nl >= 0 {
+			out = out[:nl]
+		}
+		cancel() // terminate rg cleanly once output cap is reached
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err(), true
+	}
+	if !truncated {
+		if readErr != nil {
+			return Result{}, nil, false
+		}
+		if waitErr != nil {
+			var ee *exec.ExitError
+			if errors.As(waitErr, &ee) && ee.ExitCode() == 1 {
+				return Text("No matches found"), nil, true // rg exit 1 = no matches
+			}
+			return Result{}, nil, false // real failure → Go fallback
+		}
 	}
 	trimmed := strings.TrimRight(string(out), "\n")
 	if trimmed == "" {
-		return Text("No matches found"), true
+		if truncated {
+			return Text(fmt.Sprintf("... [ripgrep output capped at %d bytes; narrow pattern or path] ...\n", capBytes)), nil, true
+		}
+		return Text("No matches found"), nil, true
 	}
 	lines := strings.Split(trimmed, "\n")
 	headLimit := 250
@@ -172,5 +223,8 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	if more > 0 {
 		res += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, r.offset+len(kept))
 	}
-	return Text(Capture(tc, res)), true
+	if truncated {
+		res += fmt.Sprintf("... [ripgrep output capped at %d bytes; narrow pattern or path] ...\n", capBytes)
+	}
+	return Text(Capture(tc, res)), nil, true
 }

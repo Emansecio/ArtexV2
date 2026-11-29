@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -50,10 +49,11 @@ type Record struct {
 }
 
 type txWriteReq struct {
-	path     string
-	data     []byte
-	flushCh  chan error
-	closeAll bool
+	path      string
+	data      []byte
+	flushCh   chan error
+	flushPath string // non-empty: flush and report error only for this path; empty: flush all
+	closeAll  bool
 }
 
 type openTranscript struct {
@@ -69,52 +69,78 @@ type openTranscript struct {
 type Store struct {
 	dir string
 
-	initOnce sync.Once
-	started  atomic.Bool
-	closed   atomic.Bool
-	reqCh    chan txWriteReq
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
+	stateMu sync.Mutex
+	started bool
+	closed  bool
+	sendWG  sync.WaitGroup
+	reqCh   chan txWriteReq
+	stopCh  chan struct{}
+	drainCh chan struct{}
+	doneCh  chan struct{}
 
-	errMu   sync.Mutex
-	lastErr error
+	errMu      sync.Mutex
+	errsByPath map[string]error
 }
 
 // NewStore returns a Store rooted at dir (created lazily on first write).
 func NewStore(dir string) *Store {
 	return &Store{
-		dir:    dir,
-		reqCh:  make(chan txWriteReq, 256),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		dir:        dir,
+		reqCh:      make(chan txWriteReq, 256),
+		stopCh:     make(chan struct{}),
+		drainCh:    make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		errsByPath: make(map[string]error),
 	}
 }
 
-func (s *Store) ensureWriter() {
-	s.initOnce.Do(func() {
-		s.started.Store(true)
+func (s *Store) enterSend() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.closed {
+		return false
+	}
+	if !s.started {
+		s.started = true
 		go s.runWriter()
-	})
+	}
+	s.sendWG.Add(1)
+	return true
 }
 
-func (s *Store) recordErr(err error) {
+func (s *Store) recordErr(path string, err error) {
 	if err == nil {
 		return
 	}
 	s.errMu.Lock()
-	if s.lastErr == nil {
-		s.lastErr = err
+	if s.errsByPath == nil {
+		s.errsByPath = make(map[string]error)
+	}
+	if _, exists := s.errsByPath[path]; !exists {
+		s.errsByPath[path] = err
 	}
 	s.errMu.Unlock()
 }
 
-func (s *Store) popErr() error {
+func (s *Store) popPathErr(path string) error {
 	s.errMu.Lock()
-	err := s.lastErr
-	s.lastErr = nil
+	err := s.errsByPath[path]
+	delete(s.errsByPath, path)
 	s.errMu.Unlock()
 	return err
+}
+
+func (s *Store) popAnyErr() error {
+	s.errMu.Lock()
+	var first error
+	for path, err := range s.errsByPath {
+		if first == nil {
+			first = err
+		}
+		delete(s.errsByPath, path)
+	}
+	s.errMu.Unlock()
+	return first
 }
 
 func (s *Store) runWriter() {
@@ -134,9 +160,12 @@ func (s *Store) runWriter() {
 
 	flushAll := func() error {
 		var firstErr error
-		for _, h := range handles {
-			if err := flushHandle(h); err != nil && firstErr == nil {
-				firstErr = err
+		for path, h := range handles {
+			if err := flushHandle(h); err != nil {
+				s.recordErr(path, err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 		return firstErr
@@ -145,8 +174,11 @@ func (s *Store) runWriter() {
 	closeAll := func() error {
 		err := flushAll()
 		for path, h := range handles {
-			if cerr := h.f.Close(); cerr != nil && err == nil {
-				err = cerr
+			if cerr := h.f.Close(); cerr != nil {
+				s.recordErr(path, cerr)
+				if err == nil {
+					err = cerr
+				}
 			}
 			delete(handles, path)
 		}
@@ -237,7 +269,7 @@ func (s *Store) runWriter() {
 	handleReq := func(req txWriteReq) bool {
 		if len(req.data) > 0 {
 			if err := writePath(req.path, req.data); err != nil {
-				s.recordErr(err)
+				s.recordErr(req.path, err)
 			} else {
 				armFlush()
 				armIdle()
@@ -249,12 +281,22 @@ func (s *Store) runWriter() {
 				err = closeAll()
 				stopFlush()
 				stopIdle()
+				if prev := s.popAnyErr(); err == nil && prev != nil {
+					err = prev
+				}
+			} else if req.flushPath != "" {
+				if h := handles[req.flushPath]; h != nil {
+					err = flushHandle(h)
+				}
+				if prev := s.popPathErr(req.flushPath); err == nil && prev != nil {
+					err = prev
+				}
 			} else {
 				err = flushAll()
 				stopFlush()
-			}
-			if prev := s.popErr(); err == nil && prev != nil {
-				err = prev
+				if prev := s.popAnyErr(); err == nil && prev != nil {
+					err = prev
+				}
 			}
 			req.flushCh <- err
 			return req.closeAll
@@ -270,18 +312,16 @@ func (s *Store) runWriter() {
 			}
 		case <-flushC:
 			flushC = nil
-			if err := flushAll(); err != nil {
-				s.recordErr(err)
-			}
+			_ = flushAll()
 		case now := <-idleC:
 			idleC = nil
 			for path, h := range handles {
 				if now.Sub(h.lastUsed) >= 15*time.Second {
 					if err := flushHandle(h); err != nil {
-						s.recordErr(err)
+						s.recordErr(path, err)
 					}
 					if err := h.f.Close(); err != nil {
-						s.recordErr(err)
+						s.recordErr(path, err)
 					}
 					delete(handles, path)
 				}
@@ -289,16 +329,14 @@ func (s *Store) runWriter() {
 			if len(handles) > 0 {
 				armIdle()
 			}
-		case <-s.stopCh:
-			// Drain queued requests before shutting down.
+		case <-s.drainCh:
+			// All in-flight senders have completed; drain queued requests before shutting down.
 			for {
 				select {
 				case req := <-s.reqCh:
 					_ = handleReq(req)
 				default:
-					if err := closeAll(); err != nil {
-						s.recordErr(err)
-					}
+					_ = closeAll()
 					return
 				}
 			}
@@ -332,11 +370,11 @@ func (s *Store) Append(path string, recs ...Record) error {
 		buf.Write(b)
 		buf.WriteByte('\n')
 	}
-	if s.closed.Load() {
+	if !s.enterSend() {
 		return errors.New("transcript: store closed")
 	}
-	s.ensureWriter()
-	if err := s.popErr(); err != nil {
+	defer s.sendWG.Done()
+	if err := s.popPathErr(path); err != nil {
 		return err
 	}
 	select {
@@ -347,41 +385,75 @@ func (s *Store) Append(path string, recs ...Record) error {
 	}
 }
 
-// Flush waits until all queued transcript appends are flushed to OS files.
-func (s *Store) Flush() error {
-	if !s.started.Load() || s.closed.Load() {
-		return s.popErr()
+func (s *Store) flushPath(path string) error {
+	popErr := func() error {
+		if path == "" {
+			return s.popAnyErr()
+		}
+		return s.popPathErr(path)
 	}
-	ch := make(chan error, 1)
-	select {
-	case s.reqCh <- txWriteReq{flushCh: ch}:
-	case <-s.stopCh:
+	s.stateMu.Lock()
+	if !s.started {
+		s.stateMu.Unlock()
+		return popErr()
+	}
+	if s.closed {
+		s.stateMu.Unlock()
 		<-s.doneCh
-		return s.popErr()
+		return popErr()
+	}
+	s.sendWG.Add(1)
+	s.stateMu.Unlock()
+
+	ch := make(chan error, 1)
+	sent := false
+	select {
+	case s.reqCh <- txWriteReq{flushCh: ch, flushPath: path}:
+		sent = true
+	case <-s.stopCh:
+	}
+	s.sendWG.Done()
+	if !sent {
+		<-s.doneCh
+		return popErr()
 	}
 	select {
 	case err := <-ch:
 		return err
 	case <-s.doneCh:
-		return s.popErr()
+		return popErr()
 	}
+}
+
+// Flush waits until all queued transcript appends are flushed to OS files.
+func (s *Store) Flush() error {
+	return s.flushPath("")
 }
 
 // Close flushes pending writes, closes all open file handles, and stops the writer goroutine.
 func (s *Store) Close() error {
-	s.closed.Store(true)
-	if !s.started.Load() {
-		return s.popErr()
+	s.stateMu.Lock()
+	wasClosed := s.closed
+	s.closed = true
+	started := s.started
+	if !wasClosed {
+		close(s.stopCh)
 	}
-	s.stopOnce.Do(func() { close(s.stopCh) })
-	<-s.doneCh
-	return s.popErr()
+	s.stateMu.Unlock()
+	if !wasClosed {
+		s.sendWG.Wait()
+		close(s.drainCh)
+	}
+	if started {
+		<-s.doneCh
+	}
+	return s.popAnyErr()
 }
 
 // Load reads all records from a transcript file. A missing file yields no
 // records and no error (a fresh session).
 func (s *Store) Load(path string) ([]Record, error) {
-	if err := s.Flush(); err != nil {
+	if err := s.flushPath(path); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(path)
@@ -509,12 +581,12 @@ func (w *Writer) RecordMessage(m llm.Message, usage llm.Usage) {
 	w.write(rec)
 }
 
-// Flush waits for queued records written through this Writer's Store to be flushed.
+// Flush waits for queued records written through this Writer to be flushed.
 func (w *Writer) Flush() error {
 	if w == nil || w.store == nil {
 		return nil
 	}
-	err := w.store.Flush()
+	err := w.store.flushPath(w.path)
 	if err != nil {
 		w.mu.Lock()
 		if w.err == nil {

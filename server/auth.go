@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -321,7 +323,7 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	ip := strings.TrimSpace(clientIP(r, s.trustedProxies))
 	isLoopback := ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
 	proxied := strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("Forwarded")) != ""
-	localBypass := isLoopback && !proxied && (hash == "" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_LOCAL_BYPASS")) == "1")
+	localBypass := isLoopback && isLoopbackHost(r.Host) && !proxied && (hash == "" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_LOCAL_BYPASS")) == "1")
 	writeJSON(w, 200, map[string]any{"initialized": hash != "", "local_bypass": localBypass})
 }
 
@@ -619,17 +621,41 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
+// isLoopbackHost reports whether host (optionally with :port and IPv6 brackets)
+// names the local loopback interface (127.0.0.1, ::1, or localhost).
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	h := host
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		h = parsed
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		h = host[1 : len(host)-1]
+	}
+	h = strings.TrimSpace(h)
+	return h == "127.0.0.1" || h == "::1" || strings.EqualFold(h, "localhost")
+}
+
 // POST /api/auth/local — passwordless session issuance for local loopback use.
 // Restricted to same-origin direct loopback requests (no reverse-proxy headers)
 // so untrusted websites or remote callers behind a proxy cannot mint an admin JWT.
 func (s *Server) authLocal(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackHost(r.Host) {
+		writeErr(w, 403, "Local sign-in requires a loopback Host header")
+		return
+	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 		writeErr(w, 403, "Cross-site local sign-in is forbidden")
 		return
 	}
-	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" && !isOriginAllowed(orig, r.Host) {
-		writeErr(w, 403, "Origin not allowed for local sign-in")
-		return
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+		u, err := url.Parse(orig)
+		if err != nil || u.Host == "" || !isLoopbackHost(u.Host) || !strings.EqualFold(u.Host, strings.TrimSpace(r.Host)) {
+			writeErr(w, 403, "Origin not allowed for local sign-in")
+			return
+		}
 	}
 	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("Forwarded")) != "" {
 		writeErr(w, 403, "Proxied local sign-in is forbidden")

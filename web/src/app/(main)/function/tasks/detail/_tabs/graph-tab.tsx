@@ -23,7 +23,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     let cancelled = false;
     sigRef.current = ""; // task switch: force the next refresh
-    const load = () => {
+    const load = () =>
       api
         .explorationGraph(taskId)
         .then((g) => {
@@ -42,8 +42,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
         .catch(() => {
           /* keep last good data */
         });
-    };
-    load();
+    void load();
     const stopPolling = setVisibleInterval(load, 20000);
     return () => {
       cancelled = true;

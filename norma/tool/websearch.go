@@ -96,9 +96,8 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 			},
 			"required": []any{"query"},
 		},
-		// Read-only and safe to run concurrently, but network-facing: require approval.
-		ReadOnly:   func(json.RawMessage) bool { return true },
 		Concurrent: func(json.RawMessage) bool { return true },
+		// Network access is open-world: require approval rather than auto-allow.
 		Permissions: func(_ context.Context, input json.RawMessage, _ permission.Context) permission.Decision {
 			var in struct {
 				Query string `json:"query"`
@@ -114,6 +113,11 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 // WebSearchProbe). One http.Client honors the proxy / TLS config. Returns an error
 // on an unknown backend, or brave-free without a key.
 func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
+	prov, _, err := newSearchProviderWithClient(cfg)
+	return prov, err
+}
+
+func newSearchProviderWithClient(cfg WebSearchConfig) (searchProvider, *http.Client, error) {
 	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
 	if backend == "" {
 		backend = "ddgs"
@@ -121,19 +125,19 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 	client := newFetchClient(WebFetchConfig{Proxy: cfg.Proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS})
 	switch backend {
 	case "ddgs":
-		return &ddgsProvider{client: client, endpoint: ddgsEndpoint}, nil
+		return &ddgsProvider{client: client, endpoint: ddgsEndpoint}, client, nil
 	case "brave-free":
 		key := strings.TrimSpace(cfg.BraveAPIKey)
 		if key == "" {
-			return nil, fmt.Errorf("web_search: backend %q requires a Brave Search API key", backend)
+			return nil, nil, fmt.Errorf("web_search: backend %q requires a Brave Search API key", backend)
 		}
-		return &braveProvider{apiKey: key, client: client, endpoint: braveEndpoint}, nil
+		return &braveProvider{apiKey: key, client: client, endpoint: braveEndpoint}, client, nil
 	case "tavily":
 		key := strings.TrimSpace(cfg.TavilyAPIKey)
 		if key == "" {
-			return nil, fmt.Errorf("web_search: backend %q requires a Tavily API key", backend)
+			return nil, nil, fmt.Errorf("web_search: backend %q requires a Tavily API key", backend)
 		}
-		return &tavilyProvider{apiKey: key, client: client, endpoint: tavilyEndpoint}, nil
+		return &tavilyProvider{apiKey: key, client: client, endpoint: tavilyEndpoint}, client, nil
 	case "keenable":
 		title := strings.TrimSpace(cfg.KeenableTitle)
 		if title == "" {
@@ -142,30 +146,30 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		// The title goes into an HTTP header, so reject anything that could
 		// split or corrupt it (CR, LF and other control characters).
 		if strings.IndexFunc(title, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
-			return nil, fmt.Errorf("web_search: Keenable title must not contain control characters or newlines")
+			return nil, nil, fmt.Errorf("web_search: Keenable title must not contain control characters or newlines")
 		}
 		key := strings.TrimSpace(cfg.KeenableAPIKey)
 		endpoint := keenablePublicEndpoint
 		if key != "" {
 			endpoint = keenableKeyedEndpoint
 		}
-		return &keenableProvider{apiKey: key, title: title, client: client, endpoint: endpoint}, nil
+		return &keenableProvider{apiKey: key, title: title, client: client, endpoint: endpoint}, client, nil
 	case "deepseek":
 		key := strings.TrimSpace(cfg.DeepSeekAPIKey)
 		if key == "" {
-			return nil, fmt.Errorf("web_search: backend %q requires a DeepSeek API key", backend)
+			return nil, nil, fmt.Errorf("web_search: backend %q requires a DeepSeek API key", backend)
 		}
 		base := strings.TrimSpace(cfg.DeepSeekBaseURL)
 		if base == "" {
-			return nil, fmt.Errorf("web_search: backend %q requires the Anthropic-format base URL of the DeepSeek profile", backend)
+			return nil, nil, fmt.Errorf("web_search: backend %q requires the Anthropic-format base URL of the DeepSeek profile", backend)
 		}
 		model := strings.TrimSpace(cfg.DeepSeekModel)
 		if model == "" {
-			return nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
+			return nil, nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
 		}
-		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
+		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, client, nil
 	default:
-		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")", backend)
+		return nil, nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")", backend)
 	}
 }
 
@@ -174,9 +178,15 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 // (e.g. a "test" button): same backend selection + proxy/TLS handling as the
 // web_search tool, so a success means the live tool would reach the backend too.
 func WebSearchProbe(ctx context.Context, cfg WebSearchConfig, query string, limit int) ([]SearchResult, error) {
-	prov, err := newSearchProvider(cfg)
+	prov, client, err := newSearchProviderWithClient(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if client != nil && client.Transport != nil {
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			tr.DisableKeepAlives = true
+		}
+		defer client.CloseIdleConnections()
 	}
 	if limit <= 0 {
 		limit = 3

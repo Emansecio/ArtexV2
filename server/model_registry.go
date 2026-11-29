@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	defaultModelsDevURL      = "https://models.dev/api.json"
-	modelsDevCacheTTL        = 24 * time.Hour
-	modelsDevRetryBackoff    = 5 * time.Minute
-	modelsDevMaxBytes        = 16 << 20 // 16 MiB hard cap
-	providerCatalogMaxBytes  = 4 << 20  // 4 MiB hard cap
-	diskCatalogStaleAfter    = 10 * time.Minute
+	defaultModelsDevURL        = "https://models.dev/api.json"
+	modelsDevCacheTTL          = 24 * time.Hour
+	modelsDevRetryBackoff      = 5 * time.Minute
+	modelsDevMaxBytes          = 16 << 20 // 16 MiB hard cap
+	providerCatalogMaxBytes    = 4 << 20  // 4 MiB hard cap
+	diskCatalogStaleAfter      = 10 * time.Minute
+	diskProviderCatalogVersion = 3
 )
 
 var catalogTmpNonce atomic.Uint64
@@ -311,7 +312,7 @@ func modelsDevProviderKeys(provider, rawLower string) []string {
 		}
 	}
 	switch provider {
-	case "anthropic", "anthropic-oauth":
+	case "anthropic", "anthropic-oauth", "claude-cli":
 		out = append(out, "anthropic")
 	case "openai", "openai-responses", "chatgpt":
 		out = append(out, "openai")
@@ -614,7 +615,7 @@ func (s *Server) readDiskProviderCatalog(provider string) ([]string, []modelDeta
 		return nil, nil, time.Time{}, false
 	}
 	var doc diskProviderCatalog
-	if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != 1 || len(doc.Models) == 0 {
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != diskProviderCatalogVersion || len(doc.Models) == 0 {
 		return nil, nil, time.Time{}, false
 	}
 	return doc.Models, doc.Details, time.Unix(doc.UpdatedAt, 0), true
@@ -627,7 +628,7 @@ func (s *Server) writeDiskProviderCatalog(provider string, models []string, deta
 		return
 	}
 	doc := diskProviderCatalog{
-		Version:   1,
+		Version:   diskProviderCatalogVersion,
 		UpdatedAt: time.Now().Unix(),
 		Models:    models,
 		Details:   details,

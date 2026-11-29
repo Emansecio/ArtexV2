@@ -362,7 +362,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					continue
 				}
 				results = append(results, result{Index: i, ID: id, Type: typ})
+				t.mu.Lock()
 				t.writes.Assets++
+				t.mu.Unlock()
 				t.anchorOwner(id)
 				if taskID > 0 {
 					var sourceNodeID *int64

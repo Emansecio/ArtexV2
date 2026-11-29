@@ -12,6 +12,23 @@ export interface StreamDeltaClear {
   kind: StreamDeltaKind | "all";
 }
 
+export interface TaskDeltaFrame {
+  worker?: string;
+  intent_id?: number;
+  main_seg?: number;
+  kind?: string;
+  text?: string;
+}
+
+// taskDeltaSessionKey maps a live task WS delta frame to its delta-store session key.
+// Main-agent turns can target any conversation segment (not only currentSeg), so
+// prefer the server's main_seg when present and fall back to the active main segment.
+export function taskDeltaSessionKey(frame: TaskDeltaFrame, fallbackMainSeg: number): string {
+  if (frame.intent_id != null) return `intent:${frame.intent_id}`;
+  if (frame.worker === "planner") return "plan";
+  return `main:${frame.main_seg ?? fallbackMainSeg}`;
+}
+
 // activityClearsDeltaKind returns whether a committed activity of `activityKind`
 // supersedes an in-flight streaming delta of `deltaKind`. On a thinking -> text
 // transition, the first text delta often arrives before the persisted thinking
@@ -47,6 +64,29 @@ export function clearsForFreshActivities(
     if (clearKind) clears.push({ key, kind: clearKind });
   }
   return clears;
+}
+
+export interface CatchUpPlan<T extends { seq: number }> {
+  nextCursor: number;
+  entries: Array<{ act: T; fresh: boolean }>;
+}
+
+// planZeroCatchUp advances the task-wide cursor monotonically from a since=0
+// catch-up response and marks only items with seq > seenCursor as fresh so
+// already-seen activities still merge pre-subscribe gaps without wiping newer
+// live streaming deltas.
+export function planZeroCatchUp<T extends { seq: number }>(
+  seenCursor: number,
+  responseCursor: number,
+  items: readonly T[],
+): CatchUpPlan<T> {
+  let nextCursor = Math.max(seenCursor, responseCursor);
+  const entries: Array<{ act: T; fresh: boolean }> = [];
+  for (const act of items) {
+    if (act.seq > nextCursor) nextCursor = act.seq;
+    entries.push({ act, fresh: act.seq > seenCursor });
+  }
+  return { nextCursor, entries };
 }
 
 const deltas = new Map<string, StreamDelta>();

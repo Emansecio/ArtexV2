@@ -13,6 +13,7 @@ type DeltaMsg struct {
 type DeltaFrame struct {
 	Worker   string `json:"worker,omitempty"`
 	IntentID *int64 `json:"intent_id,omitempty"`
+	MainSeg  *int   `json:"main_seg,omitempty"`
 	Kind     string `json:"kind"` // "text" | "thinking"
 	Text     string `json:"text,omitempty"`
 	Reset    bool   `json:"reset,omitempty"`

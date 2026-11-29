@@ -16,6 +16,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import type { Finding, FindingsPage } from "@/lib/types";
 
 const PAGE_SIZE = 20;
@@ -33,14 +34,16 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
 
   // Only this task's own findings, including those without graph nodes.
-  // Fetch history only for the selection, and wait for each poll to finish.
+  // Fetch history only for the selection, and pause background polling in hidden tabs.
   React.useEffect(() => {
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
+    const gate = createLatestRequestGate();
+    async function load(opts?: { background?: boolean }) {
+      const seq = gate.begin(opts);
+      if (seq === null) return;
       try {
         const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
-        if (disposed) return;
+        if (disposed || !gate.isCurrent(seq)) return;
         const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
         if (page > lastPage) {
           setPage(lastPage);
@@ -52,16 +55,18 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         );
         setError("");
       } catch (e) {
-        if (!disposed) setError((e as Error).message);
+        if (!disposed && gate.isCurrent(seq)) setError((e as Error).message);
       } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 3000);
+        gate.finish(seq);
       }
     }
     void refreshVersion; // Refresh triage immediately after a retest completes.
     void load();
+    const stopPolling = setVisibleInterval(() => load({ background: true }), 3000);
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      gate.reset();
+      stopPolling();
     };
   }, [taskId, page, refreshVersion]);
 

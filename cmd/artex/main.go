@@ -271,6 +271,7 @@ func run() int {
 		log.Printf("task drain: %v", drainErr)
 	}
 	llm.ShutdownAntigravityPool()
+	llm.ShutdownClaudeCLIPool()
 	// The health writer flushes on ctx.Done(). Wait for it before the deferred
 	// store close, so the last cooling window is not written at a closed database.
 	srv.FlushLLMHealth()

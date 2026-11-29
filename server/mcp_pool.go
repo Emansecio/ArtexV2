@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	mcpToolsCacheTTL   = 5 * time.Minute
-	defaultMCPIdleTTL  = 10 * time.Minute
-	mcpReapMaxInterval = 2 * time.Minute
+	mcpToolsCacheTTL      = 5 * time.Minute
+	defaultMCPIdleTTL     = 10 * time.Minute
+	mcpReapMaxInterval    = 2 * time.Minute
+	defaultMCPCallTimeout = 120 * time.Second
 )
 
 type pooledMCPEntry struct {
@@ -683,15 +684,13 @@ func (t pooledMCPTool) Call(ctx context.Context, input json.RawMessage, tc *acto
 			return actool.Errorf("Error: mcp reconnect failed: " + err.Error()), nil
 		}
 
-		callCtx := ctx
-		var cancel context.CancelFunc
+		callTimeout := defaultMCPCallTimeout
 		if srv != nil && srv.TimeoutSeconds > 0 {
-			callCtx, cancel = context.WithTimeout(ctx, time.Duration(srv.TimeoutSeconds)*time.Second)
+			callTimeout = time.Duration(srv.TimeoutSeconds) * time.Second
 		}
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 		res, callErr := live.Call(callCtx, input, tc)
-		if cancel != nil {
-			cancel()
-		}
+		cancel()
 		evict := callErr != nil || isMCPTransportError(res)
 		if ent != nil {
 			ent.endCallTouch(!evict)

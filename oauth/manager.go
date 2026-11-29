@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,11 +14,34 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
+// authStatusError attaches an HTTP status code via *llm.HTTPStatusError
+// unwrapping while preserving a clean human-readable message and sentinel
+// identity for errors.Is.
+type authStatusError struct {
+	msg        string
+	statusCode int
+}
+
+func (e *authStatusError) Error() string { return e.msg }
+func (e *authStatusError) Unwrap() error {
+	return &llm.HTTPStatusError{
+		Prefix:     "oauth",
+		StatusCode: e.statusCode,
+		Body:       e.msg,
+	}
+}
+
 var (
 	// ErrNotConnected indicates no OAuth credential is stored for the provider.
-	ErrNotConnected = errors.New("oauth account not connected")
+	ErrNotConnected error = &authStatusError{
+		msg:        "oauth account not connected",
+		statusCode: http.StatusUnauthorized,
+	}
 	// ErrSessionRevoked indicates the refresh token was revoked (`invalid_grant` / `invalid_client`).
-	ErrSessionRevoked = errors.New("oauth session expired; sign in again in Models & Fallbacks")
+	ErrSessionRevoked error = &authStatusError{
+		msg:        "oauth session expired; sign in again in Models & Fallbacks",
+		statusCode: http.StatusUnauthorized,
+	}
 )
 
 // TransientError wraps retryable network or 5xx/429 errors from the token endpoint.
@@ -25,6 +49,29 @@ type TransientError struct{ Err error }
 
 func (e *TransientError) Error() string { return e.Err.Error() }
 func (e *TransientError) Unwrap() error { return e.Err }
+
+func isTransientHTTPStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
+}
+
+func transientHTTPError(prefix string, resp *http.Response, desc, errCode string) error {
+	msg := strings.TrimSpace(desc)
+	if msg == "" {
+		msg = strings.TrimSpace(errCode)
+	}
+	if msg == "" {
+		msg = http.StatusText(resp.StatusCode)
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	return &TransientError{Err: &llm.HTTPStatusError{
+		Prefix:     prefix,
+		StatusCode: resp.StatusCode,
+		Body:       msg,
+		RetryAfter: llm.ParseRetryAfter(resp.Header),
+	}}
+}
 
 // Credential is the persisted OAuth token bundle for one provider account.
 type Credential struct {
@@ -53,11 +100,12 @@ type Status struct {
 
 // StartResult is returned when a browser OAuth login flow begins.
 type StartResult struct {
-	Provider       string `json:"provider"`
-	AuthURL        string `json:"auth_url"`
-	RedirectURI    string `json:"redirect_uri,omitempty"`
-	State          string `json:"state,omitempty"`
-	ManualRequired bool   `json:"manual_required,omitempty"`
+	Provider           string `json:"provider"`
+	AuthURL            string `json:"auth_url"`
+	RedirectURI        string `json:"redirect_uri,omitempty"`
+	State              string `json:"state,omitempty"`
+	ManualRequired     bool   `json:"manual_required,omitempty"`
+	BrowserOpenedByCLI bool   `json:"browser_opened_by_cli,omitempty"`
 }
 
 // Store is the persistence contract implemented by db.DB.
@@ -78,6 +126,7 @@ type pendingLogin struct {
 	cb            *LoopbackCallback
 	cancel        context.CancelFunc
 	agy           *agyPendingLogin
+	claudeCLI     *claudeCLIPendingLogin
 }
 
 func (pl *pendingLogin) closeResources() {
@@ -93,12 +142,33 @@ func (pl *pendingLogin) closeResources() {
 	if pl.agy != nil {
 		pl.agy.cleanup()
 	}
+	if pl.claudeCLI != nil {
+		pl.claudeCLI.cleanup()
+	}
 }
 
 type refreshFlight struct {
-	done chan struct{}
-	cred *Credential
-	err  error
+	done      chan struct{}
+	cred      *Credential
+	fallback  *Credential
+	rawErr    error
+	refreshed bool
+}
+
+func (f *refreshFlight) resolve(forceRefresh bool) (*Credential, error) {
+	if f.refreshed && f.cred != nil {
+		cp := *f.cred
+		return &cp, nil
+	}
+	var te *TransientError
+	if !forceRefresh && f.fallback != nil && f.fallback.ExpiresAt > time.Now().Unix() && errors.As(f.rawErr, &te) && !errors.Is(f.rawErr, ErrSessionRevoked) {
+		cp := *f.fallback
+		return &cp, nil
+	}
+	if f.rawErr != nil {
+		return nil, f.rawErr
+	}
+	return nil, ErrNotConnected
 }
 
 // Manager coordinates OAuth login, loopback callbacks, and single-flight token
@@ -120,8 +190,13 @@ type Manager struct {
 	verifiedAt  map[string]time.Time
 	generation  map[string]int
 	flights     map[string]*refreshFlight
-	pending     map[string]*pendingLogin
-	lastErr     map[string]string
+	pending           map[string]*pendingLogin
+	lastErr           map[string]string
+	claudeStatus      *llm.ClaudeCLIAuthStatus
+	claudeStatusAt    time.Time
+	claudeProbeFlight *claudeProbeFlight
+	claudeProbeSeq    uint64
+	refreshOnce       sync.Once
 }
 
 // NewManager creates an OAuth manager backed by store.
@@ -152,21 +227,26 @@ func ValidProvider(provider string) bool {
 	return provider == ProviderChatGPT ||
 		provider == ProviderAnthropic ||
 		provider == ProviderDevin ||
-		provider == ProviderAntigravity
+		provider == ProviderAntigravity ||
+		provider == ProviderClaudeCLI
 }
 
-// Statuses returns the UI-safe status of all supported OAuth providers.
+// Statuses returns the UI-safe status of all active subscription OAuth/CLI providers.
+// Direct Anthropic OAuth is consolidated onto Claude Code (CLI) (`claude-cli`).
 func (m *Manager) Statuses() []Status {
 	return []Status{
 		m.StatusOf(ProviderChatGPT),
-		m.StatusOf(ProviderAnthropic),
 		m.StatusOf(ProviderDevin),
 		m.StatusOf(ProviderAntigravity),
+		m.StatusOf(ProviderClaudeCLI),
 	}
 }
 
 // StatusOf returns the UI-safe status for one provider.
 func (m *Manager) StatusOf(provider string) Status {
+	if provider == ProviderClaudeCLI {
+		return m.claudeCLIStatus(context.Background(), false)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cred := m.loadLocked(provider)
@@ -209,9 +289,13 @@ func (m *Manager) Verify(ctx context.Context, provider string, force bool) Statu
 	if !ValidProvider(provider) {
 		return Status{Provider: provider, State: "disconnected"}
 	}
+	if provider == ProviderClaudeCLI {
+		return m.claudeCLIStatus(ctx, force)
+	}
 	m.mu.Lock()
 	cred := m.loadLocked(provider)
 	vAt := m.verifiedAt[provider]
+	gen := m.generation[provider]
 	m.mu.Unlock()
 
 	if cred == nil || cred.AccessToken == "" {
@@ -221,24 +305,32 @@ func (m *Manager) Verify(ctx context.Context, provider string, force bool) Statu
 		return m.StatusOf(provider)
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_, err := m.Credential(vctx, provider, false)
+	if ctx.Err() != nil {
+		return m.StatusOf(provider)
+	}
 	m.mu.Lock()
-	if err == nil {
-		m.lastErr[provider] = ""
-		m.verifiedAt[provider] = time.Now()
-	} else {
-		m.lastErr[provider] = err.Error()
-		m.verifiedAt[provider] = time.Now()
+	if m.generation[provider] == gen {
+		if err == nil {
+			m.lastErr[provider] = ""
+			m.verifiedAt[provider] = time.Now()
+		} else {
+			m.lastErr[provider] = err.Error()
+			m.verifiedAt[provider] = time.Now()
+		}
 	}
 	m.mu.Unlock()
 	return m.StatusOf(provider)
 }
 
-// VerifyAll verifies all supported OAuth providers concurrently.
+// VerifyAll verifies all active subscription OAuth/CLI providers concurrently.
 func (m *Manager) VerifyAll(ctx context.Context, force bool) []Status {
-	provs := []string{ProviderChatGPT, ProviderAnthropic, ProviderDevin, ProviderAntigravity}
+	provs := []string{ProviderChatGPT, ProviderDevin, ProviderAntigravity, ProviderClaudeCLI}
 	out := make([]Status, len(provs))
 	var wg sync.WaitGroup
 	for i, p := range provs {
@@ -252,8 +344,11 @@ func (m *Manager) VerifyAll(ctx context.Context, force bool) []Status {
 	return out
 }
 
-// IsConnected reports whether provider has a stored OAuth token.
+// IsConnected reports whether provider has a stored OAuth token (or active CLI session).
 func (m *Manager) IsConnected(provider string) bool {
+	if provider == ProviderClaudeCLI {
+		return m.claudeCLIStatus(context.Background(), false).Connected
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.loadLocked(provider)
@@ -295,6 +390,9 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 	if provider == ProviderAntigravity {
 		return m.startAntigravityLogin()
 	}
+	if provider == ProviderClaudeCLI {
+		return m.startClaudeCLILogin()
+	}
 	verifier := RandomToken()
 	state := RandomToken()
 	if provider == ProviderAnthropic {
@@ -315,6 +413,16 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 		ports = []int{53692}
 	}
 
+	m.mu.Lock()
+	old := m.pending[provider]
+	if old != nil {
+		delete(m.pending, provider)
+	}
+	m.mu.Unlock()
+	if old != nil {
+		old.closeResources()
+	}
+
 	cb, err := OpenLoopback(path, state, ports)
 	if err != nil {
 		return nil, err
@@ -328,9 +436,7 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 	}
 
 	m.mu.Lock()
-	if old := m.pending[provider]; old != nil {
-		old.closeResources()
-	}
+	old2 := m.pending[provider]
 	var reuseClientID string
 	if existing := m.loadLocked(provider); existing != nil {
 		reuseClientID = existing.ClientID
@@ -348,6 +454,9 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 	m.pending[provider] = pl
 	delete(m.lastErr, provider)
 	m.mu.Unlock()
+	if old2 != nil {
+		old2.closeResources()
+	}
 
 	var authURL string
 	switch provider {
@@ -390,6 +499,9 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 // CompleteManual completes an active login using a manually pasted redirect URL
 // or authorization code (useful over SSH or remote browsers, and required for Antigravity CLI).
 func (m *Manager) CompleteManual(ctx context.Context, provider, input string) (*Status, error) {
+	if provider == ProviderClaudeCLI {
+		return nil, errors.New("Claude Code CLI finishes sign-in automatically in your browser; no manual code is needed")
+	}
 	m.mu.Lock()
 	pl := m.pending[provider]
 	m.mu.Unlock()
@@ -402,6 +514,9 @@ func (m *Manager) CompleteManual(ctx context.Context, provider, input string) (*
 			return nil, err
 		}
 		cred, err := m.completeAntigravityManual(ctx, pl, code)
+		if errors.Is(err, errAgyCompleteInProgress) {
+			return nil, err
+		}
 		m.finishPending(pl, cred, err)
 		if err != nil {
 			return nil, err
@@ -466,17 +581,20 @@ func (m *Manager) completeWithCode(ctx context.Context, pl *pendingLogin, code, 
 
 func (m *Manager) finishPending(pl *pendingLogin, cred *Credential, err error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.pending[pl.provider] != pl {
+		m.mu.Unlock()
 		return
 	}
 	delete(m.pending, pl.provider)
-	pl.closeResources()
 	if err != nil {
 		m.lastErr[pl.provider] = err.Error()
+		m.mu.Unlock()
+		pl.closeResources()
 		return
 	}
 	if cred != nil {
+		m.generation[pl.provider]++
+		delete(m.flights, pl.provider)
 		m.cached[pl.provider] = cred
 		m.loaded[pl.provider] = true
 		m.lastRefresh[pl.provider] = time.Now()
@@ -487,6 +605,8 @@ func (m *Manager) finishPending(pl *pendingLogin, cred *Credential, err error) {
 			}
 		}
 	}
+	m.mu.Unlock()
+	pl.closeResources()
 }
 
 // SignOut clears the stored credential and cancels any in-flight login.
@@ -494,16 +614,23 @@ func (m *Manager) SignOut(provider string) error {
 	if !ValidProvider(provider) {
 		return fmt.Errorf("unsupported oauth provider %q", provider)
 	}
+	if provider == ProviderClaudeCLI {
+		return m.signOutClaudeCLI()
+	}
 	m.mu.Lock()
 	m.generation[provider]++
-	if pl := m.pending[provider]; pl != nil {
+	delete(m.flights, provider)
+	old := m.pending[provider]
+	if old != nil {
 		delete(m.pending, provider)
-		pl.closeResources()
 	}
 	delete(m.cached, provider)
 	m.loaded[provider] = true
 	delete(m.lastErr, provider)
 	m.mu.Unlock()
+	if old != nil {
+		old.closeResources()
+	}
 	if m.store != nil {
 		return m.store.DeleteOAuthCredential(provider)
 	}
@@ -544,11 +671,7 @@ func (m *Manager) Credential(ctx context.Context, provider string, forceRefresh 
 		m.mu.Unlock()
 		select {
 		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
-			}
-			cp := *flight.cred
-			return &cp, nil
+			return flight.resolve(forceRefresh)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -568,50 +691,64 @@ func (m *Manager) Credential(ctx context.Context, provider string, forceRefresh 
 		m.mu.Unlock()
 		return &cp, nil
 	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	curCopy := *current
 	gen := m.generation[provider]
 	flight = &refreshFlight{done: make(chan struct{})}
 	m.flights[provider] = flight
 	m.mu.Unlock()
 
-	fresh, err := m.doRefresh(ctx, current)
+	go func() {
+		refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		fresh, err := m.doRefresh(refreshCtx, &curCopy)
 
-	m.mu.Lock()
-	if m.flights[provider] == flight {
-		delete(m.flights, provider)
-	}
-	if err == nil && m.generation[provider] != gen {
-		err = ErrNotConnected
-		fresh = nil
-	}
-	if err == nil && fresh != nil {
-		m.cached[provider] = fresh
-		m.lastRefresh[provider] = time.Now()
-		delete(m.lastErr, provider)
-		if m.store != nil {
-			_ = m.store.UpsertOAuthCredential(fresh)
+		m.mu.Lock()
+		if m.flights[provider] == flight {
+			delete(m.flights, provider)
 		}
-	} else if errors.Is(err, ErrSessionRevoked) && m.generation[provider] == gen {
-		delete(m.cached, provider)
-		m.lastErr[provider] = err.Error()
-		if m.store != nil {
-			_ = m.store.DeleteOAuthCredential(provider)
+		if m.generation[provider] != gen {
+			flight.rawErr = ErrNotConnected
+		} else if err == nil && fresh != nil {
+			m.cached[provider] = fresh
+			m.lastRefresh[provider] = time.Now()
+			delete(m.lastErr, provider)
+			if m.store != nil {
+				_ = m.store.UpsertOAuthCredential(fresh)
+			}
+			flight.cred = fresh
+			flight.refreshed = true
+		} else if errors.Is(err, ErrSessionRevoked) {
+			delete(m.cached, provider)
+			m.lastErr[provider] = err.Error()
+			if m.store != nil {
+				_ = m.store.DeleteOAuthCredential(provider)
+			}
+			flight.rawErr = err
+		} else {
+			if err == nil {
+				err = ErrNotConnected
+			}
+			flight.rawErr = err
+			var te *TransientError
+			if curCopy.ExpiresAt > time.Now().Unix() && errors.As(err, &te) {
+				fb := curCopy
+				flight.fallback = &fb
+			}
 		}
-	}
-	flight.cred = fresh
-	flight.err = err
-	close(flight.done)
-	m.mu.Unlock()
+		close(flight.done)
+		m.mu.Unlock()
+	}()
 
-	if err != nil {
-		var te *TransientError
-		if !forceRefresh && current.ExpiresAt > time.Now().Unix() && errors.As(err, &te) {
-			cp := *current
-			return &cp, nil
-		}
-		return nil, err
+	select {
+	case <-flight.done:
+		return flight.resolve(forceRefresh)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	cp := *fresh
-	return &cp, nil
 }
 
 func (m *Manager) doRefresh(ctx context.Context, current *Credential) (*Credential, error) {
@@ -631,5 +768,119 @@ func (m *Manager) doRefresh(ctx context.Context, current *Credential) (*Credenti
 			"client_id":     anthropicClientID,
 			"refresh_token": current.RefreshToken,
 		}, current)
+	}
+}
+
+const (
+	proactiveRefreshInterval = 5 * time.Minute
+	proactiveRefreshMargin   = 20 * time.Minute
+)
+
+var proactiveRefreshProviders = []string{
+	ProviderAnthropic,
+	ProviderChatGPT,
+	ProviderAntigravity,
+}
+
+// StartProactiveRefresh launches a single background loop tied to ctx that
+// refreshes refreshable OAuth credentials ~20 minutes before expiry so brief
+// network blips near expiration do not interrupt overnight tasks.
+func (m *Manager) StartProactiveRefresh(ctx context.Context) {
+	if m == nil || m.store == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.refreshOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(proactiveRefreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					m.refreshExpiringProviders(ctx, proactiveRefreshMargin)
+				}
+			}
+		}()
+	})
+}
+
+func (m *Manager) refreshExpiringProviders(ctx context.Context, margin time.Duration) {
+	for _, provider := range proactiveRefreshProviders {
+		if ctx.Err() != nil {
+			return
+		}
+		m.refreshIfExpiring(ctx, provider, margin)
+	}
+}
+
+func (m *Manager) refreshIfExpiring(ctx context.Context, provider string, margin time.Duration) {
+	m.mu.Lock()
+	current := m.loadLocked(provider)
+	if current == nil || current.AccessToken == "" || current.RefreshToken == "" || current.ExpiresAt <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	if time.Until(time.Unix(current.ExpiresAt, 0)) > margin {
+		m.mu.Unlock()
+		return
+	}
+	if m.flights[provider] != nil {
+		// Another caller is already refreshing this provider; do not duplicate work.
+		m.mu.Unlock()
+		return
+	}
+	gen := m.generation[provider]
+	curCopy := *current
+	flight := &refreshFlight{done: make(chan struct{})}
+	m.flights[provider] = flight
+	m.mu.Unlock()
+
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	fresh, err := m.doRefresh(rctx, &curCopy)
+	cancel()
+
+	m.mu.Lock()
+	if m.flights[provider] == flight {
+		delete(m.flights, provider)
+	}
+	if m.generation[provider] != gen {
+		flight.rawErr = ErrNotConnected
+		close(flight.done)
+		m.mu.Unlock()
+		return
+	}
+	if err == nil && fresh != nil {
+		m.cached[provider] = fresh
+		m.lastRefresh[provider] = time.Now()
+		delete(m.lastErr, provider)
+		if m.store != nil {
+			_ = m.store.UpsertOAuthCredential(fresh)
+		}
+		flight.cred = fresh
+		flight.refreshed = true
+		close(flight.done)
+		m.mu.Unlock()
+		log.Printf("[oauth] proactively refreshed %s token (expires in %s)", provider, time.Until(time.Unix(fresh.ExpiresAt, 0)).Round(time.Second))
+		return
+	}
+	if err == nil {
+		err = ErrNotConnected
+	}
+	flight.rawErr = err
+	// Preserve an unexpired credential for non-force waiters only on transient
+	// errors; never suppress ErrSessionRevoked or hand stale tokens to forceRefresh.
+	var te *TransientError
+	if !errors.Is(err, ErrSessionRevoked) && errors.As(err, &te) && curCopy.ExpiresAt > time.Now().Unix() {
+		fb := curCopy
+		flight.fallback = &fb
+	}
+	close(flight.done)
+	m.mu.Unlock()
+	if !errors.Is(err, ErrNotConnected) && ctx.Err() == nil {
+		log.Printf("[oauth] proactive refresh for %s deferred (will retry): %v", provider, err)
 	}
 }

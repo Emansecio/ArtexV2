@@ -90,6 +90,14 @@ type Session struct {
 	// providerTokensAt is the compression count when providerTokens was
 	// reported, so a figure that predates a compression can be recognised.
 	providerTokensAt int
+	// viewCompressAt is Stats.CompressionCount at the time the most recent
+	// outgoing View was constructed, so Pre can stamp the prior turn's
+	// provider usage with the compression count that produced it.
+	viewCompressAt int
+	// notedMsgLen is len(msgs) when noteProviderTokens last recorded usage,
+	// preventing mid-stream retries of the same turn from re-stamping stale
+	// usage after View has already advanced viewCompressAt.
+	notedMsgLen int
 
 	cfg      noa.Config
 	store    *StateStore
@@ -144,6 +152,8 @@ func newSession(o Options) (*Session, error) {
 		}
 	}
 	s.state = st
+	s.viewCompressAt = st.Stats.CompressionCount
+	s.notedMsgLen = -1
 	return s, nil
 }
 
@@ -233,6 +243,7 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	// lastView is what the model's refs will be resolved against, so it must be
 	// the array the model actually sees — nudge and trimmed copies included.
 	s.lastView = view
+	s.viewCompressAt = s.state.Stats.CompressionCount
 
 	s.lastSentTokens = estimateMessages(out)
 	return out
@@ -442,12 +453,17 @@ func (s *Session) noteFailedAttempt() {
 	}
 }
 
-// noteProviderTokens records the input size the provider reported.
-func (s *Session) noteProviderTokens(n int) {
+// noteProviderTokens records the input size the provider reported for the
+// previous turn's outgoing view.
+func (s *Session) noteProviderTokens(n int, msgs []llm.Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(msgs) == s.notedMsgLen {
+		return
+	}
 	s.providerTokens = n
-	s.providerTokensAt = s.state.Stats.CompressionCount
+	s.providerTokensAt = s.viewCompressAt
+	s.notedMsgLen = len(msgs)
 }
 
 // setEmergencyFloor arms or clears the post-overflow ceiling.

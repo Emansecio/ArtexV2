@@ -1,11 +1,32 @@
 import * as React from "react";
 
 import { t } from "@/i18n";
+import { describeLLMError } from "@/lib/llm-error-ui";
 import type { LLMPoolMember, LLMProfile, OAuthProviderId, OAuthProviderStatus } from "@/lib/types";
+
+import {
+  chainRoleKind,
+  type ProviderGroupId,
+  type SimpleReasoningLevel,
+} from "./models-ux-helpers";
+
+export {
+  applySimpleReasoningLevel,
+  buildTestConfigSig,
+  chainRoleKind,
+  classifyConnectionError,
+  computeReorderedPriorities,
+  deriveSimpleReasoningLevel,
+  isMaskedSecretValue,
+  type ProviderGroupId,
+  resolveDuplicateSourceReuse,
+  type SimpleReasoningLevel,
+  supportedSimpleReasoningLevels,
+} from "./models-ux-helpers";
 
 export type ProfileFormat =
   | "chatgpt"
-  | "anthropic-oauth"
+  | "claude-cli"
   | "antigravity-cli"
   | "devin"
   | "opencode-zen"
@@ -25,6 +46,7 @@ export const OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 
 export interface ProviderMeta {
   id: ProfileFormat;
+  group: ProviderGroupId;
   label: string;
   shortLabel: string;
   desc: string;
@@ -35,10 +57,31 @@ export interface ProviderMeta {
   keyPageUrl?: string;
 }
 
+export function getProviderGroups(): Array<{ id: ProviderGroupId; title: string; subtitle: string }> {
+  return [
+    {
+      id: "subscription",
+      title: t("With your subscription"),
+      subtitle: t("Sign in with your account — no API key needed"),
+    },
+    {
+      id: "apikey",
+      title: t("API Key & Gateways"),
+      subtitle: t("Direct API keys and pay-as-you-go gateways"),
+    },
+    {
+      id: "local",
+      title: t("Local"),
+      subtitle: t("Run models privately on your own machine"),
+    },
+  ];
+}
+
 export function getProviders(): ProviderMeta[] {
   return [
     {
       id: "chatgpt",
+      group: "subscription",
       label: t("Codex / ChatGPT (OAuth)"),
       shortLabel: "Codex / ChatGPT",
       desc: t("Sign in with ChatGPT Plus or Pro subscription"),
@@ -47,16 +90,18 @@ export function getProviders(): ProviderMeta[] {
       oauthProvider: "chatgpt",
     },
     {
-      id: "anthropic-oauth",
-      label: t("Claude Code (OAuth)"),
-      shortLabel: "Claude Code",
-      desc: t("Sign in with Claude Pro or Max subscription"),
-      modelPlaceholder: "claude-opus-4-8",
-      baseUrlPlaceholder: "https://api.anthropic.com",
-      oauthProvider: "anthropic",
+      id: "claude-cli",
+      group: "subscription",
+      label: t("Claude Code (CLI)"),
+      shortLabel: "Claude Code (CLI)",
+      desc: t("Uses your local Claude Code CLI & Pro/Max subscription (thin pipe)"),
+      modelPlaceholder: "opus",
+      baseUrlPlaceholder: "cli://claude",
+      oauthProvider: "claude-cli",
     },
     {
       id: "antigravity-cli",
+      group: "subscription",
       label: t("Antigravity CLI (OAuth)"),
       shortLabel: "Antigravity CLI",
       desc: t("Google Antigravity CLI (Gemini 4 & Claude via ACP)"),
@@ -66,6 +111,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "devin",
+      group: "subscription",
       label: t("Devin (OAuth)"),
       shortLabel: "Devin",
       desc: t("Cognition Devin Cascade API (SWE-1.6, Claude, Gemini)"),
@@ -75,6 +121,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "opencode-zen",
+      group: "apikey",
       label: "OpenCode Zen",
       shortLabel: "OpenCode Zen",
       desc: t("Pay-as-you-go OpenCode gateway (Claude, GPT, Grok, open models)"),
@@ -84,6 +131,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "opencode-go",
+      group: "apikey",
       label: "OpenCode Go",
       shortLabel: "OpenCode Go",
       desc: t("OpenCode Go subscription (GLM, Kimi, DeepSeek, Qwen)"),
@@ -93,6 +141,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "anthropic",
+      group: "apikey",
       label: "Anthropic (API Key)",
       shortLabel: "Anthropic",
       desc: t("Claude Messages API with native thinking"),
@@ -102,6 +151,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "openai",
+      group: "apikey",
       label: "OpenAI (Chat Completions)",
       shortLabel: "OpenAI Chat",
       desc: t("OpenAI & compatible gateways (/chat/completions)"),
@@ -111,6 +161,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "openai-responses",
+      group: "apikey",
       label: "OpenAI (Responses API)",
       shortLabel: "Responses API",
       desc: t("OpenAI Responses API (/responses)"),
@@ -120,6 +171,7 @@ export function getProviders(): ProviderMeta[] {
     },
     {
       id: "ollama",
+      group: "local",
       label: t("Ollama (local, no key needed)"),
       shortLabel: "Ollama",
       desc: t("Local self-hosted models, no API key required"),
@@ -131,11 +183,13 @@ export function getProviders(): ProviderMeta[] {
 }
 
 export function providerMeta(format?: string): ProviderMeta {
+  const normalized = format === "anthropic-oauth" ? "claude-cli" : format;
   const list = getProviders();
-  return list.find((p) => p.id === format) ?? list.find((p) => p.id === "anthropic")!;
+  return list.find((p) => p.id === normalized) ?? list.find((p) => p.id === "anthropic")!;
 }
 
 export function normalizeFormat(format?: string): ProfileFormat {
+  if (format === "anthropic-oauth") return "claude-cli";
   const found = getProviders().find((p) => p.id === format);
   return found ? found.id : "anthropic";
 }
@@ -261,7 +315,7 @@ export function providerConnectionState(
   oauthMap: Map<string, OAuthProviderStatus>,
   ollamaStatus?: { state: "connected" | "disconnected" | "error"; detail?: string } | null,
 ): ProviderStatusInfo {
-  const matching = profiles.filter((p) => p.format === prov.id);
+  const matching = profiles.filter((p) => normalizeFormat(p.format) === prov.id);
   const poolErr = matching
     .map((p) => healthMap.get(p.id))
     .find((m) => m && (m.state === "tripped" || m.state === "degraded"));
@@ -305,7 +359,7 @@ export function providerConnectionState(
       return {
         state: "error",
         label: t("Error"),
-        hint: ollamaStatus.detail || t("Ollama error"),
+        hint: ollamaStatus.detail?.trim() ? ollamaStatus.detail : t("Ollama error"),
         dotCls: "bg-amber-500 ring-2 ring-amber-500/25",
       };
     }
@@ -321,14 +375,14 @@ export function providerConnectionState(
       return {
         state: "connected",
         label: t("Connected"),
-        hint: ollamaStatus.detail || t("Ollama online"),
+        hint: ollamaStatus.detail?.trim() ? ollamaStatus.detail : t("Ollama online"),
         dotCls: "bg-emerald-500 ring-2 ring-emerald-500/25",
       };
     }
     return {
       state: "disconnected",
       label: t("Disconnected"),
-      hint: ollamaStatus?.detail || t("Ollama offline"),
+      hint: ollamaStatus?.detail?.trim() ? ollamaStatus.detail : t("Ollama offline"),
       dotCls: "bg-red-500 ring-2 ring-red-500/20",
     };
   }
@@ -409,7 +463,7 @@ export function healthOf(
           label: t("Error"),
           cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
           dotCls: "bg-amber-500",
-          hint: ollamaStatus.detail || t("Ollama error"),
+          hint: ollamaStatus.detail?.trim() ? ollamaStatus.detail : t("Ollama error"),
         };
       }
       if (ollamaStatus.state === "disconnected") {
@@ -418,7 +472,7 @@ export function healthOf(
           label: t("Disconnected"),
           cls: "border-muted-foreground/40 text-muted-foreground",
           dotCls: "bg-muted-foreground/60",
-          hint: ollamaStatus.detail || t("Ollama offline"),
+          hint: ollamaStatus.detail?.trim() ? ollamaStatus.detail : t("Ollama offline"),
         };
       }
     }
@@ -434,7 +488,8 @@ export function healthOf(
   if (m?.state === "tripped") {
     return {
       state: "tripped",
-      label: m.cooldown_secs > 0 ? t("Tripped · {cooldown}", { cooldown: cooldownText(m.cooldown_secs) }) : t("Tripped"),
+      label:
+        m.cooldown_secs > 0 ? t("Tripped · {cooldown}", { cooldown: cooldownText(m.cooldown_secs) }) : t("Tripped"),
       cls: "border-destructive/50 text-destructive",
       dotCls: "bg-destructive",
       hint: m.last_error,
@@ -466,15 +521,34 @@ export function reasoningSummary(p: LLMProfile): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+export function getSimpleReasoningOptions(): Array<{ value: SimpleReasoningLevel; label: string }> {
+  return [
+    { value: "auto", label: t("Auto") },
+    { value: "off", label: t("Off") },
+    { value: "low", label: t("Low") },
+    { value: "medium", label: t("Medium") },
+    { value: "high", label: t("High") },
+    { value: "max", label: t("Max") },
+  ];
+}
+
+export function chainRoleLabel(index: number): string {
+  const role = chainRoleKind(index);
+  if (role.isPrimary) return t("Primary");
+  return t("Backup #{n}", { n: role.reserveRank });
+}
+
+export function friendlyConnectionError(raw?: string, provider?: string): string {
+  return describeLLMError(raw, { provider }).summary;
+}
+
 /** Builds a saveLLMProfile payload preserving all existing fields (blank api_key keeps stored secret). */
-export function profileSavePayload(
-  p: LLMProfile,
-  patch: Partial<{ priority: number; pool_exclude: boolean }>,
-) {
+export function profileSavePayload(p: LLMProfile, patch: Partial<{ priority: number; pool_exclude: boolean }>) {
+  const fmt = normalizeFormat(p.format);
   return {
     id: Number(p.id),
     name: p.name,
-    format: p.format,
+    format: fmt,
     model: p.model,
     base_url: p.base_url ?? "",
     proxy: p.proxy ?? "",
@@ -490,7 +564,7 @@ export function profileSavePayload(
     pool_exclude: patch.pool_exclude ?? p.pool_exclude ?? false,
     streaming: p.streaming ?? true,
     max_tokens: p.max_tokens ?? 0,
-    max_tokens_field: p.format === "openai" ? (p.max_tokens_field ?? "") : "",
+    max_tokens_field: fmt === "openai" ? (p.max_tokens_field ?? "") : "",
     session_header_key: p.session_header_key ?? "",
     user_agent: p.user_agent ?? "",
     retry: p.retry,

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -78,12 +77,8 @@ func (m *Manager) exchangeAnthropic(ctx context.Context, payload map[string]any,
 	_ = json.Unmarshal(raw, &body)
 
 	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
-		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			msg := body.ErrorDescription
-			if msg == "" {
-				msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			return nil, &TransientError{Err: errors.New(msg)}
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return nil, transientHTTPError("anthropic oauth", resp, body.ErrorDescription, body.Error)
 		}
 		if body.Error == "invalid_grant" || body.Error == "invalid_client" {
 			return nil, ErrSessionRevoked

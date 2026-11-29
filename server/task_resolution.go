@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -29,13 +30,17 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 		Model:     p.Model,
 		Source:    source,
 	}
-	// Ollama profiles are keyless by design; the other formats need a key.
-	if p.APIKey == "" && p.Format != "ollama" {
+	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	if p.APIKey == "" && cfg.NeedsAPIKey() {
 		result.Reason = "LLM profile has no API Key set"
 		return result
 	}
 	if _, _, ok := s.providerForProfile(p.ID); !ok {
-		result.Reason = "LLM profile format or parameters are invalid"
+		if cfg.OAuthProvider() != "" {
+			result.Reason = "OAuth provider is not signed in"
+		} else {
+			result.Reason = "LLM profile format or parameters are invalid"
+		}
 		return result
 	}
 	result.Available = true
@@ -43,29 +48,25 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 }
 
 // resolveTaskRoleLLM mirrors taskLLMRuntime.currentFor without creating a provider:
-// role Agent binding -> explicit task chain -> active/global environment config.
+// 1. Task per-role override (task_role; "goals" inherits "planner")
+// 2. Explicit task chain (task_chain)
+// 3. Global role binding (agent_binding; "goals" falls back to "planner")
+// 4. Global active profile / environment config.
 // Database failures are returned rather than represented as an unavailable model.
 func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return taskLLMResolution{}, fmt.Errorf("database unavailable")
 	}
-	a, err := s.m.pg.GetAgentByKey(agentKey)
-	if err != nil {
-		return taskLLMResolution{}, fmt.Errorf("load agent %q: %w", agentKey, err)
-	}
-	if a != nil && a.LLMProfileID != nil {
-		p, err := s.m.pg.ProfileByID(*a.LLMProfileID)
-		if err != nil {
-			return taskLLMResolution{}, fmt.Errorf("load agent LLM profile: %w", err)
-		}
-		if p != nil {
-			resolved := s.resolutionFromProfile(p, "agent_binding")
-			if resolved.Available {
-				return resolved, nil
-			}
-		}
-	}
 	state := t.llmStateSnapshot()
+	// 1. Task per-role override.
+	if roleID, hasOverride := taskRoleOverrideProfileID(state.RoleProfiles, agentKey); hasOverride {
+		p, err := s.m.pg.ProfileByID(roleID)
+		if err != nil {
+			return taskLLMResolution{}, fmt.Errorf("load task role LLM profile: %w", err)
+		}
+		return s.resolutionFromProfile(p, "task_role"), nil
+	}
+	// 2. Task general LLM chain.
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID == nil {
 			return taskLLMResolution{Source: "task_chain", Reason: "task LLM profile chain quota exhausted"}, nil
@@ -76,6 +77,30 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		}
 		return s.resolutionFromProfile(p, "task_chain"), nil
 	}
+	// 3. Global role binding (agents.llm_profile_id), with "goals" -> "planner" fallback.
+	lookupKeys := []string{agentKey}
+	if agentKey == "goals" {
+		lookupKeys = append(lookupKeys, "planner")
+	}
+	for _, key := range lookupKeys {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil {
+			return taskLLMResolution{}, fmt.Errorf("load agent %q: %w", key, err)
+		}
+		if a != nil && a.LLMProfileID != nil {
+			p, err := s.m.pg.ProfileByID(*a.LLMProfileID)
+			if err != nil {
+				return taskLLMResolution{}, fmt.Errorf("load agent LLM profile: %w", err)
+			}
+			if p != nil {
+				resolved := s.resolutionFromProfile(p, "agent_binding")
+				if resolved.Available {
+					return resolved, nil
+				}
+			}
+		}
+	}
+	// 4. Global active profile / environment config.
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil {
 		return taskLLMResolution{}, fmt.Errorf("load global LLM profile: %w", err)

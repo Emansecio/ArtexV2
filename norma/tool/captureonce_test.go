@@ -1,7 +1,10 @@
 package tool
 
 import (
+	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,5 +53,37 @@ func TestCaptureOncePassesShortOutput(t *testing.T) {
 	tc := &ToolContext{MaxOutputChars: 100}
 	if got := CaptureOnce(tc, "ok"); got != "ok" {
 		t.Fatalf("short output changed: %q", got)
+	}
+}
+
+// Regression test for RT-06: CaptureOnce must recognize Read's truncation marker
+// so harness.capOutput does not spill a duplicate copy of an already-on-disk file
+// or strip its offset guidance, and readCapture must sanitize ANSI/HTML output.
+func TestCaptureOnceRecognizesReadTruncationMarker(t *testing.T) {
+	workDir := t.TempDir()
+	spillDir := t.TempDir()
+	content := "\x1b[31mline with ansi\x1b[0m\n" + strings.Repeat("padding line of some length\n", 200)
+	if err := os.WriteFile(filepath.Join(workDir, "big.txt"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tc := &ToolContext{WorkingDir: workDir, OutputDir: spillDir, MaxOutputChars: 200}
+	raw, _ := json.Marshal(map[string]any{"file_path": "big.txt"})
+	res, err := NewRead().Call(context.Background(), raw, tc)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	readOut := res.Flatten()
+	if strings.Contains(readOut, "\x1b[31m") {
+		t.Fatalf("readCapture did not sanitize ANSI escapes: %q", readOut[:120])
+	}
+	capped := CaptureOnce(tc, readOut)
+	if capped != readOut {
+		t.Fatalf("CaptureOnce modified already-capped Read output:\n got=%q\nwant=%q", capped, readOut)
+	}
+	if !strings.Contains(capped, "[Read truncated to fit the output limit.") {
+		t.Fatalf("Read truncation marker missing: %q", capped)
+	}
+	if files, _ := os.ReadDir(spillDir); len(files) != 0 {
+		t.Fatalf("CaptureOnce spilled Read output to %d file(s), want 0", len(files))
 	}
 }

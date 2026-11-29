@@ -12,8 +12,11 @@ import (
 // critical path. The queue is bounded; under sustained overflow the caller
 // falls back to a synchronous insert rather than dropping ledger rows.
 type usageSink struct {
-	pg *db.DB
-	ch chan func()
+	pg     *db.DB
+	ch     chan func()
+	mu     sync.RWMutex
+	closed bool
+	done   chan struct{}
 }
 
 // usageSinks holds one sink per *db.DB so the async recorder can be obtained
@@ -27,10 +30,15 @@ func usageRecorderFor(pg *db.DB) *usageSink {
 	if v, ok := usageSinks.Load(pg); ok {
 		return v.(*usageSink)
 	}
-	s := &usageSink{pg: pg, ch: make(chan func(), 256)}
+	s := &usageSink{
+		pg:   pg,
+		ch:   make(chan func(), 256),
+		done: make(chan struct{}),
+	}
 	actual, loaded := usageSinks.LoadOrStore(pg, s)
 	if !loaded {
 		go func() {
+			defer close(s.done)
 			for f := range s.ch {
 				f()
 			}
@@ -40,11 +48,41 @@ func usageRecorderFor(pg *db.DB) *usageSink {
 }
 
 func (s *usageSink) enqueue(f func()) {
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return
+	}
 	select {
 	case s.ch <- f:
+		s.mu.RUnlock()
 	default:
+		s.mu.RUnlock()
 		f() // queue full: run inline so the ledger row is not lost
 	}
+}
+
+func (s *usageSink) flush() {
+	done := make(chan struct{})
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		<-s.done
+		return
+	}
+	s.ch <- func() { close(done) }
+	s.mu.RUnlock()
+	<-done
+}
+
+func (s *usageSink) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
+	s.mu.Unlock()
+	<-s.done
 }
 
 // InsertToolUsage satisfies toolUsageRecorder; the write lands asynchronously.
@@ -76,8 +114,17 @@ func flushUsageLedger(pg *db.DB) {
 		return
 	}
 	if v, ok := usageSinks.Load(pg); ok {
-		done := make(chan struct{})
-		v.(*usageSink).ch <- func() { close(done) }
-		<-done
+		v.(*usageSink).flush()
+	}
+}
+
+// closeUsageSink removes pg's sink from usageSinks, drains all queued writes,
+// and waits for the background worker goroutine to exit before pg is closed.
+func closeUsageSink(pg *db.DB) {
+	if pg == nil {
+		return
+	}
+	if v, ok := usageSinks.LoadAndDelete(pg); ok {
+		v.(*usageSink).close()
 	}
 }

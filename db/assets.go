@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -145,13 +146,9 @@ func calcCSegment(ipStr string) string {
 	if ip == nil {
 		return ""
 	}
-	if ip.To4() != nil {
-		// IPv4 /24
-		parts := strings.Split(ipStr, ".")
-		if len(parts) == 4 {
-			return parts[0] + "." + parts[1] + "." + parts[2] + ".0/24"
-		}
-		return ""
+	if ip4 := ip.To4(); ip4 != nil {
+		// IPv4 /24 (also handles IPv4-mapped IPv6 like ::ffff:192.0.2.1)
+		return fmt.Sprintf("%d.%d.%d.0/24", ip4[0], ip4[1], ip4[2])
 	}
 	// IPv6 /48
 	_, ipnet, err := net.ParseCIDR(ipStr + "/48")
@@ -197,23 +194,152 @@ func parseURL(raw string) (domain string, port int, serviceName string) {
 	return
 }
 
+// formatJSONBArrayRaw formats pre-encoded JSON strings as a PostgreSQL jsonb[] literal.
+func formatJSONBArrayRaw(elems []string) string {
+	if len(elems) == 0 {
+		return "{}"
+	}
+	parts := make([]string, len(elems))
+	for i, s := range elems {
+		// PostgreSQL array literal for jsonb[]: each element must be
+		// double-quoted with internal backslashes and double-quotes escaped.
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `"`, `\"`)
+		parts[i] = `"` + s + `"`
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
 func marshalJSONBArray(items []map[string]any) (string, error) {
 	if len(items) == 0 {
 		return "{}", nil
 	}
-	parts := make([]string, len(items))
+	raw := make([]string, len(items))
 	for i, m := range items {
 		b, err := json.Marshal(m)
 		if err != nil {
 			return "", err
 		}
-		// PostgreSQL array literal for jsonb[]: each element must be
-		// double-quoted with internal backslashes and double-quotes escaped.
-		s := strings.ReplaceAll(string(b), `\`, `\\`)
-		s = strings.ReplaceAll(s, `"`, `\"`)
-		parts[i] = `"` + s + `"`
+		raw[i] = string(b)
 	}
-	return "{" + strings.Join(parts, ",") + "}", nil
+	return formatJSONBArrayRaw(raw), nil
+}
+
+func canonicalJSONString(raw string) (string, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return "", err
+	}
+	canon, err := json.Marshal(parsed)
+	if err != nil {
+		return "", err
+	}
+	return string(canon), nil
+}
+
+// marshalSealedAssetAuth deduplicates auth items by canonical JSON and seals
+// each non-empty element under colAssetAuth before writing to assets.auth.
+func marshalSealedAssetAuth(items []map[string]any) (string, int, error) {
+	if len(items) == 0 {
+		return "{}", 0, nil
+	}
+	seen := make(map[string]bool, len(items))
+	sealed := make([]string, 0, len(items))
+	for _, m := range items {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return "", 0, err
+		}
+		key := string(b)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		enc, err := sealSecret(colAssetAuth, key)
+		if err != nil {
+			return "", 0, err
+		}
+		sealed = append(sealed, enc)
+	}
+	return formatJSONBArrayRaw(sealed), len(sealed), nil
+}
+
+// dedupeAssetAuthTx deduplicates assets.auth by decrypted canonical JSON after
+// an ON CONFLICT append, keeping existing ciphertexts stable and sealing any
+// legacy plaintext elements encountered on the row.
+func dedupeAssetAuthTx(tx *sql.Tx, assetID int64, authRaw []byte, insertedCount int) error {
+	if insertedCount == 0 || len(authRaw) == 0 {
+		return nil
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(authRaw, &elems); err != nil {
+		return err
+	}
+	if len(elems) <= insertedCount {
+		return nil
+	}
+	seen := make(map[string]bool, len(elems))
+	kept := make([]string, 0, len(elems))
+	changed := false
+	for _, raw := range elems {
+		sElem := string(raw)
+		plain, err := openSecret(colAssetAuth, sElem)
+		if err != nil {
+			return err
+		}
+		canon, err := canonicalJSONString(plain)
+		if err != nil {
+			canon = plain
+		}
+		if seen[canon] {
+			changed = true
+			continue
+		}
+		seen[canon] = true
+		if !isSealed(colAssetAuth, sElem) {
+			sealed, err := sealSecret(colAssetAuth, sElem)
+			if err != nil {
+				return err
+			}
+			if sealed != sElem {
+				sElem = sealed
+				changed = true
+			}
+		}
+		kept = append(kept, sElem)
+	}
+	if !changed {
+		return nil
+	}
+	_, err := tx.Exec(`UPDATE assets SET auth = $1::jsonb[] WHERE id = $2`, formatJSONBArrayRaw(kept), assetID)
+	return err
+}
+
+// openAssetAuthJSON parses array_to_json(auth) and decrypts any sealed elements.
+func openAssetAuthJSON(raw []byte) ([]map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(elems))
+	for _, elem := range elems {
+		plain, err := openSecret(colAssetAuth, string(elem))
+		if err != nil {
+			return nil, err
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(plain), &m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 func marshalStringArray(items []string) string {
@@ -740,7 +866,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	techsArr := marshalStringArray(req.Technologies)
-	authJSON, err := marshalJSONBArray(req.Auth)
+	authJSON, authCount, err := marshalSealedAssetAuth(req.Auth)
 	if err != nil {
 		return 0, err
 	}
@@ -763,6 +889,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	var id int64
+	var mergedAuthRaw []byte
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
@@ -782,12 +909,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     ip             = COALESCE(EXCLUDED.ip,             assets.ip),
     c_segment      = COALESCE(EXCLUDED.c_segment,      assets.c_segment),
     technologies   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.technologies || EXCLUDED.technologies))),
-    auth           = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth           = assets.auth || EXCLUDED.auth,
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     company_id     = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
@@ -799,12 +921,15 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
         ELSE assets.company_source
     END,
     last_seen      = now()
-RETURNING id`,
+RETURNING id, array_to_json(auth)::text`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
 		csegVal, faviconVal, techsArr, req.StatusCode, req.ContentLength, titleVal,
 		authJSON, companyID, taskIDs,
-	).Scan(&id)
+	).Scan(&id, &mergedAuthRaw)
 	if err != nil {
+		return 0, err
+	}
+	if err := dedupeAssetAuthTx(s.tx, id, mergedAuthRaw, authCount); err != nil {
 		return 0, err
 	}
 
@@ -892,7 +1017,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 		taskIDs = "{}"
 	}
 
-	authJSON, err := marshalJSONBArray(req.Auth)
+	authJSON, authCount, err := marshalSealedAssetAuth(req.Auth)
 	if err != nil {
 		return 0, err
 	}
@@ -912,6 +1037,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	}
 
 	var id int64
+	var mergedAuthRaw []byte
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, service_type, service_name, domain, ip, port, root_domain,
@@ -922,12 +1048,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
-    auth       = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth       = assets.auth || EXCLUDED.auth,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
@@ -939,11 +1060,14 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
         ELSE assets.company_source
     END,
     last_seen  = now()
-RETURNING id`,
+RETURNING id, array_to_json(auth)::text`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
 		csegVal, authJSON, companyID, taskIDs,
-	).Scan(&id)
+	).Scan(&id, &mergedAuthRaw)
 	if err != nil {
+		return 0, err
+	}
+	if err := dedupeAssetAuthTx(s.tx, id, mergedAuthRaw, authCount); err != nil {
 		return 0, err
 	}
 
@@ -1335,33 +1459,14 @@ WITH current_assets AS (
   FROM exploration_anchors ea
   JOIN exploration_nodes n ON n.id=ea.node_id
   WHERE n.exploration_id=$2
-),
-other_assets AS (
-  SELECT DISTINCT a.id
-  FROM assets a
-  WHERE EXISTS (
-    SELECT 1 FROM tasks t
-    WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
-  ) OR EXISTS (
-    SELECT 1
-    FROM exploration_anchors ea
-    JOIN exploration_nodes n ON n.id=ea.node_id
-    JOIN tasks t ON t.exploration_id=n.exploration_id
-    WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
-  )
 )
-SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), true
-FROM assets a JOIN current_assets c ON c.id=a.id
-UNION ALL
-SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), false
-FROM assets a JOIN other_assets o ON o.id=a.id`, taskID, explorationID)
+SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
+FROM assets a JOIN current_assets c ON c.id=a.id`, taskID, explorationID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	candidates := make(map[string]struct{})
-	protected := make(map[string]struct{})
 	add := func(dst map[string]struct{}, raw string) {
 		raw = strings.TrimSpace(strings.ToLower(raw))
 		if raw != "" {
@@ -1370,21 +1475,88 @@ FROM assets a JOIN other_assets o ON o.id=a.id`, taskID, explorationID)
 	}
 	for rows.Next() {
 		var domain, ip, rawURL string
-		var candidate bool
-		if err := rows.Scan(&domain, &ip, &rawURL, &candidate); err != nil {
+		if err := rows.Scan(&domain, &ip, &rawURL); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		dst := protected
-		if candidate {
-			dst = candidates
-		}
-		add(dst, domain)
-		add(dst, ip)
+		add(candidates, domain)
+		add(candidates, ip)
 		if u, err := url.Parse(rawURL); err == nil {
-			add(dst, u.Hostname())
+			add(candidates, u.Hostname())
 		}
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return []string{}, nil
+	}
+
+	candidateList := make([]string, 0, len(candidates))
+	for host := range candidates {
+		candidateList = append(candidateList, host)
+	}
+	sort.Strings(candidateList)
+
+	// Query only other live tasks' assets whose domain, ip, or URL host matches
+	// the candidate set. Using GIN-indexed task_ids && other_task_ids and a
+	// direct exploration_anchors join avoids scanning unrelated historical assets
+	// or streaming every other task's assets into Go while holding the table lock.
+	const hostMatchFilter = `(
+     a.domain = ANY($2::text[])
+  OR a.ip = ANY($2::text[])
+  OR (a.domain IS NOT NULL AND lower(btrim(a.domain)) = ANY($2::text[]))
+  OR (a.ip IS NOT NULL AND lower(btrim(a.ip)) = ANY($2::text[]))
+  OR (a.url IS NOT NULL AND a.url <> '' AND btrim(lower(COALESCE(
+        NULLIF(substring(a.url FROM '^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//(?:[^/@?#]*@)?\[([^\]]+)\]'), ''),
+        NULLIF(substring(a.url FROM '^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//(?:[^/@?#]*@)?([^/:?#]+)'), ''),
+        ''
+      ))) = ANY($2::text[]))
+)`
+	otherRows, err := q.Query(`
+WITH other_live_tasks AS (
+  SELECT id, exploration_id FROM tasks WHERE id<>$1 AND deleted_at IS NULL
+),
+other_task_ids AS (
+  SELECT COALESCE(array_agg(id), '{}'::bigint[]) AS ids FROM other_live_tasks
+),
+matched_other_assets AS (
+  SELECT a.id, a.domain, a.ip, a.url
+  FROM assets a
+  WHERE a.task_ids && (SELECT ids FROM other_task_ids)
+    AND `+hostMatchFilter+`
+  UNION
+  SELECT a.id, a.domain, a.ip, a.url
+  FROM exploration_anchors ea
+  JOIN exploration_nodes n ON n.id=ea.node_id
+  JOIN other_live_tasks olt ON olt.exploration_id=n.exploration_id
+  JOIN assets a ON a.id=ea.asset_id
+  WHERE `+hostMatchFilter+`
+)
+SELECT COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'')
+FROM matched_other_assets`, taskID, candidateList)
+	if err != nil {
+		return nil, err
+	}
+	defer otherRows.Close()
+
+	protected := make(map[string]struct{}, len(candidates))
+	for otherRows.Next() {
+		var domain, ip, rawURL string
+		if err := otherRows.Scan(&domain, &ip, &rawURL); err != nil {
+			return nil, err
+		}
+		add(protected, domain)
+		add(protected, ip)
+		if u, err := url.Parse(rawURL); err == nil {
+			add(protected, u.Hostname())
+		}
+	}
+	if err := otherRows.Err(); err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(candidates))
@@ -1566,7 +1738,11 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 			_ = json.Unmarshal(techsRaw, &a.Technologies)
 		}
 		if len(authRaw) > 0 {
-			_ = json.Unmarshal(authRaw, &a.Auth)
+			auth, err := openAssetAuthJSON(authRaw)
+			if err != nil {
+				return nil, err
+			}
+			a.Auth = auth
 		}
 		if len(paramsRaw) > 0 {
 			_ = json.Unmarshal(paramsRaw, &a.Params)

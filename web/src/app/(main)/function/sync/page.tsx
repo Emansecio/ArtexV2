@@ -233,27 +233,60 @@ function SyncWorkbench() {
   const [tasks, setTasks] = React.useState<SSTask[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [search, setSearch] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
+  const reqSeqRef = React.useRef(0);
 
   const [syncing, setSyncing] = React.useState(false);
   const [result, setResult] = React.useState<Awaited<ReturnType<typeof api.ssSync>> | null>(null);
 
+  React.useEffect(() => {
+    if (search === debouncedSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search, debouncedSearch]);
+
   const load = React.useCallback(() => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setSelected(new Set());
     const fn =
       dimension === "project"
-        ? api.ssProjects(page, 50, search).then((r) => setProjects(r.projects))
-        : api.ssTasks(page, 50, search).then(setTasks);
-    fn.catch((e) => toast.error(t("Failed to load the list: {error}", { error: e.message }))).finally(() =>
-      setLoading(false),
-    );
-  }, [dimension, page, search]);
+        ? api.ssProjects(page, 50, debouncedSearch).then((r) => {
+            if (seq !== reqSeqRef.current) return;
+            setProjects(r.projects);
+          })
+        : api.ssTasks(page, 50, debouncedSearch).then((rows) => {
+            if (seq !== reqSeqRef.current) return;
+            setTasks(rows);
+          });
+    fn.catch((e) => {
+      if (seq !== reqSeqRef.current) return;
+      toast.error(t("Failed to load the list: {error}", { error: (e as Error).message }));
+    }).finally(() => {
+      if (seq === reqSeqRef.current) setLoading(false);
+    });
+  }, [dimension, page, debouncedSearch]);
 
   React.useEffect(() => {
     load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [load]);
+
+  const submitSearch = () => {
+    if (search !== debouncedSearch || page !== 1) {
+      setDebouncedSearch(search);
+      setPage(1);
+      return;
+    }
+    load();
+  };
 
   const rows = dimension === "project" ? projects : tasks;
   const idOf = (row: SSProject | SSTask) => (dimension === "project" ? (row as SSProject).id : (row as SSTask).name);
@@ -394,8 +427,7 @@ function SyncWorkbench() {
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
-                  setPage(1);
-                  load();
+                  submitSearch();
                 }
               }}
             />

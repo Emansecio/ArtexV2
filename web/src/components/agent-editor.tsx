@@ -370,8 +370,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                     <Label htmlFor="web-search" className="text-sm">{t("Web search")}</Label>
                     <span className="text-muted-foreground text-xs">
                       {webSearchGlobalOn
-                        ? t("Once enabled for this Agent (click Save above to apply), web_search can search the internet")
-                        : t("Enable web search in System settings and configure a backend before enabling it here")}
+                        ? t("Lets this agent search the internet using the provider set in System settings. Click Save above to apply.")
+                        : t("Turn on Web search in System settings first to enable it for this agent.")}
                     </span>
                   </div>
                 </div>
@@ -387,7 +387,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                     <Label htmlFor="interactive-shell" className="text-sm">{t("Interactive shell")}</Label>
                     <span className="text-muted-foreground text-xs">
                       {t(
-                        "Once enabled for this Agent (click Save above to apply), persistent PTY session tools (shell_open/send/read/close/list) can drive interactive programs such as msfconsole/ssh/REPL",
+                        "Lets this agent run persistent interactive terminal sessions (such as SSH, msfconsole, or REPLs). Click Save above to apply.",
                       )}
                     </span>
                   </div>

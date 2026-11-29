@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -298,14 +299,17 @@ func maskToolExec(raw json.RawMessage) json.RawMessage {
 // secret; an explicit value replaces it and "" clears it. A placeholder with
 // nothing stored to keep (stored nil on create) is refused. As for the MCP env,
 // a stored secret is only kept for the destination it was configured for: when
-// the url (exact string) or the kind changes, a placeholder is refused.
+// the url (exact string) or the kind changes, a placeholder is refused. When a
+// stored header or body secret is kept, the effective proxy routing (proxy and
+// use_recording_proxy) must also remain unchanged so secrets cannot be routed
+// through a different proxy.
 func unmaskToolExec(storedKind string, stored json.RawMessage, kind string, in json.RawMessage) (json.RawMessage, error) {
 	var e, old map[string]any
 	if json.Unmarshal(in, &e) != nil || e == nil {
 		return in, nil // not an object: stored or refused as before
 	}
 	_ = json.Unmarshal(stored, &old)
-	changed, kept := false, false
+	changed, keptPayload, keptProxy := false, false, false
 	for _, k := range toolExecFlags {
 		if _, ok := e[k]; ok {
 			delete(e, k)
@@ -322,7 +326,7 @@ func unmaskToolExec(storedKind string, stored json.RawMessage, kind string, in j
 		if !ok {
 			return nil, fmt.Errorf("header %q: masked value but nothing stored to keep", k)
 		}
-		headers[k], changed, kept = prev, true, true
+		headers[k], changed, keptPayload = prev, true, true
 	}
 	for _, k := range []string{"proxy", "body"} {
 		if s, ok := e[k].(string); !ok || !isMaskedSecret(s) {
@@ -332,12 +336,38 @@ func unmaskToolExec(storedKind string, stored json.RawMessage, kind string, in j
 		if prev == "" {
 			return nil, fmt.Errorf("%s: masked value but nothing stored to keep", k)
 		}
-		e[k], changed, kept = prev, true, true
+		e[k], changed = prev, true
+		if k == "proxy" {
+			keptProxy = true
+		} else {
+			keptPayload = true
+		}
 	}
+	kept := keptPayload || keptProxy
 	oldURL, _ := old["url"].(string)
 	newURL, _ := e["url"].(string)
 	if kept && (oldURL != newURL || storedKind != kind) {
 		return nil, fmt.Errorf("destination changed (url or kind) while a stored secret was kept: re-enter the masked header/proxy/body or clear it; stored secrets are not sent to a new destination")
+	}
+	if keptPayload {
+		oldProxy, _ := old["proxy"].(string)
+		newProxy, newProxyOK := e["proxy"].(string)
+		if _, hasNewProxy := e["proxy"]; hasNewProxy && e["proxy"] != nil && !newProxyOK {
+			return nil, fmt.Errorf("proxy routing changed (proxy or use_recording_proxy) while a stored header/body secret was kept: re-enter the masked header/body or clear it; stored secrets are not sent through a different proxy")
+		}
+		oldRecProxy, _ := old["use_recording_proxy"].(bool)
+		newRecProxy, newRecOK := e["use_recording_proxy"].(bool)
+		if _, hasNewRec := e["use_recording_proxy"]; hasNewRec && e["use_recording_proxy"] != nil && !newRecOK {
+			return nil, fmt.Errorf("proxy routing changed (proxy or use_recording_proxy) while a stored header/body secret was kept: re-enter the masked header/body or clear it; stored secrets are not sent through a different proxy")
+		}
+		newProxyNorm := proxyURLString(newProxy)
+		oldProxyNorm := proxyURLString(oldProxy)
+		// Clearing proxy (newProxyNorm == "") or disabling use_recording_proxy
+		// sends directly to the already-pinned URL. Reject adding/changing a
+		// proxy or enabling the recording proxy while keeping stored secrets.
+		if (newProxyNorm != "" && newProxyNorm != oldProxyNorm) || (newRecProxy && !oldRecProxy) {
+			return nil, fmt.Errorf("proxy routing changed (proxy or use_recording_proxy) while a stored header/body secret was kept: re-enter the masked header/body or clear it; stored secrets are not sent through a different proxy")
+		}
 	}
 	if !changed {
 		return in, nil
@@ -705,13 +735,22 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces {name} placeholders with each param's rendered value.
+// renderTemplate replaces {name} placeholders with each param's rendered value
+// in a single deterministic pass so substituted values are never re-scanned.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	if len(params) == 0 {
+		return tmpl
 	}
-	return out
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	oldnew := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		oldnew = append(oldnew, "{"+k+"}", quote(valToStr(params[k])))
+	}
+	return strings.NewReplacer(oldnew...).Replace(tmpl)
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

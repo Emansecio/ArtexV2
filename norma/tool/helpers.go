@@ -85,7 +85,9 @@ func cutHeadTail(s string, max int) string {
 // the guard fails to re-cap already-large output; it never corrupts. The markers
 // are distinctive enough that this is vanishingly rare.
 func alreadyCaptured(s string) bool {
-	return strings.Contains(s, "<persisted-output>") || strings.Contains(s, "characters truncated]")
+	return strings.Contains(s, "<persisted-output>") ||
+		strings.Contains(s, "characters truncated]") ||
+		strings.Contains(s, "[Read truncated to fit the output limit.")
 }
 
 // CaptureOnce is Capture with an idempotency guard: output a tool already ran

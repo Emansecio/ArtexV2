@@ -91,6 +91,20 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 
 const maxFetchBytes = 2 << 20 // 2 MiB
 
+func cloneDefaultTransport() *http.Transport {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		return tr.Clone()
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
 // newFetchClient returns an HTTP client honoring the proxy / TLS config.
 func newFetchClient(cfg WebFetchConfig) *http.Client {
 	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
@@ -101,19 +115,18 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 		// timeouts (TLSHandshakeTimeout etc.) and HTTP/2 (ForceAttemptHTTP2) are
 		// kept, and replace only the dialer. Keep-alive is disabled so every
 		// request dials through DialContext; no earlier connection is reused.
-		tr, ok := http.DefaultTransport.(*http.Transport)
-		if ok {
-			tr = tr.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
+		tr := cloneDefaultTransport()
 		tr.DialContext = cfg.DialContext
 		tr.DisableKeepAlives = true
 		return &http.Client{Transport: tr, CheckRedirect: cfg.CheckRedirect}
 	}
-	// Proxy / TLS option: dedicated transport. With a dialer set, keep-alive is
-	// disabled so every request dials through DialContext (no connection reuse).
-	tr := &http.Transport{DialContext: cfg.DialContext, DisableKeepAlives: cfg.DialContext != nil}
+	// Proxy / TLS option: clone http.DefaultTransport so idle-connection and
+	// handshake timeouts remain bounded instead of defaulting to zero.
+	// With a dialer set, keep-alive is disabled so every request dials through
+	// DialContext (no connection reuse).
+	tr := cloneDefaultTransport()
+	tr.DialContext = cfg.DialContext
+	tr.DisableKeepAlives = cfg.DialContext != nil
 	if cfg.Proxy != "" {
 		if pu, err := url.Parse(cfg.Proxy); err == nil {
 			tr.Proxy = http.ProxyURL(pu)

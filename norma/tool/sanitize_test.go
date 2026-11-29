@@ -3,6 +3,7 @@ package tool
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeToolOutput(t *testing.T) {
@@ -43,6 +44,22 @@ func TestSanitizeToolOutput(t *testing.T) {
 		in := "a < b && <style>unterminated"
 		if got := SanitizeToolOutput(in); got != in {
 			t.Fatalf("got %q, want %q", got, in)
+		}
+	})
+
+	// Regression test for RT-07: repeated unclosed <script>/<style>/<svg> tags
+	// (and tags without '>') must run in linear O(N) time rather than O(N^2).
+	t.Run("unclosed HTML tags run in linear time and still strip self-closing tags", func(t *testing.T) {
+		in := strings.Repeat("<script>", 15000) + "<svg id=\"x\"/>" + strings.Repeat("<svg>", 5000) + strings.Repeat("<style ", 5000)
+		want := strings.Repeat("<script>", 15000) + strings.Repeat("<svg>", 5000) + strings.Repeat("<style ", 5000)
+		start := time.Now()
+		got := SanitizeToolOutput(in)
+		elapsed := time.Since(start)
+		if got != want {
+			t.Fatalf("unexpected output length=%d, want=%d", len(got), len(want))
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("SanitizeToolOutput took %v on repeated unclosed tags (expected linear time)", elapsed)
 		}
 	})
 }

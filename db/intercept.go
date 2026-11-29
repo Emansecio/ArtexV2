@@ -1,11 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // InterceptRule is one row of intercept_rules.
@@ -109,14 +111,25 @@ func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 	return err
 }
 
+func cleanInterceptInput(input []byte) json.RawMessage {
+	if len(input) == 0 {
+		return json.RawMessage("{}")
+	}
+	if bytes.IndexByte(input, 0) >= 0 || !utf8.Valid(input) {
+		input = []byte(utf8Clean(string(input)))
+	}
+	return json.RawMessage(jsonbClean(input))
+}
+
 // CreateInterceptPending inserts a pending approval record and returns its ID.
 // convID == 0 → conversation_id stored as NULL (background task).
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := cleanInterceptInput(input)
+	taskID = utf8Clean(taskID)
+	agentName = utf8Clean(agentName)
+	toolName = utf8Clean(toolName)
+	reason = utf8Clean(reason)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -149,10 +162,11 @@ func (d *DB) DecideInterceptPending(id int64, status string) error {
 // rule matches for observability — they don't block and need no user action, so unlike
 // CreateInterceptPending (which starts 'pending') this records the outcome directly.
 func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := cleanInterceptInput(input)
+	taskID = utf8Clean(taskID)
+	agentName = utf8Clean(agentName)
+	toolName = utf8Clean(toolName)
+	reason = utf8Clean(reason)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -291,7 +305,7 @@ func firstAudit(audits []*InterceptAudit) any {
 	if err != nil {
 		return nil
 	}
-	return raw
+	return jsonbClean(raw)
 }
 
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)

@@ -282,3 +282,191 @@ func TestRestoreArchiveAssetsLeavesDomainAndIPURLUntouched(t *testing.T) {
 		}
 	}
 }
+
+// TestRestoreTaskArchiveDedupsCollapsedAssetReferences verifies DB-001: when two
+// archived assets collapse onto the same live asset ID after URL normalization,
+// exploration_anchors, task_asset_links (preferring non-generic provenance),
+// exploration_nodes.payload.asset_ids, and findings.asset_ids are deduplicated
+// so RestoreTaskArchive succeeds without composite PK violations.
+func TestRestoreTaskArchiveDedupsCollapsedAssetReferences(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	t.Cleanup(func() { d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	restoreURLCleanup(d)
+	defer restoreURLCleanup(d)
+
+	task, err := d.CreateTaskWithOptions("collapse archive refs", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_, _ = d.DeleteFindingsByTask(task.ID)
+		_ = d.DeleteTask(task.ID)
+		restoreURLCleanup(d)
+	})
+
+	svcURL := "http://" + restoreURLHost + ":8080/collapse"
+	svcID, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: svcURL, TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	intentID, err := es.AddIntent(map[string]any{"summary": "test collapsed", "asset_ids": []int64{svcID}}, 5, []int64{svcID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := av2.SetTaskAssetSource(task.ID, svcID, "manual", "operator added service", &intentID); err != nil {
+		t.Fatal(err)
+	}
+	findingID, err := d.AddFinding(task.ID, 0, "xss", "collapsed finding", "medium", "summary", "poc", "worker", []int64{svcID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/collapse-refs.tar.zst", "fixture", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate the snapshot to simulate a legacy archive with two distinct asset rows
+	// whose URLs differ only by userinfo, referenced from anchors, task_asset_links,
+	// exploration_nodes.payload.asset_ids, and findings.asset_ids.
+	const dupID = int64(990000301)
+	assetRows, err := decodeArchiveRows(snapshot.Tables["assets"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var svcTemplate map[string]any
+	for _, row := range assetRows {
+		if id, ok := jsonInt64(row["id"]); ok && id == svcID {
+			row["url"] = "http://alice:s3cr3t-one@" + restoreURLHost + ":8080/collapse"
+			rawCopy, _ := json.Marshal(row)
+			_ = json.Unmarshal(rawCopy, &svcTemplate)
+		}
+	}
+	if svcTemplate == nil {
+		t.Fatalf("service asset %d missing from snapshot", svcID)
+	}
+	svcTemplate["id"] = dupID
+	svcTemplate["url"] = "http://bob:s3cr3t-two@" + restoreURLHost + ":8080/collapse"
+	// Put the generic duplicate first so merging must actively prefer the non-generic row.
+	assetRows = append([]map[string]any{svcTemplate}, assetRows...)
+	snapshot.Tables["assets"], _ = json.Marshal(assetRows)
+
+	anchorRows, err := decodeArchiveRows(snapshot.Tables["exploration_anchors"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorRows = append(anchorRows, map[string]any{"node_id": intentID, "asset_id": dupID})
+	snapshot.Tables["exploration_anchors"], _ = json.Marshal(anchorRows)
+
+	linkRows, err := decodeArchiveRows(snapshot.Tables["task_asset_links"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manualLink map[string]any
+	for _, row := range linkRows {
+		if id, ok := jsonInt64(row["asset_id"]); ok && id == svcID {
+			rawCopy, _ := json.Marshal(row)
+			_ = json.Unmarshal(rawCopy, &manualLink)
+		}
+	}
+	genericLink := map[string]any{
+		"task_id":        task.ID,
+		"asset_id":       dupID,
+		"source":         "system",
+		"source_summary": "auto-associated during task execution",
+		"source_node_id": nil,
+		"created_at":     manualLink["created_at"],
+		"updated_at":     manualLink["updated_at"],
+	}
+	linkRows = append([]map[string]any{genericLink}, linkRows...)
+	snapshot.Tables["task_asset_links"], _ = json.Marshal(linkRows)
+
+	nodeRows, err := decodeArchiveRows(snapshot.Tables["exploration_nodes"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range nodeRows {
+		if id, ok := jsonInt64(row["id"]); ok && id == intentID {
+			payload := row["payload"].(map[string]any)
+			payload["asset_ids"] = []any{dupID, svcID}
+		}
+	}
+	snapshot.Tables["exploration_nodes"], _ = json.Marshal(nodeRows)
+
+	findingRows, err := decodeArchiveRows(snapshot.Tables["findings"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range findingRows {
+		if id, ok := jsonInt64(row["id"]); ok && id == findingID {
+			row["asset_ids"] = []any{dupID, svcID}
+		}
+	}
+	snapshot.Tables["findings"], _ = json.Marshal(findingRows)
+
+	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+		t.Fatalf("RestoreTaskArchive with collapsed assets failed: %v", err)
+	}
+
+	var liveAssetID int64
+	if err := d.QueryRow(`SELECT id FROM assets WHERE type='service' AND service_type='http' AND url=$1`, svcURL).Scan(&liveAssetID); err != nil {
+		t.Fatal(err)
+	}
+	var anchorCount int
+	if err := d.QueryRow(`SELECT count(*) FROM exploration_anchors WHERE node_id=$1 AND asset_id=$2`, intentID, liveAssetID).Scan(&anchorCount); err != nil || anchorCount != 1 {
+		t.Fatalf("exploration_anchors count=%d err=%v, want 1", anchorCount, err)
+	}
+	var linkSource, linkSummary string
+	var linkNodeID *int64
+	if err := d.QueryRow(`SELECT source, source_summary, source_node_id FROM task_asset_links WHERE task_id=$1 AND asset_id=$2`, task.ID, liveAssetID).
+		Scan(&linkSource, &linkSummary, &linkNodeID); err != nil {
+		t.Fatal(err)
+	}
+	if linkSource != "manual" || linkSummary != "operator added service" || linkNodeID == nil || *linkNodeID != intentID {
+		t.Fatalf("task_asset_links lost non-generic provenance: source=%q summary=%q node=%v", linkSource, linkSummary, linkNodeID)
+	}
+
+	var nodeAssetIDsRaw []byte
+	if err := d.QueryRow(`SELECT payload->'asset_ids' FROM exploration_nodes WHERE id=$1`, intentID).Scan(&nodeAssetIDsRaw); err != nil {
+		t.Fatal(err)
+	}
+	var nodeAssetIDs []int64
+	if err := json.Unmarshal(nodeAssetIDsRaw, &nodeAssetIDs); err != nil || len(nodeAssetIDs) != 1 || nodeAssetIDs[0] != liveAssetID {
+		t.Fatalf("node payload.asset_ids=%s, want [%d]", nodeAssetIDsRaw, liveAssetID)
+	}
+
+	f, err := d.GetFinding(findingID)
+	if err != nil || f == nil {
+		t.Fatalf("GetFinding: %v", err)
+	}
+	if len(f.AssetIDs) != 1 || f.AssetIDs[0] != liveAssetID {
+		t.Fatalf("finding asset_ids=%v, want [%d]", f.AssetIDs, liveAssetID)
+	}
+}

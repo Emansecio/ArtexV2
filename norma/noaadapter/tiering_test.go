@@ -19,10 +19,14 @@ import (
 
 // The end-to-end property: a long cooperative session advances past tier 1.
 func TestLongSessionReachesTierTwo(t *testing.T) {
-	// 128K is the smallest shipped window where this holds; see
-	// TestTierTwoIsUnreachableOnSmallWindows for why 40K does not.
+	// With GrowthFloor=15K, tier-1 fires frequently enough on a 128K window that
+	// active context stays below the 45% usage floor until accumulated tier-1
+	// summaries cross tier2Threshold (22.5K tokens). Give the simulated agent
+	// realistic ~300-token summaries (still >6x smaller than the ranges replaced)
+	// so the 128K session exercises the pending-token tier-2 trigger end to end.
 	sess := simSession(t, 128_000)
 	a := newSimAgent(t, sess, 1)
+	a.summaryExtra = strings.Repeat(" Verified call sites, edge cases, and test coverage across authentication handlers.", 12)
 	for range 182 {
 		a.work(4000)
 		a.observe()

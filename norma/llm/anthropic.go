@@ -2,11 +2,14 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 )
 
 type anthropicProvider struct{ cfg Config }
@@ -204,11 +207,68 @@ func isAnthropicCacheableBlock(b anthropicWireBlock) bool {
 	}
 }
 
+func isValidAnthropicToolID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeAnthropicToolID(id string, remap map[string]string) string {
+	if id == "" || isValidAnthropicToolID(id) {
+		return id
+	}
+	if mapped, ok := remap[id]; ok {
+		return mapped
+	}
+	var b strings.Builder
+	b.Grow(min(len(id), 48))
+	for i := 0; i < len(id) && b.Len() < 48; i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(id))
+	suffix := hex.EncodeToString(sum[:6])
+	prefix := b.String()
+	if prefix == "" {
+		prefix = "toolu"
+	}
+	mapped := prefix + "_" + suffix
+	remap[id] = mapped
+	return mapped
+}
+
 func toAnthropicWireMessages(msgs []Message, cc map[string]any) []anthropicWireMessage {
 	wire := make([]anthropicWireMessage, len(msgs))
+	var idRemap map[string]string
+	normID := func(raw string) string {
+		if raw == "" || isValidAnthropicToolID(raw) {
+			return raw
+		}
+		if idRemap == nil {
+			idRemap = map[string]string{}
+		}
+		return sanitizeAnthropicToolID(raw, idRemap)
+	}
 	for i, m := range msgs {
-		blocks := make([]anthropicWireBlock, len(m.Content))
-		for j, b := range m.Content {
+		blocks := make([]anthropicWireBlock, 0, len(m.Content))
+		for _, b := range m.Content {
+			// Cross-provider failover (e.g. Devin/OpenAI/Antigravity → Anthropic) can
+			// leave historical BlockThinking entries without an Anthropic signature.
+			// Anthropic rejects unsigned thinking blocks with 400 thinking.signature: Field required.
+			if b.Type == BlockThinking && strings.TrimSpace(b.Signature) == "" {
+				continue
+			}
 			input := b.Input
 			if b.Type == BlockToolUse && (len(input) == 0 || !json.Valid(input)) {
 				input = json.RawMessage("{}")
@@ -236,19 +296,22 @@ func toAnthropicWireMessages(msgs []Message, cc map[string]any) []anthropicWireM
 					nested = filtered
 				}
 			}
-			blocks[j] = anthropicWireBlock{
+			blocks = append(blocks, anthropicWireBlock{
 				Type:      b.Type,
 				Text:      b.Text,
 				Thinking:  b.Thinking,
 				Signature: b.Signature,
 				Data:      b.Data,
-				ID:        b.ID,
+				ID:        normID(b.ID),
 				Name:      b.Name,
 				Input:     input,
-				ToolUseID: b.ToolUseID,
+				ToolUseID: normID(b.ToolUseID),
 				Content:   nested,
 				IsError:   b.IsError,
-			}
+			})
+		}
+		if len(blocks) == 0 && len(m.Content) > 0 {
+			blocks = append(blocks, anthropicWireBlock{Type: BlockText, Text: "(thinking omitted)"})
 		}
 		wire[i] = anthropicWireMessage{Role: m.Role, Content: blocks}
 	}
@@ -321,14 +384,69 @@ func buildAnthropicSystem(req CompletionRequest, cc map[string]any) []anthropicS
 	}
 }
 
+func isAnthropicThinkingSignatureError(err error) bool {
+	if StatusCodeOf(err) != http.StatusBadRequest {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "thinking") && strings.Contains(s, "signature") {
+		return true
+	}
+	return strings.Contains(s, "expected `thinking` or `redacted_thinking`") ||
+		strings.Contains(s, "expected thinking or redacted_thinking")
+}
+
+func (p *anthropicProvider) thinkingEnabled(req CompletionRequest) bool {
+	thinkingType := p.cfg.ThinkingType
+	if req.Thinking != "" {
+		thinkingType = req.Thinking
+	}
+	return thinkingType != "" && thinkingType != "disabled"
+}
+
+func (p *anthropicProvider) stripThinkingRecoveryReq(req CompletionRequest) (CompletionRequest, bool) {
+	stripped, changed := stripAllThinkingBlocks(req.Messages)
+	if !changed && !p.thinkingEnabled(req) {
+		return CompletionRequest{}, false
+	}
+	cleanReq := req
+	cleanReq.Messages = stripped
+	cleanReq.Thinking = "disabled"
+	return cleanReq, true
+}
+
+// stripAllThinkingBlocks removes all thinking and redacted_thinking blocks from
+// historical messages (used as a one-shot recovery when cross-provider failover
+// carries foreign provider thinking signatures that Anthropic rejects with 400).
+func stripAllThinkingBlocks(msgs []Message) ([]Message, bool) {
+	changed := false
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		var blocks []ContentBlock
+		msgChanged := false
+		for _, b := range m.Content {
+			if b.Type == BlockThinking || b.Type == BlockRedactedThinking {
+				msgChanged = true
+				continue
+			}
+			blocks = append(blocks, b)
+		}
+		if msgChanged {
+			changed = true
+			if len(blocks) == 0 && len(m.Content) > 0 {
+				blocks = []ContentBlock{TextBlock("(thinking omitted)")}
+			}
+			out[i] = Message{Role: m.Role, Content: blocks}
+		} else {
+			out[i] = m
+		}
+	}
+	return out, changed
+}
+
 func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
-		if err != nil {
-			yield(StreamEvent{}, err)
-			return
-		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+		setHeaders := func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			if p.cfg.UseBearerAuth {
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
@@ -337,7 +455,20 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			}
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
 			r.Header.Set("accept", "text/event-stream")
-		}, "anthropic")
+		}
+		body, err := p.buildBody(req, true)
+		if err != nil {
+			yield(StreamEvent{}, err)
+			return
+		}
+		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, setHeaders, "anthropic")
+		if err != nil && isAnthropicThinkingSignatureError(err) {
+			if cleanReq, ok := p.stripThinkingRecoveryReq(req); ok {
+				if cleanBody, berr := p.buildBody(cleanReq, true); berr == nil {
+					resp, err = doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", cleanBody, setHeaders, "anthropic")
+				}
+			}
+		}
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -345,9 +476,15 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 		defer resp.Body.Close()
 		scan := newSSEScannerWithIdleTimeout(resp.Body, p.cfg.streamIdleTimeout())
 		defer scan.Close()
+		activeTools := map[int]bool{}
+		sawStop := false
+		sawDelta := false
 		for {
 			_, data, serr := scan.next()
 			if serr == io.EOF {
+				if (!sawStop && !sawDelta) || (!sawStop && len(activeTools) > 0) {
+					yield(StreamEvent{}, fmt.Errorf("anthropic: stream ended unexpectedly before message_stop: %w", io.ErrUnexpectedEOF))
+				}
 				return
 			}
 			if serr != nil {
@@ -365,6 +502,19 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			if !ok {
 				continue
 			}
+			switch ev.Type {
+			case SEToolUseStart:
+				activeTools[ev.ToolIndex] = true
+			case SEToolUseStop:
+				if !activeTools[ev.ToolIndex] {
+					continue
+				}
+				delete(activeTools, ev.ToolIndex)
+			case SEMessageDelta:
+				sawDelta = true
+			case SEMessageStop:
+				sawStop = true
+			}
 			if !yield(ev, nil) {
 				return
 			}
@@ -376,11 +526,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 // parses the single JSON response from /v1/messages into a full assistant
 // Message, returning it with the stop reason and normalized usage.
 func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
-	if err != nil {
-		return Message{}, "", Usage{}, err
-	}
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+	setHeaders := func(r *http.Request) {
 		r.Header.Set("content-type", "application/json")
 		if p.cfg.UseBearerAuth {
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
@@ -389,7 +535,19 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 		}
 		r.Header.Set("anthropic-version", p.cfg.APIVersion)
 		r.Header.Set("accept", "application/json")
-	}, "anthropic")
+	}
+	body, err := p.buildBody(req, false)
+	if err != nil {
+		return Message{}, "", Usage{}, err
+	}
+	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, setHeaders, "anthropic")
+	if err != nil && isAnthropicThinkingSignatureError(err) {
+		if cleanReq, ok := p.stripThinkingRecoveryReq(req); ok {
+			if cleanBody, berr := p.buildBody(cleanReq, false); berr == nil {
+				resp, err = doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", cleanBody, setHeaders, "anthropic")
+			}
+		}
+	}
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
@@ -420,19 +578,26 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 		StopReason string          `json:"stop_reason"`
 		Usage      *anthropicUsage `json:"usage"`
 		Error      *struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
+			Message string        `json:"message"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("anthropic: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil || r.Type == "error" {
-		msg := "error response"
+		var errType, errCode, msg string
 		if r.Error != nil {
+			errType = r.Error.Type
+			errCode = string(r.Error.Code)
 			msg = r.Error.Message
 		}
-		return Message{}, "", Usage{}, fmt.Errorf("anthropic: %s", msg)
+		status := anthropicErrorStatus(errType)
+		if status == 0 && errCode != "" {
+			status = anthropicErrorStatus(errCode)
+		}
+		return Message{}, "", Usage{}, providerPayloadError("anthropic", status, errType, errCode, msg, "error response")
 	}
 	var usage Usage
 	if r.Usage != nil {
@@ -483,7 +648,9 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 			Usage *anthropicUsage `json:"usage"`
 		} `json:"message"`
 		Error *struct {
-			Message string `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
+			Message string        `json:"message"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
@@ -540,11 +707,17 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 	case "message_stop":
 		return StreamEvent{Type: SEMessageStop}, true, nil
 	case "error":
-		msg := "stream error"
+		var errType, errCode, msg string
 		if f.Error != nil {
+			errType = f.Error.Type
+			errCode = string(f.Error.Code)
 			msg = f.Error.Message
 		}
-		return StreamEvent{}, false, fmt.Errorf("anthropic: %s", msg)
+		status := anthropicErrorStatus(errType)
+		if status == 0 && errCode != "" {
+			status = anthropicErrorStatus(errCode)
+		}
+		return StreamEvent{}, false, providerPayloadError("anthropic", status, errType, errCode, msg, "stream error")
 	}
 	return StreamEvent{}, false, nil
 }

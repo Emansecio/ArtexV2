@@ -41,6 +41,8 @@ func newGateServer(t *testing.T) *gateServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.archiveWG.Wait()
+	<-s.side.done
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -401,7 +403,9 @@ func TestTriggeredConversationInheritsGate(t *testing.T) {
 			t.Fatalf("%d fires left in the queue, want one run", left)
 		}
 		item.title = key
-		g.s.runTriggeredRun(item)
+		// runTriggeredRun skips work when s.ctx is cancelled (shutdown guard), so
+		// pass a live context directly without mutating s.ctx.
+		g.s.runTriggeredRunWithContext(t.Context(), item)
 		convs, err := g.m.pg.ListConversations()
 		if err != nil {
 			t.Fatal(err)

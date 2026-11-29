@@ -23,21 +23,32 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   const [channelID, setChannelID] = React.useState<number | undefined>(undefined);
   const [state, setState] = React.useState<string | undefined>(undefined);
   const [loading, setLoading] = React.useState(false);
+  const reqSeqRef = React.useRef(0);
   const pageSize = 50;
 
   const load = React.useCallback(() => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     api
       .notifyDeliveries({ channelId: channelID, state, page, pageSize })
       .then((r) => {
+        if (seq !== reqSeqRef.current) return;
         setRows(r.deliveries);
         setTotal(r.total);
       })
-      .catch((e) => toast.error(t("Failed to load delivery records: {error}", { error: (e as Error).message })))
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        if (seq !== reqSeqRef.current) return;
+        toast.error(t("Failed to load delivery records: {error}", { error: (e as Error).message }));
+      })
+      .finally(() => {
+        if (seq === reqSeqRef.current) setLoading(false);
+      });
   }, [channelID, state, page]);
   React.useEffect(() => {
     load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [load]);
 
   async function retry(id: number) {

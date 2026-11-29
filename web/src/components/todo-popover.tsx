@@ -23,27 +23,39 @@ export function TodoPopover({
   const [todos, setTodos] = React.useState<{ content: string; status: string }[] | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [err, setErr] = React.useState("");
+  const reqSeqRef = React.useRef(0);
 
   const load = React.useCallback(async () => {
     if (seq == null) return;
+    const reqSeq = ++reqSeqRef.current;
     setLoading(true);
     setErr("");
     try {
       const detail = await fetchDetail(seq);
+      if (reqSeq !== reqSeqRef.current) return;
       const start = detail.indexOf("{"); // detail may carry a "TodoWrite " prefix
       const parsed = JSON.parse(start >= 0 ? detail.slice(start) : detail);
       setTodos(Array.isArray(parsed?.todos) ? parsed.todos : []);
     } catch {
+      if (reqSeq !== reqSeqRef.current) return;
       setErr(t("Failed to parse todos"));
       setTodos(null);
     } finally {
-      setLoading(false);
+      if (reqSeq === reqSeqRef.current) setLoading(false);
     }
   }, [seq, fetchDetail]);
 
   // refetch on each open — todos change as the run progresses.
   React.useEffect(() => {
-    if (open) load();
+    if (!open) {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
+    void load();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [open, load]);
 
   const disabled = seq == null;

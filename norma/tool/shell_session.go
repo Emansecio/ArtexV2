@@ -65,9 +65,56 @@ type ptySession struct {
 	lastOut  time.Time
 	exitedAt time.Time
 
-	readCur  int64 // tool-side read cursor (shell_read without since_cursor continues here)
-	notifyCh chan struct{} // pinged on new output
-	done     chan struct{} // closed when the process exits
+	readCur int64         // tool-side read cursor (shell_read without since_cursor continues here)
+	updated chan struct{} // broadcast channel closed & replaced under mu on every append
+	done    chan struct{} // closed when the process exits
+}
+
+var closedNotifyCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func (s *ptySession) totalBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
+
+func (s *ptySession) closePTMX() {
+	s.mu.Lock()
+	ptmx := s.ptmx
+	s.ptmx = nil
+	s.mu.Unlock()
+	if ptmx != nil {
+		_ = ptmx.Close()
+	}
+}
+
+func (s *ptySession) writeInput(p []byte) (int, error) {
+	s.mu.Lock()
+	ptmx := s.ptmx
+	s.mu.Unlock()
+	if ptmx == nil {
+		return 0, fmt.Errorf("session PTY is closed")
+	}
+	return ptmx.Write(p)
+}
+
+// waitAfter returns a channel that is closed once s.total exceeds after.
+// Multiple waiters (e.g. waitComplete and monitorWaiter) can select on it
+// simultaneously without stealing wakeups from one another.
+func (s *ptySession) waitAfter(after int64) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.total > after {
+		return closedNotifyCh
+	}
+	if s.updated == nil {
+		s.updated = make(chan struct{})
+	}
+	return s.updated
 }
 
 func (s *ptySession) readCursor() int64 {
@@ -94,20 +141,40 @@ func (s *ptySession) append(p []byte) {
 		_, _ = s.emu.Write(p)
 	}
 	s.lastOut = time.Now()
-	s.mu.Unlock()
-	select {
-	case s.notifyCh <- struct{}{}:
-	default:
+	if s.updated != nil {
+		close(s.updated)
+		s.updated = make(chan struct{})
 	}
+	s.mu.Unlock()
 }
 
-func (s *ptySession) tailStr(n int) string {
+func (s *ptySession) tailWithTotal(n int) (string, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n <= 0 || n > len(s.buf) {
-		return string(s.buf)
+		return string(s.buf), s.total
 	}
-	return string(s.buf[len(s.buf)-n:])
+	return string(s.buf[len(s.buf)-n:]), s.total
+}
+
+// tailAfter returns up to the last maxBytes of output produced strictly after
+// absolute byte offset after, along with the current total byte count.
+func (s *ptySession) tailAfter(after int64, maxBytes int) (string, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	start := s.total - int64(len(s.buf))
+	if after >= s.total {
+		return "", s.total
+	}
+	from := after
+	if from < start {
+		from = start
+	}
+	seg := s.buf[from-start:]
+	if maxBytes > 0 && len(seg) > maxBytes {
+		seg = seg[len(seg)-maxBytes:]
+	}
+	return string(seg), s.total
 }
 
 // readSince returns the output produced after absolute cursor c, advancing the
@@ -203,16 +270,21 @@ func (s *ptySession) exit() *int {
 
 // waitComplete blocks until a completion signal: prompt/sentinel match on the tail,
 // output silence for quiet, the process exits, or the deadline/ctx fires. Returns the
-// reason. grace delays the first quiet check so a slow-starting program isn't judged done.
-func (s *ptySession) waitComplete(ctx context.Context, quiet, grace, timeout time.Duration, prompt *regexp.Regexp, sentinel string) string {
+// reason. grace prevents silence detection from firing before startup grace elapses.
+func (s *ptySession) waitComplete(ctx context.Context, after int64, quiet, grace, timeout time.Duration, prompt *regexp.Regexp, sentinel string) string {
 	dl := time.NewTimer(timeout)
 	defer dl.Stop()
+	var graceDeadline time.Time
+	if grace > 0 {
+		graceDeadline = time.Now().Add(grace)
+	}
 	first := quiet
 	if grace > first {
 		first = grace
 	}
 	qt := time.NewTimer(first)
 	defer qt.Stop()
+	seen := after
 	for {
 		select {
 		case <-s.done:
@@ -221,8 +293,9 @@ func (s *ptySession) waitComplete(ctx context.Context, quiet, grace, timeout tim
 			return "timeout"
 		case <-dl.C:
 			return "timeout"
-		case <-s.notifyCh:
-			tail := s.tailStr(4096)
+		case <-s.waitAfter(seen):
+			tail, cur := s.tailAfter(after, 4096)
+			seen = cur
 			if prompt != nil && prompt.MatchString(tail) {
 				return "prompt"
 			}
@@ -235,7 +308,13 @@ func (s *ptySession) waitComplete(ctx context.Context, quiet, grace, timeout tim
 				default:
 				}
 			}
-			qt.Reset(quiet)
+			next := quiet
+			if !graceDeadline.IsZero() {
+				if rem := time.Until(graceDeadline); rem > next {
+					next = rem
+				}
+			}
+			qt.Reset(next)
 		case <-qt.C:
 			return "quiet"
 		}
@@ -269,11 +348,9 @@ func (m *Manager) reapSessions() {
 func (s *ptySession) kill() {
 	s.mu.Lock()
 	s.state = "closed"
-	ptmx, cmd := s.ptmx, s.cmd
+	cmd := s.cmd
 	s.mu.Unlock()
-	if ptmx != nil {
-		_ = ptmx.Close()
-	}
+	s.closePTMX()
 	if cmd != nil && cmd.Process != nil {
 		treeKill(cmd.Process)
 	}
@@ -327,20 +404,20 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	s := &ptySession{
 		id: id, command: command, rows: rows, cols: cols, mode: mode, prompt: prompt,
 		cmd: cmd, ptmx: ptmx, state: "running", lastOut: time.Now(),
-		notifyCh: make(chan struct{}, 1), done: make(chan struct{}),
+		updated: make(chan struct{}), done: make(chan struct{}),
 	}
 	m.sessMu.Lock()
 	m.sessions[id] = s
 	m.sessMu.Unlock()
 
-	go m.readLoop(s)
+	go m.readLoop(s, ptmx)
 	return s, nil
 }
 
-func (m *Manager) readLoop(s *ptySession) {
+func (m *Manager) readLoop(s *ptySession, ptmx *os.File) {
 	b := make([]byte, 32*1024)
 	for {
-		n, err := s.ptmx.Read(b)
+		n, err := ptmx.Read(b)
 		if n > 0 {
 			s.append(b[:n])
 		}
@@ -349,6 +426,7 @@ func (m *Manager) readLoop(s *ptySession) {
 		}
 	}
 	_ = s.cmd.Wait()
+	s.closePTMX()
 	s.mu.Lock()
 	if s.state != "closed" {
 		s.state = "exited"
@@ -365,8 +443,8 @@ func (m *Manager) readLoop(s *ptySession) {
 // dispatchWaiter (dispatch mode) waits for the first completion signal and enqueues a
 // task-notification with the tail, so the model is woken between turns to review it.
 func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Duration) {
-	by := s.waitComplete(m.rootCtx, quiet, grace, timeout, s.prompt, "")
-	from := s.total - 4096
+	by := s.waitComplete(m.rootCtx, 0, quiet, grace, timeout, s.prompt, "")
+	from := s.totalBytes() - 4096
 	if from < 0 {
 		from = 0
 	}
@@ -392,12 +470,25 @@ func (m *Manager) enqueueSessNote(s *ptySession, kind TaskKind, status TaskStatu
 // A session exit fires a final notification. The session is NOT killed on a match.
 func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 	fired := make([]bool, len(pats))
+	var seen int64
+	checkPats := func() {
+		tail, cur := s.tailWithTotal(8192)
+		seen = cur
+		for i, p := range pats {
+			if !fired[i] && p.MatchString(tail) {
+				fired[i] = true
+				m.enqueueSessNote(s, KindMonitor, TaskRunning,
+					fmt.Sprintf("Monitored session %s matched /%s/:\n%s", s.id, p.String(), tail))
+			}
+		}
+	}
 	for {
 		select {
 		case <-m.rootCtx.Done():
 			return
 		case <-s.done:
-			from := s.total - 4096
+			checkPats()
+			from := s.totalBytes() - 4096
 			if from < 0 {
 				from = 0
 			}
@@ -405,15 +496,8 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 			m.enqueueSessNote(s, KindMonitor, TaskCompleted,
 				fmt.Sprintf("Monitored session %s (%s) has ended (exit %s).\n%s", s.id, short(s.command), fmtExit(s.exit()), tail))
 			return
-		case <-s.notifyCh:
-			tail := s.tailStr(8192)
-			for i, p := range pats {
-				if !fired[i] && p.MatchString(tail) {
-					fired[i] = true
-					m.enqueueSessNote(s, KindMonitor, TaskRunning,
-						fmt.Sprintf("Monitored session %s matched /%s/:\n%s", s.id, p.String(), tail))
-				}
-			}
+		case <-s.waitAfter(seen):
+			checkPats()
 		}
 	}
 }

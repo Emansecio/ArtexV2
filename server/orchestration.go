@@ -202,8 +202,8 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					dur = end - t.CreatedAt
 				}
 				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
-				if t.ParentRef != "" {
-					row["parent_ref"] = t.ParentRef
+				if parentRef := t.lifecycleSnapshot().ParentRef; parentRef != "" {
+					row["parent_ref"] = parentRef
 				}
 				llmState := t.llmStateSnapshot()
 				if llmState.ProfileID == nil {
@@ -223,7 +223,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 // orchestration agent can pick one for spawn_task's llm_profile. Never leaks keys.
 func (s *Server) toolListLLMProfiles() actool.CoreTool {
 	return roTool("list_llm_profiles",
-		"List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a cheap model for recon, a strong model for exploitation). Never includes API keys.",
+		"List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a fast model for broad discovery, a stronger model for deep verification). Never includes API keys.",
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			profs, err := s.m.pg.ListProfiles()
@@ -300,7 +300,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				pin = &id
 			} else if a.ParentRef != "" {
 				if pt, ok := s.m.Task(a.ParentRef); ok {
-					pin = pt.LLMProfileID
+					pin = pt.llmStateSnapshot().ProfileID
 				}
 			}
 			var llmIDs []int64
@@ -338,7 +338,9 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if a.ParentRef != "" {
-				t.ParentRef = a.ParentRef
+				t.updateLifecycle(func(state *taskLifecycleState) {
+					state.ParentRef = a.ParentRef
+				})
 				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
 					_ = s.m.PG().SetParentRef(id, a.ParentRef)
 				}
@@ -564,8 +566,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, ask via add_intent whether to register a goal" (one-time)
 	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
 	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
-	s.seedReporterAgent()             // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
-	s.upgradeReporterTriggerMessage() // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
+	s.seedReporterAgent()                         // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
+	s.reseedSystemPromptsForAuthorizedFraming()   // refreshes unmodified system-default prompts to clearer authorized-assessment wording (one-time, preserves custom edits)
+	s.upgradeReporterTriggerMessage()             // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
 	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
 	s.seedFindingWorkflowTools()
 	s.seedFindingVerificationSchema() // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
@@ -832,6 +835,153 @@ func (s *Server) reseedWorkerPrompt() {
 		return
 	}
 	log.Printf("[prompts] worker prompt: appended a new default version (context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-time)")
+}
+
+// reseedSystemPromptsForAuthorizedFraming refreshes built-in system prompts
+// (goals, planner, mainagent, worker, pentest, reporter) to the current code
+// default once per database, ONLY when the active prompt version still has
+// updated_by == "system" (never overwriting user-customized prompts). Old
+// versions remain recoverable in agent_prompts history.
+func (s *Server) reseedSystemPromptsForAuthorizedFraming() {
+	const flag = "prompts_authorized_framing_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	seeds := agent.BuiltinPromptSeeds()
+	targets := []struct {
+		key  string
+		tmpl string
+	}{
+		{"goals", seeds["goals"]},
+		{"planner", seeds["planner"]},
+		{"mainagent", seeds["mainagent"]},
+		{"worker", seeds["worker"]},
+		{"pentest", seeds["pentest"]},
+		{"reporter", agent.ReporterDefaultPrompt},
+	}
+	for _, tgt := range targets {
+		if tgt.tmpl == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(tgt.key)
+		if err != nil || a == nil {
+			continue
+		}
+		by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
+		if err != nil || by != "system" {
+			continue // preserve operator-edited prompts
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
+			log.Printf("[prompts] failed to refresh %s prompt to authorized framing default: %v", tgt.key, err)
+			continue
+		}
+		log.Printf("[prompts] %s prompt: appended refreshed built-in default (authorized framing, one-time)", tgt.key)
+	}
+}
+
+// reseedSystemPromptsAndToolsHygiene runs once per database AFTER seedFindingRetester
+// to refresh remaining unmodified system-default prompts (mainagent, auto, retester)
+// and unmodified system tool descriptions (add_intent, set_goals, set_constraints,
+// list_llm_profiles) while strictly preserving any operator customization.
+func (s *Server) reseedSystemPromptsAndToolsHygiene() {
+	const flag = "prompts_tools_hygiene_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
+		s.applyPromptsToolsHygieneV2()
+		_ = s.m.pg.SetSetting(flag, "true")
+	}
+	const modeFlag = "add_intent_mode_schema_v1"
+	if v, _, _ := s.m.pg.GetSetting(modeFlag); v != "true" {
+		for _, ts := range agent.BuiltinToolSeeds() {
+			if ts.Key != "add_intent" {
+				continue
+			}
+			schema, _ := json.Marshal(ts.Schema)
+			updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, ts.Desc, ts.Desc, schema)
+			if err != nil {
+				log.Printf("[tools] add_intent mode schema refresh failed: %v", err)
+			} else if updated {
+				log.Printf("[tools] add_intent: refreshed unmodified schema with mode field (one-time)")
+			}
+			break
+		}
+		_ = s.m.pg.SetSetting(modeFlag, "true")
+	}
+}
+
+func (s *Server) applyPromptsToolsHygieneV2() {
+
+	seeds := agent.BuiltinPromptSeeds()
+	promptTargets := []struct {
+		key  string
+		tmpl string
+	}{
+		{"mainagent", seeds["mainagent"]},
+		{"auto", seeds["auto"]},
+		{db.FindingRetestAgentKey, agent.RetesterDefaultPrompt},
+	}
+	for _, tgt := range promptTargets {
+		if tgt.tmpl == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(tgt.key)
+		if err != nil || a == nil {
+			continue
+		}
+		by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
+		if err != nil || by != "system" {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
+			log.Printf("[prompts] failed to refresh %s prompt (hygiene v2): %v", tgt.key, err)
+			continue
+		}
+		log.Printf("[prompts] %s prompt: appended refreshed built-in default (hygiene v2, one-time)", tgt.key)
+	}
+
+	toolOldDesc := map[string]string{
+		"add_intent": "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n" +
+			"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
+		"set_goals": "Add exploration goals (goals) to [this task]. A goal = a final deliverable/verifiable result, not an attack step or recon action.\n" +
+			"★Batch preferred: put multiple goals in the goals array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single goal, omit goals and pass the top-level text.\n" +
+			"vulnclass is optional: the corresponding vulnerability class (e.g. SQLi/IDOR); leave empty for business-logic goals. Whether a goal is met is judged and marked met by the system; this tool only adds.",
+		"set_constraints": "Add operation constraints to [this task] to bound exploration: type=allow (operations permitted) or deny (operations forbidden).\n" +
+			"A constraint = a rule about 'which operations may/may not be performed' (e.g. 'test only the current port, don't scan others' / 'no write operations on the production database' / 'passive reconnaissance only') — not a goal, not an attack step.\n" +
+			"★Batch preferred: put multiple constraints in the constraints array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single constraint, omit constraints and pass the top-level text/type.\n" +
+			"Register only constraints [explicitly stated] in the task goal/description — don't invent any; when unsure about the type, use deny (more conservative).",
+		"list_llm_profiles": "List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a cheap model for recon, a strong model for exploitation). Never includes API keys.",
+	}
+	for _, ts := range agent.BuiltinToolSeeds() {
+		oldDesc, ok := toolOldDesc[ts.Key]
+		if !ok {
+			continue
+		}
+		schema, _ := json.Marshal(ts.Schema)
+		updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, oldDesc, ts.Desc, schema)
+		if err != nil {
+			log.Printf("[tools] hygiene v2 refresh %s failed: %v", ts.Key, err)
+			continue
+		}
+		if updated {
+			log.Printf("[tools] %s: refreshed unmodified built-in description/schema (hygiene v2, one-time)", ts.Key)
+		}
+	}
+	if oldDesc, ok := toolOldDesc["list_llm_profiles"]; ok {
+		tl := s.toolListLLMProfiles()
+		schema, _ := json.Marshal(tl.InputSchema())
+		updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(tl.Name(), oldDesc, tl.Description(), schema)
+		if err != nil {
+			log.Printf("[tools] hygiene v2 refresh list_llm_profiles failed: %v", err)
+		} else if updated {
+			log.Printf("[tools] list_llm_profiles: refreshed unmodified built-in description/schema (hygiene v2, one-time)")
+		}
+	}
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.

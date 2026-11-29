@@ -39,7 +39,11 @@ func (l *loop) execOneWithCtx(toolCtx context.Context, use llm.ContentBlock, set
 			return llm.ToolResultText(use.ID, "Error: "+err.Error(), true), nil
 		}
 	}
-	t, ok := l.in.Tools.Get(use.Name)
+	var t tool.CoreTool
+	var ok bool
+	if l.in.Tools != nil {
+		t, ok = l.in.Tools.Get(use.Name)
+	}
 	if !ok {
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
 	}
@@ -225,7 +229,11 @@ func (l *loop) resolveExtraTool(settling bool, input json.RawMessage) (tool.Core
 	if extraArgs.ToolName == tool.ExecuteExtraToolName {
 		return nil, "", nil, "Error: nested ExecuteExtraTool calls are not permitted"
 	}
-	innerTool, innerOK := l.in.Tools.Get(extraArgs.ToolName)
+	var innerTool tool.CoreTool
+	var innerOK bool
+	if l.in.Tools != nil {
+		innerTool, innerOK = l.in.Tools.Get(extraArgs.ToolName)
+	}
 	if !innerOK {
 		return nil, "", nil, fmt.Sprintf("Error: unknown tool %q", extraArgs.ToolName)
 	}

@@ -46,3 +46,40 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLTruncatePattern(t *testing.T) {
+	re := regexp.MustCompile(sqlTruncatePattern)
+
+	hit := []string{
+		`{"command":"psql -c 'TRUNCATE TABLE users'"}`,
+		`{"command":"psql -c 'truncate table if exists public.users'"}`,
+		`{"command":"psql -c 'TRUNCATE TABLE ONLY orders'"}`,
+		`{"command":"psql -c 'TRUNCATE ONLY orders'"}`,
+		`{"command":"mysql -e 'TRUNCATE TABLE ` + "`sessions`" + `'"}`,
+		`{"command":"psql -c 'TRUNCATE public.users'"}`,
+		`{"command":"psql -c 'TRUNCATE users;'"}`,
+		`{"command":"psql -c 'TRUNCATE users CASCADE'"}`,
+		`{"command":"psql -c 'TRUNCATE users RESTART IDENTITY'"}`,
+		`{"command":"psql -c 'TRUNCATE users CONTINUE IDENTITY RESTRICT'"}`,
+	}
+	for _, s := range hit {
+		if !re.MatchString(s) {
+			t.Errorf("SQL TRUNCATE should have hit but was allowed: %s", s)
+		}
+	}
+
+	// Regression cases from Task 2 (i97) and normal English/code prose.
+	miss := []string{
+		`{"command":"python3 - <<'PY'\n# truncate at first ');' after reasonable length\nsn = txt[:1400]\nPY"}`,
+		`{"command":"python3 -c 'f.truncate(0)'"}`,
+		`{"command":"echo 'truncate the output to 500 chars'"}`,
+		`{"command":"python3 -c 'def truncate_body(s): return s[:200]'"}`,
+		`{"command":"// truncate after marker and print"}`,
+		`{"command":"echo 'please truncate response if large'"}`,
+	}
+	for _, s := range miss {
+		if re.MatchString(s) {
+			t.Errorf("SQL TRUNCATE false positive: %s", s)
+		}
+	}
+}

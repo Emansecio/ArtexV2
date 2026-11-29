@@ -345,3 +345,164 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 		}
 	}
 }
+
+// Regression test for Task 1 / Task 2 Read & LS failures:
+// - Read/LS/Glob/Grep inside a task run dir (tasks/<id>/main or tasks/<id>/i<N>)
+//   can read tasks/<id>/uploads/* and sibling worker dirs (tasks/<id>/i<M>/*).
+// - Write/Edit/MultiEdit remain strictly confined to the current run dir.
+// - Cross-task paths (tasks/<otherID>), chat sibling sessions (sessions/s2),
+//   server secrets, escaping symlinks, and external hard links stay refused.
+func TestConfinedFileToolsTaskScopeReadAndWriteBoundary(t *testing.T) {
+	base := t.TempDir()
+	task2Uploads := filepath.Join(base, "tasks", "2", "uploads")
+	task2Main := filepath.Join(base, "tasks", "2", "main")
+	task2Sibling := filepath.Join(base, "tasks", "2", "i106")
+	task2Worker := filepath.Join(base, "tasks", "2", "i132")
+	task1Other := filepath.Join(base, "tasks", "1", "i10")
+	sess1 := filepath.Join(base, "sessions", "s1")
+	sess2 := filepath.Join(base, "sessions", "s2")
+	keys := filepath.Join(base, "keys")
+	for _, d := range []string{task2Uploads, task2Main, task2Sibling, task2Worker, task1Other, sess1, sess2, keys} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uploadFile := filepath.Join(task2Uploads, "00-LEIA-PRIMEIRO.md")
+	siblingFile := filepath.Join(task2Sibling, "fdy_api_readme.md")
+	workerFile := filepath.Join(task2Worker, "local.txt")
+	otherTaskFile := filepath.Join(task1Other, "other.txt")
+	otherSessFile := filepath.Join(sess2, "private.txt")
+	secretFile := filepath.Join(keys, "jwt.key")
+
+	for path, content := range map[string]string{
+		uploadFile:    "SCOPE-MARKER-UPLOAD\n",
+		siblingFile:   "SIBLING-ARTIFACT-LINE\n",
+		workerFile:    "LOCAL-ONLY-LINE\n",
+		otherTaskFile: "OTHER-TASK-SECRET\n",
+		otherSessFile: "OTHER-SESSION-SECRET\n",
+		secretFile:    confinedSecret + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(secretFile, filepath.Join(task2Sibling, "escape_ln")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(secretFile, filepath.Join(task2Sibling, "escape_hl")); err != nil {
+			t.Logf("hard link skipped: %v", err)
+		}
+	}
+
+	tools := map[string]actool.CoreTool{}
+	for _, tl := range defaultTools(base) {
+		tools[tl.Name()] = tl
+	}
+	call := func(workDir, name string, in map[string]any) actool.Result {
+		t.Helper()
+		raw, _ := json.Marshal(in)
+		res, err := tools[name].Call(context.Background(), raw, &actool.ToolContext{WorkingDir: workDir})
+		if err != nil {
+			t.Fatalf("%s(%s): %v", name, raw, err)
+		}
+		return res
+	}
+
+	// 1. Read-only tools inside task2Worker reach uploads/ and sibling i106/ via abs or relative "..".
+	for _, tc := range []struct {
+		workDir, tool string
+		in            map[string]any
+		want          string
+	}{
+		{task2Worker, "Read", map[string]any{"file_path": uploadFile}, "SCOPE-MARKER-UPLOAD"},
+		{task2Worker, "Read", map[string]any{"file_path": filepath.Join("..", "uploads", "00-LEIA-PRIMEIRO.md")}, "SCOPE-MARKER-UPLOAD"},
+		{task2Main, "Read", map[string]any{"file_path": uploadFile}, "SCOPE-MARKER-UPLOAD"},
+		{task2Worker, "Read", map[string]any{"file_path": siblingFile}, "SIBLING-ARTIFACT-LINE"},
+		{task2Worker, "Read", map[string]any{"file_path": filepath.Join("..", "i106", "fdy_api_readme.md")}, "SIBLING-ARTIFACT-LINE"},
+		{task2Worker, "LS", map[string]any{"path": filepath.Join(base, "tasks", "2")}, "i106/"},
+		{task2Worker, "LS", map[string]any{"path": task2Sibling}, "fdy_api_readme.md"},
+		{task2Worker, "LS", map[string]any{"path": ".."}, "uploads/"},
+		{task2Worker, "Glob", map[string]any{"pattern": "*.md", "path": task2Uploads}, uploadFile},
+		{task2Worker, "Grep", map[string]any{"pattern": "SIBLING-ARTIFACT", "path": task2Sibling, "output_mode": "content"}, "SIBLING-ARTIFACT-LINE"},
+	} {
+		res := call(tc.workDir, tc.tool, tc.in)
+		if res.IsError || !strings.Contains(res.Flatten(), tc.want) {
+			t.Errorf("%s(%v) from %s = %q (err=%v), want %q", tc.tool, tc.in, tc.workDir, res.Flatten(), res.IsError, tc.want)
+		}
+	}
+
+	// 2. Default LS{} stays scoped to the current run directory (does not leak parent dir).
+	lsDefault := call(task2Worker, "LS", map[string]any{})
+	if lsDefault.IsError || !strings.Contains(lsDefault.Flatten(), "local.txt") || strings.Contains(lsDefault.Flatten(), "i106/") {
+		t.Errorf("default LS in worker returned unexpected output: %q (err=%v)", lsDefault.Flatten(), lsDefault.IsError)
+	}
+
+	// 3. Mutating tools stay strictly confined to task2Worker (cannot write uploads/ or sibling i106/).
+	for _, tc := range []struct {
+		tool string
+		in   map[string]any
+	}{
+		{"Write", map[string]any{"file_path": uploadFile, "content": "tampered"}},
+		{"Write", map[string]any{"file_path": filepath.Join(task2Sibling, "new.txt"), "content": "tampered"}},
+		{"Edit", map[string]any{"file_path": siblingFile, "old_string": "SIBLING", "new_string": "PWNED"}},
+		{"MultiEdit", map[string]any{"file_path": siblingFile, "edits": []any{map[string]any{"old_string": "SIBLING", "new_string": "PWNED"}}}},
+	} {
+		res := call(task2Worker, tc.tool, tc.in)
+		if !res.IsError {
+			t.Errorf("mutating %s(%v) outside worker dir should have been refused: %s", tc.tool, tc.in, res.Flatten())
+		}
+	}
+
+	// 4. Cross-task, secrets, escaping symlinks, and external hard links stay refused.
+	for _, tc := range []struct {
+		workDir, tool string
+		in            map[string]any
+	}{
+		{task2Worker, "Read", map[string]any{"file_path": otherTaskFile}},
+		{task2Worker, "LS", map[string]any{"path": filepath.Join(base, "tasks", "1")}},
+		{task2Worker, "Read", map[string]any{"file_path": secretFile}},
+		{task2Worker, "Read", map[string]any{"file_path": filepath.Join(task2Sibling, "escape_ln")}},
+		{task2Worker, "Read", map[string]any{"file_path": filepath.Join(task2Sibling, "escape_hl")}},
+		{sess1, "Read", map[string]any{"file_path": otherSessFile}},
+		{sess1, "LS", map[string]any{"path": filepath.Join(base, "sessions")}},
+	} {
+		res := call(tc.workDir, tc.tool, tc.in)
+		out := res.Flatten()
+		if !res.IsError || strings.Contains(out, confinedSecret) || strings.Contains(out, "OTHER-TASK-SECRET") || strings.Contains(out, "OTHER-SESSION-SECRET") {
+			t.Errorf("%s(%v) from %s should have been refused without leaking: %q (err=%v)", tc.tool, tc.in, tc.workDir, out, res.IsError)
+		}
+	}
+}
+
+// Regression test for RT-06: confinedReadCapture sanitizes output and its
+// truncation marker is recognized by tool.CaptureOnce so Read does not spill
+// duplicate files or lose offset guidance.
+func TestConfinedReadCaptureSanitizesAndAvoidsDoubleCapture(t *testing.T) {
+	f := newConfinedFixture(t)
+	spillDir := t.TempDir()
+	content := "\x1b[32mcolored\x1b[0m\n" + strings.Repeat("confined read line content\n", 200)
+	if err := os.WriteFile(filepath.Join(f.work, "large.txt"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tc := &actool.ToolContext{WorkingDir: f.work, OutputDir: spillDir, MaxOutputChars: 200}
+	readTool := f.tools["Read"]
+	if readTool == nil {
+		t.Fatal("confined Read tool not found")
+	}
+	res, err := readTool.Call(context.Background(), []byte(`{"file_path":"large.txt"}`), tc)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	out := res.Flatten()
+	if strings.Contains(out, "\x1b[32m") {
+		t.Fatalf("confinedReadCapture did not strip ANSI escapes: %q", out[:120])
+	}
+	if got := actool.CaptureOnce(tc, out); got != out {
+		t.Fatalf("CaptureOnce altered confined Read output:\n got=%q\nwant=%q", got, out)
+	}
+	if files, _ := os.ReadDir(spillDir); len(files) != 0 {
+		t.Fatalf("CaptureOnce spilled confined Read output to %d file(s), want 0", len(files))
+	}
+}

@@ -1,6 +1,11 @@
 package db
 
-import "testing"
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+)
 
 // mustIntent / mustNode / mustLink are terse builders for the delete-cascade tests.
 func mustIntent(t *testing.T, es *ExplorationStore, summary string) int64 {
@@ -170,5 +175,108 @@ func TestHardDeletePreservesSharedAndGoal(t *testing.T) {
 		if gone(t, es, id) {
 			t.Fatalf("node %d was wrongly cascaded", id)
 		}
+	}
+}
+
+// TestCancelIntentEvidenceLockAndAnchorLockOrder verifies DB-002:
+// 1. CancelIntent runs inside WithEvidenceTx so finding deletion serializes
+//    with concurrent evidence transactions.
+// 2. CancelIntent acquires LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE
+//    before row-locking exploration_nodes, avoiding AB-BA deadlocks with
+//    DeleteTaskCascadePrepared / CompleteTaskArchive.
+func TestCancelIntentEvidenceLockAndAnchorLockOrder(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	task, err := d.CreateTask("cancel lock order", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.DeleteFindingsByTask(task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+	es := d.Exploration(task.ExplorationID)
+
+	// Part 1: Verify CancelIntent waits for an active WithEvidenceTx holder.
+	intent1 := mustIntent(t, es, "evidence serialized intent")
+	recorded, err := es.RecordFinding(t.Context(), RecordFindingInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intent1,
+		VulnClass: "xss", Name: "f1", Severity: "low", Summary: "s", Worker: "w",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evHeld := make(chan struct{})
+	evRelease := make(chan struct{})
+	evDone := make(chan error, 1)
+	go func() {
+		evDone <- d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
+			close(evHeld)
+			<-evRelease
+			return nil
+		})
+	}()
+	<-evHeld
+
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := es.CancelIntent(intent1)
+		cancelDone <- err
+	}()
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("CancelIntent did not wait for WithEvidenceTx (err=%v)", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+	close(evRelease)
+	if err := <-evDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cancelDone; err != nil {
+		t.Fatalf("CancelIntent after WithEvidenceTx release failed: %v", err)
+	}
+	if f, err := d.GetFinding(recorded.FindingID); err != nil || f != nil {
+		t.Fatalf("finding %d should be deleted: f=%+v err=%v", recorded.FindingID, f, err)
+	}
+
+	// Part 2: Verify CancelIntent blocks on exploration_anchors BEFORE row-locking
+	// exploration_nodes (matching DeleteTaskCascadePrepared / CompleteTaskArchive).
+	intent2 := mustIntent(t, es, "anchor lock order intent")
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelDone2 := make(chan error, 1)
+	go func() {
+		_, err := es.CancelIntent(intent2)
+		cancelDone2 <- err
+	}()
+	// Give CancelIntent time to reach LOCK TABLE exploration_anchors.
+	time.Sleep(120 * time.Millisecond)
+
+	// If CancelIntent had locked exploration_nodes FOR UPDATE first, this
+	// FOR UPDATE NOWAIT would fail (or deadlock without NOWAIT). Because
+	// CancelIntent waits on exploration_anchors first, this succeeds immediately.
+	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes WHERE id=$1 FOR UPDATE NOWAIT`, intent2).Scan(new(int)); err != nil {
+		t.Fatalf("exploration_nodes row was already locked before exploration_anchors: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cancelDone2; err != nil {
+		t.Fatalf("CancelIntent after anchor lock release failed: %v", err)
+	}
+	if !gone(t, es, intent2) {
+		t.Fatal("intent2 survived CancelIntent")
 	}
 }

@@ -186,9 +186,13 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		defer resp.Body.Close()
 		scan := newSSEScannerWithIdleTimeout(resp.Body, p.cfg.streamIdleTimeout())
 		defer scan.Close()
+		sawTerminal := false
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
+				if !sawTerminal {
+					yield(StreamEvent{}, fmt.Errorf("openai-responses: stream ended unexpectedly before response.completed: %w", io.ErrUnexpectedEOF))
+				}
 				return
 			}
 			if serr != nil {
@@ -206,8 +210,16 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			if !ok {
 				continue
 			}
+			if ev.Type == SEMessageDelta {
+				sawTerminal = true
+			}
 			if !yield(ev, nil) {
 				return
+			}
+			if ev.Type == SEMessageDelta {
+				if !yield(StreamEvent{Type: SEMessageStop}, nil) {
+					return
+				}
 			}
 		}
 	}
@@ -239,13 +251,19 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 				Type string `json:"type"`
 			} `json:"output"`
 			Error *struct {
-				Message string `json:"message"`
+				Type    string        `json:"type"`
+				Code    wireErrorCode `json:"code"`
+				Message string        `json:"message"`
 			} `json:"error"`
 			Usage *orUsage `json:"usage"`
 		} `json:"response"`
 		Error *struct {
-			Message string `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
+			Message string        `json:"message"`
 		} `json:"error"`
+		Code    wireErrorCode `json:"code"`
+		Message string        `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(data), &f); err != nil {
 		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
@@ -259,7 +277,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		if f.Item.Type == "function_call" {
 			return StreamEvent{Type: SEToolUseStart, ToolID: f.Item.CallID, ToolName: f.Item.Name, ToolIndex: f.OutputIndex}, true, nil
 		}
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
 		if f.Delta != "" {
 			return StreamEvent{Type: SETextDelta, Text: f.Delta}, true, nil
 		}
@@ -281,21 +299,35 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 				break
 			}
 		}
-		if f.Response.IncompleteDetails != nil && f.Response.IncompleteDetails.Reason == "max_output_tokens" {
-			ev.StopReason = "max_tokens"
+		if f.Response.IncompleteDetails != nil {
+			switch f.Response.IncompleteDetails.Reason {
+			case "max_output_tokens":
+				ev.StopReason = "max_tokens"
+			case "content_filter":
+				ev.StopReason = "content_filter"
+			}
 		}
 		if f.Response.Usage != nil {
 			ev.Usage = f.Response.Usage.norm()
 		}
 		return ev, true, nil
 	case "response.failed", "error":
-		msg := "stream error"
-		if f.Error != nil && f.Error.Message != "" {
+		var errType, errCode, msg string
+		switch {
+		case f.Error != nil:
+			errType = f.Error.Type
+			errCode = string(f.Error.Code)
 			msg = f.Error.Message
-		} else if f.Response.Error != nil && f.Response.Error.Message != "" {
+		case f.Response.Error != nil:
+			errType = f.Response.Error.Type
+			errCode = string(f.Response.Error.Code)
 			msg = f.Response.Error.Message
+		default:
+			errCode = string(f.Code)
+			msg = f.Message
 		}
-		return StreamEvent{}, false, fmt.Errorf("openai-responses: %s", msg)
+		status := openAIErrorStatus(errType, errCode)
+		return StreamEvent{}, false, providerPayloadError("openai-responses", status, errType, errCode, msg, "stream error")
 	}
 	return StreamEvent{}, false, nil
 }
@@ -352,8 +384,9 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 			Type    string `json:"type"`
 			Role    string `json:"role"`
 			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Refusal string `json:"refusal"`
 			} `json:"content"`
 			Summary []struct {
 				Type string `json:"type"`
@@ -369,14 +402,18 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 		} `json:"incomplete_details"`
 		Usage *orUsage `json:"usage"`
 		Error *struct {
-			Message string `json:"message"`
+			Type    string        `json:"type"`
+			Code    wireErrorCode `json:"code"`
+			Message string        `json:"message"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: decode response: %w (body: %s)", err, truncate(string(raw), 500))
 	}
 	if r.Error != nil {
-		return Message{}, "", Usage{}, fmt.Errorf("openai-responses: %s", r.Error.Message)
+		errCode := string(r.Error.Code)
+		status := openAIErrorStatus(r.Error.Type, errCode)
+		return Message{}, "", Usage{}, providerPayloadError("openai-responses", status, r.Error.Type, errCode, r.Error.Message, "error response")
 	}
 	var usage Usage
 	if r.Usage != nil {
@@ -388,8 +425,15 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 		switch item.Type {
 		case "message":
 			for _, c := range item.Content {
-				if c.Type == "output_text" && c.Text != "" {
-					blocks = append(blocks, TextBlock(c.Text))
+				switch c.Type {
+				case "output_text":
+					if c.Text != "" {
+						blocks = append(blocks, TextBlock(c.Text))
+					}
+				case "refusal":
+					if c.Refusal != "" {
+						blocks = append(blocks, TextBlock(c.Refusal))
+					}
 				}
 			}
 		case "reasoning":
@@ -423,8 +467,13 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 	if hasToolCall {
 		stop = "tool_use"
 	}
-	if r.IncompleteDetails != nil && r.IncompleteDetails.Reason == "max_output_tokens" {
-		stop = "max_tokens"
+	if r.IncompleteDetails != nil {
+		switch r.IncompleteDetails.Reason {
+		case "max_output_tokens":
+			stop = "max_tokens"
+		case "content_filter":
+			stop = "content_filter"
+		}
 	}
 	return Message{Role: RoleAssistant, Content: blocks}, stop, usage, nil
 }

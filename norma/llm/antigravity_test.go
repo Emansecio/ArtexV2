@@ -115,8 +115,13 @@ func TestAgyModelCollapseAndQuotaError(t *testing.T) {
 	}
 	err := agyQuotaNoticeError("API error: RESOURCE_EXHAUSTED (code 429)")
 	var hse *HTTPStatusError
-	if !errors.As(err, &hse) || hse.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 HTTPStatusError, got %v", err)
+	if !errors.As(err, &hse) || hse.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 HTTPStatusError for quota exhaustion, got %v", err)
+	}
+	rateErr := agyQuotaNoticeError("API error: RESOURCE_EXHAUSTED rate limit exceeded (code 429)")
+	var rlHSE *HTTPStatusError
+	if !errors.As(rateErr, &rlHSE) || rlHSE.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 HTTPStatusError for transient rate limit, got %v", rateErr)
 	}
 }
 
@@ -417,11 +422,11 @@ func TestAgyQuotaNoticeIgnoresProseAndMatchesStandaloneBanner(t *testing.T) {
 	if err := agyStandaloneQuotaNoticeError(prose, len(prose), false); err != nil {
 		t.Fatalf("legitimate prose must not trigger quota error, got: %v", err)
 	}
-	// Standalone agy error banner with no tool calls MUST trigger 429.
+	// Standalone agy quota error banner with no tool calls MUST trigger 402 (hard fail).
 	banner := "API error: RESOURCE_EXHAUSTED (code 429)"
 	var hse *HTTPStatusError
-	if err := agyStandaloneQuotaNoticeError(banner, len(banner), false); !errors.As(err, &hse) || hse.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 for standalone banner, got: %v", err)
+	if err := agyStandaloneQuotaNoticeError(banner, len(banner), false); !errors.As(err, &hse) || hse.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 for standalone quota banner, got: %v", err)
 	}
 	// When tool calls occurred in the turn, never misclassify as quota banner.
 	if err := agyStandaloneQuotaNoticeError(banner, len(banner), true); err != nil {
@@ -553,7 +558,7 @@ func TestAgyDriveTurnBuffersQuotaBannerWithZeroEmittedEvents(t *testing.T) {
 		}
 	}
 
-	// 1. Standalone quota banner split across chunks emits ZERO stream events and returns 429.
+	// 1. Standalone quota banner split across chunks emits ZERO stream events and returns 402.
 	procQuota := makeProc([]string{"API ", "error: ", "RESOURCE_EXHAUSTED (code 429)"})
 	var emittedQuota []StreamEvent
 	_, err := agyDriveTurn(context.Background(), procQuota, func(ev StreamEvent, _ error) bool {
@@ -561,11 +566,11 @@ func TestAgyDriveTurnBuffersQuotaBannerWithZeroEmittedEvents(t *testing.T) {
 		return true
 	})
 	var hse *HTTPStatusError
-	if !errors.As(err, &hse) || hse.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 HTTPStatusError, got %v", err)
+	if !errors.As(err, &hse) || hse.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 HTTPStatusError, got %v", err)
 	}
 	if len(emittedQuota) != 0 {
-		t.Fatalf("expected zero stream events before 429 failover, got %+v", emittedQuota)
+		t.Fatalf("expected zero stream events before 402 failover, got %+v", emittedQuota)
 	}
 
 	// 2. Non-quota text starting with "Error:" still flushes completely on turn end.

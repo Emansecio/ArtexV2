@@ -33,7 +33,11 @@ func boundToolCopies(view []noa.CoreMessage, target int, size func([]noa.CoreMes
 			candidates = append(candidates, i)
 		}
 	}
-	if len(candidates) == 0 || size(view) <= target {
+	if len(candidates) == 0 {
+		return view, 0
+	}
+	cur := size(view)
+	if cur <= target {
 		return view, 0
 	}
 	out := append([]noa.CoreMessage(nil), view...)
@@ -42,12 +46,24 @@ func boundToolCopies(view []noa.CoreMessage, target int, size func([]noa.CoreMes
 	// later sweep only mutates the single next-oldest result — the early
 	// prefix stays byte-stable across turns (prompt cache). Largest-first
 	// would jump around the history and re-trim a different message each turn.
+	//
+	// Track the running size in O(1) per trimmed candidate instead of calling
+	// size(out) (which runs a full Reassemble) on every iteration, and verify
+	// against size(out) once the running estimate crosses target.
 	for _, i := range candidates {
-		r := []rune(out[i].Text)
-		out[i].Text = string(r[:boundKeepRunes]) + boundMarker + string(r[len(r)-boundKeepRunes:])
+		oldText := out[i].Text
+		r := []rune(oldText)
+		newText := string(r[:boundKeepRunes]) + boundMarker + string(r[len(r)-boundKeepRunes:])
+		out[i].Text = newText
 		trimmed++
-		if size(out) <= target {
-			break
+		if saved := len(oldText)/4 - len(newText)/4; saved > 0 {
+			cur -= saved
+		}
+		if cur <= target {
+			cur = size(out)
+			if cur <= target {
+				break
+			}
 		}
 	}
 	return out, trimmed

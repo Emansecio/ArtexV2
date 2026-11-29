@@ -126,18 +126,33 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 	if _, err := m.pg.MarkTaskLLMProfileQuotaExhausted(n, ids[1], "insufficient_quota"); err != nil {
 		t.Fatal(err)
 	}
+	runtime.invalidateCache()
 	sel, err := runtime.currentFor(withLLMProfilePin(ctx, ids[1]))
 	if err != nil || sel.profileID != ids[0] {
 		t.Fatalf("exhausted pin selected: %+v, %v", sel, err)
 	}
+	// A task-level role override outranks rotation (fixed per-role model),
+	// whereas a global agent binding stays below the task chain.
 	if err := m.pg.SetAgentLLMProfile("worker", &ids[1]); err != nil {
 		t.Fatal(err)
 	}
 	defer m.pg.SetAgentLLMProfile("worker", nil)
 	sel, err = runtime.currentFor(withLLMProfilePin(ctx, ids[0]))
-	if err != nil || sel.profileID != 0 {
-		t.Fatalf("fixed binding did not outrank rotation: %+v, %v", sel, err)
+	if err != nil || sel.profileID != ids[0] {
+		t.Fatalf("task chain rotation must outrank global agent binding: %+v, %v", sel, err)
 	}
+	if _, err := m.UpdateTaskRoleLLMProfiles(task.ID, map[string]int64{"worker": ids[1]}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.invalidateCache()
+	sel, err = runtime.currentFor(withLLMProfilePin(ctx, ids[0]))
+	if err != nil || sel.profileID != 0 {
+		t.Fatalf("task role override did not outrank rotation: %+v, %v", sel, err)
+	}
+	if _, err := m.UpdateTaskRoleLLMProfiles(task.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	runtime.invalidateCache()
 	off := false
 	if _, err := m.ReplaceTaskLLMProfiles(task.ID, []int64{ids[1], ids[0]}, 0, &off); err != nil {
 		t.Fatal(err)
@@ -379,11 +394,13 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	// Re-warm cached execCtx after resume (simulating planner before workers).
 	_ = e.execContextFor(context.Background(), task.ID)
 
-	// Run two intents through runIntent and assert distinct pins: ids[0] then ids[1].
+	// Run two intents through runIntent and assert each gets its deterministic
+	// intent-keyed pin (intent.ID % len(ids)) and together they cover both profiles.
 	if _, err := task.Store.AddIntent(map[string]any{"summary": "rotate intent 2"}, 1, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
-	for i, wantID := range ids {
+	seenPins := map[int64]bool{}
+	for i := range ids {
 		name := fmt.Sprintf("work#%d", i+1)
 		intent, token := e.claimNext(task, name)
 		if intent == nil {
@@ -395,9 +412,14 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 		if len(p.seen) == 0 {
 			t.Fatalf("intent %d: provider was not called", i+1)
 		}
+		wantID := ids[int(intent.ID%int64(len(ids)))]
 		got := p.seen[0]
 		if !got.ok || got.id != wantID {
-			t.Fatalf("intent %d: workCtx pin = (%d, %v), want (%d, true)", i+1, got.id, got.ok, wantID)
+			t.Fatalf("intent %d (id=%d): workCtx pin = (%d, %v), want (%d, true)", i+1, intent.ID, got.id, got.ok, wantID)
 		}
+		seenPins[got.id] = true
+	}
+	if len(seenPins) != len(ids) {
+		t.Fatalf("pinned profiles = %v, want all %d distinct profiles in %v", seenPins, len(ids), ids)
 	}
 }

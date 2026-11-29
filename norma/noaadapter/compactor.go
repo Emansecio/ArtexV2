@@ -24,7 +24,7 @@ type Compactor struct {
 // every id derived from it, invalidating every ref the model holds.
 func (c *Compactor) Pre(_ context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message {
 	if lastInputTokens > 0 {
-		c.sess.noteProviderTokens(lastInputTokens)
+		c.sess.noteProviderTokens(lastInputTokens, msgs)
 	}
 	return msgs
 }

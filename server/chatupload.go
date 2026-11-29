@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -50,7 +52,8 @@ type chatAttachment struct {
 //	scope=task    → <workDir>/tasks/<id>/main/uploads/   (the main agent's run directory)
 //	scope=session → <workDir>/sessions/<id>/uploads/
 //	scope=staging → <workDir>/drafts/<id>/uploads/   (pre-task staging: the task has no ID yet;
-//	                files land here first and the frontend writes their abs paths into the task description)
+//	                files land here first and are promoted into <workDir>/tasks/<taskID>/uploads/
+//	                when the task is created so every agent can open them with Read/LS)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	var sub string
 	taskScoped := false
@@ -89,8 +92,29 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		base = agent.EnsureSessionDir(s.m.dir, id)
 	}
 	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dirRel, err := filepath.Rel(s.m.dir, dir)
+	if err != nil {
+		writeErr(w, 400, "invalid upload path")
+		return
+	}
+	dirCP, ok := s.wsResolveConfined(dirRel)
+	if !ok || dirCP.realPath == dirCP.realRoot {
+		writeErr(w, 400, "invalid upload path")
+		return
+	}
+	if err := os.MkdirAll(dirCP.realPath, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
+		return
+	}
+	dirCP, ok = s.wsResolveConfined(dirRel)
+	if !ok || dirCP.realPath == dirCP.realRoot {
+		writeErr(w, 400, "invalid upload path")
+		return
+	}
+	dir = dirCP.realPath
+	dirRel = s.wsRel(dir)
+	if dirRel == "" {
+		writeErr(w, 400, "invalid upload path")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
@@ -123,8 +147,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest := uniqueUploadPath(dir, name)
-		if err := saveUpload(hdr, dest); err != nil {
+		dest, err := s.saveChatUploadFile(dir, dirRel, name, hdr)
+		if err != nil {
+			if errors.Is(err, errPathEscape) {
+				writeErr(w, 400, "invalid upload path")
+				return
+			}
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
@@ -134,18 +162,62 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
+func (s *Server) saveChatUploadFile(dir, dirRel, name string, hdr *multipart.FileHeader) (string, error) {
+	const maxAttempts = 64
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cand := uniqueUploadPath(dir, name)
+		destCP, ok := s.wsResolveConfined(dirRel + "/" + filepath.Base(cand))
+		if !ok || destCP.realPath == destCP.realRoot {
+			return "", errPathEscape
+		}
+		err := saveUploadExclusive(hdr, destCP.realPath)
+		if err == nil {
+			return destCP.realPath, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return "", err
+	}
+	return "", errors.New("could not allocate unique upload filename")
+}
+
+func saveUploadExclusive(hdr *multipart.FileHeader, dest string) error {
+	src, err := hdr.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	out, err := openUploadFileExcl(dest)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dest)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return closeErr
+	}
+	return nil
+}
+
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
+// so re-uploading the same filename never clobbers a prior attachment. Uses Lstat so
+// dangling symlinks are treated as occupied rather than followed.
 func uniqueUploadPath(dir, name string) string {
 	dest := filepath.Join(dir, name)
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
+	if _, err := os.Lstat(dest); os.IsNotExist(err) {
 		return dest
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
 			return cand
 		}
 	}

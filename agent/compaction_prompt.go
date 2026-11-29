@@ -11,7 +11,7 @@ const pentestCompactPrompt = `CRITICAL: Respond with TEXT ONLY. Do NOT call any 
 - You already have all context in the conversation above.
 - Output plain text only: a brief <analysis> block followed by a concise <summary> block.
 
-Summarize this authorized penetration-testing session so execution can continue accurately without repeating work. Preserve exact hostnames, URLs, endpoints, parameter names, credentials/tokens, node IDs, traffic IDs, and local/spill file paths. Omit boilerplate and verbose raw outputs.
+Summarize this authorized security-assessment session so execution can continue accurately without repeating work. Preserve exact hostnames, URLs, endpoints, parameter names, credentials/tokens, node IDs, traffic IDs, and local/spill file paths. Omit boilerplate and verbose raw outputs.
 
 Wrap your brief reasoning in <analysis>...</analysis>, then output <summary>...</summary> with these exact sections:
 
@@ -24,7 +24,7 @@ Wrap your brief reasoning in <analysis>...</analysis>, then output <summary>...<
 4. Findings & Facts (Persisted vs. Pending):
    - What has already been written via record_fact / insert_assets / report_finding (with IDs if known), and what was observed but NOT yet persisted.
 5. Tested & Ruled-Out Hypotheses:
-   - Attack vectors, payloads, and endpoints already tried and their exact outcome so they are not repeated.
+   - Verification hypotheses, test inputs, and endpoints already checked and their exact outcome so they are not repeated.
 6. Local Artifacts & Spilled Output Files:
    - Scripts/files written in the run directory and any <persisted-output> spill file paths worth referencing.
 7. Exact Next Step:

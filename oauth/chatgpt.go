@@ -94,12 +94,8 @@ func (m *Manager) exchangeChatGPT(ctx context.Context, form url.Values, clientID
 	_ = json.Unmarshal(raw, &body)
 
 	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
-		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			msg := body.ErrorDescription
-			if msg == "" {
-				msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			return nil, &TransientError{Err: errors.New(msg)}
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return nil, transientHTTPError("chatgpt oauth", resp, body.ErrorDescription, body.Error)
 		}
 		if body.Error == "invalid_grant" || body.Error == "invalid_client" {
 			return nil, ErrSessionRevoked

@@ -20,12 +20,12 @@ import {
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
 import type { LLMProfile } from "@/lib/types";
 
 interface TaskLLMProfileChainProps {
   rotate?: boolean;
   onRotateChange?: (rotate: boolean) => void;
+  hasWorkerRoleOverride?: boolean;
   profiles: LLMProfile[];
   value: string[];
   onValueChange: (value: string[]) => void;
@@ -51,6 +51,7 @@ function ProfileRoleBadge({ index, currentIndex }: { index: number; currentIndex
 export function TaskLLMProfileChain({
   rotate = false,
   onRotateChange,
+  hasWorkerRoleOverride = false,
   profiles,
   value,
   onValueChange,
@@ -61,14 +62,6 @@ export function TaskLLMProfileChain({
   portalContainer,
 }: TaskLLMProfileChainProps) {
   const rotationID = React.useId();
-  const [workerBinding, setWorkerBinding] = React.useState<number | null>(null);
-  const [bindingCheckFailed, setBindingCheckFailed] = React.useState(false);
-  React.useEffect(() => {
-    api
-      .agents()
-      .then((agents) => setWorkerBinding(agents.find((a) => a.key === "worker")?.llm_profile_id ?? null))
-      .catch(() => setBindingCheckFailed(true));
-  }, []);
   const profilesByID = React.useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
   const itemIDs = React.useMemo(() => profiles.map((profile) => profile.id), [profiles]);
   const profilesUnavailable = profiles.length === 0;
@@ -111,38 +104,31 @@ export function TaskLLMProfileChain({
       {onRotateChange && (
         <div className="flex flex-col gap-2">
           <label htmlFor={rotationID} className="flex items-center justify-between gap-3 font-medium text-sm">
-            {t("Enable multi-LLM worker rotation")}
+            {t("Distribute workers across models")}
             <Switch id={rotationID} checked={rotate} onCheckedChange={onRotateChange} disabled={disabled} />
           </label>
           <p className="text-muted-foreground text-xs">
             {rotate
               ? t(
-                  "New worker intents use the selected profiles in round-robin order. Independent workers can run on different providers simultaneously. Other roles keep the current profile.",
+                  "Assigns each new worker task to the next model in the list (round-robin) so multiple providers work in parallel. Exhausted models are skipped automatically; Planner and Main agent keep the active model.",
                 )
               : t(
-                  "Ordered failover: workers share the current profile and switch after quota exhaustion or repeated provider failures.",
+                  "Sequential failover: all workers share the first model and switch to the next only after quota exhaustion or repeated errors.",
                 )}
           </p>
           {rotate && value.length < 2 && (
             <p className="text-amber-600 text-xs">{t("Select at least two profiles to distribute work across providers.")}</p>
           )}
-          {rotate && workerBinding != null && (
+          {rotate && hasWorkerRoleOverride && (
             <p role="alert" className="text-amber-600 text-xs">
               {t(
-                "Worker has a fixed model binding, which overrides rotation. Set Worker’s model to follow the task in Agent settings to use these profiles.",
+                "Workers have a fixed model override on this task, which takes precedence over rotation. Clear the Workers role override to use rotation.",
               )}
-            </p>
-          )}
-          {rotate && bindingCheckFailed && (
-            <p className="text-amber-600 text-xs">
-              {t("Worker binding could not be checked. A fixed Worker model overrides rotation; verify Agent settings.")}
             </p>
           )}
           {rotate && (
             <p className="text-muted-foreground text-xs">
-              {t(
-                "Set concurrent worker count to at least 2 in System settings before starting the task. In-flight calls keep their provider. Exhausted profiles are skipped until the chain is reset.",
-              )}
+              {t("Tip: set parallel workers to at least 2 to run multiple providers at once.")}
             </p>
           )}
         </div>

@@ -245,12 +245,21 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	if err := m.SetTaskStatus(task.ID, "timeout"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := task.Store.AddGoal(map[string]any{"text": "follow-up objective"}, "user"); err != nil {
+		t.Fatal(err)
+	}
 
 	s := newAdmissionTestServer(m, nil)
+	liveCtx, liveCancel := context.WithCancel(context.Background())
+	s.ctx = liveCtx
+	s.engine.debounce = time.Hour
+	defer func() {
+		liveCancel()
+		_ = s.engine.Wait(context.Background())
+	}()
 	s.engine.settling.Store(task.ID, true)
-	s.engine.deadline.Store(task.ID, oldClock.DeadlineAt)
 	s.engine.stamped.Store(task.ID, true)
-	s.engine.coordStarted.Store(task.ID, true)
+	s.engine.coordStarted.Store(task.ID, new(byte))
 
 	queued, err := s.admitTask(task, "resume")
 	if err != nil {
@@ -264,11 +273,14 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	if s.engine.isSettling(task.ID) {
 		t.Fatal("timed-out task retained the old settling gate while queued")
 	}
-	if _, ok := s.engine.deadline.Load(task.ID); ok {
-		t.Fatal("timed-out task retained the old in-memory deadline")
+	if dl := s.engine.taskDeadline(task); dl != 0 {
+		t.Fatalf("timed-out task retained the old in-memory deadline: %d", dl)
 	}
 	if _, ok := s.engine.stamped.Load(task.ID); ok {
 		t.Fatal("timed-out task retained the old first-run stamp")
+	}
+	if _, ok := s.engine.coordStarted.Load(task.ID); ok {
+		t.Fatal("timed-out task retained the old deadline coordinator marker")
 	}
 	stored, err := m.pg.GetTask(mustTaskID(t, task.ID))
 	if err != nil {
@@ -278,8 +290,9 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 		t.Fatalf("persisted timeout revival clock/config mismatch: %+v", stored)
 	}
 
-	// Release the only slot and promote the revived task. The test server uses a
-	// cancelled root context so no real Agent call races these state assertions.
+	// Release the only slot and promote the revived task. Large planner debounce
+	// keeps no real Agent call racing these state assertions while the fresh
+	// deadline coordinator stays alive on liveCtx.
 	s.engine.Pause(holder.ID, agent.AbortPausedByUser)
 	if err := m.ApplyTaskPause(holder.ID); err != nil {
 		t.Fatal(err)
@@ -571,9 +584,10 @@ func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
 	}
 }
 
-// An Agent binding outranks the task's LLM chain; roles left unbound keep using
-// the chain, so binding one role does not move the others off it.
-func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
+// Task-level LLM configuration (role overrides and task chain) outranks global
+// role bindings (agents.llm_profile_id); when a task has no chain or role
+// override, the global role binding applies.
+func TestTaskLLMResolutionPrefersTaskConfigOverAgentBinding(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
@@ -596,7 +610,7 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 		_ = m.pg.DeleteProfile(boundID)
 		t.Fatal(err)
 	}
-	task, err := m.CreateTaskWithOptions("binding precedence", "prefer the bound profile", db.TaskCreateOptions{
+	taskWithChain, err := m.CreateTaskWithOptions("chain precedence", "task chain beats global binding", db.TaskCreateOptions{
 		LLMProfileIDs: []int64{chainID},
 	})
 	if err != nil {
@@ -604,39 +618,42 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 		_ = m.pg.DeleteProfile(chainID)
 		t.Fatal(err)
 	}
+	taskWithoutChain, err := m.CreateTaskWithOptions("global binding fallback", "use global binding when task has no chain", db.TaskCreateOptions{})
+	if err != nil {
+		_, _ = m.DeleteTask(taskWithChain.ID, DeleteTaskOptions{})
+		_ = m.pg.DeleteProfile(boundID)
+		_ = m.pg.DeleteProfile(chainID)
+		t.Fatal(err)
+	}
 	defer func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(taskWithChain.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(taskWithoutChain.ID, DeleteTaskOptions{})
 		_ = m.pg.SetAgentLLMProfile("worker", nil)
 		_ = m.pg.DeleteProfile(boundID)
 		_ = m.pg.DeleteProfile(chainID)
 	}()
 
 	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
-	got, err := s.resolveTaskRoleLLM(task, "worker")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Source != "task_chain" || got.Model != "chain-model" {
-		t.Fatalf("resolution=%+v, want the task chain while no binding exists", got)
-	}
-
 	if err := m.pg.SetAgentLLMProfile("worker", &boundID); err != nil {
 		t.Fatal(err)
 	}
-	got, err = s.resolveTaskRoleLLM(task, "worker")
+
+	// Task with explicit chain beats global agent binding.
+	got, err := s.resolveTaskRoleLLM(taskWithChain, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Available || got.Source != "task_chain" || got.Model != "chain-model" {
+		t.Fatalf("resolution=%+v, want task_chain to outrank global agent_binding", got)
+	}
+
+	// Task without chain falls back to global agent binding.
+	got, err = s.resolveTaskRoleLLM(taskWithoutChain, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !got.Available || got.Source != "agent_binding" || got.Model != "bound-model" {
-		t.Fatalf("resolution=%+v, want the agent binding to outrank the task chain", got)
-	}
-
-	got, err = s.resolveTaskRoleLLM(task, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Source != "task_chain" || got.Model != "chain-model" {
-		t.Fatalf("resolution=%+v, want an unbound role to keep using the task chain", got)
+		t.Fatalf("resolution=%+v, want global agent_binding when task has no chain", got)
 	}
 }
 

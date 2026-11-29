@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -29,13 +30,20 @@ import (
 func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
-	return captureRunSession(ctx, s, input, emit)
+	text, reason, _, err := captureRunSession(ctx, s, input, emit)
+	return text, reason, err
 }
 
 // captureRunSession is captureRun over an existing session, so a caller can run
 // multiple prompts on the SAME conversation (e.g. a settlement round that reuses
-// the worker's accumulated context after the main run hit max_turns).
-func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+// the worker's accumulated context after the main run hit max_turns). It also
+// returns the last provider stop reason observed during the run.
+func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, string, error) {
+	text, reason, stopReason, _, err := captureRunSessionWithTurns(ctx, s, input, emit)
+	return text, reason, stopReason, err
+}
+
+func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, string, int, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
 	// Observe each model call's stop reason, so a provider refusal is reported as
@@ -98,6 +106,19 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			rec(db.Activity{Kind: k, Summary: firstLine(s, 200), Detail: s})
 		}
 	}
+	discardPending := func() {
+		deltaMu.Lock()
+		if tailTimer != nil {
+			tailTimer.Stop()
+			tailTimer = nil
+		}
+		dbuf.Reset()
+		dkind = ""
+		firstDelta = true
+		deltaMu.Unlock()
+		tbuf.Reset()
+		tkind = ""
+	}
 	addDelta := func(kind, text string) {
 		if text == "" {
 			return
@@ -131,6 +152,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	var lastUsage *llm.Usage
 
 	var finalText string
+	var turns int
 	var rerr error
 	for ev, err := range s.Prompt(ctx, input) {
 		if err != nil {
@@ -138,10 +160,10 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
 				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
 				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
-				return finalText, reason, ctx.Err()
+				return finalText, reason, LastStopReason(ctx), turns, ctx.Err()
 			}
 			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
-			return finalText, reason, err
+			return finalText, reason, LastStopReason(ctx), turns, err
 		}
 		switch ev.Kind {
 		case harness.KindToolUse:
@@ -169,6 +191,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
 			addDelta("thinking", ev.Text)
+		case harness.KindTurnRetry:
+			discardPending()
 		case harness.KindUsage:
 			// live cumulative token usage (per model turn). Emitted as a non-rendered
 			// "usage" activity carrying only the token fields; the UI uses the latest
@@ -188,6 +212,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				}
 				finalText = ev.Terminal.Text
 				reason = ev.Terminal.Reason
+				turns = ev.Terminal.Turns
 				// the buffered tail text usually equals Terminal.Text (final answer);
 				// drop it to avoid a duplicate record, the result row carries it.
 				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
@@ -200,7 +225,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
 				}
 				u := ev.Terminal.Usage // cumulative token usage for this session
-				rec(db.Activity{Kind: "result", IsError: ev.Terminal.Err != nil,
+				isErr := ev.Terminal.Err != nil && !errors.Is(context.Cause(ctx), AbortWaitingForOperator)
+				rec(db.Activity{Kind: "result", IsError: isErr,
 					Summary: firstLine(sum, 400), Detail: detail,
 					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
 					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
@@ -211,7 +237,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		}
 	}
 	flush() // safety: any unflushed text if the stream ended without KindResult
-	return finalText, reason, rerr
+	return finalText, reason, LastStopReason(ctx), turns, rerr
 }
 
 func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {

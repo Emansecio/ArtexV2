@@ -1,11 +1,13 @@
 package noaadapter
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/noa"
 	"github.com/Autumn-27/norma/tool"
 )
@@ -126,6 +128,98 @@ func TestFloorStaleIgnoresPreCompressionAnchor(t *testing.T) {
 
 	if got != est {
 		t.Fatalf("token count = %d, want the local estimate %d — the provider anchor predates the compression", got, est)
+	}
+}
+
+// End-to-end R8-NOA-01 regression:
+// Turn N builds View at compression count C, executes Compress during the turn
+// (advancing CompressionCount and lastCompressAt to C+1), and Turn N+1 calls
+// Compactor.Pre with Turn N's pre-compression provider token count before View.
+// Pre must stamp that usage with C (viewCompressAt), not C+1, so resolveTokenCount
+// drops to the post-compression projected estimate without firing emergency
+// truncation or re-nudging — including across a mid-stream retry of Turn N+1
+// that re-invokes Pre with unchanged msgs after Turn N+1's View already updated
+// viewCompressAt to C+1.
+func TestFloorStaleAfterCompressPreAndRetry(t *testing.T) {
+	sess, msgs := pressureSession(t)
+	comp := &Compactor{sess: sess}
+	ctx := context.Background()
+
+	// Turn N: View runs at compression count 0.
+	turnNView := comp.View(ctx, msgs)
+	if !viewHasNudge(turnNView) {
+		t.Fatal("Turn N fixture did not trigger a compression nudge")
+	}
+	preCompressionTokens := sess.Config().ModelContextLimit * 98 / 100 // emergency band
+
+	// Compress all 6 compressible tool-result turns from Turn N's view.
+	startRef := refOfCore(t, sess, msgs, func(c noa.CoreMessage) bool {
+		return c.ContentType == noa.CTToolCall && c.ToolCallID == "ta"
+	})
+	endRef := refOfCore(t, sess, msgs, func(c noa.CoreMessage) bool {
+		return c.ContentType == noa.CTToolResult && c.ToolCallID == "tf"
+	})
+	panel := compressRange(t, sess, "cmp-1", startRef, endRef)
+	if !strings.Contains(panel, "b1") {
+		t.Fatalf("expected Compress to create block b1, got:\n%s", panel)
+	}
+
+	// Turn N finishes: harness appends assistant Compress call + tool_result,
+	// records Turn N's pre-compression usage, and enters Turn N+1.
+	nextMsgs := append(append([]llm.Message(nil), msgs...),
+		llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockToolUse, ID: "cmp-1", Name: noa.CompressToolName, Input: json.RawMessage(`{}`)},
+		}},
+		llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{
+			Type: llm.BlockToolResult, ToolUseID: "cmp-1",
+			Content: []llm.ContentBlock{llm.TextBlock(panel)},
+		}}},
+	)
+
+	// Turn N+1: Pre receives Turn N's pre-compression provider tokens.
+	comp.Pre(ctx, nextMsgs, preCompressionTokens)
+	postCores, _ := Project(nextMsgs)
+	postEst := estimateProjectedTokens(postCores, sess.State(), sess.Config())
+
+	viewAfter := comp.View(ctx, nextMsgs)
+	if got := ladderTokens(sess); got != postEst {
+		t.Fatalf("Turn N+1 token count = %d, want post-compression estimate %d (stale pre-compression=%d)",
+			got, postEst, preCompressionTokens)
+	}
+	sess.mu.Lock()
+	truncAfter := sess.lastTruncatedCount
+	sess.mu.Unlock()
+	if truncAfter != 0 {
+		t.Fatalf("Turn N+1 fired emergency truncation (%d items) despite compression", truncAfter)
+	}
+	if viewHasNudge(viewAfter) {
+		t.Fatal("Turn N+1 re-emitted a compression nudge immediately after compression")
+	}
+
+	// Mid-stream retry of Turn N+1: harness re-invokes Pre with the SAME msgs and
+	// the SAME stale preCompressionTokens after Turn N+1's View already updated
+	// viewCompressAt to 1. noteProviderTokens must ignore the duplicate retry.
+	comp.Pre(ctx, nextMsgs, preCompressionTokens)
+	viewRetry := comp.View(ctx, nextMsgs)
+	if got := ladderTokens(sess); got != postEst {
+		t.Fatalf("Turn N+1 retry token count = %d, want post-compression estimate %d (stale pre-compression=%d)",
+			got, postEst, preCompressionTokens)
+	}
+	if viewHasNudge(viewRetry) {
+		t.Fatal("Turn N+1 mid-stream retry re-emitted a compression nudge")
+	}
+
+	// Turn N+2: Turn N+1 succeeded and appended a new message; Pre now receives
+	// fresh post-compression provider tokens, which MUST be adopted as the floor.
+	turnN2Msgs := append(append([]llm.Message(nil), nextMsgs...),
+		llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("continuing")}},
+		userText("next step"),
+	)
+	freshProviderTokens := postEst + 500
+	comp.Pre(ctx, turnN2Msgs, freshProviderTokens)
+	comp.View(ctx, turnN2Msgs)
+	if got := ladderTokens(sess); got != freshProviderTokens {
+		t.Fatalf("Turn N+2 token count = %d, want fresh post-compression provider floor %d", got, freshProviderTokens)
 	}
 }
 

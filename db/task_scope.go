@@ -53,9 +53,9 @@ func ipToHostCIDR(ip string) string {
 		return ""
 	}
 	if p.To4() != nil {
-		return ip + "/32"
+		return p.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -98,6 +98,9 @@ ON CONFLICT DO NOTHING`
 		return false, err
 	}
 	rows, err := result.RowsAffected()
+	if err == nil && rows > 0 && s.tx == nil {
+		s.db.BumpGraphVersion()
+	}
 	return rows > 0, err
 }
 
@@ -208,10 +211,11 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if v == "" {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
+		_, ipnet, err := net.ParseCIDR(v)
+		if err != nil {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		ts.Net = v
+		ts.Net = ipnet.String()
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {
@@ -235,6 +239,9 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.db.BumpGraphVersion()
+	}
 	return n > 0, nil
 }
 

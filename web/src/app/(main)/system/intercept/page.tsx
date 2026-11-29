@@ -310,11 +310,11 @@ function JudgeCard() {
         <div className="flex items-center gap-2.5">
           <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
           <div>
-            <p className="text-sm font-semibold leading-tight">{t("Model fallback approval")}</p>
+            <p className="text-sm font-semibold leading-tight">{t("AI approval for unmatched commands")}</p>
             <p className="text-xs text-muted-foreground mt-0.5">
-              {tRich("Only commands inside the {scope} that {norule} are semantically judged by the model (allow / escalate to human / block)", {
+              {tRich("When a tool call in the {scope} {norule}, an AI model reviews it and decides whether to allow, ask you, or block it.", {
                 scope: <span className="font-medium text-foreground">{t("interception scope")}</span>,
-                norule: <span className="font-medium text-foreground">{t("match no interception rule")}</span>,
+                norule: <span className="font-medium text-foreground">{t("matches no rule")}</span>,
               })}
             </p>
           </div>
@@ -333,7 +333,7 @@ function JudgeCard() {
               <div>
                 <p className="text-sm font-medium">{t("Approval token consumption")}</p>
                 <p className="text-xs text-muted-foreground">
-                  {t("Cumulative model fallback approval usage, metered separately (worker=judge), not mixed with per-model config stats")}
+                  {t("Total tokens used by AI command reviews, tracked separately from agent model stats.")}
                 </p>
               </div>
               <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={loadUsage}>
@@ -647,7 +647,7 @@ export default function InterceptPage() {
         <div>
           <h1 className="text-lg font-semibold leading-tight">{t("Command interception")}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            {t("Tools are matched against interception rules before execution; unmatched commands can be judged by the model fallback")}
+            {t("Check tool calls against your rules before they run; unmatched commands can be reviewed by AI.")}
           </p>
         </div>
       </div>
@@ -665,7 +665,7 @@ export default function InterceptPage() {
           <span className="shrink-0 font-medium">{t("Interception scope")}</span>
           {scopeTools.length === 0 ? (
             <span className="text-amber-700 dark:text-amber-500">
-              {t("No tools enabled — neither interception rules nor the model fallback take effect")}
+              {t("No tools in scope — interception rules and AI review will not run")}
             </span>
           ) : (
             <>
@@ -690,7 +690,7 @@ export default function InterceptPage() {
       <Tabs defaultValue="rules" className="flex-1">
         <TabsList>
           <TabsTrigger value="rules">{t("Interception rules")}</TabsTrigger>
-          <TabsTrigger value="judge">{t("Model config")}</TabsTrigger>
+          <TabsTrigger value="judge">{t("AI reviewer")}</TabsTrigger>
         </TabsList>
 
         {/* ---- tab: interception rules ---- */}
@@ -919,8 +919,10 @@ export default function InterceptPage() {
                 <Separator />
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="text-sm font-medium">{t("Enable approval timeout")}</p>
-                    <p className="text-xs text-muted-foreground">{t("Handle automatically after the timeout instead of waiting")}</p>
+                    <p className="text-sm font-medium">{t("Auto-decide on timeout")}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {t("Automatically allow or block the command if you don't respond in time, so tasks don't stall.")}
+                    </p>
                   </div>
                   <Switch
                     checked={form.timeout_enabled}

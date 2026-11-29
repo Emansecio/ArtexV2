@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -893,5 +894,104 @@ func TestRawTCPAtomicBlobSpillConcurrent(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("blob content mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+}
+
+// R6-TRF-03: SOCKS5Config.IdleTimeout must close a stream only when neither
+// direction transfers bytes for IdleTimeout. A unidirectional upload lasting
+// longer than IdleTimeout must not be aborted by a premature FIN from the
+// silent reverse direction.
+func TestSOCKS5IdleTimeoutSurvivesActiveUnidirectionalTransfer(t *testing.T) {
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+
+	const (
+		idleTimeout = 120 * time.Millisecond
+		chunks      = 8
+		chunkDelay  = 40 * time.Millisecond // ~320ms total > 2.5x idleTimeout
+		chunkData   = "0123456789abcdef"
+		finalAck    = "ACK-COMPLETE"
+	)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		// Stay completely silent until client half-closes after streaming all chunks.
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		want := strings.Repeat(chunkData, chunks)
+		if string(got) != want {
+			serverErr <- fmt.Errorf("server received %d bytes (%q), want %d bytes", len(got), got, len(want))
+			return
+		}
+		if _, err := conn.Write([]byte(finalAck)); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	proxyAddr, err := tr.StartSOCKS5(SOCKS5Config{
+		Addr:        "127.0.0.1:0",
+		IdleTimeout: idleTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, rep := socks5DialNoAuth(t, proxyAddr, host, port)
+	if rep != socks5RepSuccess {
+		t.Fatalf("socks5 connect rep = 0x%02x, want 0x00", rep)
+	}
+	defer c.Close()
+
+	for i := 0; i < chunks; i++ {
+		if _, err := c.Write([]byte(chunkData)); err != nil {
+			t.Fatalf("write chunk %d: %v", i, err)
+		}
+		if i+1 < chunks {
+			time.Sleep(chunkDelay)
+		}
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		if err := tc.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ack, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("read final ack: %v", err)
+	}
+	if string(ack) != finalAck {
+		t.Fatalf("final ack = %q, want %q (silent direction likely timed out and sent premature FIN)", string(ack), finalAck)
+	}
+	if serr := <-serverErr; serr != nil {
+		t.Fatalf("server error: %v", serr)
 	}
 }

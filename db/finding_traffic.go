@@ -45,6 +45,25 @@ func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return nil
 }
 
+// WithEvidenceReadTx runs fn in a read-only transaction holding a shared
+// advisory lock on findingEvidenceLockKey so concurrent readers proceed in
+// parallel without bumping graphVer, while still serializing against exclusive
+// evidence writes and GC.
+func (d *DB) WithEvidenceReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, findingEvidenceLockKey); err != nil {
+		return err
+	}
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type TrafficRef struct {
 	TrafficID string `json:"traffic_id"`
 	Role      string `json:"role"`
@@ -172,6 +191,13 @@ func formatBigintArray(ids []int64) string {
 func LockTaskEvidenceTx(tx *sql.Tx, taskID int64) error {
 	if taskID == 0 {
 		return nil
+	}
+	// Acquire ROW EXCLUSIVE on exploration_anchors before locking tasks so
+	// callers that subsequently insert anchors (e.g. evidence.Store.Record ->
+	// RecordFindingTx) follow the canonical exploration_anchors -> tasks lock
+	// order shared with DeleteTaskCascadePrepared and CompleteTaskArchive.
+	if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+		return err
 	}
 	var deleted sql.NullTime
 	if err := tx.QueryRow(`SELECT deleted_at FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&deleted); err != nil {
@@ -322,7 +348,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 }
 
 func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
-	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
+	err = d.WithEvidenceReadTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
 	return
 }
 

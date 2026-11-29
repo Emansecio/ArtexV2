@@ -17,7 +17,11 @@ export function statusTone(status: number) {
   return "text-muted-foreground";
 }
 
-function StartLine({ line }: { line: string }) {
+// Skip per-token regex syntax highlighting on large bodies or single lines so
+// minified multi-hundred-KiB payloads do not freeze the UI thread.
+const MAX_HIGHLIGHT_CHARS = 64 * 1024;
+
+function renderStartLine(line: string): React.ReactNode {
   const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
     return (
@@ -46,7 +50,7 @@ function StartLine({ line }: { line: string }) {
   return line;
 }
 
-function HeaderLine({ line }: { line: string }) {
+function renderHeaderLine(line: string): React.ReactNode {
   const separator = line.indexOf(":");
   if (separator <= 0) return line;
   return (
@@ -58,7 +62,7 @@ function HeaderLine({ line }: { line: string }) {
   );
 }
 
-function JsonBody({ body }: { body: string }) {
+function renderJsonBody(body: string): React.ReactNode {
   const parts: React.ReactNode[] = [];
   const tokens = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   let cursor = 0;
@@ -79,7 +83,7 @@ function JsonBody({ body }: { body: string }) {
   return parts;
 }
 
-function MarkupBody({ body }: { body: string }) {
+function renderMarkupBody(body: string): React.ReactNode {
   const parts: React.ReactNode[] = [];
   const tags = /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g;
   let cursor = 0;
@@ -100,26 +104,66 @@ function MarkupBody({ body }: { body: string }) {
 type BodyFormat = "json" | "markup" | "plain";
 
 function detectBodyFormat(body: string): BodyFormat {
+  if (body.length > MAX_HIGHLIGHT_CHARS) return "plain";
   const trimmed = body.trimStart();
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) return "json";
   if (trimmed.startsWith("<")) return "markup";
   return "plain";
 }
 
-function HighlightedBody({ body, format }: { body: string; format: BodyFormat }) {
-  if (format === "json") return <JsonBody body={body} />;
-  if (format === "markup") return <MarkupBody body={body} />;
+function renderHighlightedBody(body: string, format: BodyFormat): React.ReactNode {
+  if (format === "plain" || body.length > MAX_HIGHLIGHT_CHARS) return body;
+  if (format === "json") return renderJsonBody(body);
+  if (format === "markup") return renderMarkupBody(body);
   return body;
 }
 
-export function HttpCodeBlock({ raw }: { raw: string }) {
+const HttpCodeLines = React.memo(function HttpCodeLines({
+  renderedLines,
+  wrapLines,
+}: {
+  renderedLines: React.ReactNode[];
+  wrapLines: boolean;
+}) {
+  return (
+    <>
+      {renderedLines.map((content, index) => (
+        <div
+          key={index}
+          data-line={index + 1}
+          className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+        >
+          <code
+            className={cn(
+              "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+              wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
+            )}
+          >
+            {content}
+          </code>
+        </div>
+      ))}
+    </>
+  );
+});
+
+export const HttpCodeBlock = React.memo(function HttpCodeBlock({ raw }: { raw: string }) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
   const value = raw || t("(empty)");
-  const lines = value.replaceAll("\r\n", "\n").split("\n");
-  const separator = lines.indexOf("");
-  const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
-  const bodyFormat = detectBodyFormat(body);
+
+  const renderedLines = React.useMemo(() => {
+    const lines = value.replaceAll("\r\n", "\n").split("\n");
+    const separator = lines.indexOf("");
+    const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
+    const bodyFormat = detectBodyFormat(body);
+    return lines.map((line, index) => {
+      if (index === 0) return renderStartLine(line);
+      if (separator < 0 || index < separator) return renderHeaderLine(line);
+      if (index === separator) return null;
+      return renderHighlightedBody(line, bodyFormat);
+    });
+  }, [value]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -134,13 +178,6 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
       return;
     }
     toast.error(t("Copy failed; use Ctrl/Cmd+A then copy"));
-  };
-
-  const renderLine = (line: string, index: number) => {
-    if (index === 0) return <StartLine line={line} />;
-    if (separator < 0 || index < separator) return <HeaderLine line={line} />;
-    if (index === separator) return null;
-    return <HighlightedBody body={line} format={bodyFormat} />;
   };
 
   return (
@@ -195,23 +232,8 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
           selection.addRange(range);
         }}
       >
-        {lines.map((line, index) => (
-          <div
-            key={`${index}-${line}`}
-            data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
-          >
-            <code
-              className={cn(
-                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
-                wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
-              )}
-            >
-              {renderLine(line, index)}
-            </code>
-          </div>
-        ))}
+        <HttpCodeLines renderedLines={renderedLines} wrapLines={wrapLines} />
       </div>
     </div>
   );
-}
+});

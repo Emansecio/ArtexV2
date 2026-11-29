@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -30,15 +31,25 @@ import (
 // runs. Grep does not start ripgrep: that would read the files with root's rights by
 // path.
 
+// confinedFileSpec pairs a confined file tool handler with whether it is read-only.
+// Read-only tools (Read/LS/Glob/Grep) may lazily widen to the owning task root
+// (<base>/tasks/<taskID>) so agents can read task uploads and sibling worker
+// artifacts, while mutating tools (Write/Edit/MultiEdit) remain strictly
+// confined to the current run directory.
+type confinedFileSpec struct {
+	run      func(context.Context, *workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
+	readOnly bool
+}
+
 // confinedFileToolNames are the SDK default tools replaced by defaultTools.
-var confinedFileToolNames = map[string]func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error){
-	"Read":      runConfinedRead,
-	"Write":     runConfinedWrite,
-	"Edit":      runConfinedEdit,
-	"MultiEdit": runConfinedMultiEdit,
-	"LS":        runConfinedLS,
-	"Glob":      runConfinedGlob,
-	"Grep":      runConfinedGrep,
+var confinedFileToolNames = map[string]confinedFileSpec{
+	"Read":      {run: runConfinedRead, readOnly: true},
+	"Write":     {run: runConfinedWrite, readOnly: false},
+	"Edit":      {run: runConfinedEdit, readOnly: false},
+	"MultiEdit": {run: runConfinedMultiEdit, readOnly: false},
+	"LS":        {run: runConfinedLS, readOnly: true},
+	"Glob":      {run: runConfinedGlob, readOnly: true},
+	"Grep":      {run: runConfinedGrep, readOnly: true},
 }
 
 // defaultTools is actool.DefaultTools() with the file tools confined to the run's
@@ -48,8 +59,8 @@ func defaultTools(base string) []actool.CoreTool {
 	all := actool.DefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
-		if run, ok := confinedFileToolNames[t.Name()]; ok {
-			t = &confinedFileTool{CoreTool: t, base: base, run: run}
+		if spec, ok := confinedFileToolNames[t.Name()]; ok {
+			t = &confinedFileTool{CoreTool: t, base: base, run: spec.run, readOnly: spec.readOnly}
 		}
 		out = append(out, t)
 	}
@@ -60,11 +71,15 @@ func defaultTools(base string) []actool.CoreTool {
 // replaces only Call.
 type confinedFileTool struct {
 	actool.CoreTool
-	base string
-	run  func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
+	base     string
+	run      func(context.Context, *workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
+	readOnly bool
 }
 
-func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func (t *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return actool.Result{}, ctx.Err()
+	}
 	dir := ""
 	if tc != nil {
 		dir = tc.WorkingDir
@@ -73,15 +88,19 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), err)), nil
 	}
+	w.base = t.base
+	w.readOnly = t.readOnly
 	defer w.Close()
-	return t.run(w, in, tc)
+	return t.run(ctx, w, in, tc)
 }
 
 // workRoot is the run's working directory opened as an os.Root. dir is the path the
 // model knows it by: absolute paths inside it are accepted and outputs use it.
 type workRoot struct {
 	*os.Root
-	dir string
+	dir      string
+	base     string
+	readOnly bool
 }
 
 var (
@@ -167,8 +186,73 @@ func (w *workRoot) rel(p string) (string, error) {
 	return p, nil
 }
 
-// refuse answers a path outside the working directory.
+// taskRootDir returns <absBase>/tasks/<taskID> when w.dir is a task run
+// directory (<absBase>/tasks/<taskID>/<leaf> with numeric positive taskID and
+// valid run leaf "main" or "i<N>"). Returns "" for chat sessions or other paths
+// so chat sessions can never traverse into sibling sessions.
+func (w *workRoot) taskRootDir() string {
+	if w == nil || w.base == "" || w.dir == "" {
+		return ""
+	}
+	absBase, err := filepath.Abs(w.base)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(absBase, w.dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return ""
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 3 || parts[0] != "tasks" || !IsRunDirName(parts[2]) {
+		return ""
+	}
+	if id, err := strconv.ParseInt(parts[1], 10, 64); err != nil || id <= 0 {
+		return ""
+	}
+	return filepath.Join(absBase, parts[0], parts[1])
+}
+
+// resolveRead resolves p against w first (zero extra syscalls on the common path
+// inside the run directory, and keeps empty/relative paths scoped to w.dir). Only
+// when p falls outside w.dir AND w is read-only inside a task run dir does it
+// lazily open a confined os.Root on <base>/tasks/<taskID> for read-only access
+// to task uploads and sibling intent directories.
+func (w *workRoot) resolveRead(p string) (*workRoot, string, func(), error) {
+	if r, err := w.rel(p); err == nil {
+		return w, r, func() {}, nil
+	}
+	if !w.readOnly || strings.ContainsRune(p, 0) {
+		return nil, "", func() {}, errOutsideWorkDir
+	}
+	taskDir := w.taskRootDir()
+	if taskDir == "" {
+		return nil, "", func() {}, errOutsideWorkDir
+	}
+	target := p
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(w.dir, target)
+	}
+	target = filepath.Clean(target)
+	relToTask, err := filepath.Rel(taskDir, target)
+	if err != nil || !filepath.IsLocal(relToTask) {
+		return nil, "", func() {}, errOutsideWorkDir
+	}
+	tr, err := openWorkRoot(w.base, taskDir)
+	if err != nil {
+		return nil, "", func() {}, errOutsideWorkDir
+	}
+	tr.base = w.base
+	tr.readOnly = true
+	return tr, filepath.Clean(relToTask), func() { _ = tr.Close() }, nil
+}
+
+// refuse answers a path outside the allowed directory.
 func (w *workRoot) refuse(p string) actool.Result {
+	if w.readOnly {
+		if taskDir := w.taskRootDir(); taskDir != "" {
+			return actool.Errorf(fmt.Sprintf("Error: %s is outside the task directory %s. Read-only file tools only reach paths inside this task (including uploads/ and sibling intent folders; symlinks leaving it are refused too). To read a file elsewhere that your shell may access, use Bash.", p, taskDir))
+		}
+	}
 	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.dir))
 }
 
@@ -247,7 +331,7 @@ const confinedMaxLineLen = 2000
 // confinedReadOutputBonus mirrors the SDK Read tool's extra output budget.
 const confinedReadOutputBonus = 1000
 
-func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func runConfinedRead(_ context.Context, w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
 		Offset   int    `json:"offset"`
@@ -256,18 +340,19 @@ func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	if err := json.Unmarshal(input, &in); err != nil {
 		return actool.Result{}, err
 	}
-	rel, err := w.rel(in.FilePath)
+	rw, rel, closeRoot, err := w.resolveRead(in.FilePath)
 	if err != nil {
 		return w.refuse(in.FilePath), nil
 	}
-	info, err := w.Stat(rel)
+	defer closeRoot()
+	info, err := rw.Stat(rel)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	if info.IsDir() {
 		return actool.Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := w.readFile(rel)
+	data, err := rw.readFile(rel)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -309,14 +394,14 @@ func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 func confinedReadCapture(tc *actool.ToolContext, s string, start int) string {
 	limit := actool.MaxOutput(tc) + confinedReadOutputBonus
 	if len(s) <= limit {
-		return s
+		return actool.SanitizeToolOutput(s)
 	}
 	head := s[:limit]
 	if cut := strings.LastIndexByte(head, '\n'); cut >= 0 {
 		head = s[:cut+1]
 	}
 	next := start + strings.Count(head, "\n") + 1
-	return head + fmt.Sprintf(
+	return actool.SanitizeToolOutput(head) + fmt.Sprintf(
 		"\n... [Read truncated to fit the output limit. Continue reading the file with Read offset=%d (and an optional limit), or narrow with Grep/`sed -n`.] ...", next)
 }
 
@@ -327,7 +412,7 @@ func isBinaryData(data []byte) bool {
 
 // ---------- Write / Edit / MultiEdit ----------
 
-func runConfinedWrite(w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+func runConfinedWrite(_ context.Context, w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
 		Content  string `json:"content"`
@@ -362,7 +447,7 @@ func runConfinedWrite(w *workRoot, input json.RawMessage, _ *actool.ToolContext)
 	return actool.Text(fmt.Sprintf("%s %s (%d bytes)", verb, in.FilePath, len(in.Content))), nil
 }
 
-func runConfinedEdit(w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+func runConfinedEdit(_ context.Context, w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		FilePath   string `json:"file_path"`
 		OldString  string `json:"old_string"`
@@ -403,7 +488,7 @@ func runConfinedEdit(w *workRoot, input json.RawMessage, _ *actool.ToolContext) 
 	return actool.Text(fmt.Sprintf("Edited %s (%d replacement(s))", in.FilePath, count)), nil
 }
 
-func runConfinedMultiEdit(w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+func runConfinedMultiEdit(_ context.Context, w *workRoot, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
 		Edits    []struct {
@@ -454,22 +539,23 @@ func runConfinedMultiEdit(w *workRoot, input json.RawMessage, _ *actool.ToolCont
 
 // ---------- LS ----------
 
-func runConfinedLS(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func runConfinedLS(_ context.Context, w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		Path string `json:"path"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return actool.Result{}, err
 	}
-	rel, err := w.rel(in.Path)
+	rw, rel, closeRoot, err := w.resolveRead(in.Path)
 	if err != nil {
 		return w.refuse(in.Path), nil
 	}
+	defer closeRoot()
 	// Stat first: opening a FIFO to list it would block.
-	if info, err := w.Stat(rel); err == nil && !info.IsDir() {
+	if info, err := rw.Stat(rel); err == nil && !info.IsDir() {
 		return actool.Errorf(fmt.Sprintf("Error listing %s: not a directory", in.Path)), nil
 	}
-	entries, err := fs.ReadDir(w.FS(), filepath.ToSlash(rel))
+	entries, err := fs.ReadDir(rw.FS(), filepath.ToSlash(rel))
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error listing %s: %v", in.Path, err)), nil
 	}
@@ -489,7 +575,7 @@ func runConfinedLS(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (
 			continue
 		}
 		var size int64
-		if info, err := w.Lstat(filepath.Join(rel, e.Name())); err == nil {
+		if info, err := rw.Lstat(filepath.Join(rel, e.Name())); err == nil {
 			size = info.Size()
 		}
 		fmt.Fprintf(&b, "%s\t%d bytes\n", e.Name(), size)
@@ -512,7 +598,10 @@ func relUnder(base, p string) string {
 	return strings.TrimPrefix(p, base+"/")
 }
 
-func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func runConfinedGlob(ctx context.Context, w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return actool.Result{}, ctx.Err()
+	}
 	var in struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -520,17 +609,21 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	if err := json.Unmarshal(input, &in); err != nil {
 		return actool.Result{}, err
 	}
-	rel, err := w.rel(in.Path)
+	rw, rel, closeRoot, err := w.resolveRead(in.Path)
 	if err != nil {
 		return w.refuse(in.Path), nil
 	}
+	defer closeRoot()
 	base := filepath.ToSlash(rel)
 	type match struct {
 		path string
 		mod  int64
 	}
 	var matches []match
-	_ = fs.WalkDir(w.FS(), base, func(p string, d fs.DirEntry, err error) error {
+	walkErr := fs.WalkDir(rw.FS(), base, func(p string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}
@@ -542,13 +635,16 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		}
 		if globMatch(in.Pattern, relUnder(base, p)) {
 			var mod int64
-			if info, e := w.Lstat(filepath.FromSlash(p)); e == nil {
+			if info, e := rw.Lstat(filepath.FromSlash(p)); e == nil {
 				mod = info.ModTime().UnixNano()
 			}
-			matches = append(matches, match{filepath.Join(w.dir, filepath.FromSlash(p)), mod})
+			matches = append(matches, match{filepath.Join(rw.dir, filepath.FromSlash(p)), mod})
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return actool.Result{}, walkErr
+	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
 	if len(matches) == 0 {
 		return actool.Text("No files found"), nil
@@ -597,7 +693,10 @@ func globSegs(pat, name []string) bool {
 
 // ---------- Grep ----------
 
-func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return actool.Result{}, ctx.Err()
+	}
 	var in struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -635,10 +734,11 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error: invalid regex: %v", err)), nil
 	}
-	rel, err := w.rel(in.Path)
+	rw, rel, closeRoot, err := w.resolveRead(in.Path)
 	if err != nil {
 		return w.refuse(in.Path), nil
 	}
+	defer closeRoot()
 	mode := in.OutputMode
 	if mode == "" {
 		mode = "files_with_matches"
@@ -650,7 +750,7 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	typeGlobs := grepTypeGlobs(in.Type)
 	var results []grepFileHit
 	scan := func(p, shown string) {
-		data, err := w.readFile(filepath.FromSlash(p))
+		data, err := rw.readFile(filepath.FromSlash(p))
 		if err != nil || isBinaryData(data) {
 			return
 		}
@@ -659,12 +759,15 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		}
 	}
 	base := filepath.ToSlash(rel)
-	info, err := w.Stat(rel)
+	info, err := rw.Stat(rel)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
 	if info.IsDir() {
-		_ = fs.WalkDir(w.FS(), base, func(p string, d fs.DirEntry, err error) error {
+		walkErr := fs.WalkDir(rw.FS(), base, func(p string, d fs.DirEntry, err error) error {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				return nil
 			}
@@ -686,7 +789,13 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 			scan(p, relUnder(base, p))
 			return nil
 		})
+		if walkErr != nil {
+			return actool.Result{}, walkErr
+		}
 	} else {
+		if ctx != nil && ctx.Err() != nil {
+			return actool.Result{}, ctx.Err()
+		}
 		scan(base, path.Base(base))
 	}
 	if len(results) == 0 {
@@ -811,13 +920,14 @@ func grepScan(data []byte, shown string, re *regexp.Regexp, mode string, showLin
 			off += len(ln) + 1
 		}
 		hit := make([]bool, len(lines))
+		lineIdx := 0
 		for _, loc := range re.FindAllIndex(data, -1) {
 			s, e := loc[0], loc[1]
-			for i := range lines {
-				ls, le := lineStart[i], lineStart[i]+len(lines[i])
-				if s <= le && e > ls {
-					hit[i] = true
-				}
+			for lineIdx < len(lines) && lineStart[lineIdx]+len(lines[lineIdx]) < s {
+				lineIdx++
+			}
+			for i := lineIdx; i < len(lines) && lineStart[i] < e; i++ {
+				hit[i] = true
 			}
 		}
 		for i, h := range hit {

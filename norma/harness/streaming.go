@@ -64,8 +64,10 @@ func (e *streamExec) ping() {
 func (e *streamExec) add(block llm.ContentBlock) {
 	e.mu.Lock()
 	safe := false
-	if t, ok := e.l.in.Tools.Get(block.Name); ok {
-		safe = t.IsConcurrencySafe(block.Input)
+	if e.l.in.Tools != nil {
+		if t, ok := e.l.in.Tools.Get(block.Name); ok {
+			safe = t.IsConcurrencySafe(block.Input)
+		}
 	}
 	e.tools = append(e.tools, &tracked{block: block, safe: safe})
 	e.mu.Unlock()
@@ -167,6 +169,16 @@ func (e *streamExec) drain() bool {
 		}
 	}
 	return true
+}
+
+// hasTools reports whether any tool_use block was registered on this turn.
+func (e *streamExec) hasTools() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.tools) > 0
 }
 
 // pending reports whether any tool is still queued or executing.

@@ -575,3 +575,571 @@ func TestFailTaskArchiveJobKeepsCommittedState(t *testing.T) {
 		}
 	}
 }
+
+// TestRestoreTaskArchiveBackfillsPostArchiveNotNullDefaults verifies DB-003:
+// archives predating exploration_nodes.content_version and findings' poe_level,
+// verification_status, verification_note, counterevidence, and
+// confidence_rationale restore cleanly with schema defaults instead of failing
+// NOT NULL checks under json_populate_recordset.
+func TestRestoreTaskArchiveBackfillsPostArchiveNotNullDefaults(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := d.CreateTaskWithOptions("legacy archive defaults", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_, _ = d.DeleteFindingsByTask(task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	es := d.Exploration(task.ExplorationID)
+	intentID, err := es.AddIntent(map[string]any{"summary": "legacy intent"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	findingID, err := d.AddFinding(task.ID, 0, "sqli", "legacy finding", "high", "summary", "poc", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/legacy-defaults.tar.zst", "fixture", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strip all post-archive NOT NULL columns from exploration_nodes and findings.
+	nodeRows, err := decodeArchiveRows(snapshot.Tables["exploration_nodes"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range nodeRows {
+		delete(row, "content_version")
+	}
+	snapshot.Tables["exploration_nodes"], _ = json.Marshal(nodeRows)
+
+	findingRows, err := decodeArchiveRows(snapshot.Tables["findings"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range findingRows {
+		for _, col := range []string{"report_state", "poe_level", "verification_status", "verification_note", "counterevidence", "confidence_rationale"} {
+			delete(row, col)
+		}
+	}
+	snapshot.Tables["findings"], _ = json.Marshal(findingRows)
+
+	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+		t.Fatalf("RestoreTaskArchive missing post-archive NOT NULL cols failed: %v", err)
+	}
+
+	var contentVersion int
+	if err := d.QueryRow(`SELECT content_version FROM exploration_nodes WHERE id=$1`, intentID).Scan(&contentVersion); err != nil || contentVersion != 0 {
+		t.Fatalf("exploration_nodes.content_version=%d err=%v, want 0", contentVersion, err)
+	}
+	var poeLevel int
+	var verificationStatus, verificationNote, counterevidence, confidenceRationale, reportState string
+	if err := d.QueryRow(`SELECT poe_level, verification_status, verification_note, counterevidence, confidence_rationale, report_state FROM findings WHERE id=$1`, findingID).
+		Scan(&poeLevel, &verificationStatus, &verificationNote, &counterevidence, &confidenceRationale, &reportState); err != nil {
+		t.Fatal(err)
+	}
+	if poeLevel != 0 || verificationStatus != "unverified" || verificationNote != "" || counterevidence != "" || confidenceRationale != "" || reportState != "none" {
+		t.Fatalf("unexpected finding defaults: poe=%d status=%q note=%q counter=%q rationale=%q report_state=%q",
+			poeLevel, verificationStatus, verificationNote, counterevidence, confidenceRationale, reportState)
+	}
+}
+
+// TestRestoreTaskArchiveDeletedActiveLLMProfileCursor verifies DB2-01:
+// when a task's active LLM profile is deleted while the task is archived,
+// restoreTaskArchive reconciles the chain using DeleteProfile's cursor rule
+// (advancing to the first surviving ready successor after the deleted cursor,
+// or clearing the chain to fall back cleanly to default), while leaving
+// already-legitimately chain_exhausted tasks untouched.
+func TestRestoreTaskArchiveDeletedActiveLLMProfileCursor(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	newProfile := func(label string) int64 {
+		id, err := d.SaveProfile(&LLMProfile{
+			Name: fmt.Sprintf("db2-01-%s-%d", label, time.Now().UnixNano()), Format: "openai", Model: "m", APIKey: "k",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+		return id
+	}
+	archiveAndRestore := func(taskID int64, whileArchived func()) ([]string, *Task) {
+		if err := d.SetPaused(taskID, true); err != nil {
+			t.Fatal(err)
+		}
+		archive, err := d.QueueTaskArchive(taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.SnapshotTaskArchive(taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/db2-01.tar.zst", "sha", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		whileArchived()
+		if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		warnings, err := d.RestoreTaskArchive(archive.ID, snapshot, 0)
+		if err != nil {
+			t.Fatalf("RestoreTaskArchive: %v", err)
+		}
+		got, err := d.GetTask(taskID)
+		if err != nil || got == nil {
+			t.Fatalf("GetTask after restore: got=%+v err=%v", got, err)
+		}
+		return warnings, got
+	}
+
+	t.Run("advances_to_ready_successor_after_deleted_cursor", func(t *testing.T) {
+		p0, p1, p2, p3 := newProfile("a0"), newProfile("a1"), newProfile("a2"), newProfile("a3")
+		task, err := d.CreateTaskWithOptions("db2-01 advance", "goal", TaskCreateOptions{
+			LLMProfileIDs: []int64{p0, p1, p2, p3},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+		// Start cursor at p1 (leaving p0 ready before cursor) and exhaust p2.
+		if err := d.ReplaceTaskLLMProfiles(task.ID, []int64{p0, p1, p2, p3}, p1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.MarkTaskLLMProfileQuotaExhausted(task.ID, p2, "status 429: rate_limit_error"); err != nil {
+			t.Fatal(err)
+		}
+		before, err := d.GetTask(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got := archiveAndRestore(task.ID, func() {
+			if err := d.DeleteProfile(p1); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got.ActiveLLMProfileID == nil || *got.ActiveLLMProfileID != p3 {
+			t.Fatalf("active=%v, want %d (must skip pre-cursor %d and exhausted %d)", got.ActiveLLMProfileID, p3, p0, p2)
+		}
+		if got.LLMProfileID == nil || *got.LLMProfileID != p3 {
+			t.Fatalf("llm_profile_id=%v, want %d", got.LLMProfileID, p3)
+		}
+		if got.LLMFailoverState != "ready" {
+			t.Fatalf("failover state=%q, want ready", got.LLMFailoverState)
+		}
+		if got.LLMChainRevision <= before.LLMChainRevision {
+			t.Fatalf("llm_chain_revision=%d, want > %d", got.LLMChainRevision, before.LLMChainRevision)
+		}
+		if len(got.LLMProfileIDs) != 3 || got.LLMProfileIDs[0] != p0 || got.LLMProfileIDs[1] != p2 || got.LLMProfileIDs[2] != p3 {
+			t.Fatalf("chain=%v, want [%d %d %d]", got.LLMProfileIDs, p0, p2, p3)
+		}
+	})
+
+	t.Run("clears_chain_when_no_ready_successor_exists", func(t *testing.T) {
+		p0, p1 := newProfile("b0"), newProfile("b1")
+		task, err := d.CreateTaskWithOptions("db2-01 clear", "goal", TaskCreateOptions{
+			LLMProfileIDs: []int64{p0, p1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+		// Start cursor at p1 so p0 is ready before the cursor and there is no successor.
+		if err := d.ReplaceTaskLLMProfiles(task.ID, []int64{p0, p1}, p1); err != nil {
+			t.Fatal(err)
+		}
+		before, err := d.GetTask(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got := archiveAndRestore(task.ID, func() {
+			if err := d.DeleteProfile(p1); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got.ActiveLLMProfileID != nil || got.LLMProfileID != nil {
+			t.Fatalf("expected nil active/legacy profile, got active=%v legacy=%v", got.ActiveLLMProfileID, got.LLMProfileID)
+		}
+		if len(got.LLMProfileIDs) != 0 {
+			t.Fatalf("expected cleared chain so pre-cursor %d is not revived or stranded, got %v", p0, got.LLMProfileIDs)
+		}
+		if got.LLMFailoverState != "default" {
+			t.Fatalf("failover state=%q, want default (must not wedge in chain_exhausted)", got.LLMFailoverState)
+		}
+		if got.LLMChainRevision <= before.LLMChainRevision {
+			t.Fatalf("llm_chain_revision=%d, want > %d", got.LLMChainRevision, before.LLMChainRevision)
+		}
+	})
+
+	t.Run("preserves_legitimately_chain_exhausted_archive", func(t *testing.T) {
+		p0, p1 := newProfile("c0"), newProfile("c1")
+		task, err := d.CreateTaskWithOptions("db2-01 exhausted", "goal", TaskCreateOptions{
+			LLMProfileIDs: []int64{p0, p1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+		if _, err := d.MarkTaskLLMProfileQuotaExhausted(task.ID, p0, "status 429: rate_limit_error"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.MarkTaskLLMProfileQuotaExhausted(task.ID, p1, "status 429: rate_limit_error"); err != nil {
+			t.Fatal(err)
+		}
+		_, got := archiveAndRestore(task.ID, func() {
+			if err := d.DeleteProfile(p0); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got.ActiveLLMProfileID != nil {
+			t.Fatalf("expected nil active profile for legitimately exhausted archive, got %v", *got.ActiveLLMProfileID)
+		}
+		if got.LLMFailoverState != "chain_exhausted" {
+			t.Fatalf("failover state=%q, want chain_exhausted", got.LLMFailoverState)
+		}
+		if len(got.LLMProfileIDs) != 1 || got.LLMProfileIDs[0] != p1 {
+			t.Fatalf("surviving exhausted entry lost: chain=%v, want [%d]", got.LLMProfileIDs, p1)
+		}
+	})
+}
+
+func TestTaskArchiveScrubsPendingTurnsAndRoundTripsFullColumns(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	newProfile := func(label string) int64 {
+		id, err := d.SaveProfile(&LLMProfile{
+			Name: fmt.Sprintf("db3-05-%s-%d", label, time.Now().UnixNano()), Format: "openai", Model: "m", APIKey: "k",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+		return id
+	}
+
+	t.Run("scrub_and_full_round_trip_with_role_profile_pruning", func(t *testing.T) {
+		pChain := newProfile("chain")
+		pKeep := newProfile("keep")
+		pDelete := newProfile("delete")
+		quietOff := false
+		rotateOn := true
+		gateOn := true
+
+		task, err := d.CreateTaskWithOptions("db3-05 full cols", "goal", TaskCreateOptions{
+			Name:            "db3-05",
+			LLMProfileIDs:   []int64{pChain},
+			PlanQuietMode:   &quietOff,
+			LLMRotate:       &rotateOn,
+			TargetGate:      &gateOn,
+			MaxWorkers:      7,
+			RoleLLMProfiles: map[string]int64{"planner": pKeep, "worker": pDelete},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM pending_chat_turns WHERE task_id=$1`, task.ID)
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+
+		charter := EngagementCharter{
+			Program:            "Acme Confidential",
+			AuthorizationBasis: "Signed RoE #42",
+			InScope:            []string{"api.acme.test"},
+			OutOfScope:         []string{"prod-billing.acme.test"},
+			TestingBounds:      []string{"no DoS"},
+			Objectives:         []string{"verify authz"},
+		}
+		if err := d.UpdateTaskEngagementCharter(task.ID, charter); err != nil {
+			t.Fatal(err)
+		}
+		pausedAt := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Microsecond)
+		if _, err := d.Exec(`UPDATE tasks SET paused=true, paused_at=$2, end_reason='operator_paused' WHERE id=$1`, task.ID, pausedAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`UPDATE explorations SET round_no=42 WHERE id=$1`, task.ExplorationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`INSERT INTO pending_chat_turns(scope_key, task_id, main_seg, agent_msg) VALUES ($1,$2,0,'in-flight')`,
+			fmt.Sprintf("db3-05-turn-%d", task.ID), task.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		archive, err := d.QueueTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.SnapshotTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/db3-05.tar.zst", "sha", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify stub scrubbing and pending_chat_turns cleanup.
+		var pendingCount int
+		if err := d.QueryRow(`SELECT count(*) FROM pending_chat_turns WHERE task_id=$1`, task.ID).Scan(&pendingCount); err != nil || pendingCount != 0 {
+			t.Fatalf("pending_chat_turns after CompleteTaskArchive = %d err=%v, want 0", pendingCount, err)
+		}
+		var (
+			stubRoles, stubCharter, stubEndReason          string
+			stubMaxWorkers                                 int
+			stubRotate, stubTargetGate, stubPlanQuietMode  bool
+			stubPausedAt                                   *time.Time
+			stubRoundNo                                    int64
+		)
+		if err := d.QueryRow(`SELECT role_llm_profiles::text, engagement_charter::text, max_workers, llm_rotate, target_gate, plan_quiet_mode, paused_at, end_reason FROM tasks WHERE id=$1`, task.ID).
+			Scan(&stubRoles, &stubCharter, &stubMaxWorkers, &stubRotate, &stubTargetGate, &stubPlanQuietMode, &stubPausedAt, &stubEndReason); err != nil {
+			t.Fatal(err)
+		}
+		if stubRoles != "{}" || stubCharter != "{}" || stubMaxWorkers != 0 || stubRotate || !stubTargetGate || !stubPlanQuietMode || stubPausedAt != nil || stubEndReason != "" {
+			t.Fatalf("archived stub not scrubbed (target_gate must remain kept): roles=%s charter=%s max_workers=%d rotate=%v gate=%v quiet=%v paused_at=%v end_reason=%q",
+				stubRoles, stubCharter, stubMaxWorkers, stubRotate, stubTargetGate, stubPlanQuietMode, stubPausedAt, stubEndReason)
+		}
+		if err := d.QueryRow(`SELECT round_no FROM explorations WHERE id=$1`, task.ExplorationID).Scan(&stubRoundNo); err != nil || stubRoundNo != 0 {
+			t.Fatalf("archived exploration round_no=%d err=%v, want 0", stubRoundNo, err)
+		}
+
+		// Deleting pDelete while archived must succeed cleanly without touching the scrubbed stub.
+		if err := d.DeleteProfile(pDelete); err != nil {
+			t.Fatalf("DeleteProfile while archived: %v", err)
+		}
+
+		if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		warnings, err := d.RestoreTaskArchive(archive.ID, snapshot, 0)
+		if err != nil {
+			t.Fatalf("RestoreTaskArchive: %v", err)
+		}
+		foundRoleWarning := false
+		for _, w := range warnings {
+			if strings.Contains(w, fmt.Sprintf("LLM profile %d for role worker has been deleted", pDelete)) {
+				foundRoleWarning = true
+			}
+		}
+		if !foundRoleWarning {
+			t.Fatalf("expected deleted role profile warning for %d, got %v", pDelete, warnings)
+		}
+
+		got, err := d.GetTask(task.ID)
+		if err != nil || got == nil {
+			t.Fatalf("GetTask after restore: got=%+v err=%v", got, err)
+		}
+		if got.PlanQuietMode != false || !got.TargetGate || !got.LLMRotate || got.MaxWorkers != 7 {
+			t.Fatalf("restored task config mismatch: quiet=%v gate=%v rotate=%v workers=%d",
+				got.PlanQuietMode, got.TargetGate, got.LLMRotate, got.MaxWorkers)
+		}
+		if got.EngagementCharter == nil || got.EngagementCharter.Program != charter.Program || got.EngagementCharter.AuthorizationBasis != charter.AuthorizationBasis {
+			t.Fatalf("restored engagement_charter=%+v, want %+v", got.EngagementCharter, charter)
+		}
+		if len(got.RoleLLMProfiles) != 1 || got.RoleLLMProfiles["planner"] != pKeep {
+			t.Fatalf("restored role_llm_profiles=%v, want map[planner:%d]", got.RoleLLMProfiles, pKeep)
+		}
+		var restoredPausedAt *time.Time
+		var restoredEndReason string
+		var restoredRoundNo int64
+		if err := d.QueryRow(`SELECT paused_at, end_reason FROM tasks WHERE id=$1`, task.ID).Scan(&restoredPausedAt, &restoredEndReason); err != nil {
+			t.Fatal(err)
+		}
+		if restoredPausedAt == nil || !restoredPausedAt.UTC().Equal(pausedAt) || restoredEndReason != "operator_paused" {
+			t.Fatalf("restored paused_at=%v end_reason=%q, want %v / operator_paused", restoredPausedAt, restoredEndReason, pausedAt)
+		}
+		if err := d.QueryRow(`SELECT round_no FROM explorations WHERE id=$1`, task.ExplorationID).Scan(&restoredRoundNo); err != nil || restoredRoundNo != 42 {
+			t.Fatalf("restored round_no=%d err=%v, want 42", restoredRoundNo, err)
+		}
+	})
+
+	t.Run("delete_archive_stub_cleans_pending_chat_turns", func(t *testing.T) {
+		task, err := d.CreateTaskWithOptions("db3-05 delete stub", "goal", TaskCreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM pending_chat_turns WHERE task_id=$1`, task.ID)
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+		if err := d.SetPaused(task.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		archive, err := d.QueueTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.SnapshotTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/db3-05-del.tar.zst", "sha", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an orphaned pending_chat_turns row present before archive stub deletion.
+		if _, err := d.Exec(`INSERT INTO pending_chat_turns(scope_key, task_id, main_seg, agent_msg) VALUES ($1,$2,0,'orphan')`,
+			fmt.Sprintf("db3-05-del-turn-%d", task.ID), task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.QueueTaskArchiveDelete(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.DeleteTaskArchiveStub(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		var pendingCount int
+		if err := d.QueryRow(`SELECT count(*) FROM pending_chat_turns WHERE task_id=$1`, task.ID).Scan(&pendingCount); err != nil || pendingCount != 0 {
+			t.Fatalf("pending_chat_turns after DeleteTaskArchiveStub = %d err=%v, want 0", pendingCount, err)
+		}
+	})
+
+	t.Run("legacy_archive_missing_new_task_and_exploration_columns", func(t *testing.T) {
+		task, err := d.CreateTaskWithOptions("db3-05 legacy", "goal", TaskCreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+			_ = d.DeleteTask(task.ID)
+		})
+		if err := d.SetPaused(task.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		archive, err := d.QueueTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := d.SnapshotTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/db3-05-legacy.tar.zst", "sha", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		// Strip all newer columns from tasks and explorations to simulate an older archive.
+		taskRows, err := decodeArchiveRows(snapshot.Tables["tasks"])
+		if err != nil || len(taskRows) != 1 {
+			t.Fatalf("decode tasks: len=%d err=%v", len(taskRows), err)
+		}
+		for _, col := range []string{"plan_quiet_mode", "target_gate", "llm_rotate", "max_workers", "role_llm_profiles", "engagement_charter", "paused_at", "end_reason"} {
+			delete(taskRows[0], col)
+		}
+		snapshot.Tables["tasks"], _ = json.Marshal(taskRows)
+
+		expRows, err := decodeArchiveRows(snapshot.Tables["explorations"])
+		if err != nil || len(expRows) != 1 {
+			t.Fatalf("decode explorations: len=%d err=%v", len(expRows), err)
+		}
+		delete(expRows[0], "round_no")
+		snapshot.Tables["explorations"], _ = json.Marshal(expRows)
+
+		if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+			t.Fatalf("RestoreTaskArchive legacy columns failed: %v", err)
+		}
+		got, err := d.GetTask(task.ID)
+		if err != nil || got == nil {
+			t.Fatalf("GetTask: got=%+v err=%v", got, err)
+		}
+		if !got.PlanQuietMode || got.TargetGate || got.LLMRotate || got.MaxWorkers != 0 || len(got.RoleLLMProfiles) != 0 || (got.EngagementCharter != nil && !got.EngagementCharter.IsEmpty()) {
+			t.Fatalf("unexpected legacy defaults: %+v", got)
+		}
+		var roundNo int64
+		var endReason string
+		if err := d.QueryRow(`SELECT round_no FROM explorations WHERE id=$1`, task.ExplorationID).Scan(&roundNo); err != nil || roundNo != 0 {
+			t.Fatalf("legacy round_no=%d err=%v, want 0", roundNo, err)
+		}
+		if err := d.QueryRow(`SELECT end_reason FROM tasks WHERE id=$1`, task.ID).Scan(&endReason); err != nil || endReason != "" {
+			t.Fatalf("legacy end_reason=%q err=%v, want empty", endReason, err)
+		}
+	})
+}

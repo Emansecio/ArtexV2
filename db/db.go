@@ -341,8 +341,11 @@ func schemaDigest() string {
 func builtinsDigest() string {
 	h := sha256.New()
 	h.Write([]byte("builtins-v2\n"))
+	h.Write([]byte("interactive_shell_default:v2\n"))
 	fmt.Fprintf(h, "browser:%s|%s\n", browserMCPCommand, browserMCPSeedArgs)
 	fmt.Fprintf(h, "secrag:%s|%s|%s|%s\n", secragMCPName, secragMCPCommand, secragMCPSeedSetting, secragMCPAutoVisSeedV2)
+	fmt.Fprintf(h, "intercept:%s|%s\n", deleteEndpointPathPattern, sqlTruncatePattern)
+	h.Write([]byte("persistence:v3\n"))
 	for _, a := range builtinAgents {
 		fmt.Fprintf(h, "%s|%s|%s|%s|%v|%v\n", a.key, a.name, a.role, a.desc, a.interactiveShell, a.runSeconds != nil)
 		if a.runSeconds != nil {
@@ -357,10 +360,11 @@ func builtinsDigest() string {
 
 // builtinAgents mirrors docs §5(a). Built-in tools are not stored in the DB;
 // only agents + the variable catalog are seeded here.
-// Note: the interactive-shell default for planner/worker/mainagent/auto is set
-// to true uniformly by the interactive_shell_default_v1 block below (respecting
-// later toggles); interactiveShell here is only for new agents that need
-// "on by default at row creation".
+// Note: the interactive-shell default is enabled for worker (and pentest below)
+// and kept off for non-executor roles (planner/mainagent/auto) via the
+// interactive_shell_default_v1/v2 blocks below (respecting later manual UI
+// toggles); interactiveShell here is only for new agents that need "on by
+// default at row creation".
 var builtinAgents = []builtinAgent{
 	{"goals", "Goal Decomposer", "goals", "Breaks a penetration testing task's goal into several independent, verifiable sub-goals.", []promptVar{
 		{"EngagementDescription", "Task description (test target/background)", "Test the example.com site", "exploration"},
@@ -422,14 +426,22 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
 		return fmt.Errorf("cleanup renamed vars: %w", err)
 	}
-	// Default-on interactive_shell for the runtime agents (planner/worker/mainagent/auto)
-	// ONCE — respects a later user toggle-off (guarded by a settings flag). goals(one-shot
-	// decomposer) stays off. Runs after the column exists (schema applied before seed).
+	// Default-on interactive_shell for worker ONLY on fresh DBs (pentest already sets
+	// true in builtinAgents), plus a one-shot least-privilege migration (v2) that turns
+	// interactive_shell off for non-executor roles (planner/mainagent/auto) on existing
+	// DBs while respecting any subsequent manual user toggle in the UI.
 	if v, _, _ := d.GetSetting("interactive_shell_default_v1"); v != "true" {
-		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker','mainagent','auto')`); err != nil {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key = 'worker'`); err != nil {
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
+		_ = d.SetSetting("interactive_shell_default_v2", "true")
+	}
+	if v, _, _ := d.GetSetting("interactive_shell_default_v2"); v != "true" {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=false WHERE key IN ('planner','mainagent','auto')`); err != nil {
+			return fmt.Errorf("migrate interactive_shell least-privilege defaults: %w", err)
+		}
+		_ = d.SetSetting("interactive_shell_default_v2", "true")
 	}
 	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (the
 	// user enables it when needed), no proxy by default. The traffic-capture
@@ -472,6 +484,9 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -520,7 +535,7 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
 	"api-recon":   {"auto", "pentest", "worker"},
-	"cybersec-kb": {"mainagent", "planner", "worker", "auto", "pentest", "retester"},
+	"cybersec-kb": {"planner", "worker", "auto", "pentest", "retester"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -659,7 +674,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] SQL TRUNCATE",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
+			pattern:  sqlTruncatePattern,
 			action:   "deny",
 			message:  "TRUNCATE is forbidden; it can wipe all data in a table",
 			priority: 90,
@@ -818,4 +833,31 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+const legacySQLTruncatePattern = `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`
+
+// sqlTruncatePattern matches real SQL TRUNCATE statements (TABLE / ONLY /
+// schema.table / table; / CASCADE / RESTART IDENTITY / CONTINUE IDENTITY /
+// RESTRICT) without false-matching ordinary English prose or code comments such
+// as "# truncate at first ');'". Exported as a package const so the seeded regex
+// is unit-testable without a DB.
+const sqlTruncatePattern = `(?i)\bTRUNCATE\s+(?:TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[` + "`" + `"\[]?\w|ONLY\s+[` + "`" + `"\[]?\w|[` + "`" + `"\[]?[a-z_]\w*\.[` + "`" + `"\[]?[a-z_]\w*|[` + "`" + `"\[]?[a-z_]\w*[` + "`" + `"\]]?(?:\s*;|\s+(?:RESTART\s+IDENTITY|CONTINUE\s+IDENTITY|CASCADE|RESTRICT)\b))`
+
+// seedDefaultInterceptRulesV4 tightens the built-in SQL TRUNCATE rule on
+// existing databases whose rule still carries the legacy v1 regex (preserving
+// any manual operator customization).
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+SET pattern = $1
+WHERE name = '[built-in] SQL TRUNCATE' AND pattern = $2`,
+		sqlTruncatePattern, legacySQLTruncatePattern,
+	); err != nil {
+		return fmt.Errorf("migrate sql truncate rule: %w", err)
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }

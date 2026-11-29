@@ -209,23 +209,23 @@ func (d *DB) FindOrCreateTargetRequest(r TargetRequest) (id int64, created bool,
 	if err := r.Scope.check(); err != nil {
 		return 0, false, err
 	}
-	raw := json.RawMessage(r.ToolInput)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := cleanInterceptInput(r.ToolInput)
+	agentName := utf8Clean(r.AgentName)
+	toolName := utf8Clean(r.ToolName)
+	reason := utf8Clean(r.Reason)
 	var ruleID *int64
 	if r.RuleID != 0 {
 		ruleID = &r.RuleID
 	}
 	taskID, convID := r.Scope.pendingScope()
-	key := TargetKey(r.Host, r.Port)
+	key := utf8Clean(TargetKey(r.Host, r.Port))
 	err = d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit, target_key)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 'target', $8, $9)
 ON CONFLICT (COALESCE(task_id,''), COALESCE(conversation_id,0), target_key)
     WHERE status = 'pending' AND target_key IS NOT NULL
 DO NOTHING RETURNING id`,
-		ruleID, convID, taskID, r.AgentName, r.ToolName, raw, r.Reason, firstAudit([]*InterceptAudit{r.Audit}), key).Scan(&id)
+		ruleID, convID, taskID, agentName, toolName, raw, reason, firstAudit([]*InterceptAudit{r.Audit}), key).Scan(&id)
 	if err == nil {
 		return id, true, nil
 	}
@@ -325,7 +325,7 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 		return nil, false, err
 	}
 	if _, err := tx.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by='human',
-	audit=COALESCE(audit,'{}'::jsonb) || $3::jsonb WHERE id=$1`, id, status, patch); err != nil {
+	audit=COALESCE(audit,'{}'::jsonb) || $3::jsonb WHERE id=$1`, id, status, jsonbClean(patch)); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -420,16 +420,16 @@ func (d *DB) LogTargetDecision(r TargetDecision) (int64, error) {
 	if err := r.Scope.check(); err != nil {
 		return 0, err
 	}
-	raw := json.RawMessage(r.ToolInput)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := cleanInterceptInput(r.ToolInput)
+	agentName := utf8Clean(r.AgentName)
+	toolName := utf8Clean(r.ToolName)
+	reason := utf8Clean(r.Reason)
 	taskID, convID := r.Scope.pendingScope()
 	var id int64
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit, decided_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), 'target', $8, 'system') RETURNING id`,
-		convID, taskID, r.AgentName, r.ToolName, raw, r.Status, r.Reason, firstAudit([]*InterceptAudit{r.Audit})).Scan(&id)
+		convID, taskID, agentName, toolName, raw, r.Status, reason, firstAudit([]*InterceptAudit{r.Audit})).Scan(&id)
 	return id, err
 }
 

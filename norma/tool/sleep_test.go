@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,5 +37,18 @@ func TestSleepInterrupted(t *testing.T) {
 	}
 	if got := res.Flatten(); got != "sleep interrupted" {
 		t.Fatalf("got %q, want interrupted", got)
+	}
+}
+
+func TestSleepClampsAtMaxCap(t *testing.T) {
+	if maxSleepSeconds != 300 {
+		t.Fatalf("maxSleepSeconds = %d, want 300", maxSleepSeconds)
+	}
+	schema := NewSleep().InputSchema()
+	props, _ := schema["properties"].(map[string]any)
+	sec, _ := props["seconds"].(map[string]any)
+	desc, _ := sec["description"].(string)
+	if !strings.Contains(desc, "1-300") {
+		t.Fatalf("sleep schema description = %q, want to advertise 1-300 cap", desc)
 	}
 }

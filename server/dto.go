@@ -58,12 +58,16 @@ type TaskDTO struct {
 	LLMRotate          bool               `json:"llm_rotate"`
 	LLMFailoverState   string             `json:"llm_failover_state"`
 	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
+	RoleLLMProfiles    map[string]int64   `json:"role_llm_profiles,omitempty"`
+	MaxWorkers         int                `json:"max_workers"`
+	EffectiveWorkers   int                `json:"effective_workers"`
 	SourceTaskIDs      []string           `json:"source_task_ids"`
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // asset coverage feature switch (fixed at creation)
-	PlanQuietMode      bool               `json:"plan_quiet_mode"`  // planner quiet-mode switch (#86), editable mid-run
-	TargetGate         bool               `json:"target_gate"`      // approval gate for asset targets, opt-in, editable mid-run
+	CoverageEnabled    bool                  `json:"coverage_enabled"` // asset coverage feature switch (fixed at creation)
+	PlanQuietMode      bool                  `json:"plan_quiet_mode"`  // planner quiet-mode switch (#86), editable mid-run
+	TargetGate         bool                  `json:"target_gate"`      // approval gate for asset targets, opt-in, editable mid-run
+	EngagementCharter  *db.EngagementCharter `json:"engagement_charter,omitempty"`
 }
 
 // FindingSeverityDTO is the per-severity finding count shown in the task list (critical/high/medium/low).
@@ -119,6 +123,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	maxWorkers := t.MaxWorkers()
 	return TaskDTO{
 		ID:                 t.ID,
 		ExplorationID:      t.ExpID,
@@ -142,11 +147,15 @@ func taskDTO(t *Task, status string) TaskDTO {
 		LLMRotate:          llmState.Rotate,
 		LLMFailoverState:   llmState.FailoverState,
 		LLMFailoverReason:  llmState.FailoverReason,
+		RoleLLMProfiles:    llmState.RoleProfiles,
+		MaxWorkers:         maxWorkers,
+		EffectiveWorkers:   maxWorkers,
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
-		PlanQuietMode:      t.PlanQuietMode,
+		PlanQuietMode:      lifecycle.PlanQuietMode,
 		TargetGate:         t.targetGate.Load(),
+		EngagementCharter:  t.EngagementCharterPtr(),
 	}
 }
 

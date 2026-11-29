@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -90,7 +91,10 @@ type Server struct {
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
-	concMu sync.Mutex
+	// admitting tracks tasks whose admission committed under concMu and whose
+	// engine loops are currently starting outside concMu.
+	concMu    sync.Mutex
+	admitting map[string]int
 
 	modelCatalogMu         sync.Mutex
 	modelCatalogCache      map[string]cachedModelCatalog
@@ -127,6 +131,10 @@ type Server struct {
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
+	// deferredPendingTurns holds boot-recovered pending_chat_turns rows that could
+	// not resume immediately because their LLM provider was unavailable at startup.
+	// Protected by chatMu; drained when LLM readiness recovers or cleared on Stop/new chat.
+	deferredPendingTurns map[string]db.PendingChatTurn
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's policy: serial → limit 1 (+ optional
@@ -161,8 +169,9 @@ type Server struct {
 	// (saving an unrelated profile, flipping a setting) must not erase what we
 	// learned about which backends are out of credit / rate-limited.
 	// llmHealthSync flushes that state when ctx is cancelled, before the database closes.
-	llmHealth     *llmpool.Registry
-	llmHealthSync *healthSync
+	llmHealth       *llmpool.Registry
+	llmHealthSync   *healthSync
+	lastRecoverWake atomic.Int64
 
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
@@ -243,7 +252,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, jwtKey: key, chatBusy: map[string]bool{},
-		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
+		chatCancel: map[string]context.CancelCauseFunc{}, deferredPendingTurns: map[string]db.PendingChatTurn{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
@@ -254,8 +263,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		agentCache: map[string]cachedAgentEntry{}}
 	s.engine.SetDeltaHub(s.deltaHub)
 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
+	s.engine.SetLLMHealth(s.llmHealth)
+	s.engine.SetTaskChainRecovery(func(t *Task) bool {
+		return s.recoverTransientExhaustedTaskChain(t, 2*time.Minute)
+	})
+	s.llmHealth.SetOnRecover(func(_ int64) {
+		go s.onLLMProviderRecovered()
+	})
 	if m != nil && m.pg != nil {
 		s.oauth = oauth.NewManager(m.pg)
+		s.oauth.StartProactiveRefresh(ctx)
 	} else {
 		s.oauth = oauth.NewManager(nil)
 	}
@@ -351,6 +368,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		s.reseedSystemPromptsAndToolsHygiene()
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		s.scheduler = newScheduler(s)    // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
@@ -390,7 +408,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Fill the tool cache for any enabled MCP that has none yet (notably the
 	// seeded browser MCP on first run). Async so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
+	go s.discoverEmptyMCPsOnStartup(s.ctx)
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
@@ -406,12 +424,21 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
-		// clear stale 'running' intents from a prior crash/restart (no live worker
-		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, err := t.Store.ResetRunningIntents(); err != nil {
+		// Unconditionally reset ALL leftover 'running' intents from the previous
+		// process on boot (ignoring IntentClaimTTL) so workers re-claim and resume
+		// immediately instead of waiting for claim expiration.
+		if n, err := t.Store.ResetAllRunningIntents(); err != nil {
 			log.Printf("[engine] task %s reset leftover running intents: %v", t.ID, err)
 		} else if n > 0 {
 			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
+		}
+		if !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
+			s.recoverTransientExhaustedTaskChain(t, 0)
+			if n, err := t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMTransient); err != nil {
+				log.Printf("[engine] task %s reopen transient-LLM-blocked intents: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[engine] task %s reopened %d transient-LLM-blocked intent(s) on boot", t.ID, n)
+			}
 		}
 		if n, err := t.Store.FlushActivityOutbox(); err != nil {
 			log.Printf("[activity] task %s outbox: %v", t.ID, err)
@@ -433,41 +460,615 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Queued || isTerminalStatus(lifecycle.Status) {
+			continue
+		}
+		if lifecycle.Paused {
 			s.engine.Run(s.ctx, t)
+			continue
+		}
+		// If Round-0 goal decomposition was interrupted before persisting any goal,
+		// run startTaskEngine once a provider for goals is available. When no goals
+		// provider is ready at boot, defer Round-0 instead of falling through to
+		// Engine.Run with a nil goalsGate (which would let plannerLoop settle the
+		// task as "done" with zero goals as soon as a provider becomes available).
+		if hasGoal, err := t.Store.HasAnyGoal(); err == nil && !hasGoal {
+			if s.taskRuntimeAvailable(t, "goals") {
+				if s.engine.beginTaskOperation(t.ID) {
+					if done, ok := s.engine.tryBeginBootstrap(t.ID); ok {
+						task := t
+						go func() {
+							defer s.engine.decInflight(task.ID)
+							defer s.engine.endBootstrap(task.ID, done)
+							s.startTaskEngine(task)
+						}()
+					} else {
+						s.engine.decInflight(t.ID)
+					}
+				}
+			} else {
+				s.deferTaskBootstrap(t)
+			}
+			continue
+		}
+		s.engine.Run(s.ctx, t)
+		// Immediately wake both workers and planner on restart rather than waiting
+		// for the 10-minute planner heartbeat.
+		t.Notify()
+	}
+	s.resumePendingChatTurns()
+}
+
+// recoverTransientExhaustedTaskChain checks whether t's explicit LLM chain was
+// marked chain_exhausted solely because of transient errors (rate limits / 5xx)
+// older than minAge, restores the ready profiles + active cursor, reopens
+// llm_quota_exhausted intents, and wakes workers + planner.
+func (s *Server) recoverTransientExhaustedTaskChain(t *Task, minAge time.Duration) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
+		return false
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
+		return false
+	}
+	// Fast path: avoid DB round trips on healthy or non-chained tasks.
+	st := t.llmStateSnapshot()
+	if len(st.ProfileIDs) == 0 || st.ActiveID != nil {
+		return false
+	}
+	taskNum, err := parseTaskID(t.ID)
+	if err != nil {
+		return false
+	}
+	recovered, activeID, err := s.m.pg.RecoverTransientExhaustedTaskChain(taskNum, minAge)
+	if err != nil {
+		log.Printf("[llm-recovery] task %s chain recovery failed: %v", t.ID, err)
+		return false
+	}
+	if !recovered {
+		return false
+	}
+	if pt, err := s.m.pg.GetTask(taskNum); err == nil && pt != nil {
+		s.syncTaskLLMState(pt)
+	}
+	s.invalidateTaskLLMCaches(t.ID)
+	clearTaskLLMFailStreaks(t.ID)
+	s.engine.resetAutoRecoverForTask(t.ID)
+	var reopened int64
+	if t.Store != nil {
+		if n, rerr := t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); rerr != nil {
+			log.Printf("[llm-recovery] task %s reopen quota-blocked intents: %v", t.ID, rerr)
+		} else {
+			reopened = n
+		}
+	}
+	profile := s.llmAuditProfile(activeID)
+	summary := fmt.Sprintf("Auto-recovered task LLM chain to %s after transient outage (reopened %d intent(s))", llmAuditProfileLabel(profile), reopened)
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "llm_switch", Summary: summary, Detail: summary})
+	log.Printf("[llm-recovery] task %s: %s", t.ID, summary)
+	t.WakeWorkers()
+	t.Notify()
+	go s.reconcileConcurrency()
+	return true
+}
+
+// onLLMProviderRecovered is triggered (debounced to 5s) when llmpool.Registry
+// transitions a tripped provider back to healthy via Pass(). It immediately
+// reopens transient-blocked intents and heals any transiently exhausted task
+// chains instead of waiting for periodic timers.
+func (s *Server) onLLMProviderRecovered() {
+	if s == nil || s.m == nil || s.engine == nil {
+		return
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := s.lastRecoverWake.Load()
+	if prev != 0 && now-prev < int64(5*time.Second) {
+		return
+	}
+	if !s.lastRecoverWake.CompareAndSwap(prev, now) {
+		return
+	}
+	for _, t := range s.m.List() {
+		lifecycle := t.lifecycleSnapshot()
+		if lifecycle.Paused || lifecycle.Queued || isTerminalStatus(lifecycle.Status) {
+			continue
+		}
+		if s.engine.IsPaused(t.ID) || s.engine.IsDeleting(t.ID) || s.engine.isSettling(t.ID) {
+			continue
+		}
+		recoveredChain := s.recoverTransientExhaustedTaskChain(t, 0)
+		reopened := s.engine.reopenTransientBlockedIntentsNow(t)
+		if recoveredChain || reopened > 0 {
+			t.Notify()
+		}
+	}
+	s.wakeRunnableTasks()
+}
+
+const deferredBootstrapPollInterval = 2 * time.Second
+
+// deferTaskBootstrap waits for a restored Round-0-interrupted task to gain a
+// usable "goals" LLM provider, then launches startTaskEngine. It registers on
+// the task runtime WaitGroup (never holding inflight while idle) so task
+// deletion and Engine.Wait never stall.
+func (s *Server) deferTaskBootstrap(t *Task) {
+	if s == nil || s.engine == nil || t == nil {
+		return
+	}
+	s.engine.deleteMu.RLock()
+	if s.engine.IsDeleting(t.ID) {
+		s.engine.deleteMu.RUnlock()
+		return
+	}
+	rt := s.engine.registerTaskRoutines(s.ctx, t.ID, 1)
+	s.engine.deleteMu.RUnlock()
+	if rt == nil {
+		return
+	}
+	runTaskRoutine(rt, func(ctx context.Context) {
+		shouldExit := func() bool {
+			if ctx.Err() != nil || s.engine.Started(t.ID) || s.engine.isBootstrapping(t.ID) {
+				return true
+			}
+			if cur, ok := s.m.Task(t.ID); !ok || cur != t {
+				return true
+			}
+			lc := t.lifecycleSnapshot()
+			if lc.Paused || lc.Queued || isTerminalStatus(lc.Status) {
+				return true
+			}
+			if s.engine.IsPausedOutsideDelete(t.ID) {
+				return true
+			}
+			if hasGoal, err := t.Store.HasAnyGoal(); err == nil && hasGoal {
+				return true
+			}
+			return false
+		}
+
+		timer := time.NewTimer(deferredBootstrapPollInterval)
+		defer timer.Stop()
+
+		for {
+			// Subscribe before checking state/readiness so a concurrent Notify/WakeWorkers
+			// between the check and the select cannot be missed.
+			wakeCh := t.wakeSignal()
+			if shouldExit() {
+				return
+			}
+			if !s.engine.IsDeleting(t.ID) && s.taskRuntimeAvailable(t, "goals") {
+				s.concMu.Lock()
+				if shouldExit() {
+					s.concMu.Unlock()
+					return
+				}
+				if !s.engine.IsDeleting(t.ID) && s.taskRuntimeAvailable(t, "goals") {
+					if !s.engine.beginTaskOperation(t.ID) {
+						deleting := s.engine.IsDeleting(t.ID)
+						s.concMu.Unlock()
+						if !deleting {
+							return
+						}
+					} else if done, ok := s.engine.tryBeginBootstrap(t.ID); !ok {
+						s.engine.decInflight(t.ID)
+						s.concMu.Unlock()
+						return
+					} else {
+						s.concMu.Unlock()
+						task := t
+						go func() {
+							defer s.engine.decInflight(task.ID)
+							defer s.engine.endBootstrap(task.ID, done)
+							s.startTaskEngine(task)
+						}()
+						return
+					}
+				} else {
+					s.concMu.Unlock()
+				}
+			}
+
+			resetPlannerTimer(timer, deferredBootstrapPollInterval)
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeCh:
+			case <-timer.C:
+			}
+		}
+	})
+}
+
+// wakeRunnableTasks notifies every non-paused, non-queued, non-terminal task so
+// idle loops and deferred Round-0 bootstraps wake immediately when LLM readiness
+// changes, retries any boot-deferred interrupted chat turns whose LLM is now
+// ready, and triggers concurrency reconciliation when non-paused queued tasks
+// exist so auto-enqueued tasks promote immediately.
+func (s *Server) wakeRunnableTasks() {
+	if s == nil || s.m == nil {
+		return
+	}
+	hasQueued := false
+	for _, t := range s.m.List() {
+		lc := t.lifecycleSnapshot()
+		if lc.Paused || isTerminalStatus(lc.Status) {
+			continue
+		}
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
+			continue
+		}
+		if lc.Queued {
+			hasQueued = true
+			continue
+		}
+		if s.engine != nil && s.engine.IsPaused(t.ID) {
+			continue
+		}
+		t.Notify()
+	}
+	s.resumeDeferredPendingChatTurns()
+	if hasQueued && s.engine != nil && (s.ctx == nil || s.ctx.Err() == nil) {
+		go s.reconcileConcurrency()
+	}
+}
+
+// reopenTransientBlockedIntentsOnActiveTasks reopens intents parked by
+// transient LLM outages across all active (non-paused, non-queued, non-terminal)
+// tasks and clears their in-memory auto-recovery counts so operator recovery
+// actions (pool reset, adding/editing a fallback provider) resume work at once.
+func (s *Server) reopenTransientBlockedIntentsOnActiveTasks() {
+	if s == nil || s.m == nil {
+		return
+	}
+	for _, t := range s.m.List() {
+		lc := t.lifecycleSnapshot()
+		if lc.Paused || lc.Queued || isTerminalStatus(lc.Status) {
+			continue
+		}
+		if s.engine != nil && (s.engine.IsDeleting(t.ID) || s.engine.IsPaused(t.ID) || s.engine.isSettling(t.ID)) {
+			continue
+		}
+		if n, err := t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMTransient); err == nil && n > 0 {
+			log.Printf("[recovery] task %s reopened %d transient-LLM-blocked intent(s) after LLM recovery", t.ID, n)
+			if s.engine != nil {
+				s.engine.resetAutoRecoverForTask(t.ID)
+			}
+			t.WakeWorkers()
+			t.Notify()
 		}
 	}
 }
 
-// Wait blocks until the task goroutines snapshotted now, and the archive
-// worker, have finished, or until ctx ends.
+const restartResumePrefix = "[System: the server restarted while you were processing the previous request. Continue and finish answering the request below without repeating completed work.]\n\n"
+
+func formatRestartResumeMsg(raw string) string {
+	if strings.HasPrefix(raw, restartResumePrefix) {
+		return raw
+	}
+	return restartResumePrefix + raw
+}
+
+// shouldKeepPendingTurn returns true only when an in-flight chat turn was
+// aborted by a server shutdown (preserving it in pending_chat_turns so the next
+// boot resumes immediately). Normal completion, API errors, manual Stop, task
+// pause, and deletion all return false so the pending row is cleared.
+func shouldKeepPendingTurn(turnCtx, serverCtx context.Context) bool {
+	if turnCtx == nil || turnCtx.Err() == nil {
+		return false
+	}
+	cause := context.Cause(turnCtx)
+	if errors.Is(cause, agent.AbortShutdown) {
+		return true
+	}
+	if errors.Is(cause, agent.AbortChatStoppedByUser) ||
+		errors.Is(cause, agent.AbortChatPausedWithTask) ||
+		errors.Is(cause, agent.AbortTaskDeleted) ||
+		errors.Is(cause, agent.AbortChatTurnFinished) {
+		return false
+	}
+	return serverCtx != nil && serverCtx.Err() != nil
+}
+
+// resumePendingChatTurns immediately retries task main-agent and standalone
+// conversation turns that were in flight when the previous process shut down
+// or crashed, resuming from their saved transcripts without duplicating user
+// bubbles. Turns whose LLM provider is not yet available at boot are kept in
+// deferredPendingTurns so LLM recovery resumes them automatically without ever
+// scanning live in-flight turns.
+func (s *Server) resumePendingChatTurns() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	turns, err := s.m.pg.ListPendingChatTurns()
+	if err != nil {
+		log.Printf("[recovery] list pending chat turns: %v", err)
+		return
+	}
+	for _, pt := range turns {
+		if s.tryResumePendingTurn(pt, false) {
+			s.chatMu.Lock()
+			if s.deferredPendingTurns == nil {
+				s.deferredPendingTurns = map[string]db.PendingChatTurn{}
+			}
+			busy := false
+			if pt.TaskID > 0 {
+				busy = s.chatBusy[strconv.FormatInt(pt.TaskID, 10)]
+			} else if pt.ConvID > 0 {
+				busy = s.chatBusy[s.convBusyKey(pt.ConvID)]
+			}
+			if !busy {
+				s.deferredPendingTurns[pt.ScopeKey] = pt
+			}
+			s.chatMu.Unlock()
+		}
+	}
+}
+
+// resumeDeferredPendingChatTurns retries boot-interrupted chat turns that were
+// deferred because their LLM provider was unavailable at startup.
+func (s *Server) resumeDeferredPendingChatTurns() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	s.chatMu.Lock()
+	if len(s.deferredPendingTurns) == 0 {
+		s.chatMu.Unlock()
+		return
+	}
+	turns := make([]db.PendingChatTurn, 0, len(s.deferredPendingTurns))
+	for _, pt := range s.deferredPendingTurns {
+		turns = append(turns, pt)
+	}
+	s.chatMu.Unlock()
+	for _, pt := range turns {
+		if !s.tryResumePendingTurn(pt, true) {
+			s.chatMu.Lock()
+			delete(s.deferredPendingTurns, pt.ScopeKey)
+			s.chatMu.Unlock()
+		}
+	}
+}
+
+// finishDiscardPendingTurn deletes scopeKey from pending_chat_turns while the
+// caller holds the temporary s.chatBusy[busyKey] reservation, then clears that
+// reservation under s.chatMu.
+func (s *Server) finishDiscardPendingTurn(scopeKey, busyKey string) {
+	defer func() {
+		s.chatMu.Lock()
+		delete(s.chatBusy, busyKey)
+		s.chatMu.Unlock()
+	}()
+	if s.m != nil && s.m.pg != nil {
+		if err := s.m.pg.DeletePendingChatTurn(scopeKey); err != nil {
+			log.Printf("[recovery] delete pending turn %s: %v", scopeKey, err)
+		}
+	}
+}
+
+// discardDeferredPendingTurn removes scopeKey from deferredPendingTurns and
+// deletes its DB row while holding a temporary chatBusy reservation so a
+// concurrent chat turn cannot start and upsert before the delete completes.
+func (s *Server) discardDeferredPendingTurn(scopeKey, busyKey string) {
+	s.chatMu.Lock()
+	if _, stillDeferred := s.deferredPendingTurns[scopeKey]; !stillDeferred || s.chatBusy[busyKey] {
+		s.chatMu.Unlock()
+		return
+	}
+	delete(s.deferredPendingTurns, scopeKey)
+	if s.chatBusy == nil {
+		s.chatBusy = map[string]bool{}
+	}
+	s.chatBusy[busyKey] = true
+	s.chatMu.Unlock()
+	s.finishDiscardPendingTurn(scopeKey, busyKey)
+}
+
+// tryResumePendingTurn attempts to resume one interrupted chat turn. It returns
+// true only when the turn should remain deferred (e.g., LLM provider temporarily
+// unavailable or a boot-deferred task transiently queued while awaiting recovery)
+// rather than discarded or already launched.
+func (s *Server) tryResumePendingTurn(pt db.PendingChatTurn, fromDeferred bool) bool {
+	switch {
+	case pt.TaskID > 0:
+		taskID := strconv.FormatInt(pt.TaskID, 10)
+		t, ok := s.m.Task(taskID)
+		if !ok {
+			if fromDeferred {
+				s.discardDeferredPendingTurn(pt.ScopeKey, taskID)
+			} else {
+				_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			}
+			return false
+		}
+		lc := t.lifecycleSnapshot()
+		// Keep paused/queued guards so paused tasks cannot auto-resume after a
+		// pause/crash race and already-queued tasks do not bypass admission.
+		// When a boot-deferred turn's task is transiently auto-enqueued by
+		// reconcileConcurrency while waiting for LLM recovery, keep it deferred
+		// until promotion. Terminal tasks remain eligible because MainAgent chat
+		// is supported after task settlement.
+		if lc.Paused {
+			if fromDeferred {
+				s.discardDeferredPendingTurn(pt.ScopeKey, t.ID)
+			} else {
+				_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			}
+			return false
+		}
+		if lc.Queued {
+			if fromDeferred {
+				return true
+			}
+			_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			return false
+		}
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
+			return true
+		}
+		if !s.taskRuntimeAvailable(t, "mainagent") {
+			return true
+		}
+		s.chatMu.Lock()
+		if fromDeferred {
+			if _, stillDeferred := s.deferredPendingTurns[pt.ScopeKey]; !stillDeferred {
+				s.chatMu.Unlock()
+				return false
+			}
+		}
+		if s.chatBusy[t.ID] {
+			s.chatMu.Unlock()
+			return false
+		}
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
+			s.chatMu.Unlock()
+			return true
+		}
+		lc = t.lifecycleSnapshot()
+		if lc.Paused {
+			if fromDeferred {
+				delete(s.deferredPendingTurns, pt.ScopeKey)
+				if s.chatBusy == nil {
+					s.chatBusy = map[string]bool{}
+				}
+				s.chatBusy[t.ID] = true
+				s.chatMu.Unlock()
+				s.finishDiscardPendingTurn(pt.ScopeKey, t.ID)
+			} else {
+				s.chatMu.Unlock()
+				_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			}
+			return false
+		}
+		if lc.Queued {
+			s.chatMu.Unlock()
+			if fromDeferred {
+				return true
+			}
+			_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			return false
+		}
+		if fromDeferred {
+			delete(s.deferredPendingTurns, pt.ScopeKey)
+		}
+		ctx, cancel := context.WithCancelCause(s.ctx)
+		if s.chatBusy == nil {
+			s.chatBusy = map[string]bool{}
+		}
+		if s.chatCancel == nil {
+			s.chatCancel = map[string]context.CancelCauseFunc{}
+		}
+		s.chatBusy[t.ID] = true
+		s.chatCancel[t.ID] = cancel
+		s.chatMu.Unlock()
+		log.Printf("[recovery] resuming interrupted main-agent turn for task %s (seg %d)", t.ID, pt.MainSeg)
+		s.launchTaskMainChat(t, ctx, cancel, pt.MainSeg, pt.AgentMsg, formatRestartResumeMsg(pt.AgentMsg))
+		return false
+	case pt.ConvID > 0:
+		c, err := s.m.pg.GetConversation(pt.ConvID)
+		if err != nil {
+			log.Printf("[recovery] load conversation %d: %v", pt.ConvID, err)
+			return true
+		}
+		if c == nil || c.AgentKey == db.FindingRetestAgentKey {
+			if fromDeferred {
+				s.discardDeferredPendingTurn(pt.ScopeKey, s.convBusyKey(pt.ConvID))
+			} else {
+				_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+			}
+			return false
+		}
+		if s.resolveChatAgent(c) == nil {
+			return true
+		}
+		busyKey := s.convBusyKey(c.ID)
+		s.chatMu.Lock()
+		if fromDeferred {
+			if _, stillDeferred := s.deferredPendingTurns[pt.ScopeKey]; !stillDeferred {
+				s.chatMu.Unlock()
+				return false
+			}
+		}
+		if s.chatBusy[busyKey] {
+			s.chatMu.Unlock()
+			return false
+		}
+		if fromDeferred {
+			delete(s.deferredPendingTurns, pt.ScopeKey)
+		}
+		ctx, cancel := s.registerConversationCancelLocked(c.ID, busyKey)
+		s.chatMu.Unlock()
+		log.Printf("[recovery] resuming interrupted conversation turn for conv %d", c.ID)
+		s.runConversationResume(ctx, cancel, c, pt.AgentMsg, formatRestartResumeMsg(pt.AgentMsg), busyKey)
+		return false
+	default:
+		_ = s.m.pg.DeletePendingChatTurn(pt.ScopeKey)
+		return false
+	}
+}
+
+// Wait blocks until the task goroutines snapshotted now, active chat/conversation
+// turns, and the archive worker have finished, or until ctx ends. Pooled MCP
+// clients and the shared transcript store are always closed before returning.
 func (s *Server) Wait(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	defer func() {
+		s.mcpPool.CloseAll()
+		s.closeTranscriptStore()
+	}()
 	if s.engine != nil {
 		if err := s.engine.Wait(ctx); err != nil {
 			return err
 		}
 	}
-	done := make(chan struct{})
-	go func() {
-		s.archiveWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		s.engine.FlushUsageActivities()
-		if s.m != nil {
-			flushUsageLedger(s.m.pg)
+	if err := s.waitChatTurns(ctx); err != nil {
+		return err
+	}
+	if err := s.waitSideQuestions(ctx); err != nil {
+		return err
+	}
+	if err := waitGroup(ctx, &s.archiveWG); err != nil {
+		return err
+	}
+	s.engine.FlushUsageActivities()
+	if s.m != nil {
+		flushUsageLedger(s.m.pg)
+	}
+	return nil
+}
+
+// waitChatTurns waits until all active main-agent, conversation, and triggered
+// turns tracked in s.chatBusy / s.triggerActive have finished unwinding, bounded by ctx.
+func (s *Server) waitChatTurns(ctx context.Context) error {
+	for {
+		s.chatMu.Lock()
+		busy := len(s.chatBusy)
+		s.chatMu.Unlock()
+		s.queueMu.Lock()
+		for _, n := range s.triggerActive {
+			busy += n
 		}
-		s.mcpPool.CloseAll()
-		s.closeTranscriptStore()
-		return nil
-	case <-ctx.Done():
-		s.mcpPool.CloseAll()
-		s.closeTranscriptStore()
-		return ctx.Err()
+		s.queueMu.Unlock()
+		if busy == 0 {
+			return nil
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -621,17 +1222,19 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 
 // reapplyActiveProfile hot-reloads the engine from the active DB profile so that
 // saving or activating a profile takes effect without a restart. Best-effort:
-// logs on failure and leaves the running engine untouched.
-func (s *Server) reapplyActiveProfile() {
+// logs on failure and leaves the running engine untouched. Returns true when
+// applyLLM succeeded (which already wakes runnable tasks).
+func (s *Server) reapplyActiveProfile() bool {
 	cfg, ok := s.loadLLMConfig()
 	if !ok {
-		return
+		return false
 	}
 	if err := s.applyLLM(cfg); err != nil {
 		log.Printf("[engine] reapply active profile failed: %v", err)
-		return
+		return false
 	}
 	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
+	return true
 }
 
 // webSearchFor gates the global web-search opts (backend/key) by an agent's own
@@ -706,12 +1309,14 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.cfgMu.Lock()
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. Conversations always use the active profile.
-	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	chatProv := s.wrapChatProvider("chat", prov, healthID, cfg.Retry)
+	s.chatAgent = agent.NewChatAgent(chatProv, cfg.Model, s.m.dir, tx, win) // chat page runner
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+	s.chatAgent.SetMidStreamRetry(func() (int, time.Duration) { return cfg.Retry.StreamAttempts, cfg.Retry.StreamInterval })
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	if sumProv, _, ok := agent.SummaryProviderFromEnv(); ok {
 		s.chatAgent.SetSummaryProvider(sumProv)
@@ -723,10 +1328,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.cfgMu.Unlock()
 	s.invalidateTaskAgents()
 
-	// wake the active task so a task created while idle starts exploring.
-	if t := s.m.ActiveTask(); t != nil {
-		t.Notify()
-	}
+	// wake all runnable non-paused tasks so tasks created or restored while idle start exploring.
+	s.wakeRunnableTasks()
 	return nil
 }
 
@@ -734,6 +1337,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 // ok=false when the profile is missing or unusable (no api key for the key-requiring
 // formats).
 func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return agent.Config{}, false
+	}
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
 		return agent.Config{}, false
@@ -858,12 +1464,14 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 		return nil
 	}
 	tx := s.sharedTranscriptStore()
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	chatProv := s.wrapChatProvider(fmt.Sprintf("chat-profile-%d", id), s.poolForBinding(id, prov, cfg), id, cfg.Retry)
+	ca := agent.NewChatAgent(chatProv, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
+	ca.SetMidStreamRetry(func() (int, time.Duration) { return cfg.Retry.StreamAttempts, cfg.Retry.StreamInterval })
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	if sumProv, _, ok := agent.SummaryProviderFromEnv(); ok {
 		ca.SetSummaryProvider(sumProv)
@@ -878,18 +1486,32 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	return ca
 }
 
+// invalidateProfileChatAgents drops cached per-profile ChatAgents without
+// discarding cached provider rate limiters (used when runtime settings such as
+// proxy, traffic capture, or web search change).
+func (s *Server) invalidateProfileChatAgents() {
+	s.profMu.Lock()
+	s.profChatAgents = map[int64]*agent.ChatAgent{}
+	s.profMu.Unlock()
+}
+
 // invalidateProfileAgents drops the per-profile ChatAgent + provider caches so a profile
 // save/activate/delete — or an agent's binding change — rebuilds pinned tasks' agents
 // (and re-resolves each agent's bound model) on their next round.
 func (s *Server) invalidateProfileAgents() {
-	s.profMu.Lock()
-	s.profChatAgents = map[int64]*agent.ChatAgent{}
-	s.profMu.Unlock()
+	s.invalidateProfileChatAgents()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
+}
+
+func (s *Server) providerCacheGen() uint64 {
+	s.provCacheMu.Lock()
+	gen := s.provCacheGen
+	s.provCacheMu.Unlock()
+	return gen
 }
 
 func (s *Server) chatAgentRef() *agent.ChatAgent {
@@ -983,6 +1605,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // constraint management: delete a constraint
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
+	mux.HandleFunc("PUT /api/tasks/{id}/workers", s.updateTaskWorkers)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
@@ -1345,14 +1968,30 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[tasks] list metrics query failed — metrics zeroed: %v", err)
 	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	globalWorkers := s.m.Workers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		if dto.MaxWorkers > 0 {
+			dto.EffectiveWorkers = dto.MaxWorkers
+		} else {
+			dto.EffectiveWorkers = globalWorkers
+		}
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
 		dtos = append(dtos, dto)
 	}
 	writeJSONETag(w, r, map[string]any{"tasks": dtos, "active": active})
+}
+
+func (s *Server) taskDTO(t *Task) TaskDTO {
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if s != nil && s.engine != nil {
+		dto.EffectiveWorkers = s.engine.effectiveTaskWorkers(t)
+	} else if dto.MaxWorkers <= 0 {
+		dto.EffectiveWorkers = defaultWorkers
+	}
+	return dto
 }
 
 // applyTaskMetrics fills the aggregate DTO fields (tokens, goal progress,
@@ -1413,10 +2052,19 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// resume the engine for the opened task (idempotent — no-op if already running).
-	// Queued tasks: only set active for viewing; the engine is not started (the concurrency cap holds, reconcile fills freed slots).
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// Nudge an already-started runnable task, or start an unstarted non-paused task
+	// once Round-0 goals exist. Queued, terminal, paused, and Round-0-pending tasks
+	// are only marked active for viewing so setActive cannot bypass deferTaskBootstrap
+	// or start plannerLoop with a nil goalsGate before goals are persisted.
+	if t, ok := s.m.Task(req.ID); ok {
+		lc := t.lifecycleSnapshot()
+		if !lc.Queued && !isTerminalStatus(lc.Status) && !lc.Paused {
+			if s.engine.Started(t.ID) {
+				s.engine.Run(s.ctx, t)
+			} else if hasGoal, err := t.Store.HasAnyGoal(); err == nil && hasGoal {
+				s.engine.Run(s.ctx, t)
+			}
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1670,8 +2318,8 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		global := s.llmCfg
 		s.cfgMu.Unlock()
 		if global.APIKey != "" {
-			if !sameLLMEndpoint(req.Provider, req.BaseURL, global.Provider(), global.BaseURL) {
-				writeErr(w, 400, "the saved API key is only valid for its original endpoint; re-enter api_key when changing provider or base_url")
+			if !sameLLMEndpoint(req.Provider, req.BaseURL, global.Provider(), global.BaseURL) || !sameLLMProxy(req.Proxy, global.Proxy) {
+				writeErr(w, 400, "the saved API key is only valid for its original endpoint and proxy; re-enter api_key when changing provider, base_url, or proxy")
 				return
 			}
 			cfg.APIKey = global.APIKey // keep existing key if not re-entered
@@ -1856,12 +2504,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		// the saved key to any host typed into the form.
 		withheld := false
 		if stored != nil && cfg.APIKey == "" {
-			if sameLLMEndpoint(req.Provider, baseURL, stored.Format, stored.BaseURL) {
+			if sameLLMEndpoint(req.Provider, baseURL, stored.Format, stored.BaseURL) && sameLLMProxy(proxy, stored.Proxy) {
 				// Trim like ConfigFrom does for form values: a key stored with
 				// surrounding whitespace runs fine in conversations (the runtime
 				// path re-trims) but would be sent raw here and fail auth.
 				cfg.APIKey = strings.TrimSpace(stored.APIKey)
-			} else {
+			} else if strings.TrimSpace(stored.APIKey) != "" {
 				withheld = true
 			}
 		}
@@ -1870,7 +2518,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			global := s.llmCfg
 			s.cfgMu.Unlock()
 			if global.APIKey != "" {
-				if sameLLMEndpoint(req.Provider, baseURL, global.Provider(), global.BaseURL) {
+				if sameLLMEndpoint(req.Provider, baseURL, global.Provider(), global.BaseURL) && sameLLMProxy(proxy, global.Proxy) {
 					cfg.APIKey = global.APIKey
 				} else {
 					withheld = true
@@ -1880,7 +2528,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 			msg := "no API key provided"
 			if withheld {
-				msg = "no API key provided: the saved key is only sent to the endpoint it was saved for; enter the key to test a different base URL or provider"
+				msg = "no API key provided: the saved key is only sent to the endpoint and proxy it was saved for; enter the key to test a different base URL, provider, or proxy"
 			}
 			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 			return
@@ -1932,6 +2580,33 @@ func sameLLMEndpoint(provA, baseA, provB, baseB string) bool {
 	return a.Format == b.Format && a.BaseURL == b.BaseURL
 }
 
+// normalizeLLMProxy normalizes a proxy URL for security comparison.
+func normalizeLLMProxy(raw string) string {
+	s := proxyURLString(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
+}
+
+// sameLLMProxy reports whether sending a stored write-only API key via newProxy
+// is allowed given storedProxy. Clearing proxy to direct ("") is permitted;
+// adding a proxy or switching to a different proxy URL requires re-entering api_key.
+func sameLLMProxy(newProxy, storedProxy string) bool {
+	np := normalizeLLMProxy(newProxy)
+	if np == "" {
+		return true
+	}
+	return np == normalizeLLMProxy(storedProxy)
+}
+
 // truncateReply clips a connection-test reply for display. A model told to answer
 // "OK" can still ramble (or think out loud); the UI only needs enough to show it
 // really said something. Rune-based so multibyte text never splits mid-character.
@@ -1949,9 +2624,11 @@ type createTaskReq struct {
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
 	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	LLMProfileID         *int64           `json:"llm_profile_id,omitempty"`    // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs        []int64          `json:"llm_profile_ids,omitempty"`   // ordered task-level profile chain; the first entry takes effect initially
+	RoleLLMProfiles      map[string]int64 `json:"role_llm_profiles,omitempty"` // optional per-role LLM overrides (planner/worker/mainagent)
+	MaxWorkers           int              `json:"max_workers"`                 // 0 = inherit global workers setting; >=1 = unrestricted per-task limit
+	SourceTaskIDs        []string         `json:"source_task_ids,omitempty"`   // direct, read-only inherited source tasks
 	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
 	TimeoutSeconds       int      `json:"timeout_seconds"`
 	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
@@ -1988,6 +2665,15 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	roleProfiles, err := s.validateTaskRoleProfiles(req.RoleLLMProfiles)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.MaxWorkers < 0 || req.MaxWorkers > math.MaxInt32 {
+		writeErr(w, 400, fmt.Sprintf("max_workers must be between 0 and %d", math.MaxInt32))
 		return
 	}
 	if err := goalGateCheck(req.Goal); err != nil {
@@ -2030,6 +2716,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
+		RoleLLMProfiles: roleProfiles, MaxWorkers: req.MaxWorkers,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
@@ -2045,10 +2732,14 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "linked company not found or invalid")
 			return
 		}
+		if errors.Is(err, db.ErrLLMProfileNotFound) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, t.Description, t.Goal)
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -2065,8 +2756,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
-	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	s.launchTask(t, t.Description+" "+t.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	writeJSON(w, 201, s.taskDTO(t))
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2083,6 +2774,40 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 	return nil
 }
 
+func (s *Server) validateTaskRoleProfiles(roles map[string]int64) (map[string]int64, error) {
+	if len(roles) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(roles))
+	out := make(map[string]int64, len(roles))
+	for rawKey, id := range roles {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		switch key {
+		case "planner", "worker", "mainagent":
+		default:
+			return nil, fmt.Errorf("unknown role key %q (supported: planner, worker, mainagent)", rawKey)
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate role key %q", key)
+		}
+		seen[key] = struct{}{}
+		if id < 0 {
+			return nil, fmt.Errorf("invalid LLM profile id for role %q", key)
+		}
+		if id == 0 {
+			continue
+		}
+		if _, ok := s.loadProfileConfig(id); !ok {
+			return nil, fmt.Errorf("LLM profile #%d for role %q not found or not usable (no API key for the key-requiring formats)", id, key)
+		}
+		out[key] = id
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -2093,9 +2818,10 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// and not switching when the model is unavailable would lock interactions of finished tasks too.
 	before := t.llmStateSnapshot()
 	var req struct {
-		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
-		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
-		LLMRotate          *bool   `json:"llm_rotate"`
+		LLMProfileIDs      []int64         `json:"llm_profile_ids"`
+		ActiveLLMProfileID *int64          `json:"active_llm_profile_id"`
+		LLMRotate          *bool           `json:"llm_rotate"`
+		RoleLLMProfiles    json.RawMessage `json:"role_llm_profiles"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -2104,6 +2830,24 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	updateRoles := len(req.RoleLLMProfiles) > 0
+	var validatedRoles map[string]int64
+	if updateRoles {
+		trimmed := strings.TrimSpace(string(req.RoleLLMProfiles))
+		if trimmed != "null" {
+			var parsed map[string]int64
+			if err := json.Unmarshal(req.RoleLLMProfiles, &parsed); err != nil {
+				writeErr(w, 400, "bad role_llm_profiles: "+err.Error())
+				return
+			}
+			var err error
+			validatedRoles, err = s.validateTaskRoleProfiles(parsed)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
 	}
 	active := int64(0)
 	if req.ActiveLLMProfileID != nil {
@@ -2114,24 +2858,76 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Profile edits affect only subsequent LLM calls. Existing in-flight calls
-	// retain their provider. Concurrency reconciliation treats ActiveLLMCalls as a
-	// live slot and postpones an unavailable task's pause/queue transition until
-	// the call returns; a nudge lets an idle running task resume promptly.
-	t.Notify()
-	go s.reconcileConcurrency()
+	notifyChainChange := func() {
+		s.invalidateTaskLLMCaches(t.ID)
+		// Profile edits affect only subsequent LLM calls. Existing in-flight calls
+		// retain their provider. Concurrency reconciliation treats ActiveLLMCalls as a
+		// live slot and postpones an unavailable task's pause/queue transition until
+		// the call returns; a nudge lets an idle running task resume promptly.
+		t.Notify()
+		s.resumeDeferredPendingChatTurns()
+		go s.reconcileConcurrency()
+	}
+	if updateRoles {
+		if _, err := s.m.UpdateTaskRoleLLMProfiles(t.ID, validatedRoles); err != nil {
+			notifyChainChange()
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if !isTerminalStatus(t.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(t, "worker") {
+			if extra, rerr := t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); rerr == nil {
+				reopened += extra
+			}
+		}
+	}
+	notifyChainChange()
 	llmState := t.llmStateSnapshot()
+	rolesResp := llmState.RoleProfiles
+	if rolesResp == nil {
+		rolesResp = map[string]int64{}
+	}
 	result := map[string]any{
 		"id": t.ID, "llm_profile_ids": llmState.ProfileIDs,
 		"llm_rotate":            llmState.Rotate,
 		"active_llm_profile_id": llmState.ActiveID,
-		"llm_failover_state":    llmState.FailoverState, "reopened_intents": reopened,
+		"llm_failover_state":    llmState.FailoverState,
+		"role_llm_profiles":     rolesResp,
+		"reopened_intents":      reopened,
 	}
 	if !sameOptionalID(before.ActiveID, llmState.ActiveID) {
 		event := s.emitManualTaskLLMSwitch(t, before.ActiveID, llmState.ActiveID)
 		result["switch_event"] = activityDTO(event)
 	}
 	writeJSON(w, 200, result)
+}
+
+func (s *Server) updateTaskWorkers(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	var req struct {
+		MaxWorkers *int `json:"max_workers"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if req.MaxWorkers == nil || *req.MaxWorkers < 0 || *req.MaxWorkers > math.MaxInt32 {
+		writeErr(w, 400, fmt.Sprintf("max_workers must be between 0 and %d (0 = use global default)", math.MaxInt32))
+		return
+	}
+	if err := s.m.UpdateTaskMaxWorkers(t.ID, *req.MaxWorkers); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.engine.ReconcileTaskWorkers(t)
+	writeJSON(w, 200, map[string]any{
+		"id":                t.ID,
+		"max_workers":       t.MaxWorkers(),
+		"effective_workers": s.engine.effectiveTaskWorkers(t),
+	})
 }
 
 var (
@@ -2268,7 +3064,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto := s.taskDTO(t)
 	metrics, err := s.m.PG().TaskListMetrics(t.ExpID)
 	if err != nil {
 		log.Printf("[tasks] detail metrics query failed for %s — metrics zeroed: %v", t.ID, err)
@@ -3365,8 +4161,8 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
 }
 
-// parseActivitySession maps a stable session key (main | plan | intent:<ID>) to a
-// DB session filter. Goal Agent + Planner both live under worker="planner" (the
+// parseActivitySession maps a stable session key (main | plan | system | intent:<ID>)
+// to a DB session filter. Goal Agent + Planner both live under worker="planner" (the
 // single Plan session); a Worker session is one intent, keyed by its node id.
 func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 	switch {
@@ -3381,6 +4177,8 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 		return db.ActivitySessionFilter{Main: true, MainSeg: &seg}, true
 	case sess == "plan":
 		return db.ActivitySessionFilter{Worker: "planner"}, true
+	case sess == "system":
+		return db.ActivitySessionFilter{System: true}, true
 	case strings.HasPrefix(sess, "intent:"):
 		id, err := strconv.ParseInt(strings.TrimPrefix(sess, "intent:"), 10, 64)
 		if err != nil {
@@ -3773,6 +4571,29 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
+	sendDelta := func(dmsg DeltaMsg) {
+		if df, isDelta := dmsg.Data.(DeltaFrame); isDelta {
+			if intentPtr != nil && (df.IntentID == nil || *df.IntentID != *intentPtr) {
+				return
+			}
+		}
+		b, _ := json.Marshal(dmsg.Data)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", dmsg.Event, b)
+		flusher.Flush()
+	}
+	drainDeltas := func() bool {
+		for {
+			select {
+			case dmsg, ok := <-dch:
+				if !ok || !s.sessionOK(tok) {
+					return false
+				}
+				sendDelta(dmsg)
+			default:
+				return true
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -3781,6 +4602,11 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			return
 		case a, ok := <-ch:
 			if !ok || !s.sessionOK(tok) {
+				return
+			}
+			// Drain any queued deltas before emitting the persisted activity so
+			// streaming deltas are never delivered after their own finalization.
+			if !drainDeltas() {
 				return
 			}
 			if a.ID <= since {
@@ -3795,14 +4621,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok || !s.sessionOK(tok) {
 				return
 			}
-			if df, isDelta := dmsg.Data.(DeltaFrame); isDelta {
-				if intentPtr != nil && (df.IntentID == nil || *df.IntentID != *intentPtr) {
-					continue
-				}
-			}
-			b, _ := json.Marshal(dmsg.Data)
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", dmsg.Event, b)
-			flusher.Flush()
+			sendDelta(dmsg)
 		case <-ping.C:
 			if !s.sessionOK(tok) {
 				return
@@ -4146,7 +4965,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
 		"task_concurrency_limit":   concLimit,                   // max simultaneously running tasks (default 5 when enabled)
 		// LLM failover pool. Default off; when on, agents on the global active profile automatically
-		// switch to the next profile when the current one is unavailable. bind_fallback only matters when the pool is on (default off).
+		// switch to the next profile when the current one is unavailable. bind_fallback only matters when the pool is on (default on).
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
 		"llm_pool_bind_fallback": s.m.LLMPoolBindFallback(),
 		// operation-constraint injection scope (default both on): splices this task's allow/deny constraints into the matching agents' system prompts.
@@ -4165,6 +4984,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_assets_max_shown":  limits.AssetsShown,
 		// Effective target noise profile (off by default): the stored setting, else ARTEX_NOISE_PROFILE.
 		"noise_profile": egress.CurrentProfile().Name,
+		// Autonomous unattended mode (off by default): stored setting, else ARTEX_UNATTENDED_MODE.
+		"unattended_mode": s.m.UnattendedMode(),
 	}
 }
 
@@ -4244,6 +5065,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyAssetsMaxShown  *int `json:"notify_assets_max_shown"`
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
+		// Autonomous unattended mode: when true, ask_operator logs without pausing the intent.
+		UnattendedMode *bool `json:"unattended_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -4281,6 +5104,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// The resolver is read per run; toggling takes effect immediately for runs started afterwards, no applyLLM rebuild needed.
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.UnattendedMode != nil {
+		if err := s.m.SetUnattendedMode(*req.UnattendedMode); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4343,6 +5172,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := s.m.SetWorkers(*req.Workers); err != nil {
 			writeErr(w, 400, err.Error())
 			return
+		}
+		for _, task := range s.m.List() {
+			if task.MaxWorkers() == 0 {
+				s.engine.ReconcileTaskWorkers(task)
+			}
 		}
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
@@ -4435,7 +5269,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
+		// Drop per-profile ChatAgents and per-task bundles unconditionally so
+		// proxy/traffic-capture/web-search changes take hold even when no global
+		// active LLM profile is configured (s.llmOn == false), while preserving
+		// cached provider rate limiters.
+		s.invalidateProfileChatAgents()
+		s.invalidateTaskAgents()
+		// Rebuild the global chat agent when a global LLM profile is configured.
 		s.cfgMu.Lock()
 		cfg, on := s.llmCfg, s.llmOn
 		s.cfgMu.Unlock()
@@ -4602,6 +5442,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
+	delete(s.deferredPendingTurns, "task:"+t.ID)
 	s.chatMu.Unlock()
 
 	// The turn belongs to whichever main-agent segment the user is chatting in (any
@@ -4624,70 +5465,147 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	humanTurn := userActivityWithAttachments("mainagent", req.Message, req.Attachments)
 	humanTurn.MainSeg = segPtr
 	s.engine.emitActivity(t, humanTurn)
-	var ma *agent.MainAgent
 	if s.taskRuntimeAvailable(t, "mainagent") {
-		ma = s.agentsForTask(t).main
-	}
-	if ma != nil {
-		// Run the agent on a per-turn cancellable ctx (NOT r.Context()): the turn can
-		// take minutes (multi-tool loop), and binding it to the request lifecycle meant
-		// a page reload / proxy timeout cancelled it mid-run ("context canceled"). The
-		// steps + final answer stream back live via SSE (worker="mainagent"), so the
-		// handler returns immediately and the browser never needs to hold the request.
-		go func() {
-			defer func() {
-				s.finishTaskChat(t.ID, cancel)
-			}()
-			// emit every step (thinking/tool_use/tool_result/text/result) so the main
-			// agent session shows its work live, like worker/planner. The final answer
-			// is the captured "result" step — no separate reply emit (would duplicate).
-			emit := func(rec db.Activity) {
-				rec.MainSeg = segPtr
-				s.engine.emitActivity(t, rec)
-			}
+		agentMsg := agentMessage
+		if ctx.Err() == nil {
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			resume := func() { s.reviveTask(t) } // set_goals added a goal → pulls the task back to running
 			// Splice the list of [absolute paths] of uploaded attachments into the message sent to the agent; it uses them to open files via Read/Bash.
 			// mainDir = the main agent's run directory (its CWD, tasks/<id>/main), the same call as chatUpload's target dir and the agent itself.
 			mainDir := agent.EnsureRunDir(s.m.dir, maTaskID, 0)
-			agentMsg := composeAgentMessage(agentMessage, req.Attachments, mainDir)
-			// Tag the turn for the target gate: the task, the "mainagent" lane and the approval scope.
-			gctx := intercept.WithTaskContext(ctx, t.ID, "mainagent", func(a db.Activity) {
-				a.Worker = "mainagent"
-				emit(a)
-			})
-			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
-			if s.deltaHub != nil {
-				gctx = agent.WithDeltaSink(gctx, func(ev agent.DeltaEvent) {
-					s.deltaHub.Publish("task:"+t.ID, DeltaMsg{
-						Event: "delta",
-						Data:  DeltaFrame{Worker: "mainagent", Kind: ev.Kind, Text: ev.Text},
-					})
-				})
-			}
-			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
-			s.engine.EndLLMCall(t.ID)
-			if err != nil && ctx.Err() == nil {
-				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "(main agent error: " + err.Error() + ")", MainSeg: segPtr})
-			}
-		}()
+			agentMsg = composeAgentMessage(agentMessage, req.Attachments, mainDir)
+		}
+		s.launchTaskMainChat(t, ctx, cancel, mainSeg, agentMsg, agentMsg)
 		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})
 		return
 	}
 	reply := s.fallbackChat(t, req.Message)
 	s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", Summary: reply, MainSeg: segPtr})
+	if s.m != nil && s.m.pg != nil {
+		_ = s.m.pg.DeletePendingChatTurn("task:" + t.ID)
+	}
 	s.finishTaskChat(t.ID, cancel)
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
 }
 
+// launchTaskMainChat runs one MainAgent turn in the background and tracks it in
+// pending_chat_turns so a graceful restart or crash resumes the turn cleanly on
+// boot without duplicating the human bubble.
+func (s *Server) launchTaskMainChat(t *Task, ctx context.Context, cancel context.CancelCauseFunc, mainSeg int, persistedMsg, runMsg string) {
+	maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	scopeKey := "task:" + t.ID
+	if s.m != nil && s.m.pg != nil && maTaskID > 0 && ctx.Err() == nil {
+		if err := s.m.pg.UpsertPendingChatTurn(db.PendingChatTurn{
+			ScopeKey: scopeKey,
+			TaskID:   maTaskID,
+			MainSeg:  mainSeg,
+			AgentMsg: persistedMsg,
+		}); err != nil {
+			log.Printf("[mainagent] task %s persist pending turn: %v", t.ID, err)
+		}
+	}
+	segVal := mainSeg
+	segPtr := &segVal
+	go func() {
+		defer func() {
+			keep := shouldKeepPendingTurn(ctx, s.ctx)
+			cancel(agent.AbortChatTurnFinished)
+			if !keep && s.m != nil && s.m.pg != nil {
+				if err := s.m.pg.DeletePendingChatTurn(scopeKey); err != nil {
+					log.Printf("[mainagent] task %s delete pending turn: %v", t.ID, err)
+				}
+			}
+			s.finishTaskChat(t.ID, cancel)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		ma := s.agentsForTask(t).main
+		if ma == nil {
+			return
+		}
+		emit := func(rec db.Activity) {
+			rec.MainSeg = segPtr
+			s.engine.emitActivity(t, rec)
+		}
+		resume := func() { s.reviveTask(t) }
+		gctx := intercept.WithTaskContext(ctx, t.ID, "mainagent", func(a db.Activity) {
+			a.Worker = "mainagent"
+			emit(a)
+		})
+		gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
+		if s.deltaHub != nil {
+			gctx = agent.WithDeltaSink(gctx, func(ev agent.DeltaEvent) {
+				s.deltaHub.Publish("task:"+t.ID, DeltaMsg{
+					Event: "delta",
+					Data:  DeltaFrame{Worker: "mainagent", MainSeg: segPtr, Kind: ev.Kind, Text: ev.Text},
+				})
+			})
+		}
+		var err error
+		msgForAttempt := runMsg
+		for attempt := 0; ; attempt++ {
+			s.engine.BeginLLMCall(t.ID)
+			_, err = ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, msgForAttempt, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			s.engine.EndLLMCall(t.ID)
+			if err == nil || attempt >= mainAgentMaxErrorRetries || !shouldRetryMainAgentError(ctx, err) {
+				break
+			}
+			wait := s.engine.modelErrorRetryWait(attempt+1, modelErrorRetryBackoff, false, err)
+			if wait > mainAgentMaxRetryWait {
+				wait = mainAgentMaxRetryWait
+			}
+			log.Printf("[mainagent] task %s turn failed transiently, retrying after %v (%d/%d): %v",
+				t.ID, wait, attempt+1, mainAgentMaxErrorRetries, err)
+			if sleepCtx(ctx, wait) {
+				break
+			}
+			// The first attempt already persisted runMsg in exp<id>-main transcript;
+			// subsequent attempts resume cleanly without duplicating the full prompt.
+			msgForAttempt = mainAgentRetryPrompt
+		}
+		if err != nil && ctx.Err() == nil {
+			s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "(main agent error: " + err.Error() + ")", MainSeg: segPtr})
+		}
+	}()
+}
+
+const (
+	mainAgentMaxErrorRetries = 3
+	mainAgentMaxRetryWait    = 30 * time.Second
+	mainAgentRetryPrompt     = "The previous model call was interrupted by a transient provider error. Answer the preceding user message cleanly without repeating actions already completed."
+)
+
+func shouldRetryMainAgentError(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	if isTaskLLMRuntimeError(err) || errors.Is(err, agent.ErrNoaBudget) || llm.IsSafeguardRefusal(err) {
+		return false
+	}
+	return errors.Is(err, llmpool.ErrExhausted) || llm.IsTransientError(err) || isRetryableStreamError(err)
+}
+
 func (s *Server) cancelTaskChat(taskID string, cause error) bool {
+	scopeKey := "task:" + taskID
 	s.chatMu.Lock()
 	cancel := s.chatCancel[taskID]
+	busy := s.chatBusy[taskID]
+	_, hadDeferred := s.deferredPendingTurns[scopeKey]
+	delete(s.deferredPendingTurns, scopeKey)
 	if cancel != nil {
 		cancel(cause)
 	}
+	clearDeferredDB := cancel == nil && !busy && hadDeferred && s.m != nil && s.m.pg != nil
+	if clearDeferredDB {
+		if s.chatBusy == nil {
+			s.chatBusy = map[string]bool{}
+		}
+		s.chatBusy[taskID] = true
+	}
 	s.chatMu.Unlock()
+	if clearDeferredDB {
+		s.finishDiscardPendingTurn(scopeKey, taskID)
+	}
 	return cancel != nil
 }
 
@@ -4763,10 +5681,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
 	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
+	if as := s.m.Assets(); as != nil {
+		assetCounts, err := as.CountsByType()
+		if err != nil {
+			log.Printf("[report] task=%s asset counts: %v", t.ID, err)
+		} else {
+			for ty, n := range assetCounts {
+				if n > 0 {
+					counts[ty] = n
+				}
+			}
 		}
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)

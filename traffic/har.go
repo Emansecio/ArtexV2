@@ -744,7 +744,13 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 
 	entries := make([]HAREntry, 0, len(matched))
 	for _, r := range matched {
-		reqHead, reqBytes, respHead, respBytes, err := t.loadFullExchange(r.id, r.legacyPath)
+		remaining := opts.MaxTotalBytes - meta.TotalBytes
+		reqHead, reqBytes, respHead, respBytes, err := t.loadFullExchange(r.id, r.legacyPath, remaining)
+		if errors.Is(err, errHARBudgetExceeded) {
+			meta.Truncated = true
+			meta.TruncatedReason = "max_bytes"
+			break
+		}
 		if err != nil {
 			return HAR{}, HARExportMeta{}, err
 		}
@@ -843,42 +849,121 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 	return doc, meta, nil
 }
 
-func (t *Traffic) loadFullExchange(id, legacyPath string) (reqHead string, reqBody []byte, respHead string, respBody []byte, err error) {
+var errHARBudgetExceeded = errors.New("har export byte budget exceeded")
+
+// loadFullExchange loads an exchange's request/response heads and bodies.
+// When maxBytes >= 0, it checks stored head/inline lengths and os.Stat blob
+// sizes before calling os.ReadFile, returning errHARBudgetExceeded without
+// reading over-budget blobs into memory. Pass maxBytes < 0 for unlimited.
+func (t *Traffic) loadFullExchange(id, legacyPath string, maxBytes int64) (reqHead string, reqBody []byte, respHead string, respBody []byte, err error) {
+	exceeds := func(used, add int64) bool {
+		return maxBytes >= 0 && (add > maxBytes || used > maxBytes-add)
+	}
+
 	var reqBlob, respBlob sql.NullString
 	err = t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-		rb, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
+		reqFile := filepath.Join(t.dir, legacyPath, "request.http")
+		respFile := filepath.Join(t.dir, legacyPath, "response.http")
+		var legacyMin int64
+		for _, p := range []string{reqFile, respFile} {
+			fi, statErr := os.Stat(p)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					continue
+				}
+				return "", nil, "", nil, statErr
+			}
+			// splitLegacyHTTP strips at most the 4-byte "\r\n\r\n" separator.
+			minBytes := fi.Size() - 4
+			if minBytes < 0 {
+				minBytes = 0
+			}
+			if exceeds(legacyMin, minBytes) {
+				return "", nil, "", nil, errHARBudgetExceeded
+			}
+			legacyMin += minBytes
+		}
+		rb, readErr := os.ReadFile(reqFile)
 		if readErr != nil && !os.IsNotExist(readErr) {
 			return "", nil, "", nil, readErr
 		}
-		pb, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
+		pb, readErr := os.ReadFile(respFile)
 		if readErr != nil && !os.IsNotExist(readErr) {
 			return "", nil, "", nil, readErr
 		}
 		reqHead, reqBody = splitLegacyHTTP(rb)
 		respHead, respBody = splitLegacyHTTP(pb)
+		if maxBytes >= 0 && int64(len(reqHead)+len(reqBody)+len(respHead)+len(respBody)) > maxBytes {
+			return "", nil, "", nil, errHARBudgetExceeded
+		}
 		return reqHead, reqBody, respHead, respBody, nil
 	}
 	if err != nil {
 		return "", nil, "", nil, err
 	}
+
+	var used int64
+	if exceeds(used, int64(len(reqHead))) {
+		return "", nil, "", nil, errHARBudgetExceeded
+	}
+	used += int64(len(reqHead))
+	if exceeds(used, int64(len(respHead))) {
+		return "", nil, "", nil, errHARBudgetExceeded
+	}
+	used += int64(len(respHead))
+
+	var reqPath string
 	if reqBlob.Valid && reqBlob.String != "" {
-		p, err := t.blobPath(reqBlob.String)
+		reqPath, err = t.blobPath(reqBlob.String)
 		if err != nil {
 			return "", nil, "", nil, err
 		}
-		reqBody, err = os.ReadFile(p)
+		fi, err := os.Stat(reqPath)
+		if err != nil {
+			return "", nil, "", nil, err
+		}
+		if exceeds(used, fi.Size()) {
+			return "", nil, "", nil, errHARBudgetExceeded
+		}
+		used += fi.Size()
+	} else {
+		if exceeds(used, int64(len(reqBody))) {
+			return "", nil, "", nil, errHARBudgetExceeded
+		}
+		used += int64(len(reqBody))
+	}
+
+	var respPath string
+	if respBlob.Valid && respBlob.String != "" {
+		respPath, err = t.blobPath(respBlob.String)
+		if err != nil {
+			return "", nil, "", nil, err
+		}
+		fi, err := os.Stat(respPath)
+		if err != nil {
+			return "", nil, "", nil, err
+		}
+		if exceeds(used, fi.Size()) {
+			return "", nil, "", nil, errHARBudgetExceeded
+		}
+		used += fi.Size()
+	} else {
+		if exceeds(used, int64(len(respBody))) {
+			return "", nil, "", nil, errHARBudgetExceeded
+		}
+		used += int64(len(respBody))
+	}
+
+	if reqPath != "" {
+		reqBody, err = os.ReadFile(reqPath)
 		if err != nil {
 			return "", nil, "", nil, err
 		}
 	}
-	if respBlob.Valid && respBlob.String != "" {
-		p, err := t.blobPath(respBlob.String)
-		if err != nil {
-			return "", nil, "", nil, err
-		}
-		respBody, err = os.ReadFile(p)
+	if respPath != "" {
+		respBody, err = os.ReadFile(respPath)
 		if err != nil {
 			return "", nil, "", nil, err
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -175,7 +176,7 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 // slice front to back.
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
 	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
-WHERE (COALESCE(api_key,'') <> '' OR format IN ('ollama','chatgpt','anthropic-oauth','devin','antigravity-cli')) AND (is_default OR NOT pool_exclude)
+WHERE (COALESCE(api_key,'') <> '' OR format IN ('ollama','chatgpt','anthropic-oauth','devin','antigravity-cli','claude-cli')) AND (is_default OR NOT pool_exclude)
 ORDER BY is_default DESC, priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -304,6 +305,10 @@ WHERE t.llm_profile_id=$1
        SELECT 1 FROM task_llm_profiles x
        WHERE x.task_id=t.id AND x.profile_id=$1
    )
+   OR (t.role_llm_profiles <> '{}'::jsonb AND EXISTS (
+       SELECT 1 FROM jsonb_each(t.role_llm_profiles) AS e(k, v)
+       WHERE v = to_jsonb($1::bigint)
+   ))
 ORDER BY t.id
 FOR UPDATE OF t`, id)
 	if err != nil {
@@ -354,6 +359,10 @@ WHERE t.llm_profile_id=$1
        SELECT 1 FROM task_llm_profiles x
        WHERE x.task_id=t.id AND x.profile_id=$1
    )
+   OR (t.role_llm_profiles <> '{}'::jsonb AND EXISTS (
+       SELECT 1 FROM jsonb_each(t.role_llm_profiles) AS e(k, v)
+       WHERE v = to_jsonb($1::bigint)
+   ))
 	UNION ALL
 	SELECT 'agent', a.id FROM agents a WHERE a.llm_profile_id=$1
 	UNION ALL
@@ -420,6 +429,31 @@ ORDER BY x.task_id`, id)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
 		return false, err
+	}
+	// Strip references to the deleted profile from per-task role overrides so
+	// affected roles fall back cleanly to the task chain / agent / global profile.
+	// Restrict the UPDATE to pre-locked task IDs so we never acquire new task row
+	// locks after locking llm_profiles.
+	if len(lockedTasks) > 0 {
+		lockedTaskIDs := make([]int64, 0, len(lockedTasks))
+		for taskID := range lockedTasks {
+			lockedTaskIDs = append(lockedTaskIDs, taskID)
+		}
+		slices.Sort(lockedTaskIDs)
+		if _, err := tx.ExecContext(ctx, `
+UPDATE tasks
+SET role_llm_profiles = COALESCE(
+    (SELECT jsonb_object_agg(k, v)
+     FROM jsonb_each(role_llm_profiles) AS e(k, v)
+     WHERE v <> to_jsonb($1::bigint)),
+    '{}'::jsonb
+),
+llm_chain_revision = llm_chain_revision + 1
+WHERE id = ANY($2::bigint[])
+  AND role_llm_profiles <> '{}'::jsonb
+  AND EXISTS (SELECT 1 FROM jsonb_each(role_llm_profiles) AS e(k, v) WHERE v = to_jsonb($1::bigint))`, id, lockedTaskIDs); err != nil {
+			return false, err
+		}
 	}
 	// Only a successor after the deleted cursor is eligible. If there is none,
 	// clear the explicit chain so the task falls back to its Agent/global provider;
@@ -821,6 +855,21 @@ func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 	}
 	d.cfgRef().putIfGen(cacheKey, tmpl.String, gen)
 	return tmpl.String, nil
+}
+
+// CurrentPromptUpdatedBy returns the updated_by actor recorded on the agent's
+// active prompt version (e.g. "system" for built-in defaults vs a user/operator
+// edit), or "" when no active prompt is set.
+func (d *DB) CurrentPromptUpdatedBy(agentID int64) (string, error) {
+	var by sql.NullString
+	err := d.QueryRow(`SELECT COALESCE(p.updated_by,'') FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&by)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return by.String, nil
 }
 
 // SeedPromptIfEmpty writes the code-default template as the agent's first prompt

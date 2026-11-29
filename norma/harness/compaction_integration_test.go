@@ -2,8 +2,14 @@ package harness
 
 import (
 	"context"
+	"iter"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
@@ -68,5 +74,181 @@ func TestCompactorReceivesLastInputTokens(t *testing.T) {
 	}
 	if rc.seen[1] != 120 {
 		t.Fatalf("second Pre should see turn-1 tokens (100+20), got %d", rc.seen[1])
+	}
+}
+
+type boundaryCountRecorder struct {
+	boundaries int
+}
+
+func (r *boundaryCountRecorder) RecordMessage(llm.Message, llm.Usage) {}
+func (r *boundaryCountRecorder) RecordBoundary(llm.BoundaryMeta)      { r.boundaries++ }
+
+// R7-HARNESS-01 (1): When Compactor.Pre runs AutoCompact and the immediately
+// following stream triggers a mid-stream retry, l.lastInputTokens must be
+// cleared so the retry does not re-trigger AutoCompact and lossily re-summarize
+// the fresh summary or persist a duplicate compact boundary.
+func TestCompactorPreAutoCompactResetsLastInputTokensOnMidStreamRetry(t *testing.T) {
+	var summarizeCalls atomic.Int32
+	comp := compaction.New(compaction.Config{
+		ContextWindow:   100000,
+		MaxOutputTokens: 10000,
+		KeepRecent:      2,
+	}, func(_ context.Context, _ []llm.Message) (string, error) {
+		summarizeCalls.Add(1)
+		return "Summary:\nCompact summary of prior turns.", nil
+	})
+	rec := &boundaryCountRecorder{}
+
+	var modelCalls atomic.Int32
+	deps := QueryDeps{
+		CallModel: func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			n := modelCalls.Add(1)
+			return func(yield func(llm.StreamEvent, error) bool) {
+				switch n {
+				case 1:
+					// Turn 1 reports 85k tokens (>= autoThreshold 77k for 100k/10k window).
+					for _, ev := range usageToolTurn("c1", "Bash", `{"command":"echo hi"}`, 80000, 5000) {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				case 2:
+					// Turn 2 attempt 1 (right after Pre ran AutoCompact) drops mid-stream.
+					if !yield(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: "thinking..."}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{}, &llm.HTTPStatusError{
+						Prefix:     "anthropic",
+						StatusCode: http.StatusGatewayTimeout,
+						Body:       "stream idle timeout",
+					})
+				default:
+					// Turn 2 retry succeeds.
+					for _, ev := range usageTextTurn("done", 1200, 30) {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				}
+			}
+		},
+	}
+
+	seed := []llm.Message{
+		llm.UserText("turn 0 question"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("turn 0 answer")}},
+		llm.UserText("turn 1 question"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("turn 1 answer")}},
+		llm.UserText("run bash now"),
+	}
+	term := drain(t, QueryInput{
+		Messages:              seed,
+		Tools:                 tool.NewRegistry(tool.NewBash()),
+		PermissionMode:        permission.ModeBypass,
+		WorkingDir:            t.TempDir(),
+		Compactor:             comp,
+		Recorder:              rec,
+		MidStreamRetries:      2,
+		MidStreamRetryBackoff: time.Millisecond,
+	}, deps)
+	if term.Reason != ReasonCompleted || term.Text != "done" {
+		t.Fatalf("got reason=%v text=%q err=%v, want completed/'done'", term.Reason, term.Text, term.Err)
+	}
+	if got := modelCalls.Load(); got != 3 {
+		t.Fatalf("modelCalls = %d, want 3 (turn 1, failed turn 2, retried turn 2)", got)
+	}
+	if got := summarizeCalls.Load(); got != 1 {
+		t.Fatalf("summarizeCalls = %d, want 1 (retry must not re-summarize after AutoCompact)", got)
+	}
+	if rec.boundaries != 1 {
+		t.Fatalf("recorded boundaries = %d, want 1 (must not persist duplicate boundary)", rec.boundaries)
+	}
+}
+
+// R7-HARNESS-01 (2): When lastInputTokens >= autoThreshold and MicroCompact
+// clears enough stale tool results to drop below autoThreshold (skipping
+// AutoCompact), a mid-stream retry must not reuse the stale pre-microcompact
+// lastInputTokens and spuriously fire AutoCompact.
+func TestCompactorPreMicroCompactResetsLastInputTokensOnMidStreamRetry(t *testing.T) {
+	var summarizeCalls atomic.Int32
+	comp := compaction.New(compaction.Config{
+		ContextWindow:   100000,
+		MaxOutputTokens: 10000,
+		KeepRecent:      2,
+		MicroKeepRecent: 1,
+	}, func(_ context.Context, _ []llm.Message) (string, error) {
+		summarizeCalls.Add(1)
+		return "Summary:\nShould never run.", nil
+	})
+	rec := &boundaryCountRecorder{}
+
+	var modelCalls atomic.Int32
+	deps := QueryDeps{
+		CallModel: func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			n := modelCalls.Add(1)
+			return func(yield func(llm.StreamEvent, error) bool) {
+				switch n {
+				case 1:
+					// Report 80k tokens (>= autoThreshold 77k) so Turn 2 Pre runs MicroCompact.
+					for _, ev := range usageToolTurn("c_live", "Bash", `{"command":"echo ok"}`, 75000, 5000) {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				case 2:
+					// Mid-stream transient drop right after MicroCompact cleared stale results.
+					if !yield(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: "thinking..."}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{}, &llm.HTTPStatusError{
+						Prefix:     "anthropic",
+						StatusCode: http.StatusGatewayTimeout,
+						Body:       "stream idle timeout",
+					})
+				default:
+					for _, ev := range usageTextTurn("done", 900, 20) {
+						if !yield(ev, nil) {
+							return
+						}
+					}
+				}
+			}
+		},
+	}
+
+	// Seed two old compactable Read tool calls whose results MicroCompact will
+	// clear (since MicroKeepRecent=1 and Turn 1 adds a 3rd compactable Bash call).
+	// After MicroCompact clears them, local token estimation is tiny (~100 tokens),
+	// well below autoThreshold (77k).
+	bigBody := strings.Repeat("x", 4000)
+	seed := []llm.Message{
+		llm.UserText("inspect files"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "r1", Name: "Read", Input: []byte(`{"path":"a"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "r1", Content: []llm.ContentBlock{llm.TextBlock(bigBody)}}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "r2", Name: "Read", Input: []byte(`{"path":"b"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "r2", Content: []llm.ContentBlock{llm.TextBlock(bigBody)}}}},
+	}
+	term := drain(t, QueryInput{
+		Messages:              seed,
+		Tools:                 tool.NewRegistry(tool.NewBash()),
+		PermissionMode:        permission.ModeBypass,
+		WorkingDir:            t.TempDir(),
+		Compactor:             comp,
+		Recorder:              rec,
+		MidStreamRetries:      2,
+		MidStreamRetryBackoff: time.Millisecond,
+	}, deps)
+	if term.Reason != ReasonCompleted || term.Text != "done" {
+		t.Fatalf("got reason=%v text=%q err=%v, want completed/'done'", term.Reason, term.Text, term.Err)
+	}
+	if got := modelCalls.Load(); got != 3 {
+		t.Fatalf("modelCalls = %d, want 3", got)
+	}
+	if got := summarizeCalls.Load(); got != 0 {
+		t.Fatalf("summarizeCalls = %d, want 0 (AutoCompact must not fire spuriously after MicroCompact on retry)", got)
+	}
+	if rec.boundaries != 0 {
+		t.Fatalf("recorded boundaries = %d, want 0", rec.boundaries)
 	}
 }

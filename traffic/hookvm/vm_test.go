@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -460,4 +461,287 @@ func OnRequest(req *Request) error {
 			t.Fatalf("run %d diverged: (%q, %s) != (%q, %s)", run, h, bodyHash, firstHeader, firstHash)
 		}
 	}
+}
+
+// TRAFFIC-005: typed nil slices/maps must compare equal to untyped nil, and
+// equality between slices or maps must return a clean VM error instead of panicking.
+func TestValuesEqualTypedNilAndUncomparable(t *testing.T) {
+	t.Run("isNilValue_covers_all_slice_and_map_types", func(t *testing.T) {
+		for _, v := range []any{
+			nil,
+			[]byte(nil),
+			[]any(nil),
+			[]string(nil),
+			map[string]any(nil),
+			map[string][]string(nil),
+		} {
+			if !isNilValue(v) {
+				t.Fatalf("isNilValue(%T(nil)) = false, want true", v)
+			}
+		}
+		for _, v := range []any{
+			[]byte{},
+			[]any{},
+			[]string{},
+			map[string]any{},
+			map[string][]string{},
+			0,
+			"",
+			false,
+		} {
+			if isNilValue(v) {
+				t.Fatalf("isNilValue(%#v) = true, want false", v)
+			}
+		}
+	})
+
+	t.Run("typed_nil_equals_untyped_nil_in_hook", func(t *testing.T) {
+		src := `package hook
+func OnRequest(req *Request) error {
+	var b []byte
+	var s []any
+	var m map[string]any
+	if b == nil && nil == b && s == nil && m == nil {
+		req.SetHeader("X-Nil-OK", "yes")
+	}
+	if b != nil || s != nil || m != nil {
+		req.SetHeader("X-Nil-Bad", "1")
+	}
+	nb := []byte{}
+	nm := map[string]any{}
+	if nb == nil || nm == nil {
+		req.SetHeader("X-NonNil-Bad", "1")
+	}
+	if nb != nil && nm != nil {
+		req.SetHeader("X-NonNil-OK", "yes")
+	}
+	return nil
+}`
+		prog, err := Compile("request", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &Request{}
+		if err := prog.RunRequest(context.Background(), req, RunOptions{}); err != nil {
+			t.Fatalf("RunRequest: %v", err)
+		}
+		if got := req.Headers["X-Nil-Ok"]; len(got) != 1 || got[0] != "yes" {
+			t.Fatalf("X-Nil-Ok = %v, headers=%v", got, req.Headers)
+		}
+		if got := req.Headers["X-Nonnil-Ok"]; len(got) != 1 || got[0] != "yes" {
+			t.Fatalf("X-Nonnil-Ok = %v, headers=%v", got, req.Headers)
+		}
+		if len(req.Headers["X-Nil-Bad"]) != 0 || len(req.Headers["X-Nonnil-Bad"]) != 0 {
+			t.Fatalf("unexpected bad headers: %v", req.Headers)
+		}
+	})
+
+	t.Run("comparing_slices_or_maps_returns_vm_error_not_panic", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+		}{
+			{"two_byte_slices", `package hook; func OnRequest(req *Request) error { a := []byte("x"); b := []byte("x"); if a == b {}; return nil }`},
+			{"two_any_slices", `package hook; func OnRequest(req *Request) error { a := []any{1}; b := []any{1}; if a != b {}; return nil }`},
+			{"two_maps", `package hook; func OnRequest(req *Request) error { a := map[string]any{"k": 1}; b := map[string]any{"k": 1}; if a == b {}; return nil }`},
+			{"two_nil_slices", `package hook; func OnRequest(req *Request) error { var a []byte; var b []byte; if a == b {}; return nil }`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, err := Compile("request", tc.src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = prog.RunRequest(context.Background(), &Request{}, RunOptions{})
+				if err == nil {
+					t.Fatalf("%s: expected error, got nil", tc.name)
+				}
+				var pe *PanicError
+				if errors.As(err, &pe) {
+					t.Fatalf("%s: got PanicError (%v), want clean VM error", tc.name, pe)
+				}
+			})
+		}
+	})
+}
+
+// R4-TRF-02: boundedRegexpReplaceAll must compute exact expanded replacement
+// length instead of rejecting valid capture-group / $$ replacements under
+// tight MaxMemory.
+func TestBoundedRegexpReplaceAllExactLength(t *testing.T) {
+	// With MaxMemory=4096 and a ~1500-byte match, coarse numDollars*matchLen
+	// would estimate 3*1500=4500 > rem and fail with ErrMemoryLimit even though
+	// the replacement shrinks to "HDR-$".
+	src := `package hook
+import "regexp"
+func OnRequest(req *Request) error {
+	s := regexp.ReplaceAllString("^(?P<h>HDR):a+$", string(req.Body), "${h}-$$")
+	req.Body = []byte(s)
+	return nil
+}`
+	prog, err := Compile("request", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append([]byte("HDR:"), bytes.Repeat([]byte("a"), 1500)...)
+	req := &Request{Body: body}
+	// Budget allows compile + string(req.Body) (~1500) + small expansion ("HDR-$"),
+	// but is well below coarse numDollars*matchLen (3*1504 = 4512).
+	if err := prog.RunRequest(context.Background(), req, RunOptions{MaxMemory: 4096 + regexpCompileCost}); err != nil {
+		t.Fatalf("valid shrinking capture/$$ replace failed under MaxMemory: %v", err)
+	}
+	if string(req.Body) != "HDR-$" {
+		t.Fatalf("Body = %q, want %q", string(req.Body), "HDR-$")
+	}
+
+	// Truly overflowing expansion must still fail cleanly with ErrMemoryLimit.
+	bombSrc := `package hook
+import "regexp"
+func OnRequest(req *Request) error {
+	req.Body = []byte(regexp.ReplaceAllString(".*", string(req.Body), "$0$0$0$0"))
+	return nil
+}`
+	bombProg, err := Compile("request", bombSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bombReq := &Request{Body: bytes.Repeat([]byte("x"), 2000)}
+	err = bombProg.RunRequest(context.Background(), bombReq, RunOptions{MaxMemory: 4096 + regexpCompileCost})
+	if !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("overflowing backref replace err = %v, want ErrMemoryLimit", err)
+	}
+
+	// Exact parity between expandedLen and stdlib re.ExpandString.
+	re := regexp.MustCompile(`(?P<k>foo)(?P<opt>bar)?|(?P<k>qux)`)
+	for _, sample := range []string{"foo", "foobar", "qux"} {
+		m := re.FindStringSubmatchIndex(sample)
+		names := re.SubexpNames()
+		for _, repl := range []string{"", "x", "$$", "end$", "$0", "$1", "$2", "$99", "$01", "${k}", "${opt}", "${missing}", "${bad", "$!"} {
+			want := len(re.ExpandString(nil, repl, sample, m))
+			got, ok := expandedLen(names, repl, m, int64(want))
+			if !ok || int(got) != want {
+				t.Errorf("sample=%q repl=%q: expandedLen=%d,%v want %d,true", sample, repl, got, ok, want)
+			}
+			if want > 0 {
+				if _, ok := expandedLen(names, repl, m, int64(want-1)); ok {
+					t.Errorf("sample=%q repl=%q: limit=%d unexpectedly succeeded", sample, repl, want-1)
+				}
+			}
+		}
+	}
+}
+
+// R5-TRF-03: boundedRegexpReplaceAll must scan matches incrementally (no up-front
+// FindAllStringSubmatchIndex OOM) while preserving stdlib ReplaceAllString
+// semantics, and strings.Split must charge memory budget before calling strings.Split.
+func TestHookVMBoundedRegexpIncrementalAndSplitPrecharge(t *testing.T) {
+	t.Run("400_capture_groups_empty_match_bounded", func(t *testing.T) {
+		src := `package hook
+import (
+	"regexp"
+	"strings"
+)
+func OnRequest(req *Request) error {
+	pat := strings.Repeat("()", 400)
+	_ = regexp.ReplaceAllString(pat, string(req.Body), "${1}X")
+	return nil
+}`
+		prog, err := Compile("request", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &Request{Body: bytes.Repeat([]byte("a"), 1<<20)}
+		err = prog.RunRequest(context.Background(), req, RunOptions{})
+		if !errors.Is(err, ErrMemoryLimit) && !errors.Is(err, ErrStepLimit) {
+			t.Fatalf("err = %v, want ErrMemoryLimit or ErrStepLimit", err)
+		}
+	})
+
+	t.Run("strings_split_precharged_before_alloc", func(t *testing.T) {
+		// 1 MiB split on "" would allocate 16 MiB ([]string) + 16 MiB ([]any) = 32 MiB
+		// if strings.Split ran before checking MaxMemory (4 MiB default).
+		emptySepSrc := `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	_ = strings.Split(string(req.Body), "")
+	return nil
+}`
+		prog, err := Compile("request", emptySepSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &Request{Body: bytes.Repeat([]byte("a"), 1<<20)}
+		err = prog.RunRequest(context.Background(), req, RunOptions{})
+		if !errors.Is(err, ErrMemoryLimit) {
+			t.Fatalf("strings.Split(1MiB, \"\") err = %v, want ErrMemoryLimit", err)
+		}
+
+		// Non-empty separator producing too many parts must also fail before splitting.
+		commaSepSrc := `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	_ = strings.Split(string(req.Body), ",")
+	return nil
+}`
+		prog2, err := Compile("request", commaSepSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req2 := &Request{Body: bytes.Repeat([]byte(","), 200_000)}
+		err = prog2.RunRequest(context.Background(), req2, RunOptions{})
+		if !errors.Is(err, ErrMemoryLimit) {
+			t.Fatalf("strings.Split(200k commas, \",\") err = %v, want ErrMemoryLimit", err)
+		}
+
+		// Valid small splits (empty sep with multi-byte UTF-8 and normal sep) still work.
+		okSrc := `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	runes := strings.Split("aé🎉", "")
+	parts := strings.Split("x,y,z", ",")
+	req.SetHeader("X-Runes", strings.Join(runes, "|"))
+	req.SetHeader("X-Parts", strings.Join(parts, "|"))
+	return nil
+}`
+		prog3, err := Compile("request", okSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req3 := &Request{}
+		if err := prog3.RunRequest(context.Background(), req3, RunOptions{}); err != nil {
+			t.Fatalf("valid strings.Split failed: %v", err)
+		}
+		if got := req3.Headers["X-Runes"]; len(got) != 1 || got[0] != "a|é|🎉" {
+			t.Fatalf("X-Runes = %v, want [a|é|🎉]", got)
+		}
+		if got := req3.Headers["X-Parts"]; len(got) != 1 || got[0] != "x|y|z" {
+			t.Fatalf("X-Parts = %v, want [x|y|z]", got)
+		}
+	})
+
+	t.Run("regexp_replace_stdlib_parity", func(t *testing.T) {
+		cases := []struct {
+			pat, s, repl string
+		}{
+			{"^", "abc", "X"},
+			{"^foo|bar", "foobar\nfoo bar", "[$0]"},
+			{"(?m)^(\\w+)", "one\ntwo\nthree", "<$1>"},
+			{"(?m)^$", "a\n\nb", "EMPTY"},
+			{`\b`, "foo bar", "|"},
+			{`\B(\w+)\B`, "foobar baz", "[$1]"},
+			{"a*", "ab", "X"},
+			{"a*", "aba", "[$0]"},
+			{"", "é🎉a", "|"},
+			{"()", "café🎉", "$1|"},
+		}
+		for _, tc := range cases {
+			re := regexp.MustCompile(tc.pat)
+			want := re.ReplaceAllString(tc.s, tc.repl)
+			v := &vm{ctx: context.Background(), maxSteps: DefaultMaxSteps, memLimit: DefaultMaxMemory}
+			got := v.boundedRegexpReplaceAll(re, tc.s, tc.repl)
+			if got != want {
+				t.Errorf("boundedRegexpReplaceAll(%q, %q, %q) = %q, want %q", tc.pat, tc.s, tc.repl, got, want)
+			}
+		}
+	})
 }

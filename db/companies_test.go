@@ -476,3 +476,76 @@ func TestMalformedIPAssetWarningTextCountsOmitted(t *testing.T) {
 		t.Fatalf("5 assets with 5 named should have no suffix, got %q", got)
 	}
 }
+
+// TestListCompaniesBulkLoadsScopes verifies DB-008: ListCompanies loads scope
+// rules in a single bulk query and attaches them to each company matching
+// GetScope (preserving per-company order and non-nil empty slices).
+func TestListCompaniesBulkLoadsScopes(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+	cs := d.Companies()
+
+	stamp := time.Now().UnixNano()
+	idMulti, _, err := cs.UpsertCompany(fmt.Sprintf("BulkScopeMulti-%d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupCompany(d, idMulti)
+	idOne, _, err := cs.UpsertCompany(fmt.Sprintf("BulkScopeOne-%d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupCompany(d, idOne)
+	idEmpty, _, err := cs.UpsertCompany(fmt.Sprintf("BulkScopeEmpty-%d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupCompany(d, idEmpty)
+
+	if added, _, invalid, errs := cs.AddScope(idMulti, []string{
+		fmt.Sprintf("m1-%d.example", stamp),
+		fmt.Sprintf("m2-%d.example", stamp),
+		"198.51.100.0/24",
+	}, "bulk"); added != 3 || invalid != 0 {
+		t.Fatalf("AddScope multi: added=%d invalid=%d errs=%v", added, invalid, errs)
+	}
+	if added, _, invalid, errs := cs.AddScope(idOne, []string{
+		fmt.Sprintf("o1-%d.example", stamp),
+	}, "bulk"); added != 1 || invalid != 0 {
+		t.Fatalf("AddScope one: added=%d invalid=%d errs=%v", added, invalid, errs)
+	}
+
+	list, err := cs.ListCompanies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[int64]*CompanyWithScope, len(list))
+	for _, c := range list {
+		byID[c.ID] = c
+	}
+
+	for _, id := range []int64{idMulti, idOne, idEmpty} {
+		got, ok := byID[id]
+		if !ok {
+			t.Fatalf("company %d missing from ListCompanies", id)
+		}
+		if got.Scope == nil {
+			t.Fatalf("company %d Scope is nil, want non-nil slice", id)
+		}
+		want, err := cs.GetScope(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Scope) != len(want) {
+			t.Fatalf("company %d scope len=%d, want %d", id, len(got.Scope), len(want))
+		}
+		for i := range want {
+			if got.Scope[i] != want[i] {
+				t.Fatalf("company %d scope[%d]=%+v, want %+v", id, i, got.Scope[i], want[i])
+			}
+		}
+	}
+}

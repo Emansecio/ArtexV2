@@ -52,7 +52,14 @@ export default function MCPPage() {
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
 
   const [open, setOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState<MCPServer | null>(null); // null = add mode
+  const [editingId, setEditingId] = React.useState<number | null>(null); // null = add mode
+  const editing = React.useMemo(
+    () => (editingId === null ? null : (servers.find((s) => s.id === editingId) ?? null)),
+    [editingId, servers],
+  );
+  const editingIdRef = React.useRef<number | null>(null);
+  editingIdRef.current = editingId;
+  const toolsReqSeqRef = React.useRef(0);
   const [tab, setTab] = React.useState<"config" | "tools">("config");
   const [form, setForm] = React.useState<FormState>(emptyForm);
   const [saving, setSaving] = React.useState(false);
@@ -60,23 +67,52 @@ export default function MCPPage() {
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
 
+  React.useEffect(() => {
+    return () => {
+      toolsReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadSeqRef = React.useRef(0);
+
   const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
+    const seq = ++loadSeqRef.current;
+    api
+      .agents()
+      .then((items) => {
+        if (seq === loadSeqRef.current) setAgents(items);
+      })
+      .catch(() => {});
     api
       .mcpServers()
-      .then((ss) => {
+      .then(async (ss) => {
+        if (seq !== loadSeqRef.current) return;
         setServers(ss);
-        ss.forEach((s) =>
-          api
-            .resourceVisibility("mcp", s.id)
-            .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
+        const results = await Promise.allSettled(
+          ss.map((s) => api.resourceVisibility("mcp", s.id).then((ids) => [s.id, ids] as const)),
         );
+        if (seq !== loadSeqRef.current) return;
+        setVisibility((prev) => {
+          const next: Record<number, string[]> = {};
+          for (let i = 0; i < ss.length; i++) {
+            const r = results[i];
+            const id = ss[i].id;
+            if (r.status === "fulfilled") {
+              next[id] = r.value[1];
+            } else if (prev[id] !== undefined) {
+              next[id] = prev[id];
+            }
+          }
+          return next;
+        });
       })
       .catch(() => {});
   }, []);
   React.useEffect(() => {
     load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load]);
 
   function setF(patch: Partial<FormState>) {
@@ -103,15 +139,21 @@ export default function MCPPage() {
   }
 
   function openAdd() {
-    setEditing(null);
+    toolsReqSeqRef.current += 1;
+    editingIdRef.current = null;
+    setEditingId(null);
     setForm(emptyForm);
     setTools([]);
+    setToolsLoading(false);
+    setRefreshing(false);
     setTab("config");
     setOpen(true);
   }
 
   function openEdit(s: MCPServer) {
-    setEditing(s);
+    toolsReqSeqRef.current += 1;
+    editingIdRef.current = s.id;
+    setEditingId(s.id);
     setForm({
       name: s.name,
       transport: s.transport,
@@ -122,19 +164,27 @@ export default function MCPPage() {
       insecure: s.insecure ?? false,
       timeoutSeconds: s.timeout_seconds ? String(s.timeout_seconds) : "",
     });
+    setTools([]);
+    setRefreshing(false);
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
+    const seq = ++toolsReqSeqRef.current;
     setToolsLoading(true);
     try {
-      setTools(await api.mcpTools(id));
+      const found = await api.mcpTools(id);
+      if (seq !== toolsReqSeqRef.current || editingIdRef.current !== id) return;
+      setTools(found);
     } catch {
+      if (seq !== toolsReqSeqRef.current || editingIdRef.current !== id) return;
       setTools([]);
     } finally {
-      setToolsLoading(false);
+      if (seq === toolsReqSeqRef.current && editingIdRef.current === id) {
+        setToolsLoading(false);
+      }
     }
   }
 
@@ -151,6 +201,7 @@ export default function MCPPage() {
       toast.error(t("Please fill in the remote URL"));
       return;
     }
+    const target = editing;
     setSaving(true);
     try {
       const base =
@@ -174,13 +225,13 @@ export default function MCPPage() {
               insecure: false,
             };
       await api.saveMcpServer({
-        ...(editing ? { id: editing.id } : {}),
+        ...(target ? { id: target.id } : {}),
         name: form.name.trim(),
-        enabled: editing ? editing.enabled : true,
+        enabled: target ? target.enabled : true,
         ...base,
       });
-      toast.success(editing ? t("Saved") : t("MCP server added"));
-      if (!editing) setOpen(false);
+      toast.success(target ? t("Saved") : t("MCP server added"));
+      if (!target) setOpen(false);
       load();
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
@@ -191,16 +242,23 @@ export default function MCPPage() {
 
   async function refreshTools() {
     if (!editing) return;
+    const serverId = editing.id;
+    const seq = ++toolsReqSeqRef.current;
+    setToolsLoading(false);
     setRefreshing(true);
     try {
-      const found = await api.refreshMcpServer(editing.id);
+      const found = await api.refreshMcpServer(serverId);
+      if (seq !== toolsReqSeqRef.current || editingIdRef.current !== serverId) return;
       setTools(found);
       toast.success(t("Found {count} tools", { count: found.length }));
       load();
     } catch (e) {
+      if (seq !== toolsReqSeqRef.current || editingIdRef.current !== serverId) return;
       toast.error(t("Refresh failed: {error}", { error: (e as Error).message }));
     } finally {
-      setRefreshing(false);
+      if (seq === toolsReqSeqRef.current && editingIdRef.current === serverId) {
+        setRefreshing(false);
+      }
     }
   }
 
@@ -208,6 +266,12 @@ export default function MCPPage() {
     try {
       await api.deleteMcpServer(s.id);
       toast.success(t("Deleted: {name}", { name: s.name }));
+      toolsReqSeqRef.current += 1;
+      editingIdRef.current = null;
+      setEditingId(null);
+      setTools([]);
+      setToolsLoading(false);
+      setRefreshing(false);
       setOpen(false);
       load();
     } catch (e) {
@@ -228,6 +292,7 @@ export default function MCPPage() {
     const on = (visibility[serverId] ?? []).includes(agentId);
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
+      loadSeqRef.current += 1;
       toast.success(
         on
           ? t("Revoked visibility from \"{agent}\"", { agent: agentName })
@@ -462,7 +527,17 @@ export default function MCPPage() {
         ))}
       </div>
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            toolsReqSeqRef.current += 1;
+            setToolsLoading(false);
+            setRefreshing(false);
+          }
+          setOpen(nextOpen);
+        }}
+      >
         <SheetContent
           side="right"
           className="w-full data-[side=right]:sm:max-w-lg"

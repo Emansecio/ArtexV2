@@ -130,3 +130,72 @@ test("clearsForFreshActivities skips already-seen activities so stale catch-up/p
   ds.appendStreamDeltas(commitClears, []);
   assert.equal(ds.__peek("conv:42"), null);
 });
+
+test("planZeroCatchUp marks already-seen seqs non-fresh so live deltas survive while missed seqs still merge (R2-WEB-02)", () => {
+  const ds = loadDeltaStoreModule();
+  ds.clearAllStreamDeltas();
+
+  // Live WS already delivered seq 2 and is streaming text deltas for seq 3 while
+  // catchUpFromZero (since=0) was in flight and returned seq 1 (pre-subscribe gap) and seq 2.
+  ds.appendStreamDeltas([], [{ key: "main:0", kind: "text", text: "Live turn streaming..." }]);
+
+  const plan = ds.planZeroCatchUp(2, 2, [
+    { seq: 1, kind: "text" },
+    { seq: 2, kind: "tool_use" },
+  ]);
+  assert.equal(plan.nextCursor, 2);
+  assert.deepEqual(plan.entries, [
+    { act: { seq: 1, kind: "text" }, fresh: false },
+    { act: { seq: 2, kind: "tool_use" }, fresh: false },
+  ]);
+
+  // Applying only fresh entries' delta clears leaves live streaming deltas intact.
+  const clears = [];
+  for (const entry of plan.entries) {
+    if (!entry.fresh) continue;
+    const clearKind = ds.clearKindForActivity(entry.act.kind);
+    if (clearKind) clears.push({ key: "main:0", kind: clearKind });
+  }
+  assert.deepEqual(clears, []);
+  ds.appendStreamDeltas(clears, []);
+  assert.deepEqual(ds.__peek("main:0"), { kind: "text", text: "Live turn streaming..." });
+
+  // A genuinely fresh item (seq 3 > seenCursor 2) advances cursor and clears its matching delta.
+  const freshPlan = ds.planZeroCatchUp(2, 1, [
+    { seq: 2, kind: "tool_use" },
+    { seq: 3, kind: "text" },
+  ]);
+  assert.equal(freshPlan.nextCursor, 3);
+  assert.deepEqual(
+    freshPlan.entries.map((e) => [e.act.seq, e.fresh]),
+    [
+      [2, false],
+      [3, true],
+    ],
+  );
+});
+
+test("taskDeltaSessionKey routes mainagent deltas to frame main_seg (including 0) or fallback activeMainSeg (R4-WEB-01)", () => {
+  const ds = loadDeltaStoreModule();
+  ds.clearAllStreamDeltas();
+
+  assert.equal(ds.taskDeltaSessionKey({ intent_id: 42, worker: "work#1", kind: "text", text: "a" }, 3), "intent:42");
+  assert.equal(ds.taskDeltaSessionKey({ worker: "planner", kind: "thinking", text: "b" }, 3), "plan");
+  // Explicit main_seg=0 must win over non-zero fallbackMainSeg (e.g. currentSeg=2).
+  assert.equal(ds.taskDeltaSessionKey({ worker: "mainagent", main_seg: 0, kind: "text", text: "c" }, 2), "main:0");
+  assert.equal(ds.taskDeltaSessionKey({ worker: "mainagent", main_seg: 1, kind: "text", text: "d" }, 2), "main:1");
+  // Omitted main_seg falls back to activeMainSegRef.current.
+  assert.equal(ds.taskDeltaSessionKey({ worker: "mainagent", kind: "text", text: "e" }, 0), "main:0");
+  assert.equal(ds.taskDeltaSessionKey({ worker: "mainagent", kind: "text", text: "f" }, 2), "main:2");
+
+  // Streaming into segment 0 and clearing segment 0 on commit/result does not touch segment 2.
+  const seg0Key = ds.taskDeltaSessionKey({ worker: "mainagent", main_seg: 0, kind: "text", text: "hello" }, 2);
+  ds.appendStreamDeltas([], [
+    { key: seg0Key, kind: "text", text: "hello" },
+    { key: "main:2", kind: "text", text: "other" },
+  ]);
+  assert.deepEqual(ds.__peek("main:0"), { kind: "text", text: "hello" });
+  ds.appendStreamDeltas([{ key: "main:0", kind: ds.clearKindForActivity("result") }], []);
+  assert.equal(ds.__peek("main:0"), null);
+  assert.deepEqual(ds.__peek("main:2"), { kind: "text", text: "other" });
+});

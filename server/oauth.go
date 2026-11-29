@@ -121,6 +121,10 @@ func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prov := strings.TrimSpace(req.Provider)
+	if prov == oauth.ProviderAnthropic {
+		writeErr(w, 400, `direct Anthropic OAuth has been consolidated into Claude Code CLI ("claude-cli")`)
+		return
+	}
 	res, err := s.ensureOAuth().StartLogin(prov)
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -140,6 +144,10 @@ func (s *Server) oauthComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prov := strings.TrimSpace(req.Provider)
+	if prov == oauth.ProviderAnthropic {
+		writeErr(w, 400, `direct Anthropic OAuth has been consolidated into Claude Code CLI ("claude-cli")`)
+		return
+	}
 	st, err := s.ensureOAuth().CompleteManual(r.Context(), prov, req.Input)
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -147,6 +155,9 @@ func (s *Server) oauthComplete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateModelCatalogCache(prov)
 	s.invalidateProfileAgents()
+	if !s.reapplyActiveProfile() {
+		s.wakeRunnableTasks()
+	}
 	writeJSON(w, 200, st)
 }
 
@@ -165,6 +176,9 @@ func (s *Server) oauthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if prov == oauth.ProviderAntigravity {
 		llm.ShutdownAntigravityAccount("")
+	}
+	if prov == oauth.ProviderClaudeCLI {
+		llm.ShutdownClaudeCLIPool()
 	}
 	s.invalidateModelCatalogCache(prov)
 	s.invalidateProfileAgents()

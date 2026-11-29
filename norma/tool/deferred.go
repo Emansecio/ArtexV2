@@ -274,11 +274,14 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 					" is not unlocked in this session — load the skill that provides it first."), nil
 			}
 			params := args.Params
-			if len(params) == 0 {
+			if len(params) == 0 || string(params) == "null" {
 				params = json.RawMessage("{}")
 			}
-			if err := ValidateInput(t.InputSchema(), params); err != nil {
-				return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
+			rawInput, ok := t.(interface{ AcceptsRawInput() bool })
+			if !(ok && rawInput.AcceptsRawInput()) {
+				if err := ValidateInput(t.InputSchema(), params); err != nil {
+					return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
+				}
 			}
 			return t.Call(ctx, params, tc)
 		},

@@ -7,8 +7,9 @@ import (
 )
 
 var (
-	colOAuthAccess  = secretColumn{"oauth_credentials", "access_token", false, ""}
-	colOAuthRefresh = secretColumn{"oauth_credentials", "refresh_token", false, ""}
+	colOAuthAccess  = secretColumn{table: "oauth_credentials", col: "access_token"}
+	colOAuthRefresh = secretColumn{table: "oauth_credentials", col: "refresh_token"}
+	colOAuthIDToken = secretColumn{table: "oauth_credentials", col: "id_token"}
 )
 
 // GetOAuthCredential loads and decrypts one provider's OAuth credential, or nil if absent.
@@ -30,6 +31,9 @@ func (d *DB) GetOAuthCredential(provider string) (*oauth.Credential, error) {
 	if c.RefreshToken, err = openSecret(colOAuthRefresh, c.RefreshToken); err != nil {
 		return nil, err
 	}
+	if c.IDToken, err = openSecret(colOAuthIDToken, c.IDToken); err != nil {
+		return nil, err
+	}
 	return &c, nil
 }
 
@@ -40,6 +44,10 @@ func (d *DB) UpsertOAuthCredential(c *oauth.Credential) error {
 		return err
 	}
 	refresh, err := sealSecret(colOAuthRefresh, c.RefreshToken)
+	if err != nil {
+		return err
+	}
+	idToken, err := sealSecret(colOAuthIDToken, c.IDToken)
 	if err != nil {
 		return err
 	}
@@ -55,7 +63,7 @@ func (d *DB) UpsertOAuthCredential(c *oauth.Credential) error {
 		   scopes=EXCLUDED.scopes,
 		   expires_at=EXCLUDED.expires_at,
 		   updated_at=EXCLUDED.updated_at`,
-		c.Provider, c.ClientID, access, refresh, c.IDToken, c.AccountHint, c.Scopes, c.ExpiresAt, c.UpdatedAt,
+		c.Provider, c.ClientID, access, refresh, idToken, c.AccountHint, c.Scopes, c.ExpiresAt, c.UpdatedAt,
 	)
 	return err
 }

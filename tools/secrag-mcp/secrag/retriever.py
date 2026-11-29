@@ -270,14 +270,23 @@ class HybridRetriever:
         if q_cves and src is None:
             for cve_id in sorted(q_cves)[:2]:
                 try:
-                    lk = self.store.lookup_cve(cve_id, limit=6)
+                    lk = self.store.lookup_cve(cve_id, limit=6, category=cat)
                     for m in lk.get("matches") or []:
+                        if cat and (m.get("category") or "").strip().lower() != cat:
+                            continue
                         sec_id = m.get("section_id")
+                        doc_id = m.get("doc_id")
                         if sec_id:
-                            row = self.store.conn.execute(
-                                "SELECT id FROM chunks WHERE section_id = ? ORDER BY id ASC LIMIT 1",
-                                (sec_id,),
-                            ).fetchone()
+                            if doc_id is not None:
+                                row = self.store.conn.execute(
+                                    "SELECT id FROM chunks WHERE doc_id = ? AND section_id = ? ORDER BY id ASC LIMIT 1",
+                                    (doc_id, sec_id),
+                                ).fetchone()
+                            else:
+                                row = self.store.conn.execute(
+                                    "SELECT id FROM chunks WHERE section_id = ? ORDER BY id ASC LIMIT 1",
+                                    (sec_id,),
+                                ).fetchone()
                             if row is not None:
                                 cve_direct_ids.append(int(row["id"]))
                 except Exception:

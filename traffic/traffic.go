@@ -292,7 +292,14 @@ type Traffic struct {
 	transparentMu sync.Mutex
 	transparent   *transparentServer
 
+	// sink is the go-mitmproxy addon registered on proxy; held so sweepSnapshots
+	// can clean up finished streams whose End hook never fired.
+	sink *sink
+
 	// Async batched exchange writer (decouples SQLite/blob I/O from proxy response path).
+	// recMu synchronizes recordViews enqueueing (RLock) with Close closing t.closed (Lock)
+	// so no producer can enqueue after recordLoop drains or write after Close begins.
+	recMu         sync.RWMutex
 	recCh         chan recItem
 	recPending    atomic.Int64
 	recWg         sync.WaitGroup
@@ -372,7 +379,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
 		return !t.tunneling(hostOnly(req.Host))
 	})
-	p.AddAddon(&sink{t: t})
+	sk := &sink{t: t}
+	t.sink = sk
+	p.AddAddon(sk)
 	t.proxy = p
 	t.recWg.Go(t.recordLoop)
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
@@ -592,7 +601,11 @@ func (t *Traffic) Close() error {
 		_ = t.proxy.Close()
 	}
 	if t.closed != nil {
-		t.closeOnce.Do(func() { close(t.closed) })
+		t.closeOnce.Do(func() {
+			t.recMu.Lock()
+			close(t.closed)
+			t.recMu.Unlock()
+		})
 	}
 	t.socksMu.Lock()
 	srv := t.socks
@@ -636,7 +649,7 @@ type sink struct {
 	t       *Traffic
 	paced   sync.Map // ClientConn.Id of a marked connection -> struct{}
 	streams sync.Map // *mproxy.Flow of a live WebSocket/SSE stream -> *streamState (stream.go)
-	bypass  sync.Map // flowKey of a replay flow bypassing rewrite rules -> struct{}
+	bypass  sync.Map // flowKey of a replay flow bypassing rewrite rules -> <-chan struct{} (f.Done())
 }
 
 // maybePassthrough marks a host to be tunneled transparently on the next
@@ -792,23 +805,31 @@ func cloneResponseView(rs responseView) responseView {
 // recordViews enqueues one exchange to the background batch writer when the proxy
 // store is open, keeping SQLite transactions and blob writes off the MITM response path.
 func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.TraceLine) {
+	if t.recCh == nil {
+		t.writeBatch([]pendingRecord{{
+			rq:    cloneRequestView(rq),
+			rs:    cloneResponseView(rs),
+			lines: slices.Clone(lines),
+			now:   time.Now(),
+		}})
+		return
+	}
+	if t.stopping() {
+		return
+	}
 	rec := pendingRecord{
 		rq:    cloneRequestView(rq),
 		rs:    cloneResponseView(rs),
 		lines: slices.Clone(lines),
 		now:   time.Now(),
 	}
-	if t.recCh == nil || t.stopping() {
-		t.writeBatch([]pendingRecord{rec})
+	t.recMu.RLock()
+	defer t.recMu.RUnlock()
+	if t.stopping() {
 		return
 	}
 	t.recPending.Add(1)
-	select {
-	case t.recCh <- recItem{rec: &rec}:
-	case <-t.closed:
-		t.recPending.Add(-1)
-		t.writeBatch([]pendingRecord{rec})
-	}
+	t.recCh <- recItem{rec: &rec}
 }
 
 func (t *Traffic) flushPending() {
@@ -1078,24 +1099,35 @@ type storedBody struct {
 // are handed to the full-text index in full (up to maxIndexBody) — indexing is
 // independent of where the bytes end up.
 func (t *Traffic) spill(body []byte, contentType string) storedBody {
-	return t.spillAt(body, contentType, maxInlineBody)
+	return t.spillAt(body, contentType, maxInlineBody, true)
 }
 
-// spillAt is spill with the inline threshold as a parameter: bodies up to
-// maxInline stay inline. Stream messages use a much lower one (maxStreamInline).
-func (t *Traffic) spillAt(body []byte, contentType string, maxInline int) storedBody {
+// spillNoIndex is like spill but skips building FTS index text for bodies that
+// are never inserted into ex_fts (e.g. rewrite trace values).
+func (t *Traffic) spillNoIndex(body []byte, contentType string) storedBody {
+	return t.spillAt(body, contentType, maxInlineBody, false)
+}
+
+// spillAt is spill with the inline threshold and FTS indexing toggle as
+// parameters: bodies up to maxInline stay inline, and wantIndex controls
+// whether collapseIndexRuns builds FTS index text. Stream messages use a much
+// lower threshold (maxStreamInline) and do not index into ex_fts.
+func (t *Traffic) spillAt(body []byte, contentType string, maxInline int, wantIndex bool) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
 	}
+	if len(body) <= maxInline {
+		if !wantIndex || isBinaryBody(contentType, body) {
+			return storedBody{inline: body}
+		}
+		return storedBody{inline: body, index: collapseIndexRuns(clipBytes(body, maxIndexBody))}
+	}
 	text := !isBinaryBody(contentType, body)
 	indexText := func() string {
-		if !text {
+		if !wantIndex || !text {
 			return ""
 		}
 		return collapseIndexRuns(clipBytes(body, maxIndexBody))
-	}
-	if len(body) <= maxInline {
-		return storedBody{inline: body, index: indexText()}
 	}
 
 	sum := sha256.Sum256(body)

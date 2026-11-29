@@ -448,6 +448,7 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 // Channel response bodies can be very long (especially when a generic webhook hits a
 // self-hosted service); not truncating would bloat the history list payload.
 func truncateNotifyError(msg string) string {
+	msg = utf8Clean(msg)
 	const max = 500
 	if len(msg) <= max {
 		return msg

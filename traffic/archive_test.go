@@ -5,11 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
@@ -447,5 +450,201 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 		if _, err := tr.ImportArchive(dir); err == nil || !strings.Contains(err.Error(), "unsupported traffic archive version") {
 			t.Fatalf("ImportArchive(version=%d) err = %v, want unsupported version error", ver, err)
 		}
+	}
+}
+
+// TRAFFIC-002: ExportHosts must not open a nested DB query inside rows.Next()
+// and must batch rewrite rule provenance. Constraining SQLite to 1 open
+// connection proves there is no nested-connection deadlock.
+func TestExportHostsSinglePoolConnNoDeadlockAndBatchedRewrites(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	const host = "single-conn.example"
+	legacyRel := "legacy-single"
+	if err := os.MkdirAll(filepath.Join(tr.dir, legacyRel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.dir, legacyRel, "request.http"), []byte("GET /old HTTP/1.1\nHost: "+host), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.dir, legacyRel, "response.http"), []byte("HTTP/1.1 200 OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	insertEx := func(id string, ts int64, legacyPath string, withBody bool) {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ts, host, "GET", "/"+id, "https://"+host+"/"+id, 200, "text/plain", 0, 2, legacyPath); err != nil {
+			t.Fatal(err)
+		}
+		if withBody {
+			if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES(?,?,?,?,?)`, id, "GET /"+id+" HTTP/1.1", []byte("rq"), "HTTP 200", []byte("ok")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	insertEx("ex-1-plain", 1, "", true)
+	insertEx("ex-2-rewritten", 2, "", true)
+	insertEx("ex-3-null-rule", 3, "", true)
+	insertEx("ex-4-legacy", 4, legacyRel, false)
+
+	for _, q := range []struct {
+		exID    string
+		seq     int
+		ruleID  any
+		outcome string
+	}{
+		{"ex-2-rewritten", 0, 9, "applied"},
+		{"ex-2-rewritten", 1, 3, "applied"},
+		{"ex-2-rewritten", 2, 9, "applied"},
+		{"ex-2-rewritten", 3, 5, "skipped"},
+		{"ex-3-null-rule", 0, nil, "applied"},
+		{"ex-1-plain", 0, 1, "skipped"},
+	} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome) VALUES(?,?,'request',?,?)`,
+			q.exID, q.seq, q.ruleID, q.outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tr.DB().SetMaxOpenConns(1)
+
+	archiveDir := filepath.Join(t.TempDir(), "out")
+	done := make(chan error, 1)
+	var count int64
+	go func() {
+		var exportErr error
+		count, exportErr = tr.ExportHosts([]string{host}, archiveDir)
+		done <- exportErr
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ExportHosts with MaxOpenConns(1) failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExportHosts deadlocked with MaxOpenConns(1)")
+	}
+	if count != 4 {
+		t.Fatalf("exported count = %d, want 4", count)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(archiveDir, "traffic.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap ArchiveSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]ArchiveExchange{}
+	for _, ex := range snap.Exchanges {
+		byID[ex.ID] = ex
+	}
+	if byID["ex-1-plain"].Rewritten {
+		t.Fatalf("ex-1-plain unexpectedly rewritten: %+v", byID["ex-1-plain"])
+	}
+	if !byID["ex-2-rewritten"].Rewritten || !slices.Equal(byID["ex-2-rewritten"].RewriteRuleIDs, []int64{3, 9}) {
+		t.Fatalf("ex-2-rewritten = (%v, %v), want (true, [3 9])", byID["ex-2-rewritten"].Rewritten, byID["ex-2-rewritten"].RewriteRuleIDs)
+	}
+	if !byID["ex-3-null-rule"].Rewritten || len(byID["ex-3-null-rule"].RewriteRuleIDs) != 0 {
+		t.Fatalf("ex-3-null-rule = (%v, %v), want (true, nil)", byID["ex-3-null-rule"].Rewritten, byID["ex-3-null-rule"].RewriteRuleIDs)
+	}
+	if !strings.Contains(byID["ex-4-legacy"].ReqHead, "GET /old") {
+		t.Fatalf("ex-4-legacy ReqHead = %q, want legacy request.http", byID["ex-4-legacy"].ReqHead)
+	}
+}
+
+// TRAFFIC-003: ImportArchive must write blobs atomically, index spilled text
+// bodies beyond the 8 KiB preview into ex_fts, skip binary bodies, and apply
+// collapseIndexRuns.
+func TestImportArchiveFTSIndexesSpilledBodiesSkipsBinaryAndCollapsesRuns(t *testing.T) {
+	src, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if !src.fts {
+		t.Skip("SQLite FTS5 unavailable in this build")
+	}
+
+	const host = "fts-import.example"
+	// 1. Large spilled text body (> maxInlineBody) with needle past blobPreview and a long repeated run.
+	spilledBody := append([]byte(strings.Repeat("A", 12000)), []byte(strings.Repeat("x", maxInlineBody))...)
+	spilledBody = append(spilledBody, []byte("deep-spilled-needle-xyz")...)
+	uText, _ := url.Parse("https://" + host + "/large-text")
+	src.recordViews(
+		requestView{method: "GET", url: uText, proto: "HTTP/1.1", header: http.Header{}},
+		responseView{status: 200, header: http.Header{"Content-Type": {"text/plain"}}, body: spilledBody},
+		nil,
+	)
+
+	// 2. Binary response by Content-Type (image/png) containing searchable ASCII text.
+	uPNG, _ := url.Parse("https://" + host + "/img.png")
+	src.recordViews(
+		requestView{method: "GET", url: uPNG, proto: "HTTP/1.1", header: http.Header{}},
+		responseView{status: 200, header: http.Header{"Content-Type": {"image/png"}}, body: []byte("\x89PNG\r\n\x1a\nsecret-png-text-should-not-index")},
+		nil,
+	)
+
+	// 3. Mislabeled text/plain response containing NUL byte in head.
+	uNUL, _ := url.Parse("https://" + host + "/mislabeled")
+	src.recordViews(
+		requestView{method: "GET", url: uNUL, proto: "HTTP/1.1", header: http.Header{}},
+		responseView{status: 200, header: http.Header{"Content-Type": {"text/plain"}}, body: []byte("head\x00nul-binary-should-not-index")},
+		nil,
+	)
+	src.flushPending()
+
+	archiveDir := filepath.Join(t.TempDir(), "traffic")
+	if count, err := src.ExportHosts([]string{host}, archiveDir); err != nil || count != 3 {
+		t.Fatalf("ExportHosts = (%d, %v), want (3, nil)", count, err)
+	}
+
+	dst, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	if imported, err := dst.ImportArchive(archiveDir); err != nil || imported != 3 {
+		t.Fatalf("ImportArchive = (%d, %v), want (3, nil)", imported, err)
+	}
+
+	// Spilled body needle beyond 8 KiB preview must be searchable in FTS5.
+	rows, total, err := dst.Page(PageQuery{Body: "deep-spilled-needle-xyz", RespMin: -1, RespMax: -1}, 0, 10)
+	if err != nil || total != 1 || len(rows) != 1 || !strings.HasSuffix(rows[0].URL, "/large-text") {
+		t.Fatalf("FTS search for spilled needle = (%+v, total=%d, err=%v), want 1 /large-text row", rows, total, err)
+	}
+
+	// Binary bodies must not be indexed into ex_fts.
+	for _, term := range []string{"secret-png-text-should-not-index", "nul-binary-should-not-index"} {
+		rows, total, err := dst.Page(PageQuery{Body: term, RespMin: -1, RespMax: -1}, 0, 10)
+		if err != nil || total != 0 || len(rows) != 0 {
+			t.Fatalf("binary term %q unexpectedly indexed: rows=%+v total=%d err=%v", term, rows, total, err)
+		}
+	}
+
+	// Verify restored blob file exists cleanly with no temp files left behind.
+	var blobHash string
+	if err := dst.DB().QueryRow(`SELECT resp_blob FROM exchange_bodies WHERE resp_blob IS NOT NULL LIMIT 1`).Scan(&blobHash); err != nil || blobHash == "" {
+		t.Fatalf("expected restored resp_blob hash, got %q err=%v", blobHash, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dst.dir, "_blobs", "sha256", blobHash[:2]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in blob dir: %s", ent.Name())
+		}
+	}
+	gotBlob, err := os.ReadFile(filepath.Join(dst.dir, "_blobs", "sha256", blobHash[:2], blobHash+".bin"))
+	if err != nil || !bytes.Equal(gotBlob, spilledBody) {
+		t.Fatalf("restored blob mismatch: len=%d err=%v, want %d", len(gotBlob), err, len(spilledBody))
 	}
 }

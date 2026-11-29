@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -287,4 +288,125 @@ func waitProxyReady(t *testing.T, addr string) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("proxy at %s did not start", addr)
+}
+
+// TRAFFIC-004: hooks that do not modify req.Path or req.RawQuery must preserve
+// percent-encoded paths and ForceQuery without mutating the URL or failing
+// with invalid_url; hooks that do update them must update ForceQuery cleanly.
+func TestTamperHookPreservesEncodedPathAndForceQuery(t *testing.T) {
+	t.Run("unmodified_encoded_path_and_force_query_preserved", func(t *testing.T) {
+		src := `package hook
+func OnRequest(req *Request) error {
+	req.SetHeader("X-Keep", "1")
+	return nil
+}`
+		hs, errs := CompileHooks([]HookDef{{ID: 31, Name: "hdr-only", Enabled: true, Phase: rewrite.PhaseRequest, Source: src}}, nil)
+		if len(errs) != 0 {
+			t.Fatalf("compile errs: %v", errs)
+		}
+		u, err := url.Parse("https://api.example.test/hello%20world/a%2Fb?")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !u.ForceQuery || u.RequestURI() != "/hello%20world/a%2Fb?" {
+			t.Fatalf("unexpected parsed URL: ForceQuery=%v RequestURI=%q", u.ForceQuery, u.RequestURI())
+		}
+		in := rewrite.Input{Request: rewrite.Request{Method: "GET", URL: u, Header: http.Header{}}}
+		res := hs.Apply(rewrite.PhaseRequest, in, nil)
+		if !res.Changed {
+			t.Fatalf("expected header change to apply, got lines=%+v", res.Lines)
+		}
+		if res.Request.Header.Get("X-Keep") != "1" {
+			t.Fatalf("X-Keep = %q, want 1", res.Request.Header.Get("X-Keep"))
+		}
+		if res.Request.URL.RequestURI() != "/hello%20world/a%2Fb?" || !res.Request.URL.ForceQuery {
+			t.Fatalf("URL mutated: RequestURI=%q ForceQuery=%v", res.Request.URL.RequestURI(), res.Request.URL.ForceQuery)
+		}
+		for _, l := range res.Lines {
+			if l.Field == "url" || l.Outcome == rewrite.OutcomeError {
+				t.Fatalf("unexpected url/error trace line: %+v", res.Lines)
+			}
+		}
+	})
+
+	t.Run("modified_encoded_path_stays_valid", func(t *testing.T) {
+		src := `package hook
+import "strings"
+func OnRequest(req *Request) error {
+	req.Path = strings.ReplaceAll(req.Path, "/v1/", "/v2/")
+	return nil
+}`
+		hs, errs := CompileHooks([]HookDef{{ID: 32, Name: "rewrite-path", Enabled: true, Phase: rewrite.PhaseRequest, Source: src}}, nil)
+		if len(errs) != 0 {
+			t.Fatalf("compile errs: %v", errs)
+		}
+		u, _ := url.Parse("https://api.example.test/v1/hello%20world")
+		res := hs.Apply(rewrite.PhaseRequest, rewrite.Input{Request: rewrite.Request{Method: "GET", URL: u, Header: http.Header{}}}, nil)
+		if !res.Changed || res.Request.URL.RequestURI() != "/v2/hello%20world" {
+			t.Fatalf("got changed=%v uri=%q lines=%+v", res.Changed, res.Request.URL.RequestURI(), res.Lines)
+		}
+	})
+
+	t.Run("force_query_cleared_and_set_consistently", func(t *testing.T) {
+		clearSrc := `package hook
+func OnRequest(req *Request) error {
+	req.Path = "/bar"
+	return nil
+}`
+		hsClear, _ := CompileHooks([]HookDef{{ID: 33, Name: "clear-fq", Enabled: true, Phase: rewrite.PhaseRequest, Source: clearSrc}}, nil)
+		u1, _ := url.Parse("https://api.example.test/foo?")
+		res1 := hsClear.Apply(rewrite.PhaseRequest, rewrite.Input{Request: rewrite.Request{Method: "GET", URL: u1, Header: http.Header{}}}, nil)
+		if !res1.Changed || res1.Request.URL.ForceQuery || res1.Request.URL.RequestURI() != "/bar" {
+			t.Fatalf("clear ForceQuery: changed=%v fq=%v uri=%q", res1.Changed, res1.Request.URL.ForceQuery, res1.Request.URL.RequestURI())
+		}
+
+		setSrc := `package hook
+func OnRequest(req *Request) error {
+	req.Path = "/bar?"
+	return nil
+}`
+		hsSet, _ := CompileHooks([]HookDef{{ID: 34, Name: "set-fq", Enabled: true, Phase: rewrite.PhaseRequest, Source: setSrc}}, nil)
+		u2, _ := url.Parse("https://api.example.test/foo")
+		res2 := hsSet.Apply(rewrite.PhaseRequest, rewrite.Input{Request: rewrite.Request{Method: "GET", URL: u2, Header: http.Header{}}}, nil)
+		if !res2.Changed || !res2.Request.URL.ForceQuery || res2.Request.URL.RequestURI() != "/bar?" {
+			t.Fatalf("set ForceQuery: changed=%v fq=%v uri=%q", res2.Changed, res2.Request.URL.ForceQuery, res2.Request.URL.RequestURI())
+		}
+	})
+}
+
+func TestDiffAndValidateHeadersDeterministicCaseVariants(t *testing.T) {
+	hs := &HookSet{}
+	h := &compiledHook{id: 1, version: 1, name: "hdr-order"}
+	orig := http.Header{}
+	mutated := map[string][]string{
+		"x-custom": {"lower"},
+		"X-Custom": {"canon"},
+		"X-CUSTOM": {"upper"},
+	}
+	// Sorted key order: "X-CUSTOM" < "X-Custom" < "x-custom".
+	wantVals := []string{"upper", "canon", "lower"}
+	wantAfter := "upper\ncanon\nlower"
+
+	var firstHash string
+	for i := 0; i < 100; i++ {
+		dst := http.Header{}
+		lines, errClass := hs.diffAndValidateHeaders(h, rewrite.PhaseRequest, orig, mutated, dst, nil, true)
+		if errClass != "" {
+			t.Fatalf("iter %d: unexpected errClass %q", i, errClass)
+		}
+		if len(lines) != 1 {
+			t.Fatalf("iter %d: got %d lines, want 1", i, len(lines))
+		}
+		if got := dst["X-Custom"]; !slices.Equal(got, wantVals) {
+			t.Fatalf("iter %d: dst[X-Custom] = %v, want %v", i, got, wantVals)
+		}
+		if string(lines[0].After) != wantAfter {
+			t.Fatalf("iter %d: After = %q, want %q", i, string(lines[0].After), wantAfter)
+		}
+		if i == 0 {
+			firstHash = lines[0].AfterHash
+		} else if lines[0].AfterHash != firstHash {
+			t.Fatalf("iter %d: AfterHash drifted: %q vs %q", i, lines[0].AfterHash, firstHash)
+		}
+	}
 }

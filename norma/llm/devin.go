@@ -11,6 +11,8 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -137,35 +139,121 @@ func (p *devinProvider) resolveAPIKey(ctx context.Context, forceRefresh bool) (s
 	return key, nil
 }
 
+func classifyDevinHTTPFailure(resp *http.Response, bodyLimit int64, skip429 bool) (retryable bool, retryAfter time.Duration, errBody []byte, bodyRead bool) {
+	if !IsRetryableStatus(resp.StatusCode) {
+		return false, 0, nil, false
+	}
+	retryAfter = parseRetryAfter(resp.Header)
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-should-retry")), "false") {
+		return false, retryAfter, nil, false
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		if retryAfter > connectRetryAfterCap {
+			return false, retryAfter, nil, false
+		}
+		return true, retryAfter, nil, false
+	}
+	if skip429 {
+		return false, retryAfter, nil, false
+	}
+	errBody, _ = io.ReadAll(io.LimitReader(resp.Body, bodyLimit))
+	bodyRead = true
+	detail := devinHTTPErrorDetail(errBody)
+	resetAfter := parseDevinResetAfter(detail)
+	if retryAfter == 0 && resetAfter > 0 {
+		retryAfter = resetAfter
+	}
+	if IsQuotaExhaustedMessage(detail) || retryAfter > connectRetryAfterCap || resetAfter > connectRetryAfterCap {
+		return false, retryAfter, errBody, bodyRead
+	}
+	return true, retryAfter, errBody, bodyRead
+}
+
 func (p *devinProvider) unaryRPC(ctx context.Context, baseURL, path string, body []byte, op string) ([]byte, error) {
+	const bodyLimit = 4 * 1024 * 1024
 	url := strings.TrimRight(baseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("content-type", "application/proto")
-	req.Header.Set("connect-protocol-version", "1")
-	req.Header.Set("accept", "*/*")
+	retries, maxWait, skip429 := resolveConnectRetryBudget(ctx, p.cfg)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("content-type", "application/proto")
+		req.Header.Set("connect-protocol-version", "1")
+		req.Header.Set("accept", "*/*")
 
-	resp, err := p.httpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("devin %s connection: %w", op, err)
-	}
-	defer resp.Body.Close()
+		resp, err := p.httpClient().Do(req)
+		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			payload, rerr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit))
+			_ = resp.Body.Close()
+			if rerr == nil {
+				return payload, nil
+			}
+			if attempt >= retries || ctx.Err() != nil {
+				return nil, wrapConnectError(ctx, fmt.Errorf("devin %s body: %w", op, rerr))
+			}
+			wait := p.cfg.retryDelay(attempt)
+			if p.cfg.RetryInterval == 0 {
+				wait = jitterDuration(wait)
+			}
+			if maxWait > 0 && wait > maxWait {
+				wait = maxWait
+			}
+			if !backoffSleep(ctx, wait) {
+				return nil, ctx.Err()
+			}
+			continue
+		}
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, fmt.Errorf("devin %s body: %w", op, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPStatusError{
-			Prefix:     "devin " + op,
-			StatusCode: resp.StatusCode,
-			Body:       devinHTTPErrorDetail(payload),
-			RetryAfter: parseRetryAfter(resp.Header),
+		retryable := false
+		var retryAfter time.Duration
+		var errBody []byte
+		bodyRead := false
+		if err != nil {
+			retryable = ctx.Err() == nil
+		} else {
+			retryable, retryAfter, errBody, bodyRead = classifyDevinHTTPFailure(resp, bodyLimit, skip429)
+		}
+		if attempt >= retries || !retryable {
+			if err != nil {
+				return nil, wrapConnectError(ctx, fmt.Errorf("devin %s connection: %w", op, err))
+			}
+			if !bodyRead {
+				errBody, _ = io.ReadAll(io.LimitReader(resp.Body, bodyLimit))
+			}
+			_ = resp.Body.Close()
+			detail := devinHTTPErrorDetail(errBody)
+			if retryAfter == 0 {
+				retryAfter = parseRetryAfter(resp.Header)
+			}
+			if retryAfter == 0 {
+				retryAfter = parseDevinResetAfter(detail)
+			}
+			return nil, wrapConnectError(ctx, &HTTPStatusError{
+				Prefix:     "devin " + op,
+				StatusCode: resp.StatusCode,
+				Body:       detail,
+				RetryAfter: retryAfter,
+			})
+		}
+		if resp != nil {
+			if !bodyRead {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			}
+			_ = resp.Body.Close()
+		}
+		wait := p.cfg.retryDelay(attempt)
+		if p.cfg.RetryInterval == 0 {
+			wait = jitterDuration(wait)
+		}
+		wait = ClampRetryAfter(wait, retryAfter, connectRetryAfterCap)
+		if maxWait > 0 && wait > maxWait {
+			wait = maxWait
+		}
+		if !backoffSleep(ctx, wait) {
+			return nil, ctx.Err()
 		}
 	}
-	return payload, nil
 }
 
 func (p *devinProvider) resolveUserJWT(ctx context.Context, apiKey string, forceRefresh bool) (string, string, error) {
@@ -208,6 +296,32 @@ func (p *devinProvider) resolveUserJWT(ctx context.Context, apiKey string, force
 		devinJWTMu.Unlock()
 	}
 	return res.userJWT, baseURL, nil
+}
+
+// refreshUserJWT invalidates any cached userJWT and mints a fresh one from
+// apiKey. It only calls resolveAPIKey(ctx, true) if GetUserJwt itself fails
+// with HTTP 401 (never on 403), avoiding premature revocation of long-lived
+// Devin OAuth session tokens that have no refresh_token.
+func (p *devinProvider) refreshUserJWT(ctx context.Context, apiKey string) (newAPIKey, userJWT, baseURL string, err error) {
+	invalidateCachedDevinJWT(p.endpoint, apiKey)
+	userJWT, baseURL, err = p.resolveUserJWT(ctx, apiKey, true)
+	if err == nil {
+		return apiKey, userJWT, baseURL, nil
+	}
+	var hse *HTTPStatusError
+	if p.cfg.TokenFunc != nil && errors.As(err, &hse) && hse.StatusCode == http.StatusUnauthorized {
+		freshKey, ferr := p.resolveAPIKey(ctx, true)
+		if ferr != nil {
+			return apiKey, "", "", ferr
+		}
+		apiKey = freshKey
+		userJWT, baseURL, err = p.resolveUserJWT(ctx, apiKey, true)
+		if err != nil {
+			return apiKey, "", "", err
+		}
+		return apiKey, userJWT, baseURL, nil
+	}
+	return apiKey, "", "", err
 }
 
 func devinAssignMemoKey(userJWT, cascadeID, routerUID string, routerPrompt []byte) [32]byte {
@@ -317,7 +431,7 @@ func (p *devinProvider) Stream(ctx context.Context, req CompletionRequest) iter.
 		userJWT, baseURL, err := p.resolveUserJWT(ctx, apiKey, false)
 		if err != nil {
 			var hse *HTTPStatusError
-			if errors.As(err, &hse) && (hse.StatusCode == http.StatusUnauthorized || hse.StatusCode == http.StatusForbidden) {
+			if errors.As(err, &hse) && hse.StatusCode == http.StatusUnauthorized {
 				invalidateCachedDevinJWT(p.endpoint, apiKey)
 				if p.cfg.TokenFunc != nil {
 					if freshKey, ferr := p.resolveAPIKey(ctx, true); ferr == nil {
@@ -328,6 +442,8 @@ func (p *devinProvider) Stream(ctx context.Context, req CompletionRequest) iter.
 					}
 				}
 				userJWT, baseURL, err = p.resolveUserJWT(ctx, apiKey, true)
+			} else if errors.As(err, &hse) && hse.StatusCode == http.StatusForbidden {
+				invalidateCachedDevinJWT(p.endpoint, apiKey)
 			}
 			if err != nil {
 				yield(StreamEvent{}, err)
@@ -377,86 +493,102 @@ func (p *devinProvider) Stream(ctx context.Context, req CompletionRequest) iter.
 		replayThinking := !modelRouter && thinking != "disabled"
 		prompts, historyBytes, routerPrompt := buildDevinChatPrompts(cascadeID, req.Messages, replayThinking)
 
-		// Router models resolve the actual chat_model_uid via AssignModel.
-		var assignmentJWT string
-		if modelRouter {
-			memoKey := devinAssignMemoKey(userJWT, cascadeID, chatModelUID, routerPrompt)
-			if uid, jwt, ok := p.getMemoAssignment(memoKey); ok {
-				chatModelUID, assignmentJWT = uid, jwt
-			} else {
-				uid, jwt, aerr := p.assignModel(ctx, baseURL, apiKey, userJWT, chatModelUID, cascadeID, routerPrompt)
-				if aerr != nil {
-					var hse *HTTPStatusError
-					if errors.As(aerr, &hse) && (hse.StatusCode == http.StatusUnauthorized || hse.StatusCode == http.StatusForbidden) {
-						invalidateCachedDevinJWT(p.endpoint, apiKey)
-						p.clearAssignments()
-						userJWT, baseURL, aerr = p.resolveUserJWT(ctx, apiKey, true)
-						if aerr == nil {
-							uid, jwt, aerr = p.assignModel(ctx, baseURL, apiKey, userJWT, chatModelUID, cascadeID, routerPrompt)
+		// Router assignment + chat stream establishment with one automatic
+		// auth-refresh retry when a cached JWT or assignment is rejected with 401/403
+		// (either at HTTP status time or in a pre-output Connect EndStream trailer).
+		baseChatModelUID := chatModelUID
+		for authAttempt := 0; ; authAttempt++ {
+			chatModelUID = baseChatModelUID
+			var assignmentJWT string
+			if modelRouter {
+				memoKey := devinAssignMemoKey(userJWT, cascadeID, chatModelUID, routerPrompt)
+				if uid, jwt, ok := p.getMemoAssignment(memoKey); ok {
+					chatModelUID, assignmentJWT = uid, jwt
+				} else {
+					uid, jwt, aerr := p.assignModel(ctx, baseURL, apiKey, userJWT, chatModelUID, cascadeID, routerPrompt)
+					if aerr != nil {
+						var hse *HTTPStatusError
+						if errors.As(aerr, &hse) && (hse.StatusCode == http.StatusUnauthorized || hse.StatusCode == http.StatusForbidden) {
+							p.clearAssignments()
+							apiKey, userJWT, baseURL, aerr = p.refreshUserJWT(ctx, apiKey)
+							if aerr == nil {
+								uid, jwt, aerr = p.assignModel(ctx, baseURL, apiKey, userJWT, chatModelUID, cascadeID, routerPrompt)
+							}
+						}
+						if aerr != nil {
+							yield(StreamEvent{}, aerr)
+							return
 						}
 					}
-					if aerr != nil {
-						yield(StreamEvent{}, aerr)
-						return
-					}
+					memoKey = devinAssignMemoKey(userJWT, cascadeID, chatModelUID, routerPrompt)
+					p.putMemoAssignment(memoKey, uid, jwt)
+					chatModelUID, assignmentJWT = uid, jwt
 				}
-				memoKey = devinAssignMemoKey(userJWT, cascadeID, chatModelUID, routerPrompt)
-				p.putMemoAssignment(memoKey, uid, jwt)
-				chatModelUID, assignmentJWT = uid, jwt
 			}
-		}
 
-		// Encode GetChatMessageRequest body wrapped in Connect envelope.
-		payload := make([]byte, 0, 4096)
-		payload = protoAppendLenField(payload, 1, encodeDevinCLIMetadata(apiKey, userJWT))
-		payload = protoAppendStringField(payload, 21, chatModelUID)
-		if assignmentJWT != "" {
-			payload = protoAppendStringField(payload, 26, assignmentJWT)
-		}
-		systemPrompt := joinSystem(req.System)
-		payload = protoAppendStringField(payload, 2, systemPrompt)
-		for _, part := range prompts {
-			payload = protoAppendLenField(payload, 3, encodeDevinChatMessagePrompt(part))
-		}
-		payload = protoAppendVarintField(payload, 7, devinRequestTypeCascade)
-		payload = protoAppendLenField(payload, 8, encodeDevinCompletionConfiguration(uint64(maxOutput)))
-		payload = protoAppendBoolField(payload, 11, !parallelTools)
-		payload = protoAppendLenField(payload, 12, encodeDevinToolChoiceAuto())
-		if p.cfg.promptCacheEnabled() {
-			payload = protoAppendLenField(payload, 13, encodeDevinPromptCacheOptions())
-		}
-		payload = protoAppendStringField(payload, 16, cascadeID)
-		payload = protoAppendVarintField(payload, 20, devinPlannerModeDefault)
-		payload = protoAppendStringField(payload, 22, devinRandomUUID())
-		payload = append(payload, encodeDevinTools(req.Tools, modelID, chatModelUID)...)
+			// Encode GetChatMessageRequest body wrapped in Connect envelope.
+			payload := make([]byte, 0, 4096)
+			payload = protoAppendLenField(payload, 1, encodeDevinCLIMetadata(apiKey, userJWT))
+			payload = protoAppendStringField(payload, 21, chatModelUID)
+			if assignmentJWT != "" {
+				payload = protoAppendStringField(payload, 26, assignmentJWT)
+			}
+			systemPrompt := joinSystem(req.System)
+			payload = protoAppendStringField(payload, 2, systemPrompt)
+			for _, part := range prompts {
+				payload = protoAppendLenField(payload, 3, encodeDevinChatMessagePrompt(part))
+			}
+			payload = protoAppendVarintField(payload, 7, devinRequestTypeCascade)
+			payload = protoAppendLenField(payload, 8, encodeDevinCompletionConfiguration(uint64(maxOutput)))
+			payload = protoAppendBoolField(payload, 11, !parallelTools)
+			payload = protoAppendLenField(payload, 12, encodeDevinToolChoiceAuto())
+			if p.cfg.promptCacheEnabled() {
+				payload = protoAppendLenField(payload, 13, encodeDevinPromptCacheOptions())
+			}
+			payload = protoAppendStringField(payload, 16, cascadeID)
+			payload = protoAppendVarintField(payload, 20, devinPlannerModeDefault)
+			payload = protoAppendStringField(payload, 22, devinRandomUUID())
+			payload = append(payload, encodeDevinTools(req.Tools, modelID, chatModelUID)...)
 
-		framed := frameConnectMessage(payload)
+			framed := frameConnectMessage(payload)
 
-		// Establish streaming request with retries on transient pre-stream errors.
-		streamURL := strings.TrimRight(baseURL, "/") + devinChatMessagePath
-		resp, err := p.doChatStream(ctx, streamURL, framed, apiKey)
-		if err != nil {
+			// Establish streaming request with retries on transient pre-stream errors.
+			streamURL := strings.TrimRight(baseURL, "/") + devinChatMessagePath
+			resp, err := p.doChatStream(ctx, streamURL, framed, apiKey)
+			if err == nil {
+				allowAuthRetry := authAttempt == 0 && ctx.Err() == nil
+				retryAuthErr := p.consumeConnectStreamAttempt(ctx, resp.Body, apiKey, historyBytes, allowAuthRetry, yield)
+				_ = resp.Body.Close()
+				if retryAuthErr == nil {
+					return
+				}
+				err = retryAuthErr
+			}
 			var hse *HTTPStatusError
 			if errors.As(err, &hse) {
 				p.clearAssignments()
 				if hse.StatusCode == http.StatusUnauthorized || hse.StatusCode == http.StatusForbidden {
 					invalidateCachedDevinJWT(p.endpoint, apiKey)
+					if authAttempt == 0 && ctx.Err() == nil {
+						freshKey, freshJWT, freshBase, jerr := p.refreshUserJWT(ctx, apiKey)
+						if jerr != nil {
+							yield(StreamEvent{}, jerr)
+							return
+						}
+						apiKey, userJWT, baseURL = freshKey, freshJWT, freshBase
+						continue
+					}
 				}
 			}
 			yield(StreamEvent{}, err)
 			return
 		}
-		defer resp.Body.Close()
-
-		p.consumeConnectStream(ctx, resp.Body, historyBytes, yield)
 	}
 }
 
 func (p *devinProvider) doChatStream(ctx context.Context, url string, body []byte, apiKey string) (*http.Response, error) {
-	retries := p.cfg.retries()
-	if n, ok := maxRetriesFromContext(ctx); ok {
-		retries = max(n, 0)
-	}
+	const bodyLimit = 1 << 20
+	retries, maxWait, skip429 := resolveConnectRetryBudget(ctx, p.cfg)
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
@@ -478,39 +610,48 @@ func (p *devinProvider) doChatStream(ctx context.Context, url string, body []byt
 		}
 		retryable := false
 		var retryAfter time.Duration
-		switch {
-		case err != nil:
+		var errBody []byte
+		bodyRead := false
+		if err != nil {
 			retryable = ctx.Err() == nil
-		case isRetryableStatus(resp.StatusCode):
-			retryable = true
-			retryAfter = parseRetryAfter(resp.Header)
+		} else {
+			retryable, retryAfter, errBody, bodyRead = classifyDevinHTTPFailure(resp, bodyLimit, skip429)
 		}
 		if attempt >= retries || !retryable {
 			if err != nil {
-				return nil, err
+				return nil, wrapConnectError(ctx, err)
 			}
-			data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			if !bodyRead {
+				errBody, _ = io.ReadAll(io.LimitReader(resp.Body, bodyLimit))
+			}
 			_ = resp.Body.Close()
+			detail := devinHTTPErrorDetail(errBody)
 			if retryAfter == 0 {
 				retryAfter = parseRetryAfter(resp.Header)
 			}
-			return nil, &HTTPStatusError{
+			if retryAfter == 0 {
+				retryAfter = parseDevinResetAfter(detail)
+			}
+			return nil, wrapConnectError(ctx, &HTTPStatusError{
 				Prefix:     "devin",
 				StatusCode: resp.StatusCode,
-				Body:       devinHTTPErrorDetail(data),
+				Body:       detail,
 				RetryAfter: retryAfter,
-			}
+			})
 		}
 		if resp != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			if !bodyRead {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, bodyLimit))
+			}
 			_ = resp.Body.Close()
 		}
 		wait := p.cfg.retryDelay(attempt)
 		if p.cfg.RetryInterval == 0 {
 			wait = jitterDuration(wait)
 		}
-		if retryAfter > 0 && retryAfter <= 15*time.Second && retryAfter > wait {
-			wait = retryAfter
+		wait = ClampRetryAfter(wait, retryAfter, connectRetryAfterCap)
+		if maxWait > 0 && wait > maxWait {
+			wait = maxWait
 		}
 		if !backoffSleep(ctx, wait) {
 			return nil, ctx.Err()
@@ -521,9 +662,23 @@ func (p *devinProvider) doChatStream(ctx context.Context, url string, body []byt
 func (p *devinProvider) consumeConnectStream(
 	ctx context.Context,
 	body io.ReadCloser,
+	apiKey string,
 	historyBytes int,
 	yield func(StreamEvent, error) bool,
 ) {
+	if err := p.consumeConnectStreamAttempt(ctx, body, apiKey, historyBytes, false, yield); err != nil {
+		yield(StreamEvent{}, err)
+	}
+}
+
+func (p *devinProvider) consumeConnectStreamAttempt(
+	ctx context.Context,
+	body io.ReadCloser,
+	apiKey string,
+	historyBytes int,
+	deferAuthRetry bool,
+	yield func(StreamEvent, error) bool,
+) error {
 	idle := p.cfg.streamIdleTimeout()
 	var (
 		timer     *time.Timer
@@ -541,17 +696,16 @@ func (p *devinProvider) consumeConnectStream(
 	}
 
 	var (
-		started        bool
-		sawOutput      bool
-		stopReason     uint64
-		signature      string
-		toolOrder      []string
-		toolIndices    = map[string]int{}
-		toolNames      = map[string]string{}
-		toolArgs       = map[string]string{}
-		lastToolID     string
-		usage          Usage
-		hasUsage       bool
+		started     bool
+		sawOutput   bool
+		stopReason  uint64
+		signature   string
+		toolOrder   []string
+		toolIndices = map[string]int{}
+		toolNames   = map[string]string{}
+		toolArgs    = map[string]string{}
+		lastToolID  string
+		usage       Usage
 	)
 
 	emit := func(ev StreamEvent) bool {
@@ -574,34 +728,41 @@ func (p *devinProvider) consumeConnectStream(
 			wasTimeout := timedOut
 			timeoutMu.Unlock()
 			if wasTimeout {
+				p.clearAssignments()
 				yield(StreamEvent{}, &HTTPStatusError{
 					Prefix:     "devin",
 					StatusCode: http.StatusGatewayTimeout,
 					Body:       fmt.Sprintf("stream idle timeout after %s", idle),
 				})
-				return
+				return nil
 			}
 			if errors.Is(err, io.EOF) {
-				if !sawOutput && !hasUsage {
-					yield(StreamEvent{}, fmt.Errorf("devin: stream ended unexpectedly before trailer"))
-					return
-				}
-				break
+				p.clearAssignments()
+				yield(StreamEvent{}, fmt.Errorf("devin: stream ended unexpectedly before trailer: %w", io.ErrUnexpectedEOF))
+				return nil
 			}
 			if ctx.Err() != nil {
 				yield(StreamEvent{}, ctx.Err())
-				return
+				return nil
 			}
+			p.clearAssignments()
 			yield(StreamEvent{}, err)
-			return
+			return nil
 		}
 
 		// Trailer / EndStream frame.
 		if flags&connectFlagEndStream != 0 {
 			if terr := parseDevinTrailerError(payload, sawOutput, historyBytes); terr != nil {
 				p.clearAssignments()
+				var hse *HTTPStatusError
+				if errors.As(terr, &hse) && (hse.StatusCode == http.StatusUnauthorized || hse.StatusCode == http.StatusForbidden) {
+					invalidateCachedDevinJWT(p.endpoint, apiKey)
+					if deferAuthRetry && !started {
+						return terr
+					}
+				}
 				yield(StreamEvent{}, terr)
-				return
+				return nil
 			}
 			break
 		}
@@ -610,7 +771,7 @@ func (p *devinProvider) consumeConnectStream(
 		if delta.deltaThinking != "" {
 			sawOutput = true
 			if !emit(StreamEvent{Type: SEThinkingDelta, Text: delta.deltaThinking}) {
-				return
+				return nil
 			}
 		}
 		if delta.deltaSignature != "" {
@@ -624,14 +785,14 @@ func (p *devinProvider) consumeConnectStream(
 			}
 			if sigDelta != "" {
 				if !emit(StreamEvent{Type: SEThinkingSignature, Text: sigDelta}) {
-					return
+					return nil
 				}
 			}
 		}
 		if delta.deltaText != "" {
 			sawOutput = true
 			if !emit(StreamEvent{Type: SETextDelta, Text: delta.deltaText}) {
-				return
+				return nil
 			}
 		}
 		for _, tc := range delta.toolCalls {
@@ -657,15 +818,16 @@ func (p *devinProvider) consumeConnectStream(
 			}
 			if first {
 				if !emit(StreamEvent{Type: SEToolUseStart, ToolID: callID, ToolName: toolNames[callID], ToolIndex: toolIdx}) {
-					return
+					return nil
 				}
 			}
 			prev := toolArgs[callID]
 			var argDelta string
-			if len(prev) >= 2 && len(tc.args) > len(prev) && strings.HasPrefix(tc.args, prev) {
+			canDedupePrefix := len(prev) >= 2 || strings.TrimSpace(prev) == "{"
+			if canDedupePrefix && len(tc.args) > len(prev) && strings.HasPrefix(tc.args, prev) {
 				argDelta = tc.args[len(prev):]
 				toolArgs[callID] = tc.args
-			} else if len(prev) >= 2 && tc.args == prev {
+			} else if canDedupePrefix && tc.args == prev {
 				argDelta = ""
 			} else {
 				toolArgs[callID] = prev + tc.args
@@ -673,7 +835,7 @@ func (p *devinProvider) consumeConnectStream(
 			}
 			if argDelta != "" {
 				if !emit(StreamEvent{Type: SEToolInputJSON, Text: argDelta, ToolIndex: toolIdx}) {
-					return
+					return nil
 				}
 			}
 		}
@@ -681,7 +843,6 @@ func (p *devinProvider) consumeConnectStream(
 			stopReason = delta.stopReason
 		}
 		if delta.hasUsage {
-			hasUsage = true
 			usage = Usage{
 				InputTokens:      int(delta.inputTokens),
 				OutputTokens:     int(delta.outputTokens),
@@ -695,11 +856,11 @@ func (p *devinProvider) consumeConnectStream(
 		toolIdx := toolIndices[callID]
 		if toolArgs[callID] == "" {
 			if !emit(StreamEvent{Type: SEToolInputJSON, Text: "{}", ToolIndex: toolIdx}) {
-				return
+				return nil
 			}
 		}
 		if !emit(StreamEvent{Type: SEToolUseStop, ToolIndex: toolIdx}) {
-			return
+			return nil
 		}
 	}
 
@@ -710,9 +871,10 @@ func (p *devinProvider) consumeConnectStream(
 		reason = "max_tokens"
 	}
 	if !emit(StreamEvent{Type: SEMessageDelta, StopReason: reason, Usage: usage}) {
-		return
+		return nil
 	}
 	yield(StreamEvent{Type: SEMessageStop}, nil)
+	return nil
 }
 
 func buildDevinChatPrompts(cascadeID string, messages []Message, replayThinking bool) ([]devinChatPromptParts, int, []byte) {
@@ -871,6 +1033,35 @@ func truncateRunes(s string, maxChars int) string {
 	return string(r[:maxChars])
 }
 
+var devinResetAfterRe = regexp.MustCompile(`(?i)\breset(?:s)?\s+in\s+(?:(\d+)\s*hours?\s*)?(?:(\d+)\s*minutes?\s*)?(?:(\d+)\s*seconds?)?`)
+
+// parseDevinResetAfter extracts Devin's human-readable cooldown hints such as
+// "Your limit will reset in 1 hour 28 minutes" or "reset in 1 minute" so the
+// circuit breaker immediately opens for that window instead of retrying 3x.
+func parseDevinResetAfter(msg string) time.Duration {
+	m := devinResetAfterRe.FindStringSubmatch(msg)
+	if m == nil {
+		return 0
+	}
+	var d time.Duration
+	if m[1] != "" {
+		if h, err := strconv.Atoi(m[1]); err == nil && h > 0 {
+			d += time.Duration(h) * time.Hour
+		}
+	}
+	if m[2] != "" {
+		if mins, err := strconv.Atoi(m[2]); err == nil && mins > 0 {
+			d += time.Duration(mins) * time.Minute
+		}
+	}
+	if m[3] != "" {
+		if secs, err := strconv.Atoi(m[3]); err == nil && secs > 0 {
+			d += time.Duration(secs) * time.Second
+		}
+	}
+	return d
+}
+
 func parseDevinTrailerError(payload []byte, sawOutput bool, historyBytes int) error {
 	trimmed := bytes.TrimSpace(payload)
 	if len(trimmed) == 0 {
@@ -898,6 +1089,8 @@ func parseDevinTrailerError(payload []byte, sawOutput bool, historyBytes int) er
 		}
 	}
 	status := http.StatusBadGateway
+	var retryAfter time.Duration
+	body := fmt.Sprintf("%s: %s", code, msg)
 	switch code {
 	case "unauthenticated":
 		status = http.StatusUnauthorized
@@ -909,6 +1102,14 @@ func parseDevinTrailerError(payload []byte, sawOutput bool, historyBytes int) er
 		status = http.StatusNotFound
 	case "resource_exhausted":
 		status = http.StatusTooManyRequests
+		retryAfter = parseDevinResetAfter(msg)
+		if retryAfter > 0 && !IsQuotaExhaustedMessage(msg) {
+			// A timed reset hint without explicit billing/quota markers is a
+			// transient rate limit. Avoid prefixing "resource_exhausted: " so
+			// IsQuotaExhaustedMessage does not misclassify it as hard quota
+			// exhaustion and ignore RetryAfter.
+			body = msg
+		}
 	case "deadline_exceeded":
 		status = http.StatusGatewayTimeout
 	case "unavailable":
@@ -919,6 +1120,7 @@ func parseDevinTrailerError(payload []byte, sawOutput bool, historyBytes int) er
 	return &HTTPStatusError{
 		Prefix:     "devin",
 		StatusCode: status,
-		Body:       fmt.Sprintf("%s: %s", code, msg),
+		Body:       body,
+		RetryAfter: retryAfter,
 	}
 }

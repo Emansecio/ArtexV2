@@ -93,3 +93,41 @@ func TestRunConvenience(t *testing.T) {
 		t.Fatalf("out=%q", out)
 	}
 }
+
+// Regression test for RT-10: Session.Prompt must accumulate llm.Usage across
+// multiple prompts on the same Session instead of overwriting prior usage.
+func TestSessionPromptAccumulatesUsage(t *testing.T) {
+	usages := []llm.Usage{
+		{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 10, CacheWriteTokens: 5},
+		{InputTokens: 250, OutputTokens: 40, CacheReadTokens: 30, CacheWriteTokens: 0},
+	}
+	callIdx := 0
+	s := NewSession(Options{
+		NonStreaming: true,
+		Tools:        []tool.CoreTool{},
+		Deps: harness.QueryDeps{
+			CallModelSync: func(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+				u := usages[callIdx]
+				callIdx++
+				return llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock("ok")},
+				}, "end_turn", u, nil
+			},
+		},
+	})
+	defer s.Close()
+
+	for _, prompt := range []string{"first", "second"} {
+		for _, err := range s.Prompt(context.Background(), prompt) {
+			if err != nil {
+				t.Fatalf("prompt %q: %v", prompt, err)
+			}
+		}
+	}
+	got := s.Usage()
+	want := llm.Usage{InputTokens: 350, OutputTokens: 60, CacheReadTokens: 40, CacheWriteTokens: 5}
+	if got != want {
+		t.Fatalf("Session.Usage() = %+v, want %+v", got, want)
+	}
+}

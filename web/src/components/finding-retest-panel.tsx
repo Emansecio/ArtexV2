@@ -16,6 +16,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { FindingRetest } from "@/lib/types";
 import { intlLocale, t } from "@/i18n";
 
@@ -73,11 +74,12 @@ export function FindingRetestPanel({
     };
   }, [load]);
 
+  const hasActive = Boolean(items?.some(active));
+
   React.useEffect(() => {
-    if (error || !items?.some(active)) return;
-    const timer = setTimeout(() => void load(), 3000);
-    return () => clearTimeout(timer);
-  }, [error, items, load]);
+    if (error || !hasActive) return;
+    return setVisibleInterval(() => load(), 3000);
+  }, [error, hasActive, load]);
 
   const running = items?.find(active);
 

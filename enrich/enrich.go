@@ -47,11 +47,15 @@ type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
+	tr     *http.Transport
 
+	ctx    context.Context
+	cancel context.CancelFunc
 	jobs   chan job
 	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
 	once   sync.Once
 	closed chan struct{}
+	wg     sync.WaitGroup
 }
 
 const (
@@ -78,14 +82,20 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		log.Printf("[enrich] dnsx init failed, DNS resolution disabled: %v", err)
 		resolv = nil
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	client, tr := buildClient(proxy)
 	e := &Engine{
 		as:     as,
 		resolv: resolv,
-		client: buildClient(proxy),
+		client: client,
+		tr:     tr,
+		ctx:    ctx,
+		cancel: cancel,
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
+		e.wg.Add(1)
 		go e.worker()
 	}
 	return e
@@ -101,7 +111,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 // on the target and connects only to the addresses a pin covers. Every request
 // goes through the egress governor current at that request (the noise profile;
 // off by default), so a changed profile applies without rebuilding the client.
-func buildClient(proxy func() string) *http.Client {
+func buildClient(proxy func() string) (*http.Client, *http.Transport) {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		DisableKeepAlives:   true,
@@ -125,7 +135,7 @@ func buildClient(proxy func() string) *http.Client {
 		Timeout:   httpTimeout,
 		// cap redirects; keep them within scope by re-checking at probe time
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	}, tr
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
@@ -144,6 +154,13 @@ func (e *Engine) enqueue(j job) {
 		return
 	}
 	select {
+	case <-e.closed:
+		return
+	default:
+	}
+	select {
+	case <-e.closed:
+		return
 	case e.jobs <- j:
 	default: // queue full → drop (best-effort enrichment)
 		log.Printf("[enrich] queue full, dropping job kind=%d id=%d", j.kind, j.id)
@@ -152,20 +169,40 @@ func (e *Engine) enqueue(j job) {
 
 func id0(id int64) bool { return id <= 0 }
 
-// Close stops the workers (idempotent).
+// Close cancels in-flight probes, stops the workers, and waits for them to exit (idempotent).
 func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
-	e.once.Do(func() { close(e.closed) })
+	e.once.Do(func() {
+		close(e.closed)
+		if e.cancel != nil {
+			e.cancel()
+		}
+		if e.tr != nil {
+			e.tr.CloseIdleConnections()
+		}
+	})
+	e.wg.Wait()
 }
 
 func (e *Engine) worker() {
+	defer e.wg.Done()
 	for {
 		select {
 		case <-e.closed:
 			return
+		default:
+		}
+		select {
+		case <-e.closed:
+			return
 		case j := <-e.jobs:
+			select {
+			case <-e.closed:
+				return
+			default:
+			}
 			if e.onCooldown(j) {
 				continue
 			}
@@ -196,11 +233,11 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+	if e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
-	if err != nil || data == nil {
+	if err != nil || data == nil || (e.ctx != nil && e.ctx.Err() != nil) {
 		return
 	}
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
@@ -240,9 +277,21 @@ func (e *Engine) doDNS(id int64, host string) {
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
+	if e.ctx != nil && e.ctx.Err() != nil {
+		return
+	}
 	host := hostOf(rawURL)
 	if host == "" {
 		return
+	}
+	if ctx == nil {
+		ctx = e.ctx
+	} else if e.ctx != nil {
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(e.ctx, cancel)
+		defer stop()
+		ctx = reqCtx
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
@@ -254,6 +303,9 @@ func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	if e.ctx != nil && e.ctx.Err() != nil {
+		return
+	}
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)

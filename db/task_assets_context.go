@@ -204,9 +204,9 @@ ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs..
 func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`,
 context_assets AS (
-  SELECT DISTINCT a.id
+  SELECT a.id
   FROM assets a
-  WHERE EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
+  WHERE a.task_ids && COALESCE((SELECT array_agg(task_id) FROM context_tasks), '{}'::bigint[])
   UNION
   SELECT ea.asset_id
   FROM exploration_anchors ea

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -414,16 +415,19 @@ func (s *socks5Server) handleConn(client net.Conn) {
 	c2sCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
 	s2cCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
 	var relayWG sync.WaitGroup
 	relayWG.Add(2)
 	go func() {
 		defer relayWG.Done()
-		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout)
+		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout, &lastActive)
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer relayWG.Done()
-		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout)
+		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout, &lastActive)
 		closeWrite(client)
 	}()
 	relayWG.Wait()
@@ -752,14 +756,18 @@ func (c *limitedCapture) record(p []byte) {
 	c.buf = append(c.buf, p...)
 }
 
-func relayHalf(dst, src net.Conn, cap *limitedCapture, idle time.Duration) {
+func relayHalf(dst, src net.Conn, cap *limitedCapture, idle time.Duration, lastActive *atomic.Int64) {
 	buf := make([]byte, 32*1024)
+	nextWait := idle
 	for {
 		if idle > 0 {
-			_ = src.SetReadDeadline(time.Now().Add(idle))
+			_ = src.SetReadDeadline(time.Now().Add(nextWait))
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			if lastActive != nil {
+				lastActive.Store(time.Now().UnixNano())
+			}
 			chunk := buf[:n]
 			cap.record(chunk)
 			if idle > 0 {
@@ -768,8 +776,23 @@ func relayHalf(dst, src net.Conn, cap *limitedCapture, idle time.Duration) {
 			if _, werr := dst.Write(chunk); werr != nil {
 				return
 			}
+			if lastActive != nil {
+				lastActive.Store(time.Now().UnixNano())
+			}
+			nextWait = idle
 		}
 		if rerr != nil {
+			var ne net.Error
+			if idle > 0 && lastActive != nil && errors.As(rerr, &ne) && ne.Timeout() {
+				elapsed := time.Since(time.Unix(0, lastActive.Load()))
+				if rem := idle - elapsed; rem > 0 {
+					if rem > idle {
+						rem = idle
+					}
+					nextWait = rem
+					continue
+				}
+			}
 			return
 		}
 	}

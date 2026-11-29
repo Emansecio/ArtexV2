@@ -131,6 +131,8 @@ func stripEscapeAndWebBlocks(s string) string {
 		copiedTo = end
 	}
 
+	var noClose [3]bool
+	noGT := false
 	i := 0
 	n := len(s)
 	for i < n {
@@ -151,10 +153,12 @@ func stripEscapeAndWebBlocks(s string) string {
 			}
 			i++
 		case '<':
-			if end := findIgnoredHTMLBlockEnd(s, i); end > 0 {
-				emitSkip(i, end)
-				i = end
-				continue
+			if !noGT {
+				if end := findIgnoredHTMLBlockEnd(s, i, &noClose, &noGT); end > 0 {
+					emitSkip(i, end)
+					i = end
+					continue
+				}
 			}
 			i++
 		default:
@@ -205,11 +209,11 @@ func findOSCEnd(s string, start int) int {
 
 var ignoredHTMLTags = []string{"style", "svg", "script"}
 
-func findIgnoredHTMLBlockEnd(s string, start int) int {
+func findIgnoredHTMLBlockEnd(s string, start int, noClose *[3]bool, noGT *bool) int {
 	if start+1 >= len(s) {
 		return 0
 	}
-	for _, tag := range ignoredHTMLTags {
+	for idx, tag := range ignoredHTMLTags {
 		tagEnd := start + 1 + len(tag)
 		if tagEnd >= len(s) || !asciiEqualFold(s[start+1:tagEnd], tag) {
 			continue
@@ -220,14 +224,23 @@ func findIgnoredHTMLBlockEnd(s string, start int) int {
 		}
 		openClose := strings.IndexByte(s[tagEnd:], '>')
 		if openClose < 0 {
+			if noGT != nil {
+				*noGT = true
+			}
 			return 0
 		}
 		openEnd := tagEnd + openClose
 		if openEnd > tagEnd && s[openEnd-1] == '/' {
 			return openEnd + 1
 		}
+		if noClose != nil && noClose[idx] {
+			return 0
+		}
 		if closeEnd := findClosingHTMLTag(s, openEnd+1, tag); closeEnd > 0 {
 			return closeEnd
+		}
+		if noClose != nil {
+			noClose[idx] = true
 		}
 		return 0
 	}

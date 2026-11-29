@@ -108,6 +108,11 @@ func TestKnowledgeBaseGuidance(t *testing.T) {
 	if !strings.Contains(got, "<knowledge-base-guidance>") || !strings.Contains(got, "mcp__secrag__kb_lookup_cve") {
 		t.Fatalf("expected knowledge-base guidance block, got:\n%s", got)
 	}
+	for _, noisy := range []string{"Metasploit", "Exploit-DB", "PayloadsAllTheThings", "Stratus Red Team"} {
+		if strings.Contains(got, noisy) {
+			t.Fatalf("knowledgeBaseGuidance should avoid high-false-positive keyword %q", noisy)
+		}
+	}
 
 	// Verify deferredSystem and assembleWorkerSystem both include KnowledgeBaseGuidance
 	// in the cached static prefix.
@@ -119,5 +124,13 @@ func TestKnowledgeBaseGuidance(t *testing.T) {
 	wsys, boundary := assembleWorkerSystem("STATIC", "DYNAMIC", def, true)
 	if boundary != 1 || !strings.Contains(wsys[0], "<knowledge-base-guidance>") || strings.Contains(wsys[1], "<knowledge-base-guidance>") {
 		t.Fatalf("assembleWorkerSystem should keep KB guidance in static cached segment: %v (boundary=%d)", wsys, boundary)
+	}
+	if !strings.Contains(workerKnowledgeBaseTip, "mcp__secrag__kb_search") {
+		t.Fatalf("workerKnowledgeBaseTip missing kb_search reference: %q", workerKnowledgeBaseTip)
+	}
+	for _, noisy := range []string{`"bypass"`, `"exploit"`} {
+		if strings.Contains(workerKnowledgeBaseTip, noisy) {
+			t.Fatalf("workerKnowledgeBaseTip should avoid noisy alias %s: %q", noisy, workerKnowledgeBaseTip)
+		}
 	}
 }

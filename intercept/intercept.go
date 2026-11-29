@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -306,7 +307,7 @@ func (i *Interceptor) loadLocked() error {
 	if err != nil {
 		return err
 	}
-	var out []compiledRule
+	out := make([]compiledRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
@@ -940,6 +941,23 @@ func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolN
 	}
 }
 
+const defaultBackgroundAskTimeoutSecs = 300
+
+func backgroundAskTimeoutSeconds() int {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_BG_ASK_TIMEOUT_SEC"))
+	if raw == "" {
+		return defaultBackgroundAskTimeoutSecs
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultBackgroundAskTimeoutSecs
+	}
+	if n <= 0 {
+		return 0 // explicit opt-out
+	}
+	return n
+}
+
 // HandleAsk creates a pending approval record and blocks until the user decides
 // (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
 // Returns true if the user approved.
@@ -989,7 +1007,21 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		taskEmit(activity)
 	}
 
-	if !dec.TimeoutEnabled {
+	effectiveTimeoutEnabled := dec.TimeoutEnabled
+	secs := dec.TimeoutSeconds
+	timeoutAction := dec.TimeoutAction
+	if !effectiveTimeoutEnabled && convID == 0 && taskID != "" {
+		// Background tasks (workers/planner) must not hang indefinitely on a rule
+		// with timeout disabled when no human is watching. Apply a fail-closed deny
+		// ceiling while preserving unbounded waits for interactive chat sessions.
+		if bgSecs := backgroundAskTimeoutSeconds(); bgSecs > 0 {
+			effectiveTimeoutEnabled = true
+			secs = bgSecs
+			timeoutAction = "deny"
+		}
+	}
+
+	if !effectiveTimeoutEnabled {
 		// No timeout: wait indefinitely until user decides or worker stops.
 		select {
 		case allowed := <-ch:
@@ -1001,7 +1033,6 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		}
 	}
 
-	secs := dec.TimeoutSeconds
 	if secs <= 0 {
 		secs = 60
 	}
@@ -1011,7 +1042,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	case allowed := <-ch:
 		return allowed
 	case <-timer.C:
-		allowed := dec.TimeoutAction == "allow"
+		allowed := timeoutAction == "allow"
 		action := "deny"
 		if allowed {
 			action = "allow"

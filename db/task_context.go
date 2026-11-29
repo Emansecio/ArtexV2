@@ -7,9 +7,15 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/norma/llm"
 )
 
-const IntentBlockedLLMQuota = "llm_quota_exhausted"
+const (
+	IntentBlockedLLMQuota     = "llm_quota_exhausted"
+	IntentBlockedLLMTransient = "llm_transient"
+	IntentBlockedLLMRefusal   = "llm_refusal"
+)
 
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.
 type TaskLLMProfile struct {
@@ -49,7 +55,7 @@ func (d *DB) hydrateTaskContext(t *Task) error {
 	// A nil cursor on a non-empty chain is a persisted end-of-chain marker. Do not
 	// repair it from an earlier ready entry: the user may have manually selected a
 	// profile in the middle and legitimately exhausted every candidate after it.
-	legacyProfileID, activeProfileID, revision, chain, err := d.taskLLMContext(t.ID)
+	legacyProfileID, activeProfileID, revision, rotate, roleProfiles, chain, err := d.taskLLMContext(t.ID)
 	if err != nil {
 		return err
 	}
@@ -63,7 +69,7 @@ func (d *DB) hydrateTaskContext(t *Task) error {
 		return err
 	}
 	t.CompanyIDs = companies
-	applyTaskLLMContext(t, legacyProfileID, activeProfileID, revision, chain)
+	applyTaskLLMContext(t, legacyProfileID, activeProfileID, revision, rotate, roleProfiles, chain)
 	return nil
 }
 
@@ -71,11 +77,15 @@ func applyTaskLLMContext(
 	t *Task,
 	legacyProfileID, activeProfileID *int64,
 	revision int64,
+	rotate bool,
+	roleProfiles map[string]int64,
 	chain []TaskLLMProfile,
 ) {
 	t.LLMProfileID = legacyProfileID
 	t.ActiveLLMProfileID = activeProfileID
 	t.LLMChainRevision = revision
+	t.LLMRotate = rotate
+	t.RoleLLMProfiles = roleProfiles
 	t.LLMProfileIDs = make([]int64, 0, len(chain))
 	t.ReadyLLMProfileIDs = nil
 	t.LLMFailoverState = "default"
@@ -112,6 +122,8 @@ type taskBatchContext struct {
 	legacyProfileID *int64
 	activeProfileID *int64
 	revision        int64
+	rotate          bool
+	roleProfiles    map[string]int64
 	chain           []TaskLLMProfile
 	sourceIDs       []int64
 	companyIDs      []int64
@@ -142,6 +154,7 @@ func (d *DB) hydrateTasksContext(tasks []*Task) error {
 
 	rows, err := d.Query(`
 SELECT t.id, t.llm_profile_id, t.active_llm_profile_id, t.llm_chain_revision,
+       COALESCE(t.llm_rotate,false), COALESCE(t.role_llm_profiles,'{}'::jsonb),
        p.profile_id, p.position, p.status, COALESCE(p.last_error,''), p.exhausted_at
 FROM tasks t
 LEFT JOIN task_llm_profiles p ON p.task_id=t.id
@@ -152,11 +165,14 @@ ORDER BY t.id, p.position NULLS LAST`, ids)
 	}
 	for rows.Next() {
 		var taskID, revision int64
+		var rotate bool
+		var rawRoleProfiles []byte
 		var legacy, active, profileID, position sql.NullInt64
 		var status, lastError sql.NullString
 		var exhaustedAt sql.NullTime
 		if err := rows.Scan(
 			&taskID, &legacy, &active, &revision,
+			&rotate, &rawRoleProfiles,
 			&profileID, &position, &status, &lastError, &exhaustedAt,
 		); err != nil {
 			rows.Close()
@@ -167,6 +183,8 @@ ORDER BY t.id, p.position NULLS LAST`, ids)
 			continue
 		}
 		context.revision = revision
+		context.rotate = rotate
+		context.roleProfiles = unmarshalRoleLLMProfiles(rawRoleProfiles)
 		if legacy.Valid {
 			id := legacy.Int64
 			context.legacyProfileID = &id
@@ -252,46 +270,55 @@ ORDER BY task_id, id`, ids)
 			context.legacyProfileID,
 			context.activeProfileID,
 			context.revision,
+			context.rotate,
+			context.roleProfiles,
 			context.chain,
 		)
 	}
 	return nil
 }
 
-// taskLLMContext reads the compatibility profile, current cursor, and ordered
-// chain in one statement. Runtime chain edits commit atomically, and one SQL
-// statement gives hydration one matching snapshot instead of a transient mix of
-// an old task cursor and a newly replaced chain (or vice versa).
-func (d *DB) taskLLMContext(taskID int64) (*int64, *int64, int64, []TaskLLMProfile, error) {
+// taskLLMContext reads the compatibility profile, current cursor, rotation flag,
+// per-role overrides, and ordered chain in one statement. Runtime edits commit
+// atomically, and one SQL statement gives hydration one matching snapshot instead
+// of a transient mix across revisions.
+func (d *DB) taskLLMContext(taskID int64) (*int64, *int64, int64, bool, map[string]int64, []TaskLLMProfile, error) {
 	rows, err := d.Query(`
 SELECT t.llm_profile_id, t.active_llm_profile_id, t.llm_chain_revision,
+       COALESCE(t.llm_rotate,false), COALESCE(t.role_llm_profiles,'{}'::jsonb),
        p.profile_id, p.position, p.status, COALESCE(p.last_error,''), p.exhausted_at
 FROM tasks t
 LEFT JOIN task_llm_profiles p ON p.task_id=t.id
 WHERE t.id=$1
 ORDER BY p.position NULLS LAST`, taskID)
 	if err != nil {
-		return nil, nil, 0, nil, err
+		return nil, nil, 0, false, nil, nil, err
 	}
 	defer rows.Close()
 	var (
 		legacyProfileID *int64
 		activeProfileID *int64
 		revision        int64
+		rotate          bool
+		roleProfiles    map[string]int64
 		chain           []TaskLLMProfile
 		found           bool
 	)
 	for rows.Next() {
 		var legacy, active, profileID, position sql.NullInt64
 		var rowRevision int64
+		var rowRotate bool
+		var rawRoleProfiles []byte
 		var status, lastError sql.NullString
 		var exhaustedAt sql.NullTime
-		if err := rows.Scan(&legacy, &active, &rowRevision, &profileID, &position, &status, &lastError, &exhaustedAt); err != nil {
-			return nil, nil, 0, nil, err
+		if err := rows.Scan(&legacy, &active, &rowRevision, &rowRotate, &rawRoleProfiles, &profileID, &position, &status, &lastError, &exhaustedAt); err != nil {
+			return nil, nil, 0, false, nil, nil, err
 		}
 		if !found {
 			found = true
 			revision = rowRevision
+			rotate = rowRotate
+			roleProfiles = unmarshalRoleLLMProfiles(rawRoleProfiles)
 			if legacy.Valid {
 				id := legacy.Int64
 				legacyProfileID = &id
@@ -317,12 +344,12 @@ ORDER BY p.position NULLS LAST`, taskID)
 		chain = append(chain, entry)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, 0, nil, err
+		return nil, nil, 0, false, nil, nil, err
 	}
 	if !found {
-		return nil, nil, 0, nil, sql.ErrNoRows
+		return nil, nil, 0, false, nil, nil, sql.ErrNoRows
 	}
-	return legacyProfileID, activeProfileID, revision, chain, nil
+	return legacyProfileID, activeProfileID, revision, rotate, roleProfiles, chain, nil
 }
 
 func (d *DB) TaskSourceIDs(taskID int64) ([]int64, error) {
@@ -561,6 +588,106 @@ ORDER BY position LIMIT 1`, taskID, position, rotate).Scan(&next)
 	return out, tx.Commit()
 }
 
+// isPermanentChainExhaustError classifies a persisted task_llm_profiles
+// last_error as permanent (billing/credit exhaustion, auth/permission, missing
+// model) vs. transient (rate limits, 5xx, timeouts, disconnects). Only
+// non-permanent errors are eligible for automatic task-chain recovery.
+func isPermanentChainExhaustError(reason string) bool {
+	r := strings.TrimSpace(reason)
+	if r == "" {
+		return false
+	}
+	if llm.IsQuotaExhaustedMessage(r) {
+		return true
+	}
+	low := strings.ToLower(r)
+	for _, marker := range []string{
+		"status 401", "status 402", "status 403", "status 404",
+		"invalid_api_key", "unauthorized", "unauthenticated",
+		"authentication_error", "permission_denied", "oauth session expired",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecoverTransientExhaustedTaskChain heals an explicit task LLM chain whose
+// cursor reached NULL (chain_exhausted) solely because profiles were tripped by
+// transient errors (e.g., 429 rate-limit resets or upstream 5xx) rather than
+// permanent billing/auth failures. Only entries exhausted for at least minAge
+// are recovered; eligible profiles are reset to 'ready' and the first recovered
+// profile by position becomes active_llm_profile_id.
+func (d *DB) RecoverTransientExhaustedTaskChain(taskID int64, minAge time.Duration) (recovered bool, activeID int64, err error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback()
+
+	var active sql.NullInt64
+	if err := tx.QueryRow(`SELECT active_llm_profile_id FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&active); err != nil {
+		if err == sql.ErrNoRows {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if active.Valid {
+		return false, active.Int64, nil
+	}
+
+	rows, err := tx.Query(`SELECT profile_id, COALESCE(last_error,''), GREATEST(0, EXTRACT(EPOCH FROM now() - COALESCE(exhausted_at, now())))::double precision
+FROM task_llm_profiles
+WHERE task_id=$1 AND status='quota_exhausted'
+ORDER BY position ASC`, taskID)
+	if err != nil {
+		return false, 0, err
+	}
+	var eligible []int64
+	minSecs := minAge.Seconds()
+	for rows.Next() {
+		var pid int64
+		var lastErr string
+		var ageSecs float64
+		if err := rows.Scan(&pid, &lastErr, &ageSecs); err != nil {
+			rows.Close()
+			return false, 0, err
+		}
+		if isPermanentChainExhaustError(lastErr) {
+			continue
+		}
+		if minSecs > 0 && ageSecs < minSecs {
+			continue
+		}
+		eligible = append(eligible, pid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, 0, err
+	}
+	rows.Close()
+
+	if len(eligible) == 0 {
+		return false, 0, nil
+	}
+	if _, err := tx.Exec(`UPDATE task_llm_profiles
+SET status='ready', last_error=NULL, exhausted_at=NULL
+WHERE task_id=$1 AND profile_id = ANY($2::bigint[])`, taskID, eligible); err != nil {
+		return false, 0, err
+	}
+	nextActive := eligible[0]
+	if _, err := tx.Exec(`UPDATE tasks
+SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
+WHERE id=$1`, taskID, nextActive); err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	return true, nextActive, nil
+}
+
 func truncateUTF8(value string, maxBytes int) string {
 	value = strings.ToValidUTF8(value, "\uFFFD")
 	if maxBytes <= 0 {
@@ -592,4 +719,37 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// BlockedIntentAge pairs a blocked intent ID with how long ago it was marked
+// blocked according to PostgreSQL's own clock (avoiding Go/DB clock skew).
+type BlockedIntentAge struct {
+	ID         int64
+	BlockedFor time.Duration
+}
+
+// ListBlockedIntentsByReason lists blocked intents matching reason along with
+// their age. Uses the raw DB handle so empty periodic sweeps never thrash caches.
+func (s *ExplorationStore) ListBlockedIntentsByReason(reason string) ([]BlockedIntentAge, error) {
+	rows, err := s.db.DB.Query(`SELECT id, GREATEST(0, EXTRACT(EPOCH FROM now() - COALESCE(completed_at, now())))::double precision
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2
+ORDER BY priority DESC, id ASC`, s.expID, reason)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlockedIntentAge
+	for rows.Next() {
+		var id int64
+		var secs float64
+		if err := rows.Scan(&id, &secs); err != nil {
+			return nil, err
+		}
+		out = append(out, BlockedIntentAge{
+			ID:         id,
+			BlockedFor: time.Duration(secs * float64(time.Second)),
+		})
+	}
+	return out, rows.Err()
 }

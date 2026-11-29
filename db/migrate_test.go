@@ -141,9 +141,10 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{8, "0008_traffic_evidence_rewrite_flag.sql"}, {9, "0009_llm_context.sql"}, {10, "0010_dashboard_usage_indexes.sql"},
 		{11, "0011_traffic_tamper_hooks.sql"}, {12, "0012_perf_indexes.sql"}, {13, "0013_expnodes_updated_at_trigger.sql"},
 		{14, "0014_oauth_credentials.sql"}, {15, "0015_audit_perf_indexes.sql"}, {16, "0016_devin_antigravity.sql"},
-		{17, "0017_llm_thinking_and_ttft.sql"}}
+		{17, "0017_llm_thinking_and_ttft.sql"}, {18, "0018_task_role_llm_and_workers.sql"}, {19, "0019_claude_cli.sql"},
+		{20, "0020_consolidate_claude_cli.sql"}, {21, "0021_scope_mainagent_secrag.sql"}, {22, "0022_task_engagement_charter.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 17", applied)
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 22", applied)
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)
@@ -416,5 +417,150 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 	}
 	if usage {
 		t.Error("llm_usage exists: the refused 0002 migration ran")
+	}
+}
+
+func TestMigration0020ConsolidatesAnthropicOAuthToClaudeCLI(t *testing.T) {
+	dsn := scratchDSN(t, "mig0020")
+	// Build a migration FS containing 0001..0019 (everything before 0020).
+	pre := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Name() >= "0020_" {
+			continue
+		}
+		data, rerr := fs.ReadFile(migrationsFS(), e.Name())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pre[e.Name()] = &fstest.MapFile{Data: data}
+	}
+	d, err := openWithMigrations(dsn, pre)
+	if err != nil {
+		t.Fatalf("open pre-0020: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO llm_profiles (name, format, model, base_url) VALUES
+		('legacy-claude', 'anthropic-oauth', 'claude-opus-4-6', 'https://api.anthropic.com'),
+		('api-claude', 'anthropic', 'claude-opus-4-8', 'https://api.anthropic.com')`); err != nil {
+		t.Fatalf("seed profiles: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO oauth_credentials (provider, access_token) VALUES
+		('anthropic', 'stale-tok'),
+		('devin', 'keep-tok')`); err != nil {
+		t.Fatalf("seed oauth_credentials: %v", err)
+	}
+	d.Close()
+
+	// Reopen with all embedded migrations (applying 0020).
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("Open with 0020: %v", err)
+	}
+	defer d.Close()
+
+	var legacyFmt, legacyBase, apiFmt, apiBase string
+	if err := d.QueryRow(`SELECT format, base_url FROM llm_profiles WHERE name='legacy-claude'`).Scan(&legacyFmt, &legacyBase); err != nil {
+		t.Fatal(err)
+	}
+	if legacyFmt != "claude-cli" || legacyBase != "" {
+		t.Fatalf("legacy-claude after 0020: format=%q base_url=%q, want claude-cli / empty", legacyFmt, legacyBase)
+	}
+	if err := d.QueryRow(`SELECT format, base_url FROM llm_profiles WHERE name='api-claude'`).Scan(&apiFmt, &apiBase); err != nil {
+		t.Fatal(err)
+	}
+	if apiFmt != "anthropic" || apiBase != "https://api.anthropic.com" {
+		t.Fatalf("api-claude must stay untouched: format=%q base_url=%q", apiFmt, apiBase)
+	}
+	var anthCount, devinCount int
+	if err := d.QueryRow(`SELECT count(*) FROM oauth_credentials WHERE provider='anthropic'`).Scan(&anthCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM oauth_credentials WHERE provider='devin'`).Scan(&devinCount); err != nil {
+		t.Fatal(err)
+	}
+	if anthCount != 0 || devinCount != 1 {
+		t.Fatalf("oauth_credentials counts after 0020: anthropic=%d devin=%d, want 0 and 1", anthCount, devinCount)
+	}
+}
+
+func TestMigration0021RemovesMainAgentSecragVisibility(t *testing.T) {
+	dsn := scratchDSN(t, "mig0021")
+	pre := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Name() >= "0021_" {
+			continue
+		}
+		data, rerr := fs.ReadFile(migrationsFS(), e.Name())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pre[e.Name()] = &fstest.MapFile{Data: data}
+	}
+	d, err := openWithMigrations(dsn, pre)
+	if err != nil {
+		t.Fatalf("open pre-0021: %v", err)
+	}
+	// Simulate an existing DB where mainagent still had secrag + cybersec-kb enabled.
+	if _, err := d.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+SELECT a.id, 'mcp', m.id, '', true FROM agents a, mcp_servers m
+WHERE a.key='mainagent' AND m.name='secrag'
+ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed mainagent secrag: %v", err)
+	}
+	if _, err := d.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT id, 'cybersec-kb', true FROM agents WHERE key='mainagent'
+ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed mainagent cybersec-kb: %v", err)
+	}
+	d.Close()
+
+	// Reopen with all embedded migrations (applying 0021).
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("Open with 0021: %v", err)
+	}
+	defer d.Close()
+
+	var mainMCP, mainSkill, workerMCP, workerSkill int
+	if err := d.QueryRow(`
+SELECT count(*) FROM agent_visibility av
+JOIN agents a ON a.id=av.agent_id
+JOIN mcp_servers m ON m.id=av.resource_id
+WHERE av.resource_kind='mcp' AND a.key='mainagent' AND m.name='secrag'`).Scan(&mainMCP); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`
+SELECT count(*) FROM agent_skill_visibility sv
+JOIN agents a ON a.id=sv.agent_id
+WHERE a.key='mainagent' AND sv.skill_name='cybersec-kb'`).Scan(&mainSkill); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`
+SELECT count(*) FROM agent_visibility av
+JOIN agents a ON a.id=av.agent_id
+JOIN mcp_servers m ON m.id=av.resource_id
+WHERE av.resource_kind='mcp' AND a.key='worker' AND m.name='secrag' AND av.enabled`).Scan(&workerMCP); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`
+SELECT count(*) FROM agent_skill_visibility sv
+JOIN agents a ON a.id=sv.agent_id
+WHERE a.key='worker' AND sv.skill_name='cybersec-kb' AND sv.enabled`).Scan(&workerSkill); err != nil {
+		t.Fatal(err)
+	}
+	if mainMCP != 0 || mainSkill != 0 {
+		t.Fatalf("mainagent should have no secrag/cybersec-kb after 0021: mcp=%d skill=%d", mainMCP, mainSkill)
+	}
+	if workerMCP != 1 || workerSkill != 1 {
+		t.Fatalf("worker must retain secrag/cybersec-kb after 0021: mcp=%d skill=%d", workerMCP, workerSkill)
 	}
 }

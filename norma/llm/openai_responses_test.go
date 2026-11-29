@@ -172,3 +172,60 @@ func event(name, data string) string { return "event: " + name + "\ndata: " + da
 
 // sse2 joins named SSE frames into one response body.
 func sse2(frames ...string) string { return strings.Join(frames, "\n") + "\n" }
+
+func TestResponsesRefusalContentFilterAndMessageStop(t *testing.T) {
+	t.Run("stream_refusal_delta_content_filter_and_message_stop", func(t *testing.T) {
+		body := sse2(
+			event("response.created", `{"type":"response.created"}`),
+			event("response.refusal.delta", `{"type":"response.refusal.delta","delta":"I cannot assist with that."}`),
+			event("response.incomplete", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":12,"output_tokens":7}}}`),
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("content-type", "text/event-stream")
+			_, _ = w.Write([]byte(body))
+		}))
+		defer srv.Close()
+
+		p, err := NewProvider(Config{Format: FormatOpenAIResponses, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		acc := NewAccumulator()
+		var gotStop bool
+		for ev, err := range p.Stream(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}}) {
+			if err != nil {
+				t.Fatalf("stream err: %v", err)
+			}
+			if ev.Type == SEMessageStop {
+				gotStop = true
+			}
+			acc.Add(ev)
+		}
+		if acc.Message().Text() != "I cannot assist with that." {
+			t.Fatalf("text = %q, want refusal text", acc.Message().Text())
+		}
+		if acc.StopReason != "content_filter" {
+			t.Fatalf("StopReason = %q, want content_filter", acc.StopReason)
+		}
+		if !gotStop {
+			t.Fatal("expected SEMessageStop after response.incomplete")
+		}
+	})
+
+	t.Run("nonstream_refusal_and_content_filter", func(t *testing.T) {
+		raw := []byte(`{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Blocked by policy."}]}],"usage":{"input_tokens":8,"output_tokens":4}}`)
+		msg, stop, usage, err := parseResponsesResponse(raw)
+		if err != nil {
+			t.Fatalf("parseResponsesResponse: %v", err)
+		}
+		if msg.Text() != "Blocked by policy." {
+			t.Fatalf("text = %q, want refusal text", msg.Text())
+		}
+		if stop != "content_filter" {
+			t.Fatalf("stop = %q, want content_filter", stop)
+		}
+		if usage.InputTokens != 8 || usage.OutputTokens != 4 {
+			t.Fatalf("usage = %+v", usage)
+		}
+	})
+}

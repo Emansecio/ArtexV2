@@ -112,7 +112,7 @@ type statusRange struct{ lo, hi int } // lo <= status < hi
 type compiledAction struct {
 	typ       string
 	name      string // canonical header name
-	re        *regexp.Regexp
+	repl      compiledReplace
 	value     string
 	status    int
 	sensitive bool
@@ -326,7 +326,10 @@ func compileAction(phase Phase, a Action) (compiledAction, error) {
 			return ca, errors.New("value must start with / and be a valid request URI")
 		}
 	case ActionReplaceURL, ActionReplaceBody:
-		ca.re, err = requiredPattern(a.Regex)
+		var re *regexp.Regexp
+		if re, err = requiredPattern(a.Regex); err == nil {
+			ca.repl, err = prepareReplace(re, a.Value)
+		}
 	case ActionDeleteHeader:
 		ca.name, err = headerTarget(a.Name)
 	case ActionSetHeader:
@@ -335,8 +338,11 @@ func compileAction(phase Phase, a Action) (compiledAction, error) {
 		}
 	case ActionReplaceHeader:
 		if ca.name, err = headerTarget(a.Name); err == nil {
-			if ca.re, err = requiredPattern(a.Regex); err == nil {
-				err = headerValue(a.Value)
+			var re *regexp.Regexp
+			if re, err = requiredPattern(a.Regex); err == nil {
+				if err = headerValue(a.Value); err == nil {
+					ca.repl, err = prepareReplace(re, a.Value)
+				}
 			}
 		}
 	case ActionSetBody:

@@ -136,10 +136,21 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
+	hasStoredKey := envHasValue(m.Env)
+	apiKeyMasked := isMaskedSecret(body.APIKey)
+	if apiKeyMasked && !hasStoredKey {
+		writeErr(w, 400, "api_key: masked value but nothing stored to keep")
+		return
+	}
+	urlChanged := body.URL != "" && strings.TrimSpace(m.URL) != body.URL
+	if hasStoredKey && urlChanged && (body.APIKey == "" || apiKeyMasked) {
+		writeErr(w, 400, "the ScopeSentry URL changed: re-enter api_key or clear the stored key first; stored secrets are not sent to a new destination")
+		return
+	}
 	if body.URL != "" {
 		m.URL = body.URL
 	}
-	if body.APIKey != "" {
+	if body.APIKey != "" && !apiKeyMasked {
 		env, _ := json.Marshal(map[string]string{"X-API-Key": body.APIKey})
 		m.Env = env
 	}
@@ -152,6 +163,8 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.ID = id
+	s.mcpPool.Invalidate(id)
+	invalidateMCPHealthCache(id)
 	// Best-effort tool discovery so the status card shows tools right away.
 	if m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)

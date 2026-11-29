@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -57,9 +58,13 @@ type Task struct {
 	LLMFailoverState   string  `json:"llm_failover_state,omitempty"`
 	// LLMRotate (#85): per-intent deterministic pinning over the task's LLM
 	// chain heads.
-	LLMRotate         bool `json:"llm_rotate,omitempty"`
-	LLMFailoverReason string  `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs     []int64 `json:"source_task_ids,omitempty"`
+	LLMRotate         bool             `json:"llm_rotate,omitempty"`
+	LLMFailoverReason string           `json:"llm_failover_reason,omitempty"`
+	// RoleLLMProfiles maps canonical task roles to profile IDs.
+	RoleLLMProfiles   map[string]int64        `json:"role_llm_profiles,omitempty"`
+	engagementCharter *pgdb.EngagementCharter `json:"-"`
+	maxWorkers        atomic.Int64     // 0 = inherit global workers setting; >=1 = unrestricted per-task worker limit
+	SourceTaskIDs     []int64          `json:"source_task_ids,omitempty"`
 	CompanyIDs        []int64 `json:"company_ids,omitempty"`
 	Status            string  `json:"status"` // persisted lifecycle status (done/failed/timeout are terminal; empty/other is derived from runtime state)
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md). DeadlineAt/FirstRunAt are unix seconds, 0 = unset/not yet run.
@@ -91,8 +96,38 @@ type Task struct {
 	// goalsGate, when non-nil, holds the planner loop until round-0 goal
 	// decomposition finishes — a seeded-intent task starts its workers on the
 	// seed while the LLM decomposes goals in parallel (closed = goals ready).
-	// Written once before engine.Run starts the loops; read only via channel.
-	goalsGate chan struct{}
+	goalsGateMu sync.Mutex
+	goalsGate   chan struct{}
+}
+
+func (t *Task) setGoalsGate(ch chan struct{}) {
+	if t == nil {
+		return
+	}
+	t.goalsGateMu.Lock()
+	t.goalsGate = ch
+	t.goalsGateMu.Unlock()
+}
+
+func (t *Task) goalsGateChan() <-chan struct{} {
+	if t == nil {
+		return nil
+	}
+	t.goalsGateMu.Lock()
+	ch := t.goalsGate
+	t.goalsGateMu.Unlock()
+	return ch
+}
+
+func (t *Task) clearGoalsGate(ch <-chan struct{}) {
+	if t == nil {
+		return
+	}
+	t.goalsGateMu.Lock()
+	if t.goalsGate == ch {
+		t.goalsGate = nil
+	}
+	t.goalsGateMu.Unlock()
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -102,6 +137,8 @@ type Task struct {
 type taskLifecycleState struct {
 	Name          string
 	PinnedAt      int64
+	ParentRef     string
+	PlanQuietMode bool
 	Status        string
 	Paused        bool
 	Queued        bool
@@ -129,6 +166,8 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
 		Name:          t.Name,
 		PinnedAt:      t.PinnedAt,
+		ParentRef:     t.ParentRef,
+		PlanQuietMode: t.PlanQuietMode,
 		Status:        t.Status,
 		Paused:        t.Paused,
 		Queued:        t.Queued,
@@ -153,6 +192,8 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	update(&state)
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
+	t.ParentRef = state.ParentRef
+	t.PlanQuietMode = state.PlanQuietMode
 	t.Status = state.Status
 	t.Paused = state.Paused
 	t.Queued = state.Queued
@@ -176,6 +217,7 @@ type taskLLMState struct {
 	ChainRevision  int64
 	FailoverState  string
 	FailoverReason string
+	RoleProfiles   map[string]int64
 }
 
 func cloneInt64Ptr(value *int64) *int64 {
@@ -184,6 +226,39 @@ func cloneInt64Ptr(value *int64) *int64 {
 	}
 	copy := *value
 	return &copy
+}
+
+func cloneRoleLLMProfiles(in map[string]int64) map[string]int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		if v > 0 {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (t *Task) MaxWorkers() int {
+	if t == nil {
+		return 0
+	}
+	return int(t.maxWorkers.Load())
+}
+
+func (t *Task) SetMaxWorkers(n int) {
+	if t == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	t.maxWorkers.Store(int64(n))
 }
 
 func (t *Task) llmStateSnapshot() taskLLMState {
@@ -197,7 +272,28 @@ func (t *Task) llmStateSnapshot() taskLLMState {
 		ChainRevision:  t.LLMChainRevision,
 		FailoverState:  t.LLMFailoverState,
 		FailoverReason: t.LLMFailoverReason,
+		RoleProfiles:   cloneRoleLLMProfiles(t.RoleLLMProfiles),
 	}
+}
+
+func (t *Task) setLLMStateFromDB(pt *pgdb.Task) bool {
+	if t == nil || pt == nil {
+		return false
+	}
+	t.llmMu.Lock()
+	defer t.llmMu.Unlock()
+	if pt.LLMChainRevision < t.LLMChainRevision {
+		return false
+	}
+	t.LLMRotate = pt.LLMRotate
+	t.LLMProfileID = cloneInt64Ptr(pt.LLMProfileID)
+	t.ActiveLLMProfileID = cloneInt64Ptr(pt.ActiveLLMProfileID)
+	t.LLMProfileIDs = append(t.LLMProfileIDs[:0], pt.LLMProfileIDs...)
+	t.LLMChainRevision = pt.LLMChainRevision
+	t.LLMFailoverState = pt.LLMFailoverState
+	t.LLMFailoverReason = pt.LLMFailoverReason
+	t.RoleLLMProfiles = cloneRoleLLMProfiles(pt.RoleLLMProfiles)
+	return true
 }
 
 // nextRotatedProfile returns the chain head pinned to a worker intent under
@@ -213,7 +309,11 @@ func (t *Task) nextRotatedProfile(intentID int64) (int64, bool) {
 	if !t.LLMRotate || len(ids) == 0 {
 		return 0, false
 	}
-	return ids[int(intentID%int64(len(ids)))], true
+	idx := int(intentID % int64(len(ids)))
+	if idx < 0 {
+		idx += len(ids)
+	}
+	return ids[idx], true
 }
 
 func (t *Task) setLLMState(profileID, activeID *int64, profileIDs []int64, revision int64, state, reason string, rotate ...bool) bool {
@@ -310,6 +410,13 @@ type Manager struct {
 	// notifyWake nudges the vulnerability push delivery engine into an immediate
 	// step when a finding notification event is queued.
 	notifyWake func()
+
+	// workersMu serializes SetWorkers DB commits with cache updates (and cold
+	// cache loads) so concurrent updates cannot invert DB commit order vs m.workers.
+	// workers caches the persisted global worker count (0 = not yet loaded) so
+	// hot-path workerLoop scale checks avoid hitting PostgreSQL every poll tick.
+	workersMu sync.Mutex
+	workers   atomic.Int64
 }
 
 // Settings keys the UI toggles at runtime.
@@ -331,7 +438,7 @@ const (
 	// LLM failover (round-robin). Off by default — when on, an agent on the "globally
 	// active profile" switches to the next profile automatically when the current one is
 	// unavailable (out of credit/dead key/rate limit/service error).
-	// settingLLMPoolBindFallback only matters while failover is on: off by default, an agent/task explicitly bound to a profile uses only it and fails hard; on, a failing bound profile falls back to the chain.
+	// settingLLMPoolBindFallback only matters while failover is on: on by default so pinned agents/tasks fall back to the pool chain; set false to keep pinned profiles strict.
 	settingLLMPoolOn           = "llm_pool_enabled"
 	settingLLMPoolBindFallback = "llm_pool_bind_fallback"
 	// Task concurrency cap: switch + limit. Off by default; when on the default limit is 5 (see defaultConcurrencyLimit).
@@ -344,6 +451,10 @@ const (
 	// Target noise profile (off|quiet|balanced|aggressive). When stored it wins over
 	// ARTEX_NOISE_PROFILE, which stays the fallback; applied at startup and on PUT.
 	settingNoiseProfile = "noise_profile"
+	// Unattended autonomous mode: when enabled (via settings or ARTEX_UNATTENDED_MODE=1),
+	// ask_operator logs requests without pausing the running intent so overnight tasks
+	// never stall awaiting a human.
+	settingUnattendedMode = "unattended_mode"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -383,17 +494,34 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
 }
 
-// Workers returns the configured concurrent work-agent count (default 3). Read
-// per-task at engine.Run, so a change applies to tasks started afterwards.
+// Workers returns the configured concurrent work-agent count (default 3).
+// Cached in memory (updated by SetWorkers) so workerLoop scale checks stay
+// lock-free and avoid per-tick DB queries.
 func (m *Manager) Workers() int {
-	v, ok, err := m.pg.GetSetting(settingWorkers)
-	if err != nil || !ok {
+	if m == nil {
 		return defaultWorkers
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n <= 0 {
-		return defaultWorkers
+	if n := m.workers.Load(); n > 0 {
+		return int(n)
 	}
+	m.workersMu.Lock()
+	defer m.workersMu.Unlock()
+	if n := m.workers.Load(); n > 0 {
+		return int(n)
+	}
+	n := defaultWorkers
+	if m.pg != nil {
+		v, ok, err := m.pg.GetSetting(settingWorkers)
+		if err != nil {
+			return defaultWorkers
+		}
+		if ok {
+			if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && parsed > 0 {
+				n = parsed
+			}
+		}
+	}
+	m.workers.Store(int64(n))
 	return n
 }
 
@@ -402,7 +530,13 @@ func (m *Manager) SetWorkers(n int) error {
 	if n <= 0 {
 		return fmt.Errorf("workers must be >0")
 	}
-	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
+	m.workersMu.Lock()
+	defer m.workersMu.Unlock()
+	if err := m.pg.SetSetting(settingWorkers, strconv.Itoa(n)); err != nil {
+		return err
+	}
+	m.workers.Store(int64(n))
+	return nil
 }
 
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
@@ -626,19 +760,46 @@ func (m *Manager) LLMPoolEnabled() bool {
 func (m *Manager) SetLLMPoolEnabled(on bool) error { return m.pg.SetBool(settingLLMPoolOn, on) }
 
 // LLMPoolBindFallback reports whether an agent/task that is BOUND to a specific
-// profile still falls back to the chain when that profile fails (off by default: binding is
-// exclusive and fails hard). Only meaningful while LLMPoolEnabled.
+// profile still falls back to the chain when that profile fails (on by default
+// while LLMPoolEnabled is on so pinned roles keep running through provider
+// outages; turn off to enforce strict fail-hard pinning).
 func (m *Manager) LLMPoolBindFallback() bool {
 	if m.pg == nil {
 		return false
 	}
-	return m.pg.GetBool(settingLLMPoolBindFallback, false)
+	return m.pg.GetBool(settingLLMPoolBindFallback, true)
 }
 
 // SetLLMPoolBindFallback persists the bound-profile fallback toggle. Callers
 // rebuild agents (applyLLM) afterwards.
 func (m *Manager) SetLLMPoolBindFallback(on bool) error {
 	return m.pg.SetBool(settingLLMPoolBindFallback, on)
+}
+
+func parseEnvBoolFlag(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// UnattendedMode reports whether overnight autonomous mode is active. An
+// explicitly saved DB setting takes precedence; otherwise ARTEX_UNATTENDED_MODE
+// is checked (default false).
+func (m *Manager) UnattendedMode() bool {
+	if m != nil && m.pg != nil {
+		if v, ok, err := m.pg.GetSetting(settingUnattendedMode); err == nil && ok && strings.TrimSpace(v) != "" {
+			return parseEnvBoolFlag(v)
+		}
+	}
+	return parseEnvBoolFlag(os.Getenv("ARTEX_UNATTENDED_MODE"))
+}
+
+// SetUnattendedMode persists the autonomous unattended-mode toggle.
+func (m *Manager) SetUnattendedMode(on bool) error {
+	return m.pg.SetBool(settingUnattendedMode, on)
 }
 
 // WebSearch returns the current web-search config: whether it is enabled, the
@@ -952,11 +1113,22 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	enr := m.enrich
+	m.enrich = nil
+	m.mu.Unlock()
+	if enr != nil {
+		enr.Close()
+	}
+
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
-	flushUsageLedger(m.pg)
+	closeUsageSink(m.pg)
+	if m.pg == nil {
+		return nil
+	}
 	return m.pg.Close()
 }
 
@@ -992,7 +1164,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID, LLMRotate: pt.LLMRotate,
 		LLMChainRevision: pt.LLMChainRevision,
 		LLMFailoverState: pt.LLMFailoverState, LLMFailoverReason: pt.LLMFailoverReason,
-		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
+		RoleLLMProfiles:   cloneRoleLLMProfiles(pt.RoleLLMProfiles),
+		engagementCharter: cloneEngagementCharter(pt.EngagementCharter),
+		SourceTaskIDs:   append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		PlanQuietMode:   pt.PlanQuietMode,
@@ -1002,6 +1176,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		interceptor: ic,
 	}
 	t.targetGate.Store(pt.TargetGate)
+	t.SetMaxWorkers(pt.MaxWorkers)
 	return t
 }
 
@@ -1059,13 +1234,13 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	if task == nil {
 		return nil, nil
 	}
+	// Live switch (#86): runRound reads the flag per round, so the next
+	// planning round (edge or heartbeat) already respects the new value.
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		state.PlanQuietMode = updated.PlanQuietMode
 	})
-	// Live switch (#86): runRound reads the flag per round, so the next
-	// planning round (edge or heartbeat) already respects the new value.
-	task.PlanQuietMode = updated.PlanQuietMode
 	task.targetGate.Store(updated.TargetGate)
 	return task, nil
 }
@@ -1090,6 +1265,14 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	pt, err := m.pg.CreateTaskWithOptions(description, goal, opts)
 	if err != nil {
 		return nil, err
+	}
+	if promoted, changed, perr := promoteDraftUploads(m.dir, pt.ID, pt.Description, pt.Goal); perr != nil {
+		log.Printf("[task] promote draft uploads for task #%d: %v", pt.ID, perr)
+	} else if changed {
+		pt.Description, pt.Goal = promoted[0], promoted[1]
+		if uerr := m.pg.UpdateTaskTexts(pt.ID, pt.Description, pt.Goal); uerr != nil {
+			log.Printf("[task] update promoted upload paths for task #%d: %v", pt.ID, uerr)
+		}
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	m.mu.Lock()
@@ -1254,11 +1437,9 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 	if err != nil || pt == nil {
 		return 0, err
 	}
-	m.mu.Lock()
-	if task := m.tasks[id]; task != nil {
-		task.setLLMState(pt.LLMProfileID, pt.ActiveLLMProfileID, pt.LLMProfileIDs, pt.LLMChainRevision, pt.LLMFailoverState, pt.LLMFailoverReason, pt.LLMRotate)
+	if task, ok := m.Task(id); ok {
+		task.setLLMStateFromDB(pt)
 	}
-	m.mu.Unlock()
 	// Terminal tasks do not reopen budget-blocked intents: no worker is running for
 	// the task anymore, so reopening would only move them from blocked to open —
 	// where nobody executes them and they no longer satisfy the "rerun intent"
@@ -1276,12 +1457,71 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 	return 0, nil
 }
 
+// UpdateTaskMaxWorkers persists a task's per-task parallel worker override
+// (0 = inherit global default, >=1 = unrestricted per-task limit) and updates
+// the in-memory task handle.
+func (m *Manager) UpdateTaskMaxWorkers(id string, maxWorkers int) error {
+	if maxWorkers < 0 || maxWorkers > math.MaxInt32 {
+		return fmt.Errorf("max_workers must be between 0 and %d", math.MaxInt32)
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return err
+	}
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	if err := m.pg.UpdateTaskMaxWorkers(n, maxWorkers); err != nil {
+		return err
+	}
+	if task, ok := m.Task(id); ok {
+		task.SetMaxWorkers(maxWorkers)
+	}
+	return nil
+}
+
+// UpdateTaskRoleLLMProfiles persists per-role LLM profile overrides for a task
+// and mirrors them onto the in-memory task handle.
+func (m *Manager) UpdateTaskRoleLLMProfiles(id string, roles map[string]int64) (map[string]int64, error) {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	norm, err := m.pg.UpdateTaskRoleLLMProfiles(n, roles)
+	if err != nil {
+		return nil, err
+	}
+	pt, err := m.pg.GetTask(n)
+	if err != nil {
+		return nil, err
+	}
+	if pt != nil {
+		if task, ok := m.Task(id); ok {
+			task.setLLMStateFromDB(pt)
+		}
+	}
+	return cloneRoleLLMProfiles(norm), nil
+}
+
 // LoadExisting rebuilds in-memory task handles from the PG task registry.
 func (m *Manager) LoadExisting() []*Task {
 	pts, err := m.pg.ListTasks()
 	if err != nil {
 		log.Printf("[manager] reload: %v", err)
 		return nil
+	}
+	// Promote any legacy pre-task draft upload paths before building in-memory handles.
+	// Fast path skips tasks without references under m.dir/drafts/ (zero disk I/O).
+	for _, pt := range pts {
+		if promoted, changed, perr := promoteDraftUploads(m.dir, pt.ID, pt.Description, pt.Goal); perr != nil {
+			log.Printf("[manager] promote legacy draft uploads for task #%d: %v", pt.ID, perr)
+		} else if changed {
+			pt.Description, pt.Goal = promoted[0], promoted[1]
+			if uerr := m.pg.UpdateTaskTexts(pt.ID, pt.Description, pt.Goal); uerr != nil {
+				log.Printf("[manager] update promoted upload paths for task #%d: %v", pt.ID, uerr)
+			} else {
+				log.Printf("[manager] promoted legacy draft uploads for task #%d into tasks/%d/uploads", pt.ID, pt.ID)
+			}
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2021,6 +2261,95 @@ func (t *Task) NotifyDone(intentID int64) {
 		t.trigMu.Unlock()
 	}
 	t.Notify()
+}
+
+// NotifyRefused records that a worker intent was declined by the LLM provider's
+// policy/safeguard system (after failover and clean-slate recovery) and wakes
+// the planner so it can decompose the objective into narrower checks.
+func (t *Task) NotifyRefused(intentID int64, detail string) {
+	if intentID > 0 {
+		t.trigMu.Lock()
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{
+			Kind:     "refused",
+			IntentID: intentID,
+			Detail:   strings.TrimSpace(detail),
+		})
+		t.trigMu.Unlock()
+	}
+	t.Notify()
+}
+
+func cloneEngagementCharter(c *pgdb.EngagementCharter) *pgdb.EngagementCharter {
+	if c == nil {
+		return nil
+	}
+	norm := c.Normalize()
+	if norm.IsEmpty() {
+		return nil
+	}
+	return &norm
+}
+
+// EngagementCharter returns a value copy of the task's structured engagement charter.
+func (t *Task) EngagementCharter() pgdb.EngagementCharter {
+	if t == nil {
+		return pgdb.EngagementCharter{}
+	}
+	t.lifecycleMu.RLock()
+	c := t.engagementCharter
+	t.lifecycleMu.RUnlock()
+	if c == nil {
+		return pgdb.EngagementCharter{}
+	}
+	return c.Normalize()
+}
+
+// EngagementCharterPtr returns a cloned pointer for API serialization (nil when empty).
+func (t *Task) EngagementCharterPtr() *pgdb.EngagementCharter {
+	if t == nil {
+		return nil
+	}
+	t.lifecycleMu.RLock()
+	c := cloneEngagementCharter(t.engagementCharter)
+	t.lifecycleMu.RUnlock()
+	return c
+}
+
+// SetEngagementCharter updates the in-memory charter safely under lifecycleMu.
+func (t *Task) SetEngagementCharter(c pgdb.EngagementCharter) {
+	if t == nil {
+		return
+	}
+	norm := c.Normalize()
+	t.lifecycleMu.Lock()
+	if norm.IsEmpty() {
+		t.engagementCharter = nil
+	} else {
+		cp := norm
+		t.engagementCharter = &cp
+	}
+	t.lifecycleMu.Unlock()
+}
+
+// SetTaskEngagementCharter persists and updates the task's structured Engagement Charter.
+func (m *Manager) SetTaskEngagementCharter(taskID string, c pgdb.EngagementCharter) error {
+	norm := c.Normalize()
+	if norm.IsEmpty() {
+		return nil
+	}
+	if m != nil && m.pg != nil {
+		if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && id > 0 {
+			if err := m.pg.UpdateTaskEngagementCharter(id, norm); err != nil {
+				return err
+			}
+		}
+	}
+	if m != nil {
+		if t, ok := m.Task(taskID); ok && t != nil {
+			t.SetEngagementCharter(norm)
+		}
+	}
+	return nil
 }
 
 // NotifyFinding records that a worker reported a finding on intentID (summary),

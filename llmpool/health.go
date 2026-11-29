@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,15 +28,35 @@ var backoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
 
 // State is one profile's circuit-breaker state.
 type State struct {
-	Fails     int           // consecutive failures; reset by a success
-	Trips     int           // total trips, indexes the backoff ladder
-	OpenUntil time.Time     // zero / past = closed (usable)
-	TTFT      time.Duration // EWMA time-to-first-token (0 = unmeasured)
-	ttftRing  [32]time.Duration
-	ttftCount int
-	ttftIdx   int
-	LastError string
-	LastAt    time.Time
+	Fails             int           // consecutive failures; reset by a success
+	Trips             int           // total trips, indexes the backoff ladder
+	OpenUntil         time.Time     // zero / past = closed (usable)
+	TTFT              time.Duration // EWMA time-to-first-token (0 = unmeasured)
+	ttftRing          [32]time.Duration
+	ttftCount         int
+	ttftIdx           int
+	LastError         string
+	LastAt            time.Time
+	SafeguardRefusals int       // in-memory count of upstream safeguard/cyber refusals (does not trip breaker)
+	LastSafeguardErr  string    // shortened last safeguard refusal message
+	LastSafeguardAt   time.Time // timestamp of the most recent safeguard refusal
+}
+
+const (
+	defaultSafeguardSessionTTL = 30 * time.Minute
+	maxSafeguardSessions       = 512
+)
+
+type safeguardSessionMark struct {
+	profileID int64
+	modelKey  string
+	family    string
+	expiresAt time.Time
+}
+
+type safeguardSessionState struct {
+	marks   []safeguardSessionMark
+	touched time.Time
 }
 
 // Open reports whether the breaker is currently open (profile should be skipped).
@@ -51,10 +72,12 @@ const softTripAfter = 3
 // (saving an unrelated profile, toggling a setting) never clears what we've learned
 // about which backends are broken.
 type Registry struct {
-	mu        sync.Mutex
-	m         map[int64]*State
-	probing   map[int64]uint64 // non-zero probe token while one single-flight half-open probe is active
-	nextProbe uint64
+	mu                sync.Mutex
+	m                 map[int64]*State
+	probing           map[int64]uint64 // non-zero probe token while one single-flight half-open probe is active
+	nextProbe         uint64
+	safeguardSessions map[string]*safeguardSessionState
+	safeguardTTL      time.Duration
 
 	// persist / forget mirror state to the DB so a cooling-off window survives a
 	// restart. Both may be nil (no DB). Both run while r.mu is held, so a later
@@ -63,11 +86,24 @@ type Registry struct {
 	persist func(id int64, st State)
 	forget  func(id int64)
 
+	// onRecover, when set, is called outside r.mu whenever Pass transitions a
+	// previously tripped profile (Trips > 0 or OpenUntil non-zero) back to healthy.
+	onRecover func(id int64)
+
 	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
 	// default / ladder). They live here rather than being read per failure because
 	// Trip runs on the failure path of every request.
 	softTrip int
 	cooldown time.Duration
+}
+
+// SetOnRecover installs a callback invoked (outside the registry lock) when a
+// previously tripped profile succeeds again, letting callers wake parked work
+// immediately instead of waiting out the next polling interval.
+func (r *Registry) SetOnRecover(fn func(id int64)) {
+	r.mu.Lock()
+	r.onRecover = fn
+	r.mu.Unlock()
 }
 
 // SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
@@ -104,10 +140,11 @@ func (r *Registry) coolFor(trips int) time.Duration {
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
 	return &Registry{
-		m:       map[int64]*State{},
-		probing: map[int64]uint64{},
-		persist: persist,
-		forget:  forget,
+		m:                 map[int64]*State{},
+		probing:           map[int64]uint64{},
+		safeguardSessions: map[string]*safeguardSessionState{},
+		persist:           persist,
+		forget:            forget,
 	}
 }
 
@@ -131,6 +168,28 @@ func (r *Registry) Get(id int64) State {
 
 // IsOpen reports whether a profile is in its cooling-off window.
 func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
+
+// isUsableReadOnly reports whether profile id is currently usable (not cooling
+// off and not already undergoing an active half-open probe) without claiming a
+// probe token.
+func (r *Registry) isUsableReadOnly(id int64) bool {
+	if id == 0 {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.m[id]
+	if st == nil {
+		return true
+	}
+	if time.Now().Before(st.OpenUntil) {
+		return false
+	}
+	if st.Trips > 0 || !st.OpenUntil.IsZero() {
+		return r.probing[id] == 0
+	}
+	return true
+}
 
 // AcquireUsable reports whether profile id is currently usable for a request and,
 // if it just exited a cooling-off window (Trips > 0 with expired OpenUntil),
@@ -250,14 +309,16 @@ func (r *Registry) TTFT(id int64) time.Duration {
 // recovers is fully trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	delete(r.probing, id)
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
+		r.mu.Unlock()
 		return // already clean; nothing to write
 	}
-	if st.TTFT > 0 {
-		// Preserve EWMA TTFT across Pass while clearing failure/trip counters.
+	recovered := st.Trips > 0 || !st.OpenUntil.IsZero()
+	cb := r.onRecover
+	if st.TTFT > 0 || st.SafeguardRefusals > 0 {
+		// Preserve EWMA TTFT and safeguard counters across Pass while clearing failure/trip counters.
 		st.Fails = 0
 		st.Trips = 0
 		st.OpenUntil = time.Time{}
@@ -265,11 +326,19 @@ func (r *Registry) Pass(id int64) {
 		if r.forget != nil {
 			r.forget(id)
 		}
+		r.mu.Unlock()
+		if recovered && cb != nil {
+			cb(id)
+		}
 		return
 	}
 	delete(r.m, id)
 	if r.forget != nil {
 		r.forget(id)
+	}
+	r.mu.Unlock()
+	if recovered && cb != nil {
+		cb(id)
 	}
 }
 
@@ -287,26 +356,28 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 func (r *Registry) TripWithCooldown(id int64, errMsg string, hard bool, minCooldown time.Duration) (tripped bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.probing, id)
+	now := time.Now()
 	st := r.m[id]
 	if st == nil {
 		st = &State{}
 		r.m[id] = st
 	}
+	wasHalfOpen := r.probing[id] != 0 || (st.Trips > 0 && !st.OpenUntil.IsZero() && !now.Before(st.OpenUntil))
+	delete(r.probing, id)
 	st.Fails++
 	st.LastError = errMsg
-	st.LastAt = time.Now()
+	st.LastAt = now
 	softTrip := r.tripAfter()
-	if hard || minCooldown > 0 || (softTrip > 0 && st.Fails >= softTrip) {
+	if hard || minCooldown > 0 || (softTrip > 0 && (wasHalfOpen || st.Fails >= softTrip)) {
 		st.Trips++
 		cool := r.coolFor(st.Trips)
 		if minCooldown > cool {
 			cool = minCooldown
-		} else if minCooldown > 0 && !hard && (softTrip <= 0 || st.Fails < softTrip) {
+		} else if minCooldown > 0 && !hard && !wasHalfOpen && (softTrip <= 0 || st.Fails < softTrip) {
 			// Respect Retry-After directly without inflating the 30m ladder on a single 429.
 			cool = minCooldown
 		}
-		st.OpenUntil = time.Now().Add(cool)
+		st.OpenUntil = now.Add(cool)
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
 	}
@@ -336,6 +407,8 @@ func (r *Registry) TripWithCooldown(id int64, errMsg string, hard bool, minCoold
 // id 0 is a no-op (no profile to key, e.g. an environment-only configuration).
 // It returns whether this call opened the breaker, and the shortened error
 // stored with it.
+const maxRetryAfterCooldown = 30 * time.Minute
+
 func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed bool, err error) (tripped bool, errMsg string) {
 	if id == 0 {
 		return false, ""
@@ -345,7 +418,7 @@ func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed b
 		return false, ""
 	}
 	if !shouldFailover(ctx, err) {
-		if !stream {
+		if !stream && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			r.Pass(id)
 		}
 		return false, ""
@@ -354,10 +427,9 @@ func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed b
 		return false, ""
 	}
 	msg := trimErr(err)
-	var minCool time.Duration
-	var httpErr *llm.HTTPStatusError
-	if errors.As(err, &httpErr) && httpErr.RetryAfter > 0 {
-		minCool = httpErr.RetryAfter
+	minCool := llm.RetryAfterOf(err)
+	if minCool > maxRetryAfterCooldown {
+		minCool = maxRetryAfterCooldown
 	}
 	return r.TripWithCooldown(id, msg, isHardFailure(err), minCool), msg
 }
@@ -368,9 +440,197 @@ func (r *Registry) Reset(id int64) {
 	defer r.mu.Unlock()
 	delete(r.m, id)
 	delete(r.probing, id)
+	for sk, ss := range r.safeguardSessions {
+		kept := ss.marks[:0]
+		for _, mk := range ss.marks {
+			if mk.profileID != id {
+				kept = append(kept, mk)
+			}
+		}
+		if len(kept) == 0 {
+			delete(r.safeguardSessions, sk)
+		} else {
+			ss.marks = kept
+		}
+	}
 	if r.forget != nil {
 		r.forget(id)
 	}
+}
+
+// SetSafeguardSessionTTL overrides the per-session safeguard demotion TTL (0 = default 30m).
+func (r *Registry) SetSafeguardSessionTTL(d time.Duration) {
+	r.mu.Lock()
+	r.safeguardTTL = d
+	r.mu.Unlock()
+}
+
+func (r *Registry) safeguardSessionTTLLocked() time.Duration {
+	if r.safeguardTTL > 0 {
+		return r.safeguardTTL
+	}
+	return defaultSafeguardSessionTTL
+}
+
+func safeguardModelKey(format, model string) string {
+	return format + "\x00" + model
+}
+
+// safeguardModelFamily returns a normalized model-family key used to jump to a
+// distinct model tier/provider first when an upstream safety/cyber safeguard
+// refuses a request (e.g. claude-opus-4-7 -> claude-sonnet-4-6 before trying
+// sibling claude-opus-4-8 / claude-opus-4-6).
+func safeguardModelFamily(format, model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	f := strings.ToLower(strings.TrimSpace(format))
+	if m == "opus" || strings.Contains(m, "claude-opus") || strings.Contains(m, "/opus") {
+		return "claude-opus"
+	}
+	if m == "sonnet" || strings.Contains(m, "claude-sonnet") || strings.Contains(m, "/sonnet") {
+		return "claude-sonnet"
+	}
+	if m == "haiku" || strings.Contains(m, "claude-haiku") || strings.Contains(m, "/haiku") {
+		return "claude-haiku"
+	}
+	if m == "fable" || strings.Contains(m, "claude-fable") || strings.Contains(m, "/fable") {
+		return "claude-fable"
+	}
+	if m == "" {
+		return f
+	}
+	return f + "\x00" + m
+}
+
+// RecordSafeguardRefusal records an in-memory upstream safeguard/cyber refusal
+// for profile id (without tripping its circuit breaker or persisting to DB) and,
+// when sessionKey is non-empty, marks that model/family for demotion on
+// subsequent turns of the same session until TTL expires or Reset is called.
+func (r *Registry) RecordSafeguardRefusal(id int64, sessionKey, format, model, errMsg string) {
+	if r == nil {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id > 0 {
+		st := r.m[id]
+		if st == nil {
+			st = &State{}
+			r.m[id] = st
+		}
+		st.SafeguardRefusals++
+		st.LastSafeguardErr = errMsg
+		st.LastSafeguardAt = now
+	}
+	if sessionKey == "" {
+		return
+	}
+	if r.safeguardSessions == nil {
+		r.safeguardSessions = map[string]*safeguardSessionState{}
+	}
+	mk := safeguardModelKey(format, model)
+	fam := safeguardModelFamily(format, model)
+	exp := now.Add(r.safeguardSessionTTLLocked())
+	ss := r.safeguardSessions[sessionKey]
+	if ss == nil {
+		ss = &safeguardSessionState{}
+		r.safeguardSessions[sessionKey] = ss
+	}
+	kept := ss.marks[:0]
+	updated := false
+	for _, existing := range ss.marks {
+		if !existing.expiresAt.After(now) {
+			continue
+		}
+		if existing.profileID == id && existing.modelKey == mk {
+			existing.family = fam
+			existing.expiresAt = exp
+			updated = true
+		}
+		kept = append(kept, existing)
+	}
+	if !updated {
+		kept = append(kept, safeguardSessionMark{
+			profileID: id,
+			modelKey:  mk,
+			family:    fam,
+			expiresAt: exp,
+		})
+	}
+	ss.marks = kept
+	ss.touched = now
+
+	if len(r.safeguardSessions) > maxSafeguardSessions {
+		for k, s := range r.safeguardSessions {
+			if k == sessionKey {
+				continue
+			}
+			active := s.marks[:0]
+			for _, m := range s.marks {
+				if m.expiresAt.After(now) {
+					active = append(active, m)
+				}
+			}
+			if len(active) == 0 {
+				delete(r.safeguardSessions, k)
+			} else {
+				s.marks = active
+			}
+		}
+		for len(r.safeguardSessions) > maxSafeguardSessions {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, s := range r.safeguardSessions {
+				if k == sessionKey {
+					continue
+				}
+				if oldestKey == "" || s.touched.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = s.touched
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(r.safeguardSessions, oldestKey)
+		}
+	}
+}
+
+// SafeguardSessionMarks returns the active (non-expired) refused model keys and
+// families for sessionKey. Returns (nil, nil) with zero allocations when empty.
+func (r *Registry) SafeguardSessionMarks(sessionKey string) (refusedModels map[string]bool, refusedFamilies map[string]bool) {
+	if r == nil || sessionKey == "" {
+		return nil, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ss := r.safeguardSessions[sessionKey]
+	if ss == nil {
+		return nil, nil
+	}
+	now := time.Now()
+	kept := ss.marks[:0]
+	for _, m := range ss.marks {
+		if m.expiresAt.After(now) {
+			kept = append(kept, m)
+		}
+	}
+	if len(kept) == 0 {
+		delete(r.safeguardSessions, sessionKey)
+		return nil, nil
+	}
+	ss.marks = kept
+	ss.touched = now
+	refusedModels = make(map[string]bool, len(kept))
+	refusedFamilies = make(map[string]bool, len(kept))
+	for _, m := range kept {
+		refusedModels[m.modelKey] = true
+		if m.family != "" {
+			refusedFamilies[m.family] = true
+		}
+	}
+	return refusedModels, refusedFamilies
 }
 
 // Snapshot returns a copy of all tracked state, for the status API.
@@ -382,4 +642,75 @@ func (r *Registry) Snapshot() map[int64]State {
 		out[id] = *st
 	}
 	return out
+}
+
+// EarliestReopen returns the shortest remaining cooldown duration among open
+// breakers (scoped to ids when non-empty, or across all tracked profiles), or 0
+// if none are currently open.
+func (r *Registry) EarliestReopen(ids []int64) time.Duration {
+	if r == nil {
+		return 0
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var best time.Duration
+	check := func(st *State) {
+		if st == nil || !st.OpenUntil.After(now) {
+			return
+		}
+		d := st.OpenUntil.Sub(now)
+		if best == 0 || d < best {
+			best = d
+		}
+	}
+	if len(ids) > 0 {
+		for _, id := range ids {
+			check(r.m[id])
+		}
+		return best
+	}
+	for _, st := range r.m {
+		check(st)
+	}
+	return best
+}
+
+// AllOpen reports whether every profile in ids (or all tracked profiles when
+// ids is empty) currently has an open breaker, along with the shortest
+// remaining cooldown among them.
+func (r *Registry) AllOpen(ids []int64) (bool, time.Duration) {
+	if r == nil {
+		return false, 0
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var earliest time.Duration
+	if len(ids) == 0 {
+		if len(r.m) == 0 {
+			return false, 0
+		}
+		for _, st := range r.m {
+			if st == nil || !st.OpenUntil.After(now) {
+				return false, 0
+			}
+			d := st.OpenUntil.Sub(now)
+			if earliest == 0 || d < earliest {
+				earliest = d
+			}
+		}
+		return earliest > 0, earliest
+	}
+	for _, id := range ids {
+		st := r.m[id]
+		if st == nil || !st.OpenUntil.After(now) {
+			return false, 0
+		}
+		d := st.OpenUntil.Sub(now)
+		if earliest == 0 || d < earliest {
+			earliest = d
+		}
+	}
+	return earliest > 0, earliest
 }

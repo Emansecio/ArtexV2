@@ -119,7 +119,7 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 // StageFindingsExport freezes bindings/report versions and makes private body
 // copies before the HTTP response is started. The caller owns and removes dest.
 func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFinding, dest string, copyBodies bool) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	return s.DB.WithEvidenceReadTx(ctx, func(tx *sql.Tx) error {
 		var snapshots []db.TrafficEvidenceSnapshot
 		for _, f := range findings {
 			list, err := db.FindingTrafficTx(tx, f.ID)
@@ -233,7 +233,7 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 }
 
 func (s *Store) WithBinding(ctx context.Context, findingID, bindingID int64, fn func(db.FindingTrafficBinding) error) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	return s.DB.WithEvidenceReadTx(ctx, func(tx *sql.Tx) error {
 		list, err := db.FindingTrafficTx(tx, findingID)
 		if err != nil {
 			return err
@@ -247,13 +247,13 @@ func (s *Store) WithBinding(ctx context.Context, findingID, bindingID int64, fn 
 	})
 }
 
-// Binding resolves one binding's metadata under the evidence lock and releases
-// the lock before returning. Callers that then stream a body to a client must
-// use this instead of WithBinding: verifyFile+io.Copy is O(body size), so a
-// large download (or a slow client) holding WithEvidenceTx would block every
-// evidence write process-wide. Reading the blob afterwards is safe — blobs are
-// content-addressed and GC only reaps unreferenced files after a 24h grace
-// period, and an already-open fd survives an unlink regardless.
+// Binding resolves one binding's metadata under the shared evidence read lock
+// and releases the lock before returning. Callers that then stream a body to a
+// client must use this instead of WithBinding: verifyFile+io.Copy is O(body
+// size), so a large download (or a slow client) holding the evidence lock would
+// block every evidence write process-wide. Reading the blob afterwards is safe
+// — blobs are content-addressed and GC only reaps unreferenced files after a
+// 24h grace period, and an already-open fd survives an unlink regardless.
 func (s *Store) Binding(ctx context.Context, findingID, bindingID int64) (db.FindingTrafficBinding, error) {
 	var out db.FindingTrafficBinding
 	err := s.WithBinding(ctx, findingID, bindingID, func(b db.FindingTrafficBinding) error {
@@ -285,7 +285,7 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 // CopySnapshots is used by both report downloads and portable task archives.
 // The destination owns real copies, never links into either disposable store.
 func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {
-	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error { return s.copySnapshots(snapshots, dest) })
+	return s.DB.WithEvidenceReadTx(ctx, func(*sql.Tx) error { return s.copySnapshots(snapshots, dest) })
 }
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {

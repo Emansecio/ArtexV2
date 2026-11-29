@@ -65,3 +65,64 @@ func TestZeroPolicyKeepsDefaults(t *testing.T) {
 		t.Fatalf("cooldown=%v, want the first ladder rung (~1min)", d)
 	}
 }
+
+// LLM-R2-07: A failed transient half-open probe must immediately re-open the
+// circuit breaker instead of requiring softTripAfter (3) fresh failures, while
+// still respecting negative softTrip overrides.
+func TestTripWithCooldownReopensBreakerOnFailedHalfOpenProbe(t *testing.T) {
+	t.Run("default_policy_reopens_on_first_half_open_failure", func(t *testing.T) {
+		reg := NewRegistry(nil, nil)
+		for range softTripAfter - 1 {
+			if reg.Trip(1, "503", false) {
+				t.Fatal("tripped too early")
+			}
+		}
+		if !reg.Trip(1, "503", false) {
+			t.Fatal("expected initial trip on failure #3")
+		}
+		// Expire OpenUntil so the breaker enters half-open state.
+		reg.mu.Lock()
+		reg.m[1].OpenUntil = time.Now().Add(-time.Second)
+		reg.mu.Unlock()
+
+		usable, tok := reg.acquireUsableToken(1)
+		if !usable || tok == 0 {
+			t.Fatalf("expected single-flight half-open probe token, got usable=%v tok=%d", usable, tok)
+		}
+
+		// A single transient failure on the half-open probe must immediately re-open.
+		if !reg.Trip(1, "503", false) {
+			t.Fatal("expected half-open transient failure to re-open breaker immediately")
+		}
+		st := reg.Get(1)
+		if st.Trips != 2 {
+			t.Fatalf("Trips = %d, want 2", st.Trips)
+		}
+		if !reg.IsOpen(1) {
+			t.Fatal("expected breaker to be open after failed half-open probe")
+		}
+		if d := time.Until(st.OpenUntil); d < 4*time.Minute || d > 5*time.Minute+time.Second {
+			t.Fatalf("cooldown = %v, want second ladder rung (~5m)", d)
+		}
+	})
+
+	t.Run("negative_soft_trip_still_disables_transient_half_open_trip", func(t *testing.T) {
+		reg := NewRegistry(nil, nil)
+		reg.SetPolicy(-1, 0)
+		// Open via a hard failure, then let cooldown expire into half-open.
+		if !reg.Trip(2, "401", true) {
+			t.Fatal("expected hard failure to open breaker")
+		}
+		reg.mu.Lock()
+		reg.m[2].OpenUntil = time.Now().Add(-time.Second)
+		reg.mu.Unlock()
+
+		usable, tok := reg.acquireUsableToken(2)
+		if !usable || tok == 0 {
+			t.Fatalf("expected half-open probe token, got usable=%v tok=%d", usable, tok)
+		}
+		if reg.Trip(2, "503", false) {
+			t.Fatal("negative softTrip policy must still prevent transient half-open tripping")
+		}
+	})
+}

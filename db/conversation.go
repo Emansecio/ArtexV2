@@ -223,10 +223,13 @@ func (d *DB) DeleteConversation(id int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := revokeConversationPins(tx, []int64{id}); err != nil {
+	// Delete the conversation (cascading to intercept_pending) before revoking
+	// target_pins so lock order matches DeleteConversations and
+	// ResolveTargetRequest (intercept_pending -> target_pins).
+	if _, err := tx.Exec(`DELETE FROM conversations WHERE id=$1`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM conversations WHERE id=$1`, id); err != nil {
+	if err := revokeConversationPins(tx, []int64{id}); err != nil {
 		return err
 	}
 	return tx.Commit()

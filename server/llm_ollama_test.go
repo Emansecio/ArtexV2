@@ -229,7 +229,16 @@ func TestOllamaListModels(t *testing.T) {
 	if !ok2 || len(models2) != 2 {
 		t.Fatalf("listing without /v1 base failed: ok=%v models=%v", ok2, models2)
 	}
-	if paths, _ := calls.Load().([]string); len(paths) != 2 || paths[0] != "/v1/models" || paths[1] != "/v1/models" {
+	paths, _ := calls.Load().([]string)
+	var listPaths []string
+	for _, p := range paths {
+		if p == "/v1/models" {
+			listPaths = append(listPaths, p)
+		} else if p != "/api/show" {
+			t.Fatalf("unexpected ollama endpoint called: %q (all: %v)", p, paths)
+		}
+	}
+	if len(listPaths) != 2 {
 		t.Fatalf("both calls must hit /v1/models, got %v", paths)
 	}
 }

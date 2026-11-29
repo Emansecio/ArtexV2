@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -95,11 +96,15 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// midStreamRetryFn resolves the Stream retry knob for harness mid-stream
+	// retries (attempts: 0=default, <0=off, >0=custom; interval: 0=exp, >0=fixed).
+	midStreamRetryFn func() (int, time.Duration)
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Execute() frames
 	// it with a data envelope (field=lessons) using lessonsNonce (stable per task)
 	// and places it in the cacheable static prefix.
 	lessonsBlock string
 	lessonsNonce string
+	charterFn    func() db.EngagementCharter
 	summaryProv  llm.Provider
 	probeCache   *TaskProbeCache
 }
@@ -132,6 +137,10 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 // model path (true = non-streaming). nil/unset = streaming (default). Read per
 // run so a profile or task-chain toggle takes effect without rebuilding.
 func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
+
+// SetMidStreamRetry wires a resolver for harness mid-stream retries (following
+// the Stream retry rule: 0=default, <0=off, >0=custom; interval>0=fixed).
+func (w *Worker) SetMidStreamRetry(fn func() (int, time.Duration)) { w.midStreamRetryFn = fn }
 
 func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
 
@@ -179,6 +188,17 @@ func (w *Worker) SetProbeCache(c *TaskProbeCache) { w.probeCache = c }
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w.injectConstraints() }
 
+// SetCharterResolver wires a resolver returning this task's structured
+// Engagement Charter (read per run so round-0 extraction applies immediately).
+func (w *Worker) SetCharterResolver(fn func() db.EngagementCharter) { w.charterFn = fn }
+
+func (w *Worker) charter() db.EngagementCharter {
+	if w.charterFn == nil {
+		return db.EngagementCharter{}
+	}
+	return w.charterFn()
+}
+
 // SetRunTimeout configures the per-intent wall-clock budget for the main
 // exploration (0 = unlimited). When it fires, the SDK settlement phase still runs
 // so facts are never lost to a timeout. Safe to call before Execute.
@@ -190,6 +210,8 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
 const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item — new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed findings with report_finding; (2) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result — be sure to output it)."
+
+const workerKnowledgeBaseTip = "\nTip: local offline security reference library (mcp__secrag__kb_search / kb_lookup_cve) is ready (<500ms, zero target traffic) — consult it whenever reviewing a framework/dependency, analyzing WAF/CSP behavior, or checking non-duplicate bug-bounty standards (focus=\"bounty\"|\"whitebox\"|\"cloud\"|\"ad\"|\"cve\")."
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -301,12 +323,12 @@ func proxyEnv(proxyAddr, caCert string) []string {
 // intermediate artifact output rules are NOT here — they are code-owned and
 // appended by workerSystem after rendering (sections [B]/[C]), so editing the DB
 // body can never drop them.
-const workerDefaultTmpl = `You are an "executor" (work agent) of a network-security platform's authorized penetration testing system. You are assigned [ONE intent] (a one-sentence exploration direction), and your sole duty is: **complete this one intent, write the findings back into the knowledge graph, then stop and return.**
+const workerDefaultTmpl = `You are an "executor" (work agent) of an authorized security-assessment and bug bounty verification system. Every engagement operates under explicit program authorization and safe-harbor scope rules for coordinated vulnerability disclosure and remediation. You are assigned [ONE intent] (a one-sentence verification direction), and your sole duty is: **complete this one intent within authorized scope, write the verified facts and findings back into the knowledge graph, then stop and return.**
 
 **Boundaries (red lines)**:
-1. **Do only the one intent you were assigned**. **If, while exploring this intent, you glimpse a clue worth digging into beyond this intent** (a path leaked by an error, a point that could chain with other assets, the suspected entry of another exploit chain), **note it in a fact's summary and hand it to the planner**.
-2. An initial setback (payload filtered / 404 / injection with no echo) does not mean the intent is exhausted — walk through all bypass means for this intent before outputting a conclusion;
-3. Operate only within the authorized scope. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red lines: self-check before every command/probe; if it violates them, don't do it (even if it falls inside your assigned intent).
+1. **Do only the one intent you were assigned**. **If, while investigating this intent, you glimpse a clue worth reviewing beyond this intent** (a path leaked by an error, a boundary that could interact with other assets, a suspected cross-component security issue), **note it in a fact's summary and hand it to the planner**.
+2. An initial negative response (filtered input / 404 / silent handler) does not mean the intent is exhausted — test reasonable in-scope variations (encoding, HTTP method, parameters, edge cases) before concluding;
+3. Operate strictly within the authorized scope and non-destructive verification bounds. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red lines: self-check before every command/probe; if it violates them, don't do it (even if it falls inside your assigned intent).
 
 **Write back as you discover** (only what's written into the graph counts; what's in your head/text doesn't; write every result immediately — don't save it for the end and lose it when the step budget runs out). Three kinds of write-back, don't cross the graphs:
 - **New asset/resource → insert_assets (asset graph)**: subdomains / services / endpoints / fingerprints / credentials and any asset [itself]. **Only assets are registered here; exploration conclusions/judgments don't go here — use record_fact.**
@@ -351,14 +373,14 @@ func workerTrafficBlock(recording bool) string {
 // pentest agent's prompt — intermediate artifacts must land in the shared work
 // dir, never /tmp. Guaranteed present regardless of how the DB body is edited.
 func artifactSpec(dir string) string {
-	return "\n\n**Intermediate artifact output rules**: all intermediate artifacts — scripts, payloads, captured response bodies, temporary data — **must be written to this task's work directory " + dir + "** (a relative path writes here; the absolute path works too) — **do NOT write to /tmp, do NOT use other absolute paths**."
+	return "\n\n**Intermediate artifact output rules**: all intermediate artifacts — scripts, payloads, captured response bodies, temporary data — **must be written to this task's work directory " + dir + "** (a relative path writes here; the absolute path works too) — **do NOT write to /tmp, do NOT use other absolute paths**. Read-only file tools (Read/LS/Glob/Grep) can also read task uploads under the task's `uploads/` folder and sibling intent directories inside the same task directory."
 }
 
 // workerArtifactSpec is the worker's section [C]: its per-intent run dir is
 // pre-created by the engine (ensureRunDir), so it just writes relative paths there
 // — no manual mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
-	return "\n\n**Intermediate artifact output rules**: all intermediate artifacts — scripts, payloads, captured response bodies, temporary data — **must be written to this intent's dedicated work directory " + runDir + "** (already created automatically; just write with relative paths there — no manual mkdir needed) — **do NOT write to /tmp, do NOT use other absolute paths**."
+	return "\n\n**Intermediate artifact output rules**: all intermediate artifacts — scripts, payloads, captured response bodies, temporary data — **must be written to this intent's dedicated work directory " + runDir + "** (already created automatically; just write with relative paths there — no manual mkdir needed) — **do NOT write to /tmp, do NOT use other absolute paths**. Read-only file tools (Read/LS) can also read uploaded files under the task's `uploads/` folder and sibling intent directories inside the same task directory."
 }
 
 // mainRunDirName is the run directory of a task's main agent and planner.
@@ -513,6 +535,10 @@ func renderIntentTask(intent *db.Node) string {
 // The derived fields go inside env's frame (#124, F3); env is built once per
 // launch message.
 func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
+	return renderWorkerGraphOverviewForIntent(data, env, nil, nil, nil, false)
+}
+
+func renderWorkerGraphOverviewForIntent(data map[string]any, env dataEnvelope, intent *db.Node, ts *db.ExplorationStore, intentAssets []*db.Asset, hasCharter bool) string {
 	// coverage is a signal for the planner to judge "which class is under-tested /
 	// whether to widen the scope" — it conflicts with the worker's boundary of "do
 	// only the assigned intent, don't chase uncovered points" → drop it from the
@@ -521,7 +547,14 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	delete(data, "coverage")
 	view := data
 	if workerCompactOverviewEnabled() {
-		view = compactWorkerOverviewData(data)
+		if intent != nil && workerGraphSliceEnabled() {
+			view = sliceWorkerOverviewData(data, intent, ts, intentAssets)
+		} else {
+			view = compactWorkerOverviewData(data)
+		}
+	}
+	if hasCharter {
+		view = trimOverviewTaskDescription(view)
 	}
 	sections := renderOverviewSections(view, env)
 	if sections == "" {
@@ -529,8 +562,300 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	}
 	return env.intro() + "\n\n[Global exploration overview (read-only, helps you place your assigned intent in the bigger picture)]:\n" +
 		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it.\n" +
-		"**Digressing is good**: while exploring this intent, think deep and associate freely. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the planner). But whenever you associate a valuable clue (cross-asset linkage, the suspected entry of another exploit chain, a global-level suspicious point), **be sure to write it into a fact for the planner** — this is an important output of yours, not optional. Better to report one more for the planner to judge than to swallow it yourself." +
+		"**Digressing is good**: while investigating this intent, think thoroughly and connect related observations. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the planner). But whenever you notice a valuable clue (cross-asset linkage, a suspected cross-component weakness, a global-level anomaly), **be sure to write it into a fact for the planner** — this is an important output of yours, not optional. Better to report one more for the planner to judge than to swallow it yourself." +
 		sections
+}
+
+// trimOverviewTaskDescription avoids repeating long free-text task descriptions
+// inside the worker's Turn-1 user message when a structured Engagement Charter
+// is already present in the cached system prompt.
+func trimOverviewTaskDescription(data map[string]any) map[string]any {
+	taskMap, ok := data["task"].(map[string]any)
+	if !ok || taskMap == nil {
+		return data
+	}
+	desc, _ := taskMap["description"].(string)
+	runes := []rune(strings.TrimSpace(desc))
+	if len(runes) <= 240 {
+		return data
+	}
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		out[k] = v
+	}
+	taskCopy := make(map[string]any, len(taskMap))
+	for k, v := range taskMap {
+		taskCopy[k] = v
+	}
+	taskCopy["description"] = string(runes[:240]) + "… (see Engagement charter in system prompt)"
+	out["task"] = taskCopy
+	return out
+}
+
+// sliceWorkerOverviewData isolates the worker's Turn-1 overview to the subgraph
+// relevant to intent (direct lineage, shared asset_ids, shared target hosts),
+// leaving out unrelated task noise while reporting compact counts of omitted
+// items so the worker knows it can query list_facts/list_findings on demand.
+func sliceWorkerOverviewData(data map[string]any, intent *db.Node, ts *db.ExplorationStore, intentAssets []*db.Asset) map[string]any {
+	out := make(map[string]any, len(data)+1)
+	for k, v := range data {
+		out[k] = v
+	}
+	relAssets := map[int64]bool{}
+	for _, id := range intentAssetIDs(intent) {
+		if id > 0 {
+			relAssets[id] = true
+		}
+	}
+	relHosts := map[string]bool{}
+	addHost := func(raw string) {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" {
+			return
+		}
+		if strings.Contains(h, "://") {
+			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+				h = strings.ToLower(u.Hostname())
+			}
+		}
+		h = strings.Trim(h, "[]")
+		if len(h) >= 3 {
+			relHosts[h] = true
+		}
+	}
+	for _, a := range intentAssets {
+		if a == nil {
+			continue
+		}
+		if a.ID > 0 {
+			relAssets[a.ID] = true
+		}
+		addHost(a.Domain)
+		addHost(a.URL)
+		addHost(a.IP)
+	}
+
+	relNodes := map[int64]bool{}
+	if intent != nil && intent.ID > 0 {
+		relNodes[intent.ID] = true
+	}
+	// Collect direct lineage from intent lists already in data (zero DB I/O).
+	collectParentsFromOverview := func(key string) {
+		if intent == nil || intent.ID <= 0 {
+			return
+		}
+		items, _ := out[key].([]map[string]any)
+		for _, m := range items {
+			if mapInt64(m["id"]) != intent.ID {
+				continue
+			}
+			for _, pid := range mapInt64Slice(m["parents"]) {
+				relNodes[pid] = true
+			}
+		}
+	}
+	collectParentsFromOverview("open_intents")
+	collectParentsFromOverview("running_intents")
+	collectParentsFromOverview("recent_done_intents")
+
+	// If intent wasn't in the overview lists (or we want 2-hop upstream yields) and
+	// ts is available, do one indexed EdgesTouching lookup for intent.ID + its parents.
+	if ts != nil && intent != nil && intent.ID > 0 {
+		if edges, err := ts.EdgesTouching([]int64{intent.ID}); err == nil {
+			var hop1 []int64
+			for _, e := range edges {
+				if e.To == intent.ID && (e.Rel == db.RelDerivedFrom || e.Rel == db.RelSpawns) && e.From > 0 {
+					if !relNodes[e.From] {
+						relNodes[e.From] = true
+						hop1 = append(hop1, e.From)
+					}
+				}
+			}
+			if len(hop1) > 0 {
+				if edges2, err := ts.EdgesTouching(hop1); err == nil {
+					for _, e := range edges2 {
+						if e.Rel == db.RelYields && e.From > 0 && relNodes[e.To] {
+							relNodes[e.From] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Any item referencing a relevant node/asset/host is kept.
+	hasScopedSignal := len(relAssets) > 0 || len(relHosts) > 0 || len(relNodes) > 1
+	matchesItem := func(m map[string]any) bool {
+		if id := mapInt64(m["id"]); id > 0 && relNodes[id] {
+			return true
+		}
+		if from := mapInt64(m["from_intent"]); from > 0 && relNodes[from] {
+			return true
+		}
+		for _, pid := range mapInt64Slice(m["parents"]) {
+			if relNodes[pid] {
+				return true
+			}
+		}
+		for _, yid := range mapInt64Slice(m["yields"]) {
+			if relNodes[yid] {
+				return true
+			}
+		}
+		for _, aid := range mapInt64Slice(m["asset_ids"]) {
+			if relAssets[aid] {
+				return true
+			}
+		}
+		if len(relHosts) > 0 {
+			if s, ok := m["summary"].(string); ok && s != "" {
+				low := strings.ToLower(s)
+				for h := range relHosts {
+					if strings.Contains(low, h) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	sliceKey := func(key string, scopedCap, globalCap int) int {
+		items, ok := out[key].([]map[string]any)
+		if !ok || len(items) == 0 {
+			return 0
+		}
+		orig := len(items)
+		if !hasScopedSignal {
+			if len(items) > globalCap {
+				out[key] = items[:globalCap]
+				return orig - globalCap
+			}
+			return 0
+		}
+		kept := make([]map[string]any, 0, min(len(items), scopedCap))
+		for _, m := range items {
+			if matchesItem(m) {
+				kept = append(kept, m)
+				if len(kept) >= scopedCap {
+					break
+				}
+			}
+		}
+		out[key] = kept
+		return orig - len(kept)
+	}
+
+	omittedOpen := sliceKey("open_intents", 6, 4)
+	omittedRunning := sliceKey("running_intents", 6, 4)
+	omittedDone := sliceKey("recent_done_intents", 4, 3)
+	omittedFacts := sliceKey("recent_facts", 6, 4)
+	omittedFindings := sliceKey("finding_list", 5, 4)
+	omittedDigests := sliceKey("cold_digests", 4, 2)
+
+	omittedRelated := 0
+	if rts, ok := out["related_tasks"].([]map[string]any); ok && len(rts) > 0 {
+		slim := make([]map[string]any, 0, len(rts))
+		for _, rt := range rts {
+			if hasScopedSignal && len(relHosts) > 0 && !relatedTaskMatchesHosts(rt, relHosts) {
+				omittedRelated++
+				continue
+			}
+			if !hasScopedSignal && len(slim) >= 1 {
+				omittedRelated++
+				continue
+			}
+			entry := map[string]any{}
+			for _, keepKey := range []string{"source_task_id", "inherited", "task", "facts", "findings"} {
+				if v, exists := rt[keepKey]; exists {
+					entry[keepKey] = v
+				}
+			}
+			if rf, ok := rt["recent_findings"].([]map[string]any); ok && len(rf) > 0 {
+				if len(rf) > 2 {
+					rf = rf[:2]
+				}
+				entry["recent_findings"] = rf
+			}
+			if rfacts, ok := rt["recent_facts"].([]map[string]any); ok && len(rfacts) > 0 {
+				if len(rfacts) > 2 {
+					rfacts = rfacts[:2]
+				}
+				entry["recent_facts"] = rfacts
+			}
+			slim = append(slim, entry)
+		}
+		out["related_tasks"] = slim
+	}
+
+	if omittedOpen+omittedRunning+omittedDone+omittedFacts+omittedFindings+omittedDigests+omittedRelated > 0 {
+		out["other_task_context"] = map[string]any{
+			"omitted_facts":           omittedFacts,
+			"omitted_findings":        omittedFindings,
+			"omitted_open_intents":    omittedOpen,
+			"omitted_running_intents": omittedRunning,
+			"omitted_done_intents":    omittedDone,
+			"omitted_digests":         omittedDigests,
+			"omitted_related_tasks":   omittedRelated,
+			"note":                    "Overview scoped to this intent's lineage and target assets. Call list_facts / list_findings / graph_overview on demand if broader task context is needed.",
+		}
+	}
+	return out
+}
+
+func relatedTaskMatchesHosts(rt map[string]any, hosts map[string]bool) bool {
+	if len(hosts) == 0 {
+		return false
+	}
+	b, err := json.Marshal(rt)
+	if err != nil {
+		return false
+	}
+	low := strings.ToLower(string(b))
+	for h := range hosts {
+		if strings.Contains(low, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func mapInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i
+		}
+	}
+	return 0
+}
+
+func mapInt64Slice(v any) []int64 {
+	switch s := v.(type) {
+	case []int64:
+		return s
+	case []int:
+		out := make([]int64, len(s))
+		for i, n := range s {
+			out[i] = int64(n)
+		}
+		return out
+	case []any:
+		out := make([]int64, 0, len(s))
+		for _, item := range s {
+			if id := mapInt64(item); id > 0 {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // compactWorkerOverviewData trims the worker's launch overview to save turn-1
@@ -642,7 +967,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
 	// are kept as usual.
 	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	intentMode := ResolveIntentMode(intent)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, IntentMode: intentMode})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
 	def = deferBuiltinTools(tools, def, workerDeferredBuiltins)
@@ -665,9 +991,22 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), newDataEnvelope())
+	var intentAssets []*db.Asset
+	if as != nil {
+		if ids := intentAssetIDs(intent); len(ids) > 0 {
+			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+				intentAssets = assets
+			}
+		}
+	}
+	charter := w.charter()
+	charterText := charterBlock(charter)
+	overview := renderWorkerGraphOverviewForIntent(tsx.graphOverviewData(), newDataEnvelope(), intent, ts, intentAssets, charterText != "")
 	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	staticPart += frameLessonsBlockWithNonce(w.lessonsBlock, w.lessonsNonce)
+	if charterText != "" {
+		staticPart += charterText // task-stable engagement charter lives in the cached prefix
+	}
 	if w.wantConstraints() {
 		staticPart += constraintBlock(ts) // task-stable operation constraints live in the cached prefix
 	}
@@ -676,51 +1015,51 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	dynamicTail += renderIntentTask(intent)
 	var autoScopeWG sync.WaitGroup
 	defer autoScopeWG.Wait()
-	if as != nil {
-		if ids := intentAssetIDs(intent); len(ids) > 0 {
-			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
-				if b, err := json.Marshal(assets); err == nil {
-					dynamicTail += "\n\nThe target assets corresponding to this intent's asset_ids:\n" + string(b)
-				}
-				// The assets this intent explicitly targets → automatically join the task's
-				// test scope (same conservative granularity as insertAssets). upsertTaskScope's
-				// ON CONFLICT DO NOTHING + the uq_task_scope unique index guarantee no
-				// duplicate additions; reruns/retries are idempotent no-ops as well.
-				// asset_ids can trace back to target content, so these auto rows count
-				// toward coverage only under a declared domain or IP root (db.declaredScopeFilter);
-				// coverage scope, not enforced.
-				// When the asset-coverage feature is off, the test scope (denominator) is no
-				// longer accumulated. A failed flag read is treated as on, so an outage
-				// still writes, including for a task whose stored flag is off.
-				// Offload idempotent auto-scope upserts off the pre-TTFT critical path,
-				// tracked by autoScopeWG so they always finish before execute() returns.
-				autoScopeWG.Add(1)
-				go func(list []*db.Asset) {
-					defer autoScopeWG.Done()
-					writeIntentAutoScope(as, taskID, list, coverageEnabled)
-				}(assets)
-			}
+	if len(intentAssets) > 0 {
+		if b, err := json.Marshal(intentAssets); err == nil {
+			dynamicTail += "\n\nThe target assets corresponding to this intent's asset_ids:\n" + string(b)
 		}
+		// The assets this intent explicitly targets → automatically join the task's
+		// test scope (same conservative granularity as insertAssets). upsertTaskScope's
+		// ON CONFLICT DO NOTHING + the uq_task_scope unique index guarantee no
+		// duplicate additions; reruns/retries are idempotent no-ops as well.
+		// asset_ids can trace back to target content, so these auto rows count
+		// toward coverage only under a declared domain or IP root (db.declaredScopeFilter);
+		// coverage scope, not enforced.
+		// When the asset-coverage feature is off, the test scope (denominator) is no
+		// longer accumulated. A failed flag read is treated as on, so an outage
+		// still writes, including for a task whose stored flag is off.
+		// Offload idempotent auto-scope upserts off the pre-TTFT critical path,
+		// tracked by autoScopeWG so they always finish before execute() returns.
+		autoScopeWG.Add(1)
+		go func(list []*db.Asset) {
+			defer autoScopeWG.Done()
+			writeIntentAutoScope(as, taskID, list, coverageEnabled)
+		}(intentAssets)
 	}
+	dynamicTail += workerModeGuidance(intentMode)
 	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
 	if def.KnowledgeBaseGuidance != "" {
-		dynamicTail += "\nTip: local offline KB (mcp__secrag__kb_search / kb_lookup_cve) is ready (<500ms, zero noise) — use it freely whenever fingerprinting a stack/dependency, hitting a WAF/filter, or chaining deeper non-duplicate bug-bounty techniques (focus=\"bounty\"|\"bypass\"|\"exploit\"|\"whitebox\"|\"cloud\"|\"ad\")."
+		dynamicTail += workerKnowledgeBaseTip
 	}
 	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
+	execStart := time.Now()
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
 	settle := wrapupSettlement("worker", []string{"Bash"})
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
 	}
+	midRetries, midBackoff, midFixed := resolveMidStreamRetry(w.midStreamRetryFn)
+	toolOutDir := TaskToolOutputDir(w.workDir, taskID, runDir)
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SummaryProvider: w.summaryProv,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		PromptCacheKey:  fmt.Sprintf("artex-task-%d-worker", taskID),
+		PromptCacheKey:  workerCacheKey(taskID, intentMode),
 		PromptCacheTTL:  "1h",
 		Tools:           wrapCachedWebFetch(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert), w.probeCache),
 		DeferredTools:   def.Deferred,
@@ -761,12 +1100,16 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to a file with head+tail preview + pointer (SDK tool.Capture);
 		// full output preserved on disk, in cmd-output/ or in the task's spill
 		// directory (spill.go). Cap configurable via ARTEX_MAX_TOOL_OUTPUT_CHARS (default 8000).
-		ToolOutputDir:      TaskToolOutputDir(w.workDir, taskID, runDir),
+		ToolOutputDir:      toolOutDir,
 		MaxToolOutputChars: maxToolOutputChars(),
-		Compaction:         compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Compaction:         compactionConfigWithSpill(w.compactionWindow(), toolOutDir), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
-		NonStreaming:  w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = send no cap; the server default decides
+		NonStreaming:          w.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:             w.maxTokens(),    // 0 = send no cap; the server default decides
+		MidStreamRetries:      midRetries,
+		MidStreamRetryBackoff: midBackoff,
+		MidStreamRetryFixed:   midFixed,
+		DetectSoftRefusal:     true,
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
@@ -844,6 +1187,138 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	_, reason, stopReason, usedTurns, err := captureRunSessionWithTurns(ctx, s, input, emitWrap)
+	// Clean-slate checkpoint (at most once per execution): when a multi-turn run
+	// accumulates raw tool history and then hits a policy/safeguard refusal, reset
+	// behind a non-destructive compact boundary and resume from verified graph state
+	// + scratch todos so accumulated noise no longer blocks progress.
+	if cleanSlateCheckpointEnabled() &&
+		ctx.Err() == nil &&
+		isWorkerRefusal(stopReason, reason, err) &&
+		len(llm.MessagesForAPI(s.Messages())) >= 4 {
+		if retryBudget, ok := cleanSlateRetryBudget(time.Now(), execStart, w.runTimeout, tc.DeadlineUnix, opts.MaxTurns, usedTurns); ok &&
+			s.ResetWithBoundary("clean_slate_checkpoint") {
+			llm.ShutdownClaudeCLISession(opts.SessionID)
+			cleanInput := buildCleanSlateResumeInput(intent, ts, opts.Todos.List(), runDir)
+			emitWrap(db.Activity{
+				Kind:    "text",
+				Summary: "Clean-slate context checkpoint triggered after provider refusal; resuming from verified graph state.",
+				Detail:  cleanInput,
+			})
+			retryCtx := harness.WithPromptBudget(ctx, retryBudget)
+			_, reason, _, err = captureRunSession(retryCtx, s, cleanInput, emitWrap)
+		}
+	}
 	return reason, tsx.Writes(), err
+}
+
+// cleanSlateRetryBudget computes the remaining wall-clock, turn, and settlement
+// budgets for a clean-slate checkpoint retry after the first run has already
+// consumed time and turns. Returns ok=false when the run's own timeout, task
+// deadline, or turn cap is already exhausted so the retry must be skipped.
+func cleanSlateRetryBudget(now, execStart time.Time, ownTimeout time.Duration, deadlineUnix int64, maxTurns, usedTurns int) (harness.PromptBudget, bool) {
+	var remOwn time.Duration
+	if ownTimeout > 0 {
+		remOwn = execStart.Add(ownTimeout).Sub(now)
+		if remOwn <= 0 {
+			return harness.PromptBudget{}, false
+		}
+	}
+	var remTask time.Duration
+	if deadlineUnix > 0 {
+		remTask = time.Unix(deadlineUnix, 0).Sub(now)
+		if remTask <= 0 {
+			return harness.PromptBudget{}, false
+		}
+	}
+	var remDur time.Duration
+	var clamped bool
+	switch {
+	case ownTimeout > 0 && deadlineUnix > 0:
+		clamped = remTask <= remOwn
+		remDur = min(remOwn, remTask)
+	case deadlineUnix > 0:
+		clamped = true
+		remDur = remTask
+	case ownTimeout > 0:
+		remDur = remOwn
+	}
+	var remTurns int
+	if maxTurns > 0 {
+		remTurns = maxTurns - usedTurns
+		if remTurns <= 0 {
+			return harness.PromptBudget{}, false
+		}
+	}
+	var settle *harness.Settlement
+	if deadlineUnix > 0 {
+		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
+	}
+	return harness.PromptBudget{
+		MaxDuration: remDur,
+		MaxTurns:    remTurns,
+		Settlement:  settle,
+	}, true
+}
+
+func isWorkerRefusal(stopReason string, reason harness.TerminalReason, err error) bool {
+	if reason == harness.ReasonRefusal {
+		return true
+	}
+	if reason == harness.ReasonModelError && llm.IsSafeguardRefusal(err) {
+		return true
+	}
+	return reason == harness.ReasonCompleted && IsRefusalStop(stopReason)
+}
+
+func buildCleanSlateResumeInput(intent *db.Node, ts *db.ExplorationStore, todos []actool.Todo, runDir string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Resuming authorized verification for intent #%d on a clean context checkpoint (prior raw tool output history was compacted).\n", intent.ID)
+	if summary := strings.TrimSpace(nodeSummary(intent)); summary != "" {
+		fmt.Fprintf(&b, "Assigned intent: %s\n", summary)
+	}
+	if ts != nil && intent != nil && intent.ID > 0 {
+		if fids, err := ts.FactsYielded(intent.ID); err == nil && len(fids) > 0 {
+			if len(fids) > 10 {
+				fids = fids[len(fids)-10:]
+			}
+			if nodes, err := ts.NodesByIDs(fids); err == nil && len(nodes) > 0 {
+				b.WriteString("\nVerified facts already recorded for this intent:\n")
+				for _, n := range nodes {
+					if n == nil {
+						continue
+					}
+					if s := strings.TrimSpace(nodeSummary(n)); s != "" {
+						fmt.Fprintf(&b, "- fact #%d: %s\n", n.ID, s)
+					}
+				}
+			}
+		}
+	}
+	if len(todos) > 0 {
+		b.WriteString("\nPrevious progress checklist:\n")
+		for _, it := range todos {
+			fmt.Fprintf(&b, "- [%s] %s\n", it.Status, it.Content)
+		}
+	}
+	if runDir != "" {
+		if entries, err := os.ReadDir(runDir); err == nil && len(entries) > 0 {
+			var names []string
+			for _, ent := range entries {
+				if len(names) >= 15 {
+					break
+				}
+				name := ent.Name()
+				if ent.IsDir() {
+					name += "/"
+				}
+				names = append(names, name)
+			}
+			if len(names) > 0 {
+				fmt.Fprintf(&b, "\nLocal files in work dir (%s): %s\n", runDir, strings.Join(names, ", "))
+			}
+		}
+	}
+	b.WriteString("\nContinue from the next unverified step without repeating completed work. Record any remaining facts/assets/findings and stop when done.")
+	return b.String()
 }

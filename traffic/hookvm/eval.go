@@ -631,7 +631,7 @@ func cmpOrdered[T cmp.Ordered](op token.Token, a, b T) (bool, bool) {
 
 func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 	if op == token.EQL || op == token.NEQ {
-		eq := valuesEqual(lv, rv)
+		eq := e.valuesEqual(lv, rv)
 		if op == token.NEQ {
 			return !eq
 		}
@@ -1102,9 +1102,42 @@ func valueLen(v any) int {
 	return 0
 }
 
-func valuesEqual(a, b any) bool {
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case []byte:
+		return x == nil
+	case []any:
+		return x == nil
+	case []string:
+		return x == nil
+	case map[string]any:
+		return x == nil
+	case map[string][]string:
+		return x == nil
+	}
+	return false
+}
+
+func isUncomparable(v any) bool {
+	switch v.(type) {
+	case []byte, []any, []string, map[string]any, map[string][]string:
+		return true
+	}
+	return false
+}
+
+func (e *vm) valuesEqual(a, b any) bool {
 	if a == nil || b == nil {
-		return a == b
+		return isNilValue(a) && isNilValue(b)
+	}
+	if isUncomparable(a) || isUncomparable(b) {
+		if isUncomparable(a) && isUncomparable(b) {
+			e.failf("cannot compare %T and %T", a, b)
+		}
+		return false
 	}
 	if isFloat(a) || isFloat(b) {
 		af, aok := toFloat(a)

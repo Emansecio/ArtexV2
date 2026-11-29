@@ -12,8 +12,7 @@ import (
 // nothing but reasoning + tool_calls surfaced as an empty message, which the
 // caller then rendered as a text-less run.
 func TestOpenAIStreamReasoningAlias(t *testing.T) {
-	started := map[int]bool{}
-	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning":"I need to verify"}}]}`, started)
+	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning":"I need to verify"}}]}`, newOpenAIToolStreamState())
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -25,8 +24,7 @@ func TestOpenAIStreamReasoningAlias(t *testing.T) {
 // reasoning_content wins when a provider sends both, so DeepSeek-style payloads
 // keep their existing behaviour.
 func TestOpenAIStreamReasoningContentWins(t *testing.T) {
-	started := map[int]bool{}
-	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning":"alias","reasoning_content":"canonical"}}]}`, started)
+	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning":"alias","reasoning_content":"canonical"}}]}`, newOpenAIToolStreamState())
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -38,8 +36,7 @@ func TestOpenAIStreamReasoningContentWins(t *testing.T) {
 // reasoning_text is the third field name some gateways use; it is read when the
 // other two are absent.
 func TestOpenAIStreamReasoningTextField(t *testing.T) {
-	started := map[int]bool{}
-	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning_text":"third field"}}]}`, started)
+	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning_text":"third field"}}]}`, newOpenAIToolStreamState())
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -51,8 +48,7 @@ func TestOpenAIStreamReasoningTextField(t *testing.T) {
 // The three reasoning fields are tried in priority order — a gateway that echoes
 // the same text in more than one field contributes it once, not concatenated.
 func TestOpenAIStreamReasoningDedup(t *testing.T) {
-	started := map[int]bool{}
-	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning_content":"once","reasoning":"once","reasoning_text":"once"}}]}`, started)
+	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"reasoning_content":"once","reasoning":"once","reasoning_text":"once"}}]}`, newOpenAIToolStreamState())
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -123,8 +119,7 @@ func TestOpenAIRefusalBecomesText(t *testing.T) {
 }
 
 func TestOpenAIStreamRefusalBecomesText(t *testing.T) {
-	started := map[int]bool{}
-	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"refusal":"I can't"}}]}`, started)
+	evs, _, _, _, err := parseOpenAIFrame(`{"choices":[{"index":0,"delta":{"refusal":"I can't"}}]}`, newOpenAIToolStreamState())
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}

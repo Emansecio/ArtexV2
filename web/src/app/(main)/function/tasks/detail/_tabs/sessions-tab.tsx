@@ -42,7 +42,10 @@ import {
   appendStreamDeltas,
   clearAllStreamDeltas,
   clearKindForActivity,
+  planZeroCatchUp,
   type StreamDeltaClear,
+  type TaskDeltaFrame,
+  taskDeltaSessionKey,
 } from "@/lib/delta-store";
 import { subscribeWS } from "@/lib/ws";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
@@ -87,7 +90,6 @@ function fmtBytes(n: number): string {
 //     so refresh / tab-switch / sleep / reconnect never drop the newest records.
 
 const PAGE = 200; // history page size
-const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
 const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
@@ -203,9 +205,9 @@ const PLANNER_SESSION: Session = {
   last_activity: "",
 };
 
-// LLM provider switches are task-level audit events rather than agent output. The
-// history endpoint has no "system" filter, so this fixed session is populated by
-// scanning the generic incremental activity endpoint and then tailed by task SSE.
+// LLM provider switches and task-level audit events live in the "system"
+// session, reverse-paginated via /exploration/activity/history?session=system
+// and tailed live by task WS/SSE.
 const SYSTEM_ID = "s-system";
 const SYSTEM_SESSION: Session = {
   id: SYSTEM_ID,
@@ -339,6 +341,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [rerunningIntentId, setRerunningIntentId] = React.useState<string | null>(null);
   // Per-session lazily-loaded caches, keyed by session_key (main | plan | intent:<id>).
   const [store, setStore] = React.useState<SessionStore>({});
+  const storeRef = React.useRef<SessionStore>(store);
+  React.useLayoutEffect(() => {
+    storeRef.current = store;
+  }, [store]);
   // Worker sessions derived from exploration intents (paged past the old 300 cap).
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [intentAssets, setIntentAssets] = React.useState<IntentAsset[]>([]);
@@ -349,6 +355,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
+  const [sendingMainSeg, setSendingMainSeg] = React.useState<number | null>(null);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
   const [controllingIntent, setControllingIntent] = React.useState<string | null>(null);
@@ -386,8 +393,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     setCreatingMain(true);
     try {
       const r = await api.newMainSession(taskId);
+      const nextSeg = r.current ?? r.seq;
       setMainSegs((prev) => [{ seq: r.seq, created_at: r.created_at }, ...prev.filter((m) => m.seq !== r.seq)]);
-      setCurrentSeg(r.current ?? r.seq);
+      setCurrentSeg(nextSeg);
+      activeMainSegRef.current = nextSeg;
       // Seed an empty, loaded state so the new (empty) session renders immediately.
       setStore((prev) => ({ ...prev, [mainSessionKey(r.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(r.seq));
@@ -481,14 +490,14 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
   // Pending intercept requests for this task — used to show warning icons on sessions.
   const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
-  const currentSegRef = React.useRef(0);
-  React.useEffect(() => {
-    currentSegRef.current = currentSeg;
-  }, [currentSeg]);
+  // Active main-agent conversation segment for fallback WS delta routing when a frame omits main_seg.
+  const activeMainSegRef = React.useRef(0);
 
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
   const wsUnsubRef = React.useRef<(() => void) | null>(null);
+  const bootedTaskIdRef = React.useRef<string | null>(null);
+  const [bootRetryNonce, setBootRetryNonce] = React.useState(0);
   const activeKeyRef = React.useRef(mainSessionKey(0)); // current session key (for SSE dispatch/unread)
   const atBottomRef = React.useRef(true); // transcript pinned to bottom?
   const llmToastSeqRef = React.useRef<Set<number>>(new Set());
@@ -499,10 +508,14 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   // touch its own session cache — never the currently-viewed one (see §7.5).
   const reqTokenRef = React.useRef<Record<string, number>>({});
   const taskGenRef = React.useRef(0);
+  const historyAbortRef = React.useRef<AbortController | null>(null);
   // Keys with a latest-page load in flight — dedups the double trigger where the
   // first-load effect and the active-session effect both want "main" on mount (the
   // former also opens the SSE, so it must not be pre-empted).
   const loadingKeysRef = React.useRef<Set<string>>(new Set());
+  // Keys with an older-page scroll-up load in flight (synchronous guard so rapid
+  // scroll events cannot dispatch duplicate history requests before setStore commits).
+  const loadingMoreKeysRef = React.useRef<Set<string>>(new Set());
 
   // ── store helpers ──────────────────────────────────────────────────────────────
   const patchStore = React.useCallback((key: string, fn: (s: SessionState) => SessionState) => {
@@ -514,60 +527,17 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const loadSession = React.useCallback(
     (key: string) => {
       if (MOCK) return; // MOCK preloads everything up front
-      if (loadingKeysRef.current.has(key)) return; // already in flight (e.g. main on mount)
-      loadingKeysRef.current.add(key);
+      const loadingKeys = loadingKeysRef.current;
+      if (loadingKeys.has(key)) return; // already in flight (e.g. main on mount)
+      loadingKeys.add(key);
       const token = (reqTokenRef.current[key] ?? 0) + 1;
       reqTokenRef.current[key] = token;
       patchStore(key, (s) => ({ ...s, loading: true, error: undefined }));
 
-      if (key === "system") {
-        void (async () => {
-          let since = 0;
-          let systemItems: Activity[] = [];
-          for (;;) {
-            const page = await api.activity(taskId, { since, limit: SYSTEM_SCAN_PAGE });
-            if (reqTokenRef.current[key] !== token) return;
-            systemItems = mergeBySeq(
-              systemItems,
-              page.items.filter(
-                (item) => item.worker === "system" || item.kind === "llm_switch" || item.kind === "llm_failover",
-              ),
-            );
-            if (page.items.length < SYSTEM_SCAN_PAGE || page.cursor <= since) break;
-            since = page.cursor;
-          }
-          patchStore(key, (s) => {
-            const items = mergeBySeq(systemItems, s.items);
-            return {
-              ...s,
-              items,
-              loaded: true,
-              loading: false,
-              hasMore: false,
-              earliestSeq: items.length ? items[0].seq : 0,
-              unread: 0,
-              lastTs: items.length ? items[items.length - 1].ts : s.lastTs,
-              error: undefined,
-            };
-          });
-        })()
-          .catch((error) => {
-            if (reqTokenRef.current[key] !== token) return;
-            patchStore(key, (s) => ({
-              ...s,
-              loading: false,
-              error: (error as Error).message || t("Failed to load"),
-            }));
-          })
-          .finally(() => loadingKeysRef.current.delete(key));
-        return;
-      }
-
       api
-        .activityHistory(taskId, key, 0, PAGE)
+        .activityHistory(taskId, key, 0, PAGE, historyAbortRef.current?.signal)
         .then((r) => {
           if (reqTokenRef.current[key] !== token) return; // superseded
-          if (r.snapshotCursor > snapshotRef.current) snapshotRef.current = r.snapshotCursor;
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items); // keep any live frames arrived meanwhile
             return {
@@ -578,6 +548,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               hasMore: r.hasMore,
               earliestSeq: items.length ? items[0].seq : 0,
               unread: 0,
+              lastTs: items.length ? items[items.length - 1].ts : s.lastTs,
               error: undefined,
             };
           });
@@ -586,7 +557,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           if (reqTokenRef.current[key] !== token) return;
           patchStore(key, (s) => ({ ...s, loading: false, error: (e as Error).message || t("Failed to load") }));
         })
-        .finally(() => loadingKeysRef.current.delete(key));
+        .finally(() => loadingKeys.delete(key));
     },
     [taskId, patchStore],
   );
@@ -594,15 +565,18 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   // Load one older page (scroll-up) for a session, preserving scroll position.
   const loadEarlier = React.useCallback(
     (key: string, viewport: () => HTMLElement | null) => {
-      const st = store[key];
+      const loadingMoreKeys = loadingMoreKeysRef.current;
+      if (loadingMoreKeys.has(key)) return;
+      const st = storeRef.current[key];
       if (!st || st.loadingMore || !st.hasMore || !st.earliestSeq) return;
+      loadingMoreKeys.add(key);
       const gen = taskGenRef.current;
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
       const prevTop = vp?.scrollTop ?? 0;
       patchStore(key, (s) => ({ ...s, loadingMore: true }));
       api
-        .activityHistory(taskId, key, st.earliestSeq, PAGE)
+        .activityHistory(taskId, key, st.earliestSeq, PAGE, historyAbortRef.current?.signal)
         .then((r) => {
           if (taskGenRef.current !== gen) return;
           patchStore(key, (s) => {
@@ -616,7 +590,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             };
           });
           requestAnimationFrame(() => {
-            if (taskGenRef.current !== gen) return;
+            if (taskGenRef.current !== gen || activeKeyRef.current !== key) return;
             const v = viewport();
             if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
           });
@@ -624,9 +598,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           if (taskGenRef.current !== gen) return;
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
+        })
+        .finally(() => {
+          loadingMoreKeys.delete(key);
         });
     },
-    [taskId, store, patchStore],
+    [taskId, patchStore],
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
@@ -731,29 +708,41 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   // by session_key. EventSource auto-reconnects and (via our `id:` lines → Last-Event-
   // ID) resumes from the DB, so a dropped realtime link self-heals; seq-merge dedups.
   React.useEffect(() => {
+    void bootRetryNonce;
+    const isTaskChange = bootedTaskIdRef.current !== taskId;
+    bootedTaskIdRef.current = taskId;
     setStore({});
+    storeRef.current = {};
     clearAllStreamDeltas();
-    setIntents([]);
-    setIntentAssets([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    setHasLoadedOlderIntentsPage(false);
-    setTaskTokens(null);
-    setSessionTokens({});
-    setLLMResolutions(null);
+    if (isTaskChange) {
+      setIntents([]);
+      setIntentAssets([]);
+      setOlderIntents([]);
+      setFirstIntentsHasMore(false);
+      setOlderIntentsHasMore(false);
+      setHasLoadedOlderIntentsPage(false);
+      setTaskTokens(null);
+      setSessionTokens({});
+      setLLMResolutions(null);
+      setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
+      setSendingMainSeg(null);
+      llmToastSeqRef.current = new Set();
+      taskGenRef.current += 1;
+    }
     setSseLive(false);
-    setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
-    currentSegRef.current = 0;
+    activeMainSegRef.current = 0;
     snapshotRef.current = 0;
-    llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
-    taskGenRef.current += 1;
+    const historyAbort = new AbortController();
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = historyAbort;
     // Reserve the initial main key so the active-session effect (which fires for main on
     // mount) won't double-load it and pre-empt the SSE opened here.
-    loadingKeysRef.current = new Set([mainSessionKey(0)]);
+    const loadingKeys = new Set([mainSessionKey(0)]);
+    loadingKeysRef.current = loadingKeys;
+    loadingMoreKeysRef.current = new Set();
     let alive = true;
     let cancelFlush: () => void = () => {};
 
@@ -789,6 +778,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         );
       return () => {
         alive = false;
+        reqTokenRef.current = {};
+        taskGenRef.current += 1;
+        historyAbort.abort();
+        if (historyAbortRef.current === historyAbort) {
+          historyAbortRef.current = null;
+        }
       };
     }
 
@@ -805,13 +800,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         const segs = ms.sessions.length ? ms.sessions : [{ seq: 0, created_at: "" }];
         setMainSegs(segs);
         setCurrentSeg(ms.current);
-        currentSegRef.current = ms.current;
+        activeMainSegRef.current = ms.current;
         bootKey = mainSessionKey(ms.current);
-        if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
-        loadingKeysRef.current.add(bootKey);
+        if (bootKey !== mainSessionKey(0)) loadingKeys.delete(mainSessionKey(0));
+        loadingKeys.add(bootKey);
         setActiveId(mainSessionId(ms.current));
         patchStore(bootKey, (s) => ({ ...s, loading: true }));
-        return api.activityHistory(taskId, bootKey, 0, PAGE);
+        return api.activityHistory(taskId, bootKey, 0, PAGE, historyAbort.signal);
       })
       .then((r) => {
         if (!alive || reqTokenRef.current.mainboot !== token) return;
@@ -829,7 +824,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           };
         });
         // Subscribe to the multiplexed WS task channel from the snapshot cursor with rAF batching.
-        const pendingActs: Activity[] = [];
+        const pendingActs: Array<{ act: Activity; fresh: boolean }> = [];
         const pendingDeltas: Array<{ key: string; kind: "text" | "thinking"; text: string }> = [];
         let flushRaf = 0;
 
@@ -840,36 +835,52 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           const ds = pendingDeltas.splice(0, pendingDeltas.length);
 
           if (acts.length > 0) {
-            const grouped = new Map<string, Activity[]>();
+            const grouped = new Map<string, Array<{ act: Activity; fresh: boolean }>>();
             const clears: StreamDeltaClear[] = [];
-            for (const a of acts) {
+            for (const entry of acts) {
+              const a = entry.act;
               const k = sessionKeyOf(a);
               let arr = grouped.get(k);
               if (!arr) {
                 arr = [];
                 grouped.set(k, arr);
               }
-              arr.push(a);
-              const clearKind = clearKindForActivity(a.kind);
-              if (clearKind) {
-                clears.push({ key: k, kind: clearKind });
+              arr.push(entry);
+              if (entry.fresh) {
+                const clearKind = clearKindForActivity(a.kind);
+                if (clearKind) {
+                  clears.push({ key: k, kind: clearKind });
+                  if (a.worker === "mainagent" && a.kind === "result") {
+                    const fallbackKey = mainSessionKey(activeMainSegRef.current);
+                    if (fallbackKey !== k) {
+                      clears.push({ key: fallbackKey, kind: clearKind });
+                    }
+                  }
+                }
               }
             }
             setStore((prev) => {
               const next = { ...prev };
               const activeK = activeKeyRef.current;
-              for (const [k, incoming] of grouped) {
+              for (const [k, incomingEntries] of grouped) {
                 const cur = next[k] ?? emptyState();
-                const last = incoming[incoming.length - 1];
+                const incoming = incomingEntries.map((x) => x.act);
+                const latestTs = incoming.reduce(
+                  (best, x) => (x.ts && (!best || x.ts > best) ? x.ts : best),
+                  cur.lastTs,
+                );
                 const prevMaxSeq = cur.items.length ? cur.items[cur.items.length - 1].seq : 0;
-                const newCount = incoming.reduce((acc, x) => acc + (x.seq > prevMaxSeq ? 1 : 0), 0);
+                const newCount = incomingEntries.reduce(
+                  (acc, x) => acc + (x.fresh && x.act.seq > prevMaxSeq ? 1 : 0),
+                  0,
+                );
                 if (!cur.loaded && !cur.loading && k !== activeK) {
                   const relevant = incoming.filter((x) => x.kind === "usage" || x.kind === "result");
                   const accountingItems = relevant.length ? mergeBySeq(cur.items, relevant).slice(-4) : cur.items;
                   next[k] = {
                     ...cur,
                     items: accountingItems,
-                    lastTs: last.ts,
+                    lastTs: latestTs,
                     unread: cur.unread + newCount,
                   };
                   continue;
@@ -884,7 +895,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                   earliestSeq = items[0].seq;
                 }
                 const unread = k === activeK ? 0 : cur.unread + newCount;
-                next[k] = { ...cur, items, lastTs: last.ts, unread, hasMore, earliestSeq };
+                next[k] = { ...cur, items, lastTs: latestTs, unread, hasMore, earliestSeq };
               }
               return next;
             });
@@ -911,14 +922,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           try {
             const res = await api.activity(taskId, { since: snapshotRef.current });
             if (!alive) return;
-            if (res.cursor > snapshotRef.current) {
-              snapshotRef.current = res.cursor;
-            }
-            if (res.items.length > 0) {
-              for (const a of res.items) {
-                if (a.seq > snapshotRef.current) snapshotRef.current = a.seq;
-                pendingActs.push(a);
-              }
+            // Capture cursor before advancing so already-seen items (seq <= seenSeq)
+            // still merge any pre-subscribe gaps via mergeBySeq without emitting
+            // StreamDeltaClear entries that would wipe newer live streaming deltas.
+            const plan = planZeroCatchUp(snapshotRef.current, res.cursor, res.items);
+            snapshotRef.current = plan.nextCursor;
+            if (plan.entries.length > 0) {
+              pendingActs.push(...plan.entries);
               scheduleFlush();
             }
           } catch {
@@ -970,28 +980,30 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               }
               if (clearKindForActivity(a.kind)) {
                 const k = sessionKeyOf(a);
+                const prevMainKey =
+                  a.worker === "mainagent" && a.kind === "result" ? mainSessionKey(activeMainSegRef.current) : null;
                 for (let i = pendingDeltas.length - 1; i >= 0; i--) {
-                  if (pendingDeltas[i].key === k && activityClearsDeltaKind(a.kind, pendingDeltas[i].kind)) {
+                  const pk = pendingDeltas[i].key;
+                  if (
+                    (pk === k || (prevMainKey !== null && pk === prevMainKey)) &&
+                    activityClearsDeltaKind(a.kind, pendingDeltas[i].kind)
+                  ) {
                     pendingDeltas.splice(i, 1);
                   }
                 }
               }
-              pendingActs.push(a);
+              if (a.worker === "mainagent" && a.main_seg != null && a.kind !== "result") {
+                activeMainSegRef.current = a.main_seg;
+              }
+              pendingActs.push({ act: a, fresh: true });
               scheduleFlush();
             } else if (event === "delta") {
-              const df = data as {
-                worker?: string;
-                intent_id?: number;
-                kind?: string;
-                text?: string;
-              };
+              const df = data as TaskDeltaFrame;
               if (!df.text || (df.kind !== "text" && df.kind !== "thinking")) return;
-              const k =
-                df.intent_id != null
-                  ? `intent:${df.intent_id}`
-                  : df.worker === "planner"
-                    ? "plan"
-                    : mainSessionKey(currentSegRef.current);
+              if (df.intent_id == null && df.worker !== "planner" && df.main_seg != null) {
+                activeMainSegRef.current = df.main_seg;
+              }
+              const k = taskDeltaSessionKey(df, activeMainSegRef.current);
               pendingDeltas.push({ key: k, kind: df.kind, text: df.text });
               scheduleFlush();
             }
@@ -1003,15 +1015,21 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         if ((err as Error).message === "superseded") return;
         patchStore(bootKey, (s) => ({ ...s, loading: false, error: (err as Error).message || t("Failed to load") }));
       })
-      .finally(() => loadingKeysRef.current.delete(bootKey));
+      .finally(() => loadingKeys.delete(bootKey));
 
     return () => {
       alive = false;
+      reqTokenRef.current = {};
+      taskGenRef.current += 1;
+      historyAbort.abort();
+      if (historyAbortRef.current === historyAbort) {
+        historyAbortRef.current = null;
+      }
       cancelFlush();
       wsUnsubRef.current?.();
       wsUnsubRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, bootRetryNonce]);
 
   React.useEffect(() => {
     let active = true;
@@ -1185,6 +1203,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   // after the agent already finished. null = nothing running.
   const liveMainSeg = React.useMemo<number | null>(() => {
     if (!(sending || mainChatRunning)) return null;
+    if (sending && sendingMainSeg !== null) return sendingMainSeg;
     // the streaming segment is the one with the freshest activity (incl. the just-sent turn)
     let seg = currentSeg;
     let bestTs = -1;
@@ -1200,7 +1219,15 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     const last = items[items.length - 1];
     if (last && (last.kind === "result" || (last.kind === "text" && last.is_error))) return null;
     return seg;
-  }, [sending, mainChatRunning, mainSegs, store, currentSeg]);
+  }, [sending, sendingMainSeg, mainChatRunning, mainSegs, store, currentSeg]);
+
+  React.useEffect(() => {
+    if (liveMainSeg !== null) {
+      activeMainSegRef.current = liveMainSeg;
+    } else if (!sending && !mainChatRunning) {
+      activeMainSegRef.current = currentSeg;
+    }
+  }, [liveMainSeg, currentSeg, sending, mainChatRunning]);
 
   // Every main-agent segment is an independent, interactive session (like the top-level
   // chat conversations) — you can talk in any of them, newest-first.
@@ -1322,6 +1349,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       ts: active.last_activity || "",
       kind: "intent", // LLM-generated objective — rendered as a distinct (non-human) bubble
       summary: intentTitle,
+      detail: intentTitle,
       source_task_id: active.source_task_id,
       inherited: active.inherited,
     };
@@ -1347,6 +1375,11 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     }
     return null;
   }, [activity]);
+
+  const fetchTodoDetail = React.useCallback(
+    (seq: number) => api.activityDetail(seq, taskId).then((r) => r.detail ?? ""),
+    [taskId],
+  );
 
   // Persisted result totals come from the backend's full activity history. Only
   // the latest unfinished usage frame is added client-side, so partial history
@@ -1472,12 +1505,15 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
     // the composer eagerly for responsiveness; restore it if the send fails.
+    const targetSeg = active.seg ?? 0;
+    activeMainSegRef.current = targetSeg;
+    setSendingMainSeg(targetSeg);
     setInput("");
     setAttachments([]);
     setSending(true);
     chatStatusRequestRef.current++;
     api
-      .chat(text, taskId, atts.length > 0 ? atts : undefined, active.seg ?? 0)
+      .chat(text, taskId, atts.length > 0 ? atts : undefined, targetSeg)
       .then(({ mode }) => {
         chatStatusRequestRef.current++;
         setMainChatRunning(mode === "llm");
@@ -1487,7 +1523,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         setAttachments(atts);
         toast.error(t("Send failed: {error}", { error: (e as Error).message || t("please retry later") }));
       })
-      .finally(() => setSending(false));
+      .finally(() => {
+        setSending(false);
+        setSendingMainSeg(null);
+      });
   }
 
   function sendWorkerChat() {
@@ -1675,13 +1714,20 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                         size="sm"
                         variant="ghost"
                         className="h-6 px-2 text-xs"
-                        onClick={() => loadSession(activeKey)}
+                        onClick={() => {
+                          if (!MOCK && !wsUnsubRef.current) {
+                            setBootRetryNonce((n) => n + 1);
+                            return;
+                          }
+                          loadSession(activeKey);
+                        }}
                       >
                         {t("Retry")}
                       </Button>
                     </div>
                   ) : activity.length ? (
                     <Transcript
+                      key={activeKey}
                       activity={activity}
                       live={active.live}
                       taskId={taskId}
@@ -1901,10 +1947,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               </div>
             ) : (
               <div className="flex items-center border-t px-4 py-2">
-                <TodoPopover
-                  seq={latestTodoSeq}
-                  fetchDetail={(seq) => api.activityDetail(seq, taskId).then((r) => r.detail ?? "")}
-                />
+                <TodoPopover seq={latestTodoSeq} fetchDetail={fetchTodoDetail} />
               </div>
             )}
           </div>

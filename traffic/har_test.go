@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -632,7 +634,7 @@ func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
 	if err != nil || imp.Imported != 1 || imp.Failed != 0 || imp.Truncated {
 		t.Fatalf("re-import near-cap binary HAR = (%+v, %v)", imp, err)
 	}
-	_, _, _, gotResp, err := dst.loadFullExchange("bin-near-cap", "")
+	_, _, _, gotResp, err := dst.loadFullExchange("bin-near-cap", "", -1)
 	if err != nil || !bytes.Equal(gotResp, binBody) {
 		t.Fatalf("near-cap binary round-trip mismatch: len=%d err=%v", len(gotResp), err)
 	}
@@ -813,5 +815,88 @@ func TestHARImportStripsAndRedactsURLUserinfo(t *testing.T) {
 	raw, _ := json.Marshal(doc)
 	if strings.Contains(string(raw), "supersecret") || strings.Contains(string(raw), "alice") {
 		t.Fatalf("exported HAR leaked userinfo: %s", string(raw))
+	}
+}
+
+func TestExportHARSkipsOverBudgetSpilledBlobsWithoutReading(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	// Entry 1: small inline exchange that fits cleanly inside the budget.
+	smallBody := []byte("small-ok")
+	if err := tr.insertExchange("har-small", 1700000001, "budget.example", "GET", "/small",
+		"https://budget.example/small", 200, "text/plain", 0, len(smallBody),
+		"GET /small HTTP/1.1\nHost: budget.example\n", storedBody{},
+		"HTTP/1.1 200 OK\nContent-Type: text/plain\n", storedBody{inline: smallBody}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Entry 2: spilled request + response blobs whose combined size exceeds the budget.
+	// Make both blob files unreadable (0o000): os.Stat succeeds while os.ReadFile fails
+	// with EACCES, proving ExportHAR never reads over-budget spilled blobs into RAM.
+	bigReq := bytes.Repeat([]byte("R"), maxInlineBody+4096)
+	bigResp := bytes.Repeat([]byte("B"), maxInlineBody+8192)
+	reqB := tr.spill(bigReq, "text/plain")
+	respB := tr.spill(bigResp, "text/plain")
+	if reqB.hash == "" || respB.hash == "" {
+		t.Fatalf("expected spilled blobs, got req=%q resp=%q", reqB.hash, respB.hash)
+	}
+	if err := tr.insertExchange("har-big-blob", 1700000002, "budget.example", "POST", "/big",
+		"https://budget.example/big", 200, "text/plain", len(bigReq), len(bigResp),
+		"POST /big HTTP/1.1\nHost: budget.example\n", reqB,
+		"HTTP/1.1 200 OK\nContent-Type: text/plain\n", respB); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{reqB.hash, respB.hash} {
+		p, err := tr.blobPath(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
+	}
+
+	// Budget comfortably fits Entry 1 and even Entry 2's reqBlob alone, but not Entry 2's
+	// combined reqBlob + respBlob — neither blob may be read.
+	budget := int64(len(bigReq) + 2048)
+	doc, meta, err := tr.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{
+		MaxTotalBytes: budget,
+	})
+	if err != nil {
+		t.Fatalf("ExportHAR failed (likely attempted os.ReadFile on over-budget blob): %v", err)
+	}
+	if meta.Exported != 1 || !meta.Truncated || meta.TruncatedReason != "max_bytes" || len(doc.Log.Entries) != 1 {
+		t.Fatalf("unexpected export result: meta=%+v entries=%d", meta, len(doc.Log.Entries))
+	}
+	if doc.Log.Entries[0].ArtexExchangeID != "har-small" {
+		t.Fatalf("exported entry = %q, want har-small", doc.Log.Entries[0].ArtexExchangeID)
+	}
+
+	// Legacy file-backed exchange exceeding budget must also be rejected via os.Stat without reading.
+	legacyDir := filepath.Join(tr.dir, "legacy-ex")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyRespPath := filepath.Join(legacyDir, "response.http")
+	if err := os.WriteFile(legacyRespPath, append([]byte("HTTP/1.1 200 OK\r\n\r\n"), bytes.Repeat([]byte("L"), 4096)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(legacyRespPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(legacyRespPath, 0o644) })
+	if _, _, _, _, err := tr.loadFullExchange("missing-body-row", "legacy-ex", 1024); !errors.Is(err, errHARBudgetExceeded) {
+		t.Fatalf("legacy loadFullExchange err = %v, want errHARBudgetExceeded", err)
+	}
+
+	// Unlimited (-1) still loads full exchange cleanly.
+	_, _, _, gotSmall, err := tr.loadFullExchange("har-small", "", -1)
+	if err != nil || !bytes.Equal(gotSmall, smallBody) {
+		t.Fatalf("unlimited loadFullExchange = (%q, %v), want %q", gotSmall, err, smallBody)
 	}
 }

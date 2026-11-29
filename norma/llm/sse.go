@@ -111,6 +111,7 @@ func (s *sseScanner) next() (event, data string, err error) {
 		s.touchWatchdog()
 		rawLine, rerr := s.readLine()
 		if len(rawLine) > 0 {
+			s.touchWatchdog()
 			line := bytes.TrimRight(rawLine, "\r\n")
 			if len(line) == 0 {
 				if s.buf.Len() > 0 || event != "" {

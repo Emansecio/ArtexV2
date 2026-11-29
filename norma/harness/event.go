@@ -18,6 +18,7 @@ const (
 	KindToolResult EventKind = "tool_result" // a tool finished
 	KindProgress   EventKind = "progress"    // mid-tool progress
 	KindUsage      EventKind = "usage"       // cumulative token usage so far (per model turn)
+	KindTurnRetry  EventKind = "turn_retry"  // mid-stream transient retry; discard unflushed deltas for the aborted attempt
 	KindResult     EventKind = "result"      // terminal event (loop finished)
 )
 
@@ -46,6 +47,7 @@ const (
 	ReasonHookStopped       TerminalReason = "hook_stopped"        // a tool/hook stopped continuation
 	ReasonMaxTurns          TerminalReason = "max_turns"           // hit MaxTurns
 	ReasonTimeout           TerminalReason = "timeout"             // hit a wall-clock run budget (host-imposed)
+	ReasonRefusal           TerminalReason = "refusal"             // provider/model declined the request (hard or soft refusal)
 )
 
 // ContinueReason names why the loop took another turn. These drive control

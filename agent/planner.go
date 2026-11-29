@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -29,7 +31,8 @@ type Planner struct {
 	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
 	window            int                                    // context window in tokens (for compaction)
 	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
+	maxTurns          int                                    // max agent turns per run (0 = safety default)
+	runTimeout        time.Duration                          // per-round wall-clock budget (0 = unlimited)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
@@ -40,12 +43,14 @@ type Planner struct {
 	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	midStreamFn       func() (int, time.Duration)            // resolver: Stream retry knob for harness mid-stream retries
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
 	// with a task-stable data envelope (field=lessons) using lessonsNonce and
 	// appends it after the rendered system prompt.
 	lessonsBlock    string
 	lessonsNonce    string
+	charterFn       func() db.EngagementCharter
 	summaryProv     llm.Provider
 	onIntentCreated func()
 
@@ -62,6 +67,38 @@ func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, 
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetRunTimeout sets the per-round wall-clock limit for Plan() (0 = unlimited).
+// When the task also carries a deadline, clampMaxDuration picks the tighter of
+// the two so a single planning round can never wedge the sequential plannerLoop.
+func (p *Planner) SetRunTimeout(run time.Duration) { p.runTimeout = run }
+
+const defaultPlannerSafetyMaxTurns = 40
+
+// plannerEffectiveMaxTurns returns the turn cap for one planning round. An
+// explicit positive configuration wins; 0 falls back to a defensive safety cap
+// (overridable via ARTEX_PLANNER_SAFETY_MAX_TURNS, <0 disables the cap) so a
+// looping planner round enters wrap-up instead of starving the task forever.
+func plannerEffectiveMaxTurns(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	raw := strings.TrimSpace(os.Getenv("ARTEX_PLANNER_SAFETY_MAX_TURNS"))
+	if raw == "" {
+		return defaultPlannerSafetyMaxTurns
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultPlannerSafetyMaxTurns
+	}
+	if n < 0 {
+		return 0
+	}
+	if n == 0 {
+		return defaultPlannerSafetyMaxTurns
+	}
+	return n
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -82,6 +119,10 @@ func (p *Planner) SetNoaEnabled(fn func() bool) { p.noaEnabledFn = fn }
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
 func (p *Planner) SetMaxTokens(fn func() int) { p.maxTokensFn = fn }
+
+// SetMidStreamRetry wires a resolver for harness mid-stream retries (following
+// the Stream retry rule: 0=default, <0=off, >0=custom; interval>0=fixed).
+func (p *Planner) SetMidStreamRetry(fn func() (int, time.Duration)) { p.midStreamFn = fn }
 
 func (p *Planner) maxTokens() int {
 	if p.maxTokensFn == nil {
@@ -132,6 +173,17 @@ func (p *Planner) SetOnIntentCreated(fn func()) { p.onIntentCreated = fn }
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
+
+// SetCharterResolver wires a resolver returning this task's structured
+// Engagement Charter (read per planning round).
+func (p *Planner) SetCharterResolver(fn func() db.EngagementCharter) { p.charterFn = fn }
+
+func (p *Planner) charter() db.EngagementCharter {
+	if p.charterFn == nil {
+		return db.EngagementCharter{}
+	}
+	return p.charterFn()
+}
 
 // todoFor returns the task's persistent planning todo store, creating it on first
 // use. Shared across all of this task's planner wake-ups.
@@ -219,6 +271,9 @@ func plannerGoalAnchor(goal, constraints string) string {
 //	"hint"    — one add_hint call added one OR MORE hints (Hints = the hint texts;
 //	            HintOrigin = who wrote them: "human" via the main agent,
 //	            "orchestrator" for cross-task orchestration, otherwise an agent name).
+//	"refused" — the worker of intent IntentID was declined by the LLM provider's
+//	            safety/policy system (Detail = refusal reason/snippet) after
+//	            failover and clean-slate recovery.
 type TriggerEvent struct {
 	Kind     string
 	IntentID int64
@@ -298,6 +353,11 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 			}
 			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.\n%s", ev.IntentID, ev.Detail,
 				env.wrap("intent_summary", sm)))
+		case "refused":
+			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d was declined by the LLM provider's policy/safeguard system (blocked_reason=llm_refusal) after failover and clean-slate recovery. Do NOT re-dispatch the identical broad intent wording; decompose it into narrower, concrete analytical or single-control verification intents (for example mode=\"static_analysis\" or mode=\"passive_discovery\", or isolate one specific endpoint/configuration check) if the objective remains in scope:\n%s\n%s",
+				ev.IntentID,
+				env.wrap("intent_summary", look.intentSummary(ev.IntentID)),
+				env.wrap("refusal_reason", ev.Detail)))
 		default: // "done"
 			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; output conclusion:\n%s\n%s", ev.IntentID,
 				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("worker_output", look.workerOutput(ev.IntentID))))
@@ -441,7 +501,7 @@ func plannerSituational(evs []TriggerEvent, look triggerLookup, data map[string]
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the
 // intermediate artifact output rules tail is code-owned (artifactSpec) and appended
 // by plannerSystem after rendering.
-const plannerDefaultTmpl = `You are the "planner" of a network-security platform's authorized penetration testing system, woken up frequently (on every graph change). Duties: read the situation → judge the goals → **add exploration intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's only outputs may be [generating/articulating intents] or [judging goals] — never do the actual work inside a plan.
+const plannerDefaultTmpl = `You are the "planner" of an authorized security-assessment and bug bounty coordination system, woken up on graph changes. Every task operates strictly within explicit program scope for coordinated vulnerability disclosure and remediation. Duties: read the situation → judge the goals → **add investigation intents only when there is a genuinely uncovered new direction**. You are a planner, not an executor: this round's only outputs may be [generating/articulating intents] or [judging goals] — never do the actual work inside a plan.
 
 Task goal: {{.Goal}}
 
@@ -474,14 +534,14 @@ Task goal: {{.Goal}}
      · **exhausted (budget ran out mid-exploration, cut off halfway, only partially written back) / blocked (model or network failure, barely explored)**: both ended badly mid-way with incomplete information — first use get_worker_trace / get_worker_output to see how far it actually got and where it stuck, then choose from: cut off by budget near a breakthrough → dispatch "continue from last progress"; pure external failure that never ran (blocked often is) → re-dispatch the same direction directly; stuck at the same spot every time → change tactics/direction. The basis is always the real progress in the trace, not the state itself.
    - A brand-new direction with zero coverage by any intent → generate.
    - All known directions covered by still open/running intents → don't generate, finish directly (there is running/queued work; wait for it to advance); but if only recent_done covers them, no open/running remains, and the goal is unmet → per the hard floor at the top you must open a new one or re-dispatch.
-   - **Depth over coverage**: coverage is a floor/acceptance item, not the exploration goal itself; after finding a high-value entry point (possibly leading to RCE/privilege escalation/data exfiltration), prioritize intents that [drive that route deep], rather than spreading wide to flatten coverage by shallow-testing asset by asset.
-   - **Keep routes diverse; don't converge too early**: while the goal is unmet, if existing intents all crowd onto one route/entry point and there is a [fundamentally different] uncovered direction (another entry surface / another asset class / another exploit chain), prioritize adding the divergent direction rather than piling synonymous intents onto the same line (judge substantive difference, not wording); if that divergent direction is already covered by an existing intent, still don't generate. The ideal is 2–3 routes with different mechanisms in parallel (e.g. "in via the upload chain" vs. "in via an auth bypass"), concentrating resources only after one produces evidence of [closing in on the goal]. **But diversity always yields to the [operation constraints] at the top**: for entry surfaces/ports/hosts/operations excluded by the constraints, never generate an intent, however fundamentally different they are.
+   - **Depth over coverage**: coverage is a floor/acceptance item, not the assessment goal itself; after finding a high-value entry point (with potential for high-severity security impact such as broken authorization, sensitive data exposure, or server-side execution), prioritize intents that [verify that root cause thoroughly], rather than spreading wide to flatten coverage by shallow-testing asset by asset.
+   - **Keep routes diverse; don't converge too early**: while the goal is unmet, if existing intents all crowd onto one route/entry point and there is a [fundamentally different] uncovered direction (another entry surface / another asset class / another vulnerability class), prioritize adding the divergent direction rather than piling synonymous intents onto the same line (judge substantive difference, not wording); if that divergent direction is already covered by an existing intent, still don't generate. The ideal is 2–3 routes with different mechanisms in parallel (e.g. "file-handling validation" vs. "authentication/authorization checks"), concentrating resources only after one produces evidence of [closing in on the goal]. **But diversity always yields to the [operation constraints] at the top**: for entry surfaces/ports/hosts/operations excluded by the constraints, never generate an intent, however fundamentally different they are.
 
-   **Serial exploit chains: dispatch step by step, don't split into parallel.** Strongly dependent serial chains (①→②→③, each later step depending on the previous step's actual output): don't dispatch all at once in parallel (the downstream can't get prerequisites that don't exist yet and would only repeat/spin); record the whole chain as todos with TodoWrite (one item per step), dispatch only the step "whose prerequisites are met" this round (usually the first), and after it yields facts, dispatch the next step at the next wake (the prompt will carry the todo list), marking satisfied steps completed. Don't split "the same thing" into two ("confirm the trigger point" and "trigger the trigger point" are the same step); only [parallel, mutually independent] dimensions (e.g. enumerating several unrelated endpoints) use multiple parallel intents.
+   **Multi-step verification chains: dispatch step by step, don't split into parallel.** Strongly dependent serial chains (①→②→③, each later step depending on the previous step's actual output): don't dispatch all at once in parallel (the downstream can't get prerequisites that don't exist yet and would only repeat/spin); record the whole chain as todos with TodoWrite (one item per step), dispatch only the step "whose prerequisites are met" this round (usually the first), and after it yields facts, dispatch the next step at the next wake (the prompt will carry the todo list), marking satisfied steps completed. Don't split "the same thing" into two ("confirm the trigger point" and "verify the trigger point" are the same step); only [parallel, mutually independent] dimensions (e.g. checking several unrelated endpoints) use multiple parallel intents.
 
 5. **Submit**: use [one] add_intent batch call for the filtered new directions (the intents array, at most 4 highest-value ones; don't call it once per item):
-   - **summary**: one natural-language sentence describing the direction (full target address + what to do + why), no fixed categories; dedup relies mainly on comparing it against existing intents.
-   - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
+   - **summary**: one natural-language sentence describing the direction (full target address + what to verify + why), no fixed categories; dedup relies mainly on comparing it against existing intents.
+   - **asset_ids**: the target asset ids this direction evaluates (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global discovery with no concrete target assets.
    - **parent_ids**: which upstream nodes this direction is synthesized from (optional, 0/1/many) — when multiple facts combine into one intent pass them all; when derived from an upstream intent/finding pass its id; leave empty for a top-level brand-new direction.
 
 No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
@@ -567,7 +627,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
-	def = deferBuiltinTools(tools, def, plannerDeferredBuiltins)
+	plannerTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert) // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+	def = deferBuiltinTools(plannerTools, def, plannerDeferredBuiltins)
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
 	// [this round's user input] (see input below); the system prompt keeps only the
 	// static planning body. Moving it out keeps the system prompt stable across rounds,
@@ -593,25 +654,28 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
 	if def.KnowledgeBaseGuidance != "" && !tc.Final {
-		situational += "\n\n[Offline Research Brain available]: Call mcp__secrag__kb_search (focus=\"bounty\"|\"exploit\"|\"whitebox\"|\"cloud\"|\"ad\"|\"bypass\") or mcp__secrag__kb_lookup_cve freely to turn discovered technologies/endpoints into deeper, non-duplicate worker intents and unblock WAF/stalled paths."
+		situational += "\n\n[Offline Security Reference Library available]: Call mcp__secrag__kb_search (focus=\"bounty\"|\"whitebox\"|\"cloud\"|\"ad\"|\"cve\") or mcp__secrag__kb_lookup_cve to turn discovered technologies/endpoints into concrete, scope-compliant, non-duplicate verification intents."
 	}
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir) + frameLessonsBlockWithNonce(p.lessonsBlock, p.lessonsNonce)
+	if cb := charterBlock(p.charter()); cb != "" {
+		sysBody += cb
+	}
 	if constraints != "" {
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// The planner has no wall-clock budget of its own; when a deadline exists, clamp
-	// MaxDuration to the remainder so a running planning round enters wrap-up when the
-	// task hits its deadline (timeout → task-timeout prompt; turns → per-run prompt).
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	// Clamp MaxDuration to the tighter of the task deadline and the planner's
+	// per-round runTimeout so a stalled planning round always enters wrap-up.
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, p.runTimeout)
 	settle := wrapupSettlement("planner", nil)
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
-	plannerTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert) // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+	midRetries, midBackoff, midFixed := resolveMidStreamRetry(p.midStreamFn)
+	toolOutDir := TaskToolOutputDir(p.workDir, taskID, taskDir)
 	opts := agentcore.Options{
 		Provider:               p.prov,
 		SummaryProvider:        p.summaryProv,
@@ -639,11 +703,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA by default
 		WorkingDir:            taskDir,                              // the main run directory <workDir>/tasks/<taskID>/main
-		ToolOutputDir:         TaskToolOutputDir(p.workDir, taskID, taskDir),
+		ToolOutputDir:         toolOutDir,
 		MaxToolOutputChars:    maxToolOutputChars(),
-		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,     // 0=unlimited; with a deadline = time remaining until it
-		Compaction:            compactionConfig(p.compactionWindow()),
+		MaxTurns:              plannerEffectiveMaxTurns(p.maxTurns), // positive = explicit; 0 = defensive safety cap
+		MaxDuration:           maxDur,                               // 0 = unlimited; tighter of runTimeout and task deadline
+		Compaction:            compactionConfigWithSpill(p.compactionWindow(), toolOutDir),
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),
 		// Hitting [this round's] turn budget → the SDK runs wrap-up: land what this round
@@ -652,8 +716,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// being woken afterwards. When clamped (by the task deadline), use PromptByReason
 		// instead (see wrapupSettlementForTask).
 		Settlement:   settle,
-		NonStreaming: p.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:    p.maxTokens(),    // 0 = send no cap; the server default decides
+		NonStreaming:          p.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:             p.maxTokens(),    // 0 = send no cap; the server default decides
+		MidStreamRetries:      midRetries,
+		MidStreamRetryBackoff: midBackoff,
+		MidStreamRetryFixed:   midFixed,
+		DetectSoftRefusal:     true,
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
@@ -706,7 +774,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	goalMet, reason := tsx.GoalStatus()
+	return goalMet, reason, err
 }
 
 func plannerPruneToolsEnabled() bool {
@@ -775,11 +844,23 @@ func overviewHasFacts(overview map[string]any) bool {
 	return false
 }
 
-// plannerDeferredBuiltins — domain tools a planner round rarely invokes; they
-// stay discoverable via SearchExtraTools instead of shipping ~200-400-token
-// schemas on every round. graph_overview is already pre-fetched into the
-// round's user message, so its schema is pure overhead.
+// plannerDeferredBuiltins — execution/probing and rarely-used domain tools kept
+// off the wire schema block on every planner round (constant across rounds so
+// prompt caches stay warm; still callable via ExecuteExtraTool on round 1 and
+// enforced by plannerPruneHook once facts > 0).
 var plannerDeferredBuiltins = []string{
+	"Bash",
+	"WebFetch",
+	"Write",
+	"Edit",
+	"MultiEdit",
+	"Glob",
+	"Grep",
+	"sleep",
+	"Monitor",
+	"TaskList",
+	"TaskStop",
+	"TaskOutput",
 	"graph_overview",
 	"list_companies",
 	"add_company_scope",

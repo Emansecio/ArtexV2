@@ -3341,7 +3341,7 @@ export const settings: Settings = {
   python_interpreter: "/usr/bin/python3",
   workers: 3,
   llm_pool_enabled: true,
-  llm_pool_bind_fallback: false,
+  llm_pool_bind_fallback: true,
   noa_compaction: false,
 };
 
@@ -3349,7 +3349,7 @@ export const settings: Settings = {
 // Demo: the active configuration is fine; the standby was just circuit-broken due to insufficient balance and is cooling down.
 export const llmPool: LLMPoolStatus = {
   enabled: true,
-  bind_fallback: false,
+  bind_fallback: true,
   chain: [
     {
       profile_id: "1",

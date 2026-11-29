@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,6 +161,7 @@ const (
 	FormatOpenCodeGo     llm.Format = "opencode-go"
 	FormatDevin          llm.Format = llm.FormatDevin
 	FormatAntigravity    llm.Format = llm.FormatAntigravity
+	FormatClaudeCLI      llm.Format = llm.FormatClaudeCLI
 
 	DefaultOpenCodeZenBaseURL = "https://opencode.ai/zen/v1"
 	DefaultOpenCodeGoBaseURL  = "https://opencode.ai/zen/go/v1"
@@ -196,17 +196,18 @@ func normalizeOllamaBaseURL(raw string) string {
 }
 
 // NeedsAPIKey reports whether this provider format requires a static API key.
-// Local Ollama and OAuth-backed formats (chatgpt, anthropic-oauth, devin, antigravity-cli) do not.
+// Local Ollama and OAuth/CLI-backed formats (chatgpt, anthropic-oauth, devin, antigravity-cli, claude-cli) do not.
 func (c Config) NeedsAPIKey() bool {
 	return c.Format != FormatOllama &&
 		c.Format != FormatChatGPT &&
 		c.Format != FormatAnthropicOAuth &&
 		c.Format != FormatDevin &&
-		c.Format != FormatAntigravity
+		c.Format != FormatAntigravity &&
+		c.Format != FormatClaudeCLI
 }
 
 // OAuthProvider returns the oauth.Manager provider key when this config uses
-// OAuth authentication, or "" for API-key/local formats.
+// OAuth/CLI authentication, or "" for API-key/local formats.
 func (c Config) OAuthProvider() string {
 	switch c.Format {
 	case FormatChatGPT:
@@ -217,6 +218,8 @@ func (c Config) OAuthProvider() string {
 		return oauth.ProviderDevin
 	case FormatAntigravity:
 		return oauth.ProviderAntigravity
+	case FormatClaudeCLI:
+		return oauth.ProviderClaudeCLI
 	default:
 		return ""
 	}
@@ -258,15 +261,16 @@ func (c Config) ContextWindowTokens() int {
 const (
 	defaultMaxToolOutputChars = 8000
 	// MicroCompact mutates earlier tool_result blocks in place, breaking the
-	// prompt-cache prefix from the first mutated message onward — on cached
-	// providers the invalidation cost dwarfs the savings until the window is
-	// mostly full. Keep prefixes immutable through normal runs (0.70) and sweep
-	// in large infrequent batches (12) instead of every 4 compactable calls.
-	defaultMicroCompactRatio  = 0.70
-	defaultMicroCompactBatch  = 12
-	defaultMicroKeepRecent    = 4
-	defaultSummaryMaxTokens   = 4096
-	defaultCompactWindowCapK  = 160
+	// prompt-cache prefix from the first mutated message onward. Sweep in
+	// bounded batches (6) once either 55% of the window OR 24K chars of stale
+	// compactable results outside MicroKeepRecent accumulate, preserving full
+	// payloads on disk via MicroSpillDir so nothing is lost.
+	defaultMicroCompactRatio      = 0.55
+	defaultMicroCompactBatch      = 6
+	defaultMicroStaleMaxChars     = 24000
+	defaultMicroKeepRecent        = 4
+	defaultSummaryMaxTokens       = 4096
+	defaultCompactWindowCapK      = 160
 )
 
 func promptCacheEnabled() bool {
@@ -363,8 +367,31 @@ func microCompactBatch() int {
 	return n
 }
 
+func microStaleMaxChars() int {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_MICRO_COMPACT_STALE_CHARS"))
+	if raw == "" {
+		return defaultMicroStaleMaxChars
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultMicroStaleMaxChars
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
+}
+
 func workerCompactOverviewEnabled() bool {
 	return !isFalsy(os.Getenv("ARTEX_WORKER_COMPACT_OVERVIEW"))
+}
+
+func workerGraphSliceEnabled() bool {
+	return !isFalsy(os.Getenv("ARTEX_WORKER_GRAPH_SLICE"))
+}
+
+func cleanSlateCheckpointEnabled() bool {
+	return !isFalsy(os.Getenv("ARTEX_CLEAN_SLATE_CHECKPOINT"))
 }
 
 func isTruthy(s string) bool {
@@ -379,6 +406,10 @@ func isTruthy(s string) bool {
 // in tokens. agentcore.NewSession wires the summarizer when this is set on
 // Options.Compaction.
 func compactionConfig(windowTokens int) *compaction.Config {
+	return compactionConfigWithSpill(windowTokens, "")
+}
+
+func compactionConfigWithSpill(windowTokens int, spillDir string) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
@@ -390,6 +421,9 @@ func compactionConfig(windowTokens int) *compaction.Config {
 		MicroThresholdRatio:   microCompactRatio(),
 		MicroKeepRecent:       defaultMicroKeepRecent,
 		MicroBatchInterval:    microCompactBatch(),
+		MicroStaleMaxChars:    microStaleMaxChars(),
+		MicroSpillDir:         spillDir,
+		OnMicroSpill:          ShareSpillDir,
 		ExtraCompactableTools: artexCompactableTools,
 		CustomSummaryPrompt:   pentestCompactPrompt,
 		SummaryMaxTokens:      defaultSummaryMaxTokens,
@@ -552,6 +586,14 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = llm.AgyDefaultModel
 		}
+	case "claude-cli":
+		c.Format = FormatClaudeCLI
+		if c.BaseURL == "" {
+			c.BaseURL = llm.ClaudeCLIDefaultBaseURL
+		}
+		if c.Model == "" {
+			c.Model = llm.ClaudeCLIDefaultModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -595,15 +637,41 @@ func (c Config) Provider() string {
 		return "devin"
 	case FormatAntigravity:
 		return "antigravity-cli"
+	case FormatClaudeCLI:
+		return "claude-cli"
 	}
 	return "anthropic"
+}
+
+const defaultMidStreamRetries = 2
+
+// resolveMidStreamRetry maps a Stream retry resolver (attempts: 0=default 2,
+// <0=off, >0=custom; interval: 0=exponential backoff, >0=fixed wait) onto the
+// harness MidStreamRetries fields.
+func resolveMidStreamRetry(fn func() (int, time.Duration)) (retries int, backoff time.Duration, fixed bool) {
+	if fn == nil {
+		return defaultMidStreamRetries, 0, false
+	}
+	attempts, interval := fn()
+	switch {
+	case attempts < 0:
+		return 0, 0, false
+	case attempts == 0:
+		retries = defaultMidStreamRetries
+	default:
+		retries = attempts
+	}
+	if interval > 0 {
+		return retries, interval, true
+	}
+	return retries, 0, false
 }
 
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent)
+	client, err := quotaAwareHTTPClientMode(c.Proxy, c.SessionHeaderKey, c.UserAgent, !c.Stream)
 	if err != nil {
 		return nil, err
 	}
@@ -660,6 +728,11 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = llm.AgyDefaultBaseURL
 		}
+	case FormatClaudeCLI:
+		wireFormat = llm.FormatClaudeCLI
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = llm.ClaudeCLIDefaultBaseURL
+		}
 	}
 	// OpenCode gateways authenticate Anthropic Messages routes with Bearer (Orb: takesBearerOnMessages).
 	if wireFormat == llm.FormatAnthropic && strings.Contains(strings.ToLower(baseURL), "opencode.ai") {
@@ -698,6 +771,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		BaseURL:          baseURL,
 		APIKey:           apiKey,
 		Model:            c.Model,
+		Proxy:            c.Proxy,
 		HTTPClient:       client,
 		TokenFunc:        tokenFunc,
 		AgyCredFunc:      agyCredFunc,
@@ -747,43 +821,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	return llm.NewProvider(lc)
 }
 
-// IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
-// authentication failures, network errors, and server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
-
+// IsQuotaExhaustedMessage delegates to the canonical classifier in norma/llm.
 func IsQuotaExhaustedMessage(message string) bool {
-	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
-		return false
-	}
-	// Provider APIs frequently describe an ordinary rate limit as "quota
-	// exceeded", especially Google-style responses containing a quota metric.
-	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
-		return false
-	}
-	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"insufficient funds", "out of credit", "credit used up", "in arrears",
-	}
-	for _, marker := range markers {
-		if strings.Contains(message, marker) {
-			return true
-		}
-	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return llm.IsQuotaExhaustedMessage(message)
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -871,11 +911,24 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-var sharedLLMTransports sync.Map // proxy string -> *http.Transport
+var sharedLLMTransports sync.Map // transport cache key -> *http.Transport
+
+const (
+	streamingResponseHeaderTimeout    = 120 * time.Second
+	nonStreamingResponseHeaderTimeout = 5 * time.Minute
+)
 
 func sharedLLMTransport(proxy string) (*http.Transport, error) {
+	return sharedLLMTransportMode(proxy, false)
+}
+
+func sharedLLMTransportMode(proxy string, nonStreaming bool) (*http.Transport, error) {
 	proxy = strings.TrimSpace(proxy)
-	if v, ok := sharedLLMTransports.Load(proxy); ok {
+	cacheKey := proxy
+	if nonStreaming {
+		cacheKey += "\x00nonstream"
+	}
+	if v, ok := sharedLLMTransports.Load(cacheKey); ok {
 		return v.(*http.Transport), nil
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -885,7 +938,11 @@ func sharedLLMTransport(proxy string) (*http.Transport, error) {
 	transport.TLSHandshakeTimeout = 5 * time.Second
 	transport.ReadBufferSize = 64 << 10
 	transport.WriteBufferSize = 64 << 10
-	transport.ResponseHeaderTimeout = 60 * time.Second
+	if nonStreaming {
+		transport.ResponseHeaderTimeout = nonStreamingResponseHeaderTimeout
+	} else {
+		transport.ResponseHeaderTimeout = streamingResponseHeaderTimeout
+	}
 	transport.ForceAttemptHTTP2 = true
 	transport.HTTP2 = &http.HTTP2Config{
 		SendPingTimeout: 15 * time.Second,
@@ -907,12 +964,16 @@ func sharedLLMTransport(proxy string) (*http.Transport, error) {
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	actual, _ := sharedLLMTransports.LoadOrStore(proxy, transport)
+	actual, _ := sharedLLMTransports.LoadOrStore(cacheKey, transport)
 	return actual.(*http.Transport), nil
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
-	transport, err := sharedLLMTransport(proxy)
+	return quotaAwareHTTPClientMode(proxy, sessionHeaderKey, userAgent, false)
+}
+
+func quotaAwareHTTPClientMode(proxy, sessionHeaderKey, userAgent string, nonStreaming bool) (*http.Client, error) {
+	transport, err := sharedLLMTransportMode(proxy, nonStreaming)
 	if err != nil {
 		return nil, err
 	}
@@ -1002,6 +1063,7 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	testSessionID := "conntest-" + transcript.NewSessionID()
 	ctx = transcript.WithSessionID(ctx, testSessionID)
 	defer llm.ShutdownAntigravitySession(testSessionID)
+	defer llm.ShutdownClaudeCLISession(testSessionID)
 	start := time.Now()
 	// MaxTokens must be generous: reasoning models (e.g. deepseek-v4-pro) emit a long
 	// stretch of thinking before answering (measured ~2900 tokens even for a one-word

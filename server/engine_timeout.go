@@ -19,9 +19,10 @@ import (
 //   ④ wait for running workers to drain (bounded by grace) → ⑤ one final planner round → ⑥ set the terminal state (guarded)
 
 const (
-	settleDrainGrace     = 90 * time.Second // upper bound for running workers to finish gracefully; beyond it, hard cancel
-	deadlinePollInterval = 2 * time.Second  // poll interval while the deadline is unstamped / the LLM is not ready
-	deadlineMaxSleep     = 30 * time.Second // longest single sleep (allows periodic terminal-state re-checks)
+	settleDrainGrace       = 90 * time.Second // upper bound for running workers to finish gracefully; beyond it, hard cancel
+	settlePlannerWaitGrace = 10 * time.Second // upper bound to wait for an unavailable planner before settling timeout
+	deadlinePollInterval   = 2 * time.Second  // poll interval while the deadline is unstamped / the LLM is not ready
+	deadlineMaxSleep       = 30 * time.Second // longest single sleep (allows periodic terminal-state re-checks)
 )
 
 // ---------- settling state ----------
@@ -82,19 +83,31 @@ func (e *Engine) inflightTotal() int64 {
 
 // ---------- deadline ----------
 
-// taskDeadline returns the task's absolute deadline (unix). Prefers the in-process
-// map (stamped this session); falls back to the DB-loaded value (restart), seeding
-// the map. 0 = no timeout / not yet stamped.
+// taskDeadline returns the task's authoritative deadline (unix seconds) from
+// the live lifecycle state (kept synchronized by StampTaskFirstRun and
+// ApplyTaskAdmission, including pause extensions). 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
-	if v, ok := e.deadline.Load(t.ID); ok {
-		return v.(int64)
+	if t == nil {
+		return 0
 	}
-	deadlineAt := t.lifecycleSnapshot().DeadlineAt
-	if deadlineAt > 0 {
-		e.deadline.Store(t.ID, deadlineAt)
-		return deadlineAt
+	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 {
+		return dl
 	}
 	return 0
+}
+
+func (e *Engine) deadlinePoll() time.Duration {
+	if e != nil && e.deadlinePollOverride > 0 {
+		return e.deadlinePollOverride
+	}
+	return deadlinePollInterval
+}
+
+func (e *Engine) settlePlannerWait() time.Duration {
+	if e != nil && e.settlePlannerWaitOverride > 0 {
+		return e.settlePlannerWaitOverride
+	}
+	return settlePlannerWaitGrace
 }
 
 // resetTimeoutRevival clears only the per-run timeout state after PostgreSQL has
@@ -104,7 +117,6 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 // produced the timeout has already completed (or is in its final return path).
 func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.resetSettledRun(taskID)
-	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.coordStarted.Delete(taskID)
 }
@@ -143,7 +155,6 @@ func (e *Engine) stampFirstRun(t *Task) {
 		return
 	}
 	if dl > 0 {
-		e.deadline.Store(t.ID, dl)
 		log.Printf("[deadline] task %s first run, deadline at %s", t.ID, time.Unix(dl, 0).Format("2006-01-02 15:04:05"))
 	}
 }
@@ -168,26 +179,35 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	if t == nil || t.TimeoutSeconds <= 0 {
 		return
 	}
+	if err := e.waitRetiringTask(ctx, t.ID); err != nil {
+		return
+	}
+	tok := new(byte)
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}
-	if _, loaded := e.coordStarted.LoadOrStore(t.ID, true); loaded {
+	if _, loaded := e.coordStarted.LoadOrStore(t.ID, tok); loaded {
 		e.deleteMu.RUnlock()
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
 	e.deleteMu.RUnlock()
 	if rt == nil {
-		e.coordStarted.Delete(t.ID)
+		e.coordStarted.CompareAndDelete(t.ID, tok)
 		return
 	}
-	runTaskRoutine(rt, func(loopCtx context.Context) { e.deadlineCoordinator(loopCtx, t) })
+	runTaskRoutine(rt, func(loopCtx context.Context) {
+		defer e.coordStarted.CompareAndDelete(t.ID, tok)
+		e.deadlineCoordinator(loopCtx, t)
+	})
 }
 
-// deadlineCoordinator waits until the task's absolute deadline, then runs the settle
-// sequence. Absolute wall clock: it keeps counting through pauses.
+// deadlineCoordinator waits until the task's deadline, then runs the settle
+// sequence. Pauses freeze the timeout budget: while paused, the coordinator
+// idles without settling and recomputes remaining time from the refreshed
+// deadline once resumed.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	for {
 		select {
@@ -195,12 +215,19 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			return
 		default:
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 			return // already finished (goals met / failed) — nothing to time out
+		}
+		if lifecycle.Paused || e.IsPaused(t.ID) {
+			if sleepCtx(ctx, e.deadlinePoll()) {
+				return
+			}
+			continue
 		}
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
-			if sleepCtx(ctx, deadlinePollInterval) { // not yet stamped (task hasn't really run)
+			if sleepCtx(ctx, e.deadlinePoll()) { // not yet stamped (task hasn't really run)
 				return
 			}
 			continue
@@ -281,27 +308,47 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	default:
 		log.Printf("[deadline] task %s was already terminal when settling, keeping the original state", t.ID)
 	}
+	if err == nil {
+		e.retireTaskLoops(t.ID)
+	}
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
-// task-timeout planner words (final goal judgment; no new intents). Waits for the
-// LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
+// task-timeout planner words (final goal judgment; no new intents). Waits up to
+// settlePlannerWait for the LLM to become ready (or skips immediately when the
+// task's LLM chain is exhausted) so an unavailable provider can never wedge
+// settlement and hold the task's concurrency slot indefinitely.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool) (met bool) {
 	if e.IsDeleting(t.ID) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
-	for planner == nil {
-		if sleepCtx(ctx, deadlinePollInterval) {
+	if planner == nil {
+		if t.llmStateSnapshot().FailoverState == "chain_exhausted" {
+			log.Printf("[deadline] task %s LLM chain exhausted, skipping final planner round", t.ID)
 			return false
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			return false
+		waitLimit := time.Now().Add(e.settlePlannerWait())
+		for planner == nil {
+			if !time.Now().Before(waitLimit) {
+				log.Printf("[deadline] task %s planner unavailable after %s, skipping final planner round", t.ID, e.settlePlannerWait())
+				return false
+			}
+			nap := e.deadlinePoll()
+			if rem := time.Until(waitLimit); rem < nap {
+				nap = rem
+			}
+			if nap > 0 && sleepCtx(ctx, nap) {
+				return false
+			}
+			if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+				return false
+			}
+			if e.IsDeleting(t.ID) || t.llmStateSnapshot().FailoverState == "chain_exhausted" {
+				return false
+			}
+			planner, _ = e.snapshotFor(t)
 		}
-		if e.IsDeleting(t.ID) {
-			return false
-		}
-		planner, _ = e.snapshotFor(t)
 	}
 	// Independent ctx (not wired to execCancel, so a pause/hard cancel cannot interrupt this
 	// final round), with Final injecting the task-timeout words.

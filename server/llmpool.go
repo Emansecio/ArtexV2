@@ -13,8 +13,8 @@ import (
 )
 
 // Server-side wiring for LLM pooling (failover). Design: docs/llm-polling-design.md:
-//   - Only the global active-profile path pools (agent unbound, task not pinned);
-//   - Bound/pinned paths own that profile exclusively by default: a failure is a failure (llm_pool_bind_fallback can turn on the fallback);
+//   - The global active-profile path pools automatically when llm_pool_enabled is on;
+//   - Bound/pinned paths also fall back to the pool by default when llm_pool_enabled is on (llm_pool_bind_fallback=false keeps them strict);
 //   - Chain order = active profile → the rest by priority DESC, excluding pool_exclude ones;
 //   - Circuit-breaker state is process-wide (s.llmHealth); rebuilding the pool does not clear it.
 
@@ -219,11 +219,19 @@ func (h *healthSync) finish() {
 	}
 }
 
+func (h *healthSync) setRetryAfter(d time.Duration) {
+	h.mu.Lock()
+	h.retryAfter = d
+	h.mu.Unlock()
+}
+
 func (h *healthSync) loop(ctx context.Context) {
 	defer close(h.done)
 	for {
 		failed := h.write(h.take())
+		h.mu.Lock()
 		delay := h.retryAfter
+		h.mu.Unlock()
 		if delay <= 0 {
 			delay = time.Second
 		}
@@ -337,9 +345,9 @@ func (s *Server) poolForActive(activeID int64, prov llm.Provider, cfg agent.Conf
 }
 
 // poolForBinding wraps a BOUND profile's provider so it falls back to the chain.
-// Only active when both the failover master switch and the bound-fallback switch
-// are on; otherwise a bound profile stays exclusive (fails hard), which is the
-// default and the documented precedence.
+// Active when both the failover master switch and the bound-fallback switch are
+// on (bound-fallback defaults to on so pinned roles keep running through outages);
+// turning bound-fallback off keeps a pinned profile strict (fails without switching).
 func (s *Server) poolForBinding(id int64, prov llm.Provider, cfg agent.Config) llm.Provider {
 	if s.m == nil || !s.m.LLMPoolEnabled() || !s.m.LLMPoolBindFallback() {
 		return prov
@@ -348,6 +356,78 @@ func (s *Server) poolForBinding(id int64, prov llm.Provider, cfg agent.Config) l
 		return pool
 	}
 	return prov
+}
+
+// poolForTaskChain builds an ordered failover Pool over an explicit list of
+// task profile IDs (unlimited length), preserving the exact user-specified order
+// via strictly descending ranks (head = RankActive, then RankActive-1, -2, ...).
+// When both the global pool and bound-fallback switches are enabled, remaining
+// non-excluded global pool profiles are appended after the task chain so a full
+// task-chain outage can still fall back to healthy global profiles.
+// Returns headProv unchanged when fewer than 2 usable profiles resolve.
+func (s *Server) poolForTaskChain(orderedIDs []int64, headProv llm.Provider, headCfg agent.Config) llm.Provider {
+	if s == nil || s.m == nil || s.m.pg == nil || len(orderedIDs) == 0 {
+		return headProv
+	}
+	headID := orderedIDs[0]
+	headProfile, err := s.m.pg.ProfileByID(headID)
+	if err != nil || headProfile == nil {
+		return headProv
+	}
+	members := []*llmpool.Member{{
+		ID: headProfile.ID, Name: headProfile.Name, Model: headProfile.Model, Format: headProfile.Format,
+		Priority: headProfile.Priority, Active: headProfile.IsDefault, Rank: llmpool.RankActive,
+		WindowTokens: headCfg.ContextWindowTokens(), Thinking: configUsesThinking(headCfg), Prov: headProv,
+	}}
+	seen := map[int64]bool{headID: true}
+	rankOffset := 1
+	for _, id := range orderedIDs[1:] {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		p, perr := s.m.pg.ProfileByID(id)
+		if perr != nil || p == nil {
+			continue
+		}
+		if m := s.poolMember(p, llmpool.RankActive-rankOffset); m != nil {
+			members = append(members, m)
+			rankOffset++
+		}
+	}
+	if s.m.LLMPoolEnabled() && s.m.LLMPoolBindFallback() {
+		if profs, perr := s.m.pg.PoolProfiles(); perr == nil {
+			var rest []*db.LLMProfile
+			for _, p := range profs {
+				if p == nil || seen[p.ID] {
+					continue
+				}
+				if p.IsDefault {
+					seen[p.ID] = true
+					if m := s.poolMember(p, llmpool.RankActive-rankOffset); m != nil {
+						members = append(members, m)
+						rankOffset++
+					}
+					continue
+				}
+				rest = append(rest, p)
+			}
+			for _, p := range rest {
+				if seen[p.ID] {
+					continue
+				}
+				seen[p.ID] = true
+				if m := s.poolMember(p, llmpool.RankActive-rankOffset); m != nil {
+					members = append(members, m)
+					rankOffset++
+				}
+			}
+		}
+	}
+	if len(members) < 2 {
+		return headProv
+	}
+	return llmpool.New(members, s.llmHealth)
 }
 
 // LLMPoolMemberStatus is one chain entry as shown in the UI.
@@ -360,12 +440,15 @@ type LLMPoolMemberStatus struct {
 	Active    bool   `json:"active"`   // is the globally-activated profile
 	Excluded  bool   `json:"excluded"` // pool_exclude — not a failover target
 	// Health: state is "ok" | "degraded" (failing but not tripped) | "tripped".
-	State        string `json:"state"`
-	Fails        int    `json:"fails"`
-	Trips        int    `json:"trips"`
-	CooldownSecs int    `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
-	LastError    string `json:"last_error,omitempty"`
-	LastAt       string `json:"last_at,omitempty"`
+	State             string `json:"state"`
+	Fails             int    `json:"fails"`
+	Trips             int    `json:"trips"`
+	CooldownSecs      int    `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
+	LastError         string `json:"last_error,omitempty"`
+	LastAt            string `json:"last_at,omitempty"`
+	SafeguardRefusals int    `json:"safeguard_refusals,omitempty"`
+	LastSafeguardErr  string `json:"last_safeguard_error,omitempty"`
+	LastSafeguardAt   string `json:"last_safeguard_at,omitempty"`
 }
 
 // llmPoolStatus reports the whole picture for the LLM page: whether failover is
@@ -374,7 +457,7 @@ type LLMPoolMemberStatus struct {
 func (s *Server) llmPoolStatus() map[string]any {
 	out := map[string]any{
 		"enabled":       false,
-		"bind_fallback": false,
+		"bind_fallback": true,
 		"chain":         []LLMPoolMemberStatus{},
 	}
 	if s.m == nil || s.m.pg == nil {
@@ -408,6 +491,13 @@ func (s *Server) llmPoolStatus() map[string]any {
 		}
 		if !st.LastAt.IsZero() {
 			m.LastAt = st.LastAt.Format(time.RFC3339)
+		}
+		if st.SafeguardRefusals > 0 {
+			m.SafeguardRefusals = st.SafeguardRefusals
+			m.LastSafeguardErr = st.LastSafeguardErr
+			if !st.LastSafeguardAt.IsZero() {
+				m.LastSafeguardAt = st.LastSafeguardAt.Format(time.RFC3339)
+			}
 		}
 		chain = append(chain, m)
 	}

@@ -99,7 +99,17 @@ func (s *sink) SSEMessage(f *mproxy.Flow) {
 	s.t.persistStream(st, sseEventsSince(f.SSE, st))
 }
 
-func (s *sink) WebSocketEnd(f *mproxy.Flow) {
+func (s *sink) WebSocketEnd(f *mproxy.Flow) { s.finishFlowStream(f) }
+func (s *sink) SSEEnd(f *mproxy.Flow)       { s.finishFlowStream(f) }
+
+// finishFlowStream atomically detaches f from s.streams, drains any unread
+// events/messages from go-mitmproxy's buffers under st.mu, and writes final
+// stream totals. Safe to call concurrently from WebSocketEnd/SSEEnd and from
+// sweepFinishedStreams: only the first caller wins LoadAndDelete.
+func (s *sink) finishFlowStream(f *mproxy.Flow) {
+	if s == nil || f == nil {
+		return
+	}
 	v, ok := s.streams.LoadAndDelete(f)
 	if !ok {
 		return
@@ -107,24 +117,50 @@ func (s *sink) WebSocketEnd(f *mproxy.Flow) {
 	st := v.(*streamState)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if f.WebScoket != nil {
-		s.t.persistStream(st, wsMessagesSince(f.WebScoket, st))
+	switch st.kind {
+	case "websocket":
+		if f.WebScoket != nil {
+			s.t.persistStream(st, wsMessagesSince(f.WebScoket, st))
+		}
+	case "sse":
+		if f.SSE != nil {
+			s.t.persistStream(st, sseEventsSince(f.SSE, st))
+		}
 	}
 	s.t.finishStream(st)
 }
 
-func (s *sink) SSEEnd(f *mproxy.Flow) {
-	v, ok := s.streams.LoadAndDelete(f)
-	if !ok {
+// sweepFinishedStreams finalizes and removes any tracked stream whose flow has
+// already finished (f.Done() closed), reclaiming flows for which go-mitmproxy
+// never invoked SSEEnd or WebSocketEnd (such as empty/single-chunk or aborted
+// SSE responses).
+func (s *sink) sweepFinishedStreams() {
+	if s == nil {
 		return
 	}
-	st := v.(*streamState)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if f.SSE != nil {
-		s.t.persistStream(st, sseEventsSince(f.SSE, st))
+	s.streams.Range(func(k, _ any) bool {
+		f, ok := k.(*mproxy.Flow)
+		if !ok || f == nil {
+			s.streams.Delete(k)
+			return true
+		}
+		if doneClosed(f.Done()) {
+			s.finishFlowStream(f)
+		}
+		return true
+	})
+}
+
+func (s *sink) hasStreams() bool {
+	if s == nil {
+		return false
 	}
-	s.t.finishStream(st)
+	found := false
+	s.streams.Range(func(_, _ any) bool {
+		found = true
+		return false
+	})
+	return found
 }
 
 func (s *sink) stream(f *mproxy.Flow) *streamState {
@@ -138,12 +174,15 @@ func (s *sink) stream(f *mproxy.Flow) *streamState {
 // startStream registers the flow before recording its exchange, so a message
 // hook racing the start waits on st.mu instead of being dropped.
 func (s *sink) startStream(f *mproxy.Flow, kind string) {
+	if f == nil || f.Request == nil || f.Request.URL == nil || (kind == "sse" && f.Response == nil) {
+		return
+	}
 	st := &streamState{kind: kind}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	s.streams.Store(f, st)
-	if f.Request == nil || f.Request.URL == nil || (kind == "sse" && f.Response == nil) {
-		return
+	if s.t != nil && s.t.snaps != nil {
+		s.t.snaps.wakeSweeper()
 	}
 	rq, rs, lines, res := s.rewriteStream(f, kind)
 	id, err := s.t.recordStreamStart(rq, rs, kind, lines)
@@ -211,9 +250,12 @@ func lockLib(v any) (unlock func(), ok bool) {
 	return mu.Unlock, true
 }
 
-// wsMessagesSince returns every WebSocket message appended since the last call,
+// wsMessagesSince drains every WebSocket message appended since the last call,
 // in the library's order, so each is handled exactly once whichever goroutine's
-// hook gets there first. The library slice itself is never modified.
+// hook gets there first. Because sink is the sole addon registered on proxy,
+// clearing ws.Messages under the library lock lets consumed payloads be
+// garbage-collected immediately instead of staying pinned for the life of the
+// connection.
 func wsMessagesSince(ws *mproxy.WebSocketData, st *streamState) []streamRow {
 	unlock, ok := lockLib(ws)
 	if !ok {
@@ -223,8 +265,9 @@ func wsMessagesSince(ws *mproxy.WebSocketData, st *streamState) []streamRow {
 	if st.consumed > len(msgs) {
 		st.consumed = len(msgs)
 	}
-	fresh := append([]*mproxy.WebSocketMessage(nil), msgs[st.consumed:]...)
-	st.consumed = len(msgs)
+	fresh := msgs[st.consumed:]
+	ws.Messages = nil
+	st.consumed = 0
 	unlock()
 	rows := make([]streamRow, 0, len(fresh))
 	for _, m := range fresh {
@@ -256,8 +299,9 @@ func sseEventsSince(sse *mproxy.SSEData, st *streamState) []streamRow {
 	if st.consumed > len(events) {
 		st.consumed = len(events)
 	}
-	fresh := append([]*mproxy.SSEEvent(nil), events[st.consumed:]...)
-	st.consumed = len(events)
+	fresh := events[st.consumed:]
+	sse.Events = nil
+	st.consumed = 0
 	unlock()
 	rows := make([]streamRow, 0, len(fresh))
 	for _, e := range fresh {
@@ -418,7 +462,7 @@ func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
 	prepared := make([]preparedRow, 0, len(keep))
 	for _, r := range keep {
 		st.seq++
-		prepared = append(prepared, preparedRow{streamRow: r, seq: st.seq, body: t.spillAt(r.payload, r.ctype, maxStreamInline)})
+		prepared = append(prepared, preparedRow{streamRow: r, seq: st.seq, body: t.spillAt(r.payload, r.ctype, maxStreamInline, false)})
 	}
 	var metaSeq int64
 	if meta != nil {

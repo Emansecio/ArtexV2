@@ -58,8 +58,10 @@ type knownModelRule struct {
 // knownModelRules are ordered from most specific to most general.
 var knownModelRules = []knownModelRule{
 	// --- Anthropic Claude ---
+	{match: "claude-fable-5", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
 	{match: "claude-opus-5", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
-	{match: "claude-sonnet-5", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
+	{match: "claude-sonnet-5", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
+	{match: "claude-haiku-5", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
 	{match: "claude-opus-4-8", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
 	{match: "claude-opus-4.8", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
 	{match: "claude-opus-4-7", prefix: true, contextWindow: 1_000_000, maxOutputTokens: 128_000, reasoningLevels: []string{"low", "medium", "high", "xhigh", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
@@ -69,8 +71,8 @@ var knownModelRules = []knownModelRule{
 	{match: "claude-opus-4-5", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
 	{match: "claude-opus-4.5", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
 	{match: "claude-opus-4", prefix: true, contextWindow: 200_000, maxOutputTokens: 32_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
-	{match: "claude-sonnet-4-6", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
-	{match: "claude-sonnet-4.6", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
+	{match: "claude-sonnet-4-6", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
+	{match: "claude-sonnet-4.6", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high", "max"}, defaultReasoningEffort: "high", defaultThinkingType: "adaptive"},
 	{match: "claude-sonnet-4-5", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
 	{match: "claude-sonnet-4.5", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
 	{match: "claude-sonnet-4", prefix: true, contextWindow: 200_000, maxOutputTokens: 64_000, reasoningLevels: []string{"low", "medium", "high"}, defaultReasoningEffort: "high", defaultThinkingType: "enabled"},
@@ -169,7 +171,18 @@ func normalizeModelKey(modelID string) string {
 	if idx := strings.Index(s, ":"); idx >= 0 {
 		s = s[:idx]
 	}
+	if idx := strings.Index(s, "["); idx >= 0 {
+		s = s[:idx]
+	}
 	return strings.TrimSpace(s)
+}
+
+func stripModel1MSuffix(modelID string) (string, bool) {
+	trimmed := strings.TrimSpace(modelID)
+	if strings.HasSuffix(strings.ToLower(trimmed), "[1m]") {
+		return strings.TrimSpace(trimmed[:len(trimmed)-4]), true
+	}
+	return trimmed, false
 }
 
 func tokensToK(tokens int) int {
@@ -223,10 +236,14 @@ func modelGenerationScore(modelID string) int {
 		return 100
 	case strings.HasPrefix(norm, "claude-opus-5"):
 		return 98
+	case strings.HasPrefix(norm, "claude-fable-5"):
+		return 97
 	case strings.HasPrefix(norm, "claude-opus-4-8"), strings.HasPrefix(norm, "claude-opus-4.8"):
 		return 96
 	case strings.HasPrefix(norm, "gpt-5.4"):
 		return 95
+	case strings.HasPrefix(norm, "claude-opus-4-7"), strings.HasPrefix(norm, "claude-opus-4.7"):
+		return 94
 	case strings.HasPrefix(norm, "gemini-4-carbon"), strings.HasPrefix(norm, "gemini-4-neon"):
 		return 94
 	case strings.HasPrefix(norm, "claude-sonnet-5"), strings.HasPrefix(norm, "claude-opus-4-6"), strings.HasPrefix(norm, "claude-opus-4.6"):
@@ -239,6 +256,8 @@ func modelGenerationScore(modelID string) int {
 		return 88
 	case strings.HasPrefix(norm, "gemini-4"), strings.HasPrefix(norm, "gemini-3.8"):
 		return 87
+	case strings.HasPrefix(norm, "claude-haiku-5"):
+		return 86
 	case strings.HasPrefix(norm, "o4-"), strings.HasPrefix(norm, "o3"):
 		return 85
 	case strings.HasPrefix(norm, "claude-opus-4"), strings.HasPrefix(norm, "claude-sonnet-4"):
@@ -337,8 +356,12 @@ func lookupKnownModelSpec(provider, modelID string) (modelDetail, bool) {
 			NonChat:                isNonChatModel(modelID),
 			Source:                 "known",
 		}
-		if r.defaultThinkingType != "" && (provider == "anthropic" || provider == "anthropic-oauth") {
-			d.ThinkingType = r.defaultThinkingType
+		if r.defaultThinkingType != "" {
+			if provider == "anthropic" || provider == "anthropic-oauth" {
+				d.ThinkingType = r.defaultThinkingType
+			} else if provider == "claude-cli" && r.defaultThinkingType == "adaptive" {
+				d.ThinkingType = r.defaultThinkingType
+			}
 		}
 		if r.usesMaxCompletion && provider == "openai" {
 			d.MaxTokensField = llm.MaxTokensFieldCompletion
@@ -399,6 +422,16 @@ func mergeModelDetailFallback(dst *modelDetail, src modelDetail) {
 	if dst.SupportsVision == nil && src.SupportsVision != nil {
 		dst.SupportsVision = src.SupportsVision
 	}
+}
+
+// mergeModelDetailMetadataOnly enriches non-reasoning metadata (context window,
+// output cap, pricing, release date, vision/tool flags) without overwriting a
+// provider's authoritative reasoning/thinking capabilities (e.g. live claude-cli).
+func mergeModelDetailMetadataOnly(dst *modelDetail, src modelDetail) {
+	src.ReasoningLevels = nil
+	src.DefaultReasoningEffort = ""
+	src.ThinkingType = ""
+	mergeModelDetailFallback(dst, src)
 }
 
 // rawModelEntry parses common fields across OpenAI, Anthropic, OpenRouter,
@@ -506,7 +539,7 @@ func buildModelDetailFromAPI(provider string, raw rawModelEntry, reg *modelRegis
 	for _, ro := range raw.ReasoningOptions {
 		switch strings.ToLower(strings.TrimSpace(ro.Type)) {
 		case "toggle":
-			if provider == "anthropic" || provider == "anthropic-oauth" {
+			if provider == "anthropic" || provider == "anthropic-oauth" || provider == "claude-cli" {
 				d.ThinkingType = "enabled"
 			}
 		case "effort":
@@ -726,8 +759,8 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 	var result modelDetail
 	found := false
 
-	// 1. Live RAM or disk catalog for Antigravity / Devin.
-	if provider == "devin" || provider == "antigravity-cli" {
+	// 1. Live RAM or disk catalog for Antigravity / Devin / Claude CLI.
+	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" {
 		if _, details, ok := s.getCachedModelCatalog(provider); ok {
 			for _, d := range details {
 				if strings.EqualFold(d.ID, modelID) {
@@ -780,13 +813,41 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 				}
 			}
 		}
+		if !found && provider == "claude-cli" {
+			for _, e := range llm.ClaudeCLIFallbackCatalog() {
+				if strings.EqualFold(e.ID, modelID) {
+					tt := ""
+					if e.SupportsAdaptiveThinking {
+						tt = "adaptive"
+					}
+					result = modelDetail{
+						ID:              e.ID,
+						Label:           e.DisplayName,
+						ContextWindow:   e.ContextWindow,
+						ContextWindowK:  tokensToK(e.ContextWindow),
+						MaxOutputTokens: e.MaxOutputTokens,
+						ReasoningLevels: append([]string(nil), e.ReasoningLevels...),
+						ThinkingType:    tt,
+						Source:          "known",
+					}
+					found = true
+					break
+				}
+			}
+		}
 	}
+
+	claudeCLIAuthoritative := provider == "claude-cli" && found
+	lookupID, has1MSuffix := stripModel1MSuffix(modelID)
 
 	// 2. models.dev registry (adds pricing, latest releases, reasoning levels).
 	if reg != nil {
-		if md, ok := reg.Lookup(provider, modelID); ok {
+		if md, ok := reg.Lookup(provider, lookupID); ok {
+			md.ID = modelID
 			if !found {
 				result, found = md, true
+			} else if claudeCLIAuthoritative {
+				mergeModelDetailMetadataOnly(&result, md)
 			} else {
 				mergeModelDetailFallback(&result, md)
 			}
@@ -794,12 +855,19 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 	}
 
 	// 3. Compiled offline known-model table.
-	if known, ok := lookupKnownModelSpec(provider, modelID); ok {
+	if known, ok := lookupKnownModelSpec(provider, lookupID); ok {
+		known.ID = modelID
 		if !found {
 			result, found = known, true
+		} else if claudeCLIAuthoritative {
+			mergeModelDetailMetadataOnly(&result, known)
 		} else {
 			mergeModelDetailFallback(&result, known)
 		}
+	}
+	if has1MSuffix && found && result.ContextWindow < 1_000_000 {
+		result.ContextWindow = 1_000_000
+		result.ContextWindowK = tokensToK(result.ContextWindow)
 	}
 	return result, found
 }
@@ -860,7 +928,7 @@ func (s *Server) probeSingleOllamaSpec(ctx context.Context, rawBaseURL, rawProxy
 			if needProxy {
 				rawProxy = p.Proxy
 			}
-			if needKey && sameLLMEndpoint("ollama", rawBaseURL, p.Format, p.BaseURL) {
+			if needKey && sameLLMEndpoint("ollama", rawBaseURL, p.Format, p.BaseURL) && sameLLMProxy(rawProxy, p.Proxy) {
 				rawAPIKey = p.APIKey
 			}
 		}
@@ -941,6 +1009,7 @@ func (s *Server) probeSingleOllamaSpec(ctx context.Context, rawBaseURL, rawProxy
 			if _, err := guard.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
 				return err
 			}
+			stripCrossOriginRedirectAuth(req, via)
 			return nil
 		},
 	}

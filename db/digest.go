@@ -16,7 +16,9 @@ import (
 // new value (§2.3). Called once per planner wake-up.
 func (s *ExplorationStore) BumpRound() (int64, error) {
 	var r int64
-	err := s.db.QueryRow(`UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID).Scan(&r)
+	// Bypass s.db.QueryRow so bookkeeping-only planner-round increments do not
+	// bump graphVer and invalidate overviewCache across all tasks.
+	err := s.db.DB.QueryRow(`UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID).Scan(&r)
 	return r, err
 }
 
@@ -97,7 +99,8 @@ WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, clears); err != ni
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.db.BumpGraphVersion()
+	// Bookkeeping-only cold_since_round stamp updates intentionally do not bump
+	// graphVer (matching 0013_expnodes_updated_at_trigger.sql and HeartbeatIntentClaim).
 	return nil
 }
 

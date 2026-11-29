@@ -11,7 +11,7 @@ import (
 func TestUsageSinkConcurrentEnqueueAndFlush(t *testing.T) {
 	pg := &db.DB{}
 	sink := usageRecorderFor(pg)
-	t.Cleanup(func() { usageSinks.Delete(pg) })
+	t.Cleanup(func() { closeUsageSink(pg) })
 
 	const producers = 8
 	const perProducer = 100

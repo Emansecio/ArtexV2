@@ -24,7 +24,17 @@ const paceWaitMax = 30 * time.Second
 // including those inside its tunnel, is then paced by the current noise
 // profile before it goes upstream. Unmarked connections are not paced here.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
-	if f.Request == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil {
+	if f == nil || f.Request == nil {
+		return
+	}
+	// Strip the internal replay bypass header unconditionally before any body
+	// buffering or streaming: go-mitmproxy skips Request when the request body
+	// reaches StreamLargeBodies (5 MiB), so stripping only in Request would
+	// leak live nonces or forged headers on 5-8 MiB requests.
+	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.Method != http.MethodConnect && f.Request.URL != nil && consumeReplayNonce(nonce) {
+		s.markBypass(f)
+	}
+	if f.ConnContext == nil || f.ConnContext.ClientConn == nil {
 		return
 	}
 	id := f.ConnContext.ClientConn.Id
@@ -40,12 +50,15 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 }
 
-// ClientDisconnected forgets a closed connection's mark, and asks for a sweep
-// of the request snapshots its flows may have left (rewrite_flow.go).
+// ClientDisconnected forgets a closed connection's mark, cleans up any
+// finished streams whose End hook never fired, and asks for a sweep of the
+// request snapshots its flows may have left (rewrite_flow.go).
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	if c != nil {
 		s.paced.Delete(c.Id)
 	}
+	s.sweepFinishedStreams()
+	s.sweepFinishedBypass()
 	if s.t != nil {
 		s.t.snaps.requestSweep()
 	}

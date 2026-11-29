@@ -277,24 +277,44 @@ ORDER BY c.name`)
 	defer rows.Close()
 
 	var out []*CompanyWithScope
+	byID := make(map[int64]*CompanyWithScope)
 	for rows.Next() {
-		cws := &CompanyWithScope{}
+		cws := &CompanyWithScope{Scope: make([]ScopeRule, 0)}
 		if err := rows.Scan(&cws.ID, &cws.Name, &cws.NKey, &cws.Logo,
 			&cws.CreatedAt, &cws.UpdatedAt, &cws.AssetCount); err != nil {
 			return nil, err
 		}
 		out = append(out, cws)
+		byID[cws.ID] = cws
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close()
+	if len(out) == 0 {
+		return out, nil
+	}
 
-	// fetch scope rules for each company
-	for _, cws := range out {
-		cws.Scope, err = s.GetScope(cws.ID)
-		if err != nil {
+	srows, err := s.db.Query(`
+SELECT id, company_id, kind,
+       COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(reason,'')
+FROM company_scope
+ORDER BY company_id, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var r ScopeRule
+		if err := srows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); err != nil {
 			return nil, err
 		}
+		if cws, ok := byID[r.CompanyID]; ok {
+			cws.Scope = append(cws.Scope, r)
+		}
+	}
+	if err := srows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

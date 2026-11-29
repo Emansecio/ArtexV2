@@ -81,6 +81,16 @@ type spillHooks struct {
 	dir   string
 }
 
+// ShareSpillDir runs spillFileSharer on dir when configured (no-op otherwise).
+func ShareSpillDir(dir string) {
+	if spillFileSharer == nil || dir == "" {
+		return
+	}
+	if err := spillFileSharer(dir); err != nil {
+		log.Printf("[agent] share the spill files in %s: %v", dir, err)
+	}
+}
+
 // SpillHooks returns the hooks of a run whose ToolOutputDir is dir. With a sharer
 // set they wrap hooks (which may be nil); otherwise hooks is returned as it is.
 func SpillHooks(hooks harness.HookRunner, dir string) harness.HookRunner {

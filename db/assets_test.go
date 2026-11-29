@@ -1279,3 +1279,187 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
 	}
 }
+
+// TestCalcCSegmentAndUpsertIPv4MappedIPv6 verifies DB-006: IPv4-mapped IPv6
+// addresses derive a valid IPv4 /24 CIDR from ip.To4() rather than splitting
+// the raw string (which produced "::ffff:192.0.2.0/24" and failed ::cidr cast).
+func TestCalcCSegmentAndUpsertIPv4MappedIPv6(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want string
+	}{
+		{"192.0.2.1", "192.0.2.0/24"},
+		{"::ffff:192.0.2.1", "192.0.2.0/24"},
+		{"::ffff:c000:0201", "192.0.2.0/24"},
+		{"2001:db8:1234:5678::1", "2001:db8:1234::/48"},
+		{"not-an-ip", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := calcCSegment(tc.ip); got != tc.want {
+			t.Errorf("calcCSegment(%q) = %q, want %q", tc.ip, got, tc.want)
+		}
+	}
+
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+
+	const mappedIP = "::ffff:192.0.2.42"
+	id, err := av2.UpsertIP(UpsertIPReq{IP: mappedIP})
+	if err != nil {
+		t.Fatalf("UpsertIP(%q) failed: %v", mappedIP, err)
+	}
+	defer deleteAsset(d, id)
+
+	got, err := av2.GetByIDs([]int64{id})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("GetByIDs: %+v err=%v", got, err)
+	}
+	if got[0].CSegment != "192.0.2.0/24" {
+		t.Fatalf("c_segment = %q, want 192.0.2.0/24", got[0].CSegment)
+	}
+}
+
+func TestHostsForTaskDeletionCoversDomainIPURLOnlyAndAnchors(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	t.Cleanup(func() { d.Close() })
+
+	task1, err := d.CreateTask("db3-04 target", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task2, err := d.CreateTask("db3-04 live other", "goal", nil, 0, 0)
+	if err != nil {
+		_ = d.DeleteTask(task1.ID)
+		t.Fatal(err)
+	}
+	task3, err := d.CreateTask("db3-04 deleted other", "goal", nil, 0, 0)
+	if err != nil {
+		_ = d.DeleteTask(task2.ID)
+		_ = d.DeleteTask(task1.ID)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupErr(t, "task1", d.DeleteTask(task1.ID))
+		cleanupErr(t, "task2", d.DeleteTask(task2.ID))
+		cleanupErr(t, "task3", d.DeleteTask(task3.ID))
+	})
+
+	// Empty task returns empty immediately.
+	empty, err := av2.HostsForTaskDeletion(task1.ID, task1.ExplorationID)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty task hosts=%v err=%v, want []", empty, err)
+	}
+
+	// Mark task3 soft-deleted so its references must NOT protect hosts.
+	if _, err := d.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, task3.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	suffix := time.Now().UnixNano()
+	exclDomain := fmt.Sprintf("excl-dom-%d.example.test", suffix)
+	sharedDomain := fmt.Sprintf("shared-dom-%d.example.test", suffix)
+	deletedTaskDomain := fmt.Sprintf("del-other-%d.example.test", suffix)
+	exclIP := fmt.Sprintf("198.51.%d.%d", (suffix/200)%200+1, suffix%200+1)
+	sharedIP := fmt.Sprintf("203.0.%d.%d", (suffix/200)%200+1, suffix%200+1)
+	urlOnlySharedHost := fmt.Sprintf("url-shared-%d.example.test", suffix)
+	urlOnlyExclHost := fmt.Sprintf("url-excl-%d.example.test", suffix)
+	ipv6SharedHost := fmt.Sprintf("2001:db8::%x", suffix%0xfff0+1)
+	anchorExclDomain := fmt.Sprintf("anchor-excl-%d.example.test", suffix)
+	anchorURLSharedHost := fmt.Sprintf("anchor-url-shared-%d.example.test", suffix)
+	unrelatedDomain := fmt.Sprintf("unrelated-%d.example.test", suffix)
+
+	var createdIDs []int64
+	track := func(id int64, err error) int64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdIDs = append(createdIDs, id)
+		return id
+	}
+	t.Cleanup(func() {
+		_, err := av2.DeleteByIDs(createdIDs)
+		cleanupErr(t, "assets", err)
+	})
+
+	// Domain cases.
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: exclDomain, TaskID: task1.ID}))
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: sharedDomain, TaskID: task1.ID}))
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: sharedDomain, TaskID: task2.ID}))
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: deletedTaskDomain, TaskID: task1.ID}))
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: deletedTaskDomain, TaskID: task3.ID}))
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: unrelatedDomain, TaskID: task2.ID}))
+
+	// IP cases.
+	track(av2.UpsertIP(UpsertIPReq{IP: exclIP, TaskID: task1.ID}))
+	track(av2.UpsertIP(UpsertIPReq{IP: sharedIP, TaskID: task1.ID}))
+	track(av2.UpsertIP(UpsertIPReq{IP: sharedIP, TaskID: task2.ID}))
+
+	// URL-only asset (domain=NULL, ip=NULL) on task2 with userinfo, uppercase host,
+	// port, and '@' in query protecting task1's domain.
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: urlOnlySharedHost, TaskID: task1.ID}))
+	var urlOnlySharedID int64
+	if err := d.QueryRow(`INSERT INTO assets(type, service_type, url, task_ids)
+VALUES ('service', 'http', $1, ARRAY[$2]::bigint[]) RETURNING id`,
+		"https://user:pass@"+strings.ToUpper(urlOnlySharedHost)+":8443/path?mail=a@b.test", task2.ID).Scan(&urlOnlySharedID); err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, urlOnlySharedID)
+
+	// URL-only IPv6 asset on task2 protecting task1's IPv6 asset.
+	track(av2.UpsertIP(UpsertIPReq{IP: ipv6SharedHost, TaskID: task1.ID}))
+	var ipv6URLID int64
+	if err := d.QueryRow(`INSERT INTO assets(type, service_type, url, task_ids)
+VALUES ('service', 'http', $1, ARRAY[$2]::bigint[]) RETURNING id`,
+		"http://["+strings.ToUpper(ipv6SharedHost)+"]:8080/api", task2.ID).Scan(&ipv6URLID); err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, ipv6URLID)
+
+	// URL-only exclusive asset on task1 (domain=NULL, ip=NULL).
+	var urlOnlyExclID int64
+	if err := d.QueryRow(`INSERT INTO assets(type, service_type, url, task_ids)
+VALUES ('service', 'http', $1, ARRAY[$2]::bigint[]) RETURNING id`,
+		"https://"+urlOnlyExclHost+":9443/only", task1.ID).Scan(&urlOnlyExclID); err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, urlOnlyExclID)
+
+	// Anchor-only exclusive asset on task1.
+	anchorExclID := track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: anchorExclDomain}))
+	origin1, err := d.Exploration(task1.ExplorationID).OriginFactID()
+	if err != nil || origin1 == 0 {
+		t.Fatalf("origin1: id=%d err=%v", origin1, err)
+	}
+	if err := d.Exploration(task1.ExplorationID).Anchor(origin1, anchorExclID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Anchor-linked URL-only asset on task2 protecting task1's domain.
+	track(av2.UpsertRootDomain(UpsertRootDomainReq{Domain: anchorURLSharedHost, TaskID: task1.ID}))
+	var anchorURLSharedID int64
+	if err := d.QueryRow(`INSERT INTO assets(type, service_type, url, task_ids)
+VALUES ('service', 'http', $1, '{}'::bigint[]) RETURNING id`,
+		"https://"+anchorURLSharedHost+"/anchored").Scan(&anchorURLSharedID); err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, anchorURLSharedID)
+	origin2, err := d.Exploration(task2.ExplorationID).OriginFactID()
+	if err != nil || origin2 == 0 {
+		t.Fatalf("origin2: id=%d err=%v", origin2, err)
+	}
+	if err := d.Exploration(task2.ExplorationID).Anchor(origin2, anchorURLSharedID); err != nil {
+		t.Fatal(err)
+	}
+
+	gotHosts, err := av2.HostsForTaskDeletion(task1.ID, task1.ExplorationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{anchorExclDomain, deletedTaskDomain, exclDomain, exclIP, urlOnlyExclHost}
+	slices.Sort(want)
+	if !slices.Equal(gotHosts, want) {
+		t.Fatalf("HostsForTaskDeletion=%v, want %v", gotHosts, want)
+	}
+}

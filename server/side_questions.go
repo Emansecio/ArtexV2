@@ -88,6 +88,7 @@ func (s *Server) initSideQuestions() {
 		default:
 		}
 	})
+	ctx := s.ctx
 	go func() {
 		defer close(s.side.done)
 		const (
@@ -140,7 +141,7 @@ func (s *Server) initSideQuestions() {
 				} else {
 					retryDelay = 0
 				}
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				s.flushSideSnapshots()
 				return
 			}
@@ -235,6 +236,53 @@ func (s *Server) drainTaskSideQuestions(ctx context.Context, taskID string) erro
 	for _, snap := range s.side.pending {
 		if snap.Parent.TaskID == id {
 			return errors.New("side-question context is not saved yet, please retry")
+		}
+	}
+	return nil
+}
+
+// waitSideQuestions waits for all active side-question runs to finish persisting
+// their terminal state and for the snapshot flusher goroutine to exit, bounded by ctx.
+func (s *Server) waitSideQuestions(ctx context.Context) error {
+	if s == nil || s.side == nil {
+		return nil
+	}
+	for {
+		s.side.mu.Lock()
+		var done []<-chan struct{}
+		for _, run := range s.side.runs {
+			if run.done != nil {
+				done = append(done, run.done)
+			}
+		}
+		busy := len(s.side.runs)
+		s.side.mu.Unlock()
+		if busy == 0 {
+			break
+		}
+		if len(done) == 0 {
+			timer := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		for _, ch := range done {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	if s.side.done != nil {
+		select {
+		case <-s.side.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	return nil
@@ -557,7 +605,10 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	lastPush := time.Time{}
 	var saveMu sync.Mutex
 	var pendingSave *sidequestion.Exchange
+	var pendingImmediate bool
+	var flushWaiters []chan struct{}
 	saveWake := make(chan struct{}, 1)
+	saveImmediate := make(chan struct{}, 1)
 	saveStop := make(chan struct{})
 	saveDone := make(chan struct{})
 
@@ -572,43 +623,90 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 		return ok, nil
 	}
 
+	closeWaiters := func(waiters []chan struct{}) {
+		for _, ch := range waiters {
+			close(ch)
+		}
+	}
+
 	go func() {
-		defer close(saveDone)
+		defer func() {
+			saveMu.Lock()
+			waiters := flushWaiters
+			flushWaiters = nil
+			saveMu.Unlock()
+			closeWaiters(waiters)
+			close(saveDone)
+		}()
 		lastWrite := time.Time{}
 		for {
+			var immediate bool
 			select {
 			case <-saveStop:
 				return
+			case <-saveImmediate:
+				immediate = true
 			case <-saveWake:
+				saveMu.Lock()
+				immediate = pendingImmediate
+				saveMu.Unlock()
+			}
+			if !immediate {
 				if d := time.Second - time.Since(lastWrite); d > 0 && !lastWrite.IsZero() {
 					t := time.NewTimer(d)
 					select {
 					case <-saveStop:
 						t.Stop()
 						return
+					case <-saveImmediate:
+						t.Stop()
 					case <-t.C:
 					}
 				}
-				saveMu.Lock()
-				next := pendingSave
-				pendingSave = nil
-				saveMu.Unlock()
-				if next != nil {
-					lastWrite = time.Now()
-					if ok, _ := persistSync(*next); !ok {
-						cancel()
-						return
-					}
+			}
+			saveMu.Lock()
+			next := pendingSave
+			pendingSave = nil
+			pendingImmediate = false
+			waiters := flushWaiters
+			flushWaiters = nil
+			saveMu.Unlock()
+			if next != nil {
+				lastWrite = time.Now()
+				ok, _ := persistSync(*next)
+				closeWaiters(waiters)
+				if !ok {
+					cancel()
+					return
 				}
+			} else {
+				closeWaiters(waiters)
 			}
 		}
 	}()
 
-	queuePersist := func(ex sidequestion.Exchange) {
+	queuePersist := func(ex sidequestion.Exchange, flush bool) {
 		cp := ex
+		var done chan struct{}
 		saveMu.Lock()
 		pendingSave = &cp
+		if flush {
+			pendingImmediate = true
+			done = make(chan struct{})
+			flushWaiters = append(flushWaiters, done)
+		}
 		saveMu.Unlock()
+		if flush {
+			select {
+			case saveImmediate <- struct{}{}:
+			default:
+			}
+			select {
+			case <-done:
+			case <-saveDone:
+			}
+			return
+		}
 		select {
 		case saveWake <- struct{}{}:
 		default:
@@ -650,7 +748,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 				if s.deltaHub != nil {
 					s.deltaHub.Publish("side:"+e.ID, DeltaMsg{Event: "side", Data: snap})
 				}
-				queuePersist(snap)
+				queuePersist(snap, phaseChanged)
 			}
 		})
 	}

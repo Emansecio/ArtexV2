@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/notify"
 )
 
 // The llm/test stored-key fallback must send the same header bytes the runtime
@@ -153,5 +154,86 @@ func TestLLMTestStoredProfileUsesProfileEndpoint(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 	if !resp.OK {
 		t.Fatalf("stored-profile round-trip not ok: %s", resp.Error)
+	}
+}
+
+func TestSaveProfileCopiesKeyFromSourceProfileSameEndpoint(t *testing.T) {
+	skipWithoutDSN(t)
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	srcID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name:    "src-profile",
+		Format:  "openai",
+		Model:   "gpt-5.4",
+		BaseURL: "https://api.openai.com/v1",
+		APIKey:  "sk-source-secret-9999",
+		Proxy:   "http://user:pass@127.0.0.1:8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", srcID) })
+
+	// 1. Same endpoint (format + base_url) copies API key and masked proxy safely.
+	body, _ := json.Marshal(map[string]any{
+		"name":              "dup-profile",
+		"format":            "openai",
+		"model":             "gpt-5-mini",
+		"base_url":          "https://api.openai.com/v1",
+		"proxy":             notify.MaskedValue("http://user:pass@127.0.0.1:8080"),
+		"api_key":           "",
+		"source_profile_id": srcID,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.pgSaveProfile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("duplicate same endpoint: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == 0 {
+		t.Fatalf("decode created id: %v body=%s", err, rec.Body.String())
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", created.ID) })
+
+	dup, err := m.pg.ProfileByID(created.ID)
+	if err != nil || dup == nil {
+		t.Fatalf("ProfileByID(%d): %v", created.ID, err)
+	}
+	if dup.APIKey != "sk-source-secret-9999" {
+		t.Fatalf("copied APIKey mismatch: got hint=%q", dup.APIKeyHint)
+	}
+	if dup.Proxy != "http://user:pass@127.0.0.1:8080" {
+		t.Fatalf("copied Proxy mismatch: got %q", dup.Proxy)
+	}
+
+	// 2. Different endpoint MUST be rejected with 400 (no key exfiltration).
+	badBody, _ := json.Marshal(map[string]any{
+		"name":              "bad-dup",
+		"format":            "openai",
+		"model":             "gpt-5-mini",
+		"base_url":          "https://evil.example/v1",
+		"api_key":           "",
+		"source_profile_id": srcID,
+	})
+	badReq := httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(badBody))
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	s.pgSaveProfile(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("cross-endpoint duplicate: status=%d, want 400 body=%s", badRec.Code, badRec.Body.String())
 	}
 }

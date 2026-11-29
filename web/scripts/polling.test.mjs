@@ -128,3 +128,41 @@ test("a failed background refresh retries on the next interval", async () => {
   assert.equal(calls, 2);
   stop();
 });
+
+test("createLatestRequestGate skips overlapping background polls while allowing explicit refreshes and resets to supersede (R2-WEB-06)", () => {
+  const { createLatestRequestGate } = moduleFor("polling");
+  const gate = createLatestRequestGate();
+
+  // Initial load starts seq 1; overlapping background poll is skipped.
+  const initialSeq = gate.begin();
+  assert.equal(initialSeq, 1);
+  assert.equal(gate.begin({ background: true }), null);
+
+  // Explicit post-mutation refresh (onUpdated) starts seq 2 and supersedes seq 1.
+  const refreshSeq = gate.begin();
+  assert.equal(refreshSeq, 2);
+  assert.equal(gate.isCurrent(initialSeq), false);
+  assert.equal(gate.isCurrent(refreshSeq), true);
+
+  // Stale seq 1 finishing must NOT clear active tracking for seq 2 or mark current finished.
+  assert.equal(gate.finish(initialSeq), false);
+  assert.equal(gate.begin({ background: true }), null);
+
+  // Current seq 2 finishing clears active tracking so future background polls run.
+  assert.equal(gate.finish(refreshSeq), true);
+  const bgSeq = gate.begin({ background: true });
+  assert.equal(bgSeq, 3);
+
+  // Task switch A -> B -> A: reset invalidates in-flight seq 3 and allows new background polls after next load finishes.
+  gate.reset();
+  assert.equal(gate.isCurrent(bgSeq), false);
+  const taskBSeq = gate.begin();
+  assert.equal(taskBSeq, 5);
+  gate.reset();
+  const taskAReloadSeq = gate.begin();
+  assert.equal(taskAReloadSeq, 7);
+  assert.equal(gate.isCurrent(taskBSeq), false);
+  assert.equal(gate.finish(taskAReloadSeq), true);
+  // Hung taskBSeq never settled, yet task A background polling is unblocked.
+  assert.equal(gate.begin({ background: true }), 8);
+});

@@ -37,6 +37,7 @@ const (
 type secretColumn struct {
 	table, col string
 	json       bool
+	jsonArray  bool   // JSONB[] column: each element is a sealed JSONB object
 	setting    string // a settings row: its key; "" for a table column
 }
 
@@ -79,26 +80,42 @@ func (c secretColumn) valueExpr() string {
 	return c.col
 }
 
+func (c secretColumn) sampleCiphertextQuery() string {
+	if c.jsonArray {
+		return `SELECT elem->>'` + sealedJSONKey + `' FROM ` + c.table + `, unnest(` + c.col + `) AS elem WHERE elem->>'` + sealedJSONKey + `' LIKE 'enc:v1:%'` + c.rowFilter() + ` LIMIT 1`
+	}
+	return `SELECT ` + c.valueExpr() + ` FROM ` + c.table + ` WHERE ` + c.valueExpr() + ` LIKE 'enc:v1:%'` + c.rowFilter() + ` LIMIT 1`
+}
+
+func (c secretColumn) countEncryptedExpr() string {
+	if c.jsonArray {
+		return `(SELECT count(*) FROM ` + c.table + `, unnest(` + c.col + `) AS elem WHERE elem->>'` + sealedJSONKey + `' LIKE 'enc:v1:%'` + c.rowFilter() + `)`
+	}
+	return `(SELECT count(*) FROM ` + c.table + ` WHERE ` + c.valueExpr() + ` LIKE 'enc:v1:%'` + c.rowFilter() + `)`
+}
+
 var (
-	colLLMKey      = secretColumn{"llm_profiles", "api_key", false, ""}
-	colLLMProxy    = secretColumn{"llm_profiles", "proxy", false, ""} // may carry user:pass
-	colMCPEnv      = secretColumn{"mcp_servers", "env", true, ""}
-	colCredPass    = secretColumn{"task_credentials", "password", false, ""}
-	colNotifConfig = secretColumn{"notification_channels", "config", true, ""}
-	colToolExec    = secretColumn{"tools", "exec", true, ""} // system=false rows: headers, proxy, body, code, command
+	colLLMKey      = secretColumn{table: "llm_profiles", col: "api_key"}
+	colLLMProxy    = secretColumn{table: "llm_profiles", col: "proxy"} // may carry user:pass
+	colMCPEnv      = secretColumn{table: "mcp_servers", col: "env", json: true}
+	colCredPass    = secretColumn{table: "task_credentials", col: "password"}
+	colNotifConfig = secretColumn{table: "notification_channels", col: "config", json: true}
+	colToolExec    = secretColumn{table: "tools", col: "exec", json: true} // system=false rows: headers, proxy, body, code, command
+	// Discovered target credentials on service assets (JSONB[] of auth objects).
+	colAssetAuth = secretColumn{table: "assets", col: "auth", json: true, jsonArray: true}
 	// Evidence head blocks carry the captured Cookie and Authorization headers.
-	colEvReqHead  = secretColumn{"traffic_evidence_snapshots", "req_head", false, ""}
-	colEvRespHead = secretColumn{"traffic_evidence_snapshots", "resp_head", false, ""}
+	colEvReqHead  = secretColumn{table: "traffic_evidence_snapshots", col: "req_head"}
+	colEvRespHead = secretColumn{table: "traffic_evidence_snapshots", col: "resp_head"}
 
 	// Capture-proxy rewrite rules: an action may carry a token, a matcher a header value.
-	colRewriteMatchers = secretColumn{"traffic_rewrite_rules", "matchers", true, ""}
-	colRewriteActions  = secretColumn{"traffic_rewrite_rules", "actions", true, ""}
+	colRewriteMatchers = secretColumn{table: "traffic_rewrite_rules", col: "matchers", json: true}
+	colRewriteActions  = secretColumn{table: "traffic_rewrite_rules", col: "actions", json: true}
 	// Capture-proxy tampering hooks and their version history: source may carry hardcoded secrets.
-	colHookMatchers    = secretColumn{"traffic_tamper_hooks", "matchers", true, ""}
-	colHookSource      = secretColumn{"traffic_tamper_hooks", "source", false, ""}
-	colHookVerMatchers = secretColumn{"traffic_tamper_hook_versions", "matchers", true, ""}
-	colHookVerSource   = secretColumn{"traffic_tamper_hook_versions", "source", false, ""}
-	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colMCPEnv, colCredPass, colNotifConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colOAuthAccess, colOAuthRefresh}, secretSettingColumns()...)
+	colHookMatchers    = secretColumn{table: "traffic_tamper_hooks", col: "matchers", json: true}
+	colHookSource      = secretColumn{table: "traffic_tamper_hooks", col: "source"}
+	colHookVerMatchers = secretColumn{table: "traffic_tamper_hook_versions", col: "matchers", json: true}
+	colHookVerSource   = secretColumn{table: "traffic_tamper_hook_versions", col: "source"}
+	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colMCPEnv, colCredPass, colNotifConfig, colToolExec, colAssetAuth, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colOAuthAccess, colOAuthRefresh, colOAuthIDToken}, secretSettingColumns()...)
 )
 
 // secretSettingKeys are the settings stored encrypted, AAD "settings.<key>".
@@ -108,7 +125,7 @@ var secretSettingKeys = []string{"brave_search_api_key", "tavily_search_api_key"
 func secretSettingColumns() []secretColumn {
 	out := make([]secretColumn, 0, len(secretSettingKeys))
 	for _, k := range secretSettingKeys {
-		out = append(out, secretColumn{"settings", "value", false, k})
+		out = append(out, secretColumn{table: "settings", col: "value", setting: k})
 	}
 	return out
 }
@@ -296,7 +313,7 @@ func (d *DB) InitSecrets(keyDir string) error {
 		// A key other than the one that sealed the data fails here, at startup.
 		for _, c := range secretColumns {
 			var v string
-			err := conn.QueryRowContext(ctx, `SELECT `+c.valueExpr()+` FROM `+c.table+` WHERE `+c.valueExpr()+` LIKE 'enc:v1:%'`+c.rowFilter()+` LIMIT 1`).Scan(&v)
+			err := conn.QueryRowContext(ctx, c.sampleCiphertextQuery()).Scan(&v)
 			if err == nil {
 				_, err = box.decrypt(c.aad(), v)
 			}
@@ -336,8 +353,12 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	}
 	var parts []string
 	for _, c := range secretColumns {
-		parts = append(parts, `(SELECT count(*) FROM `+c.table+` WHERE `+c.valueExpr()+` LIKE 'enc:v1:%'`+c.rowFilter()+`)`)
+		parts = append(parts, c.countEncryptedExpr())
 	}
+	parts = append(parts, `(SELECT count(*) FROM finding_retests,
+		jsonb_array_elements(CASE WHEN jsonb_typeof(snapshot->'assets')='array' THEN snapshot->'assets' ELSE '[]'::jsonb END) AS a,
+		jsonb_array_elements(CASE WHEN jsonb_typeof(a)='object' AND jsonb_typeof(a->'auth')='array' THEN a->'auth' ELSE '[]'::jsonb END) AS elem
+		WHERE jsonb_typeof(elem)='object' AND elem->>'`+sealedJSONKey+`' LIKE 'enc:v1:%')`)
 	var n int64
 	if err := conn.QueryRowContext(ctx, `SELECT `+strings.Join(parts, "+")).Scan(&n); err != nil {
 		return nil, err
@@ -374,6 +395,14 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, error) {
 	total := 0
 	for _, c := range secretColumns {
+		if c.jsonArray {
+			n, err := backfillJSONArraySecrets(ctx, conn, box, c)
+			total += n
+			if err != nil {
+				return total, err
+			}
+			continue
+		}
 		var ids []any // int64 ids, or the settings key
 		var olds, news []string
 		rows, err := conn.QueryContext(ctx, `SELECT `+c.idCol()+`, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL`+c.rowFilter())
@@ -417,6 +446,132 @@ func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, 
 			if n, _ := res.RowsAffected(); n > 0 {
 				total++
 			}
+		}
+	}
+	n, err := backfillRetestSnapshotSecrets(ctx, conn, box)
+	total += n
+	if err != nil {
+		return total, err
+	}
+	return total, nil
+}
+
+func backfillRetestSnapshotSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, error) {
+	type rowItem struct {
+		id      int64
+		oldText string
+		newJSON string
+	}
+	var updates []rowItem
+	rows, err := conn.QueryContext(ctx, `SELECT id, snapshot::text FROM finding_retests WHERE snapshot IS NOT NULL AND snapshot ? 'assets'`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id int64
+		var oldText string
+		if err = rows.Scan(&id, &oldText); err != nil {
+			break
+		}
+		sealed, changed, serr := sealRetestSnapshotAuth(json.RawMessage(oldText), box)
+		if serr != nil {
+			err = fmt.Errorf("backfill finding_retests.snapshot id=%d: %w", id, serr)
+			break
+		}
+		if changed {
+			updates = append(updates, rowItem{
+				id:      id,
+				oldText: oldText,
+				newJSON: string(sealed),
+			})
+		}
+	}
+	rows.Close()
+	if err == nil {
+		err = rows.Err()
+	}
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, u := range updates {
+		res, err := conn.ExecContext(ctx, `UPDATE finding_retests SET snapshot=$1::jsonb WHERE id=$2 AND snapshot::text=$3`, u.newJSON, u.id, u.oldText)
+		if err != nil {
+			return total, fmt.Errorf("backfill finding_retests.snapshot id=%d: %w", u.id, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total++
+		}
+	}
+	return total, nil
+}
+
+func backfillJSONArraySecrets(ctx context.Context, conn *sql.Conn, box *secretBox, c secretColumn) (int, error) {
+	type rowItem struct {
+		id      any
+		oldText string
+		newLit  string
+	}
+	var updates []rowItem
+	rows, err := conn.QueryContext(ctx, `SELECT `+c.idCol()+`, array_to_json(`+c.col+`)::text, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL AND cardinality(`+c.col+`) > 0`+c.rowFilter())
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var id any
+		var arrJSON, rawText string
+		if err = rows.Scan(&id, &arrJSON, &rawText); err != nil {
+			break
+		}
+		var elems []json.RawMessage
+		if err = json.Unmarshal([]byte(arrJSON), &elems); err != nil {
+			err = fmt.Errorf("backfill %s id=%v: %w", c.aad(), id, err)
+			break
+		}
+		sealedElems := make([]string, len(elems))
+		changed := false
+		for i, raw := range elems {
+			s := string(raw)
+			if isSealed(c, s) {
+				sealedElems[i] = s
+				continue
+			}
+			nv, serr := box.seal(c, s)
+			if serr != nil {
+				err = fmt.Errorf("backfill %s id=%v: %w", c.aad(), id, serr)
+				break
+			}
+			sealedElems[i] = nv
+			if isSealed(c, nv) {
+				changed = true
+			}
+		}
+		if err != nil {
+			break
+		}
+		if changed {
+			updates = append(updates, rowItem{
+				id:      id,
+				oldText: rawText,
+				newLit:  formatJSONBArrayRaw(sealedElems),
+			})
+		}
+	}
+	rows.Close()
+	if err == nil {
+		err = rows.Err()
+	}
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, u := range updates {
+		res, err := conn.ExecContext(ctx, `UPDATE `+c.table+` SET `+c.col+`=$1::jsonb[] WHERE `+c.idCol()+`=$2 AND `+c.col+`::text=$3`, u.newLit, u.id, u.oldText)
+		if err != nil {
+			return total, fmt.Errorf("backfill %s id=%v: %w", c.aad(), u.id, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total++
 		}
 	}
 	return total, nil

@@ -5,19 +5,27 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { subscribeWS } from "@/lib/ws";
 import { api } from "@/lib/api";
+import {
+  clearLogStream,
+  createLogStreamTracker,
+  ingestLogBatch,
+  type LogStreamTracker,
+  type RenderedLogLine,
+  recordHistoryLogs,
+} from "@/lib/log-stream";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { t } from "@/i18n";
 
 // Mock demo: no backend SSE, so stuff in a few sample log lines.
-const MOCK_LOGS: LogLine[] = [
-  { seq: 1, ts: "2026-11-14T03:55:00Z", level: "info", tag: "engine", text: "ARTEX v0.6.0 backend listening on :8787 (workers=3)" },
-  { seq: 2, ts: "2026-11-14T03:55:01Z", level: "info", tag: "config", text: "LLM configured from DB: anthropic / claude-opus-4-8" },
-  { seq: 3, ts: "2026-11-14T03:56:10Z", level: "info", tag: "planner", text: "task t-acme-web: planning round 3, generated intent i-4" },
-  { seq: 4, ts: "2026-11-14T03:57:00Z", level: "warn", tag: "guard", text: "block bash: target out of bounds, out.evil.example is not in scope" },
-  { seq: 5, ts: "2026-11-14T03:57:30Z", level: "info", tag: "work#1", text: "report_finding: Default Credentials (high) saved to database" },
-  { seq: 6, ts: "2026-11-14T03:58:20Z", level: "error", tag: "work#3", text: "intercept: mysqldump matched a destructive rule, awaiting manual approval" },
+const MOCK_LOGS: RenderedLogLine[] = [
+  { seq: 1, renderKey: "mock:1", ts: "2026-11-14T03:55:00Z", level: "info", tag: "engine", text: "ARTEX v0.6.0 backend listening on :8787 (workers=3)" },
+  { seq: 2, renderKey: "mock:2", ts: "2026-11-14T03:55:01Z", level: "info", tag: "config", text: "LLM configured from DB: anthropic / claude-opus-4-8" },
+  { seq: 3, renderKey: "mock:3", ts: "2026-11-14T03:56:10Z", level: "info", tag: "planner", text: "task t-acme-web: planning round 3, generated intent i-4" },
+  { seq: 4, renderKey: "mock:4", ts: "2026-11-14T03:57:00Z", level: "warn", tag: "guard", text: "block bash: target out of bounds, out.evil.example is not in scope" },
+  { seq: 5, renderKey: "mock:5", ts: "2026-11-14T03:57:30Z", level: "info", tag: "work#1", text: "report_finding: Default Credentials (high) saved to database" },
+  { seq: 6, renderKey: "mock:6", ts: "2026-11-14T03:58:20Z", level: "error", tag: "work#3", text: "intercept: mysqldump matched a destructive rule, awaiting manual approval" },
 ];
 
 const levelTone: Record<LogLine["level"], string> = {
@@ -39,7 +47,7 @@ function fmtTime(ts: string) {
 }
 
 export default function LogsPage() {
-  const [lines, setLines] = React.useState<LogLine[]>([]);
+  const [lines, setLines] = React.useState<RenderedLogLine[]>([]);
   const [q, setQ] = React.useState("");
   const [level, setLevel] = React.useState<"all" | LogLine["level"]>("all");
   const [paused, setPaused] = React.useState(false);
@@ -50,6 +58,7 @@ export default function LogsPage() {
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
   const exhaustedRef = React.useRef(false);
+  const trackerRef = React.useRef<LogStreamTracker | null>(null);
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -69,35 +78,17 @@ export default function LogsPage() {
     }
     const pending: LogLine[] = [];
     let rafId = 0;
-    const seenSeq = new Set<number>();
+    const tracker = createLogStreamTracker();
+    trackerRef.current = tracker;
     const flush = () => {
       rafId = 0;
       if (!pending.length) return;
       const batch = pending.splice(0, pending.length);
-      const add: LogLine[] = [];
-      for (let i = 0; i < batch.length; i++) {
-        const l = batch[i];
-        if (l.seq != null) {
-          if (seenSeq.has(l.seq)) continue;
-          seenSeq.add(l.seq);
-        }
-        add.push(l);
-      }
+      const add = ingestLogBatch(tracker, batch);
       if (!add.length) return;
       setLines((prev) => {
         const next = prev.concat(add);
-        if (next.length > 3000) {
-          const trimmed = next.slice(next.length - 3000);
-          if (seenSeq.size > 6000) {
-            seenSeq.clear();
-            for (let i = 0; i < trimmed.length; i++) {
-              const s = trimmed[i].seq;
-              if (s != null) seenSeq.add(s);
-            }
-          }
-          return trimmed;
-        }
-        return next;
+        return next.length > 3000 ? next.slice(next.length - 3000) : next;
       });
     };
     const unsub = subscribeWS("logs", {
@@ -130,24 +121,9 @@ export default function LogsPage() {
     try {
       const data = await api.logsHistory(minDbId > 0 ? minDbId : undefined, 200);
       if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
-        });
+        const tracker = trackerRef.current ?? createLogStreamTracker();
+        trackerRef.current = tracker;
+        setLines((prev) => recordHistoryLogs(tracker, prev, data.items));
       }
       const more = data.has_more ?? false;
       if (!more) exhaustedRef.current = true;
@@ -223,6 +199,7 @@ export default function LogsPage() {
             className="h-8"
             onClick={() => {
               exhaustedRef.current = false;
+              if (trackerRef.current) clearLogStream(trackerRef.current);
               setHasMore(false);
               setLines([]);
             }}
@@ -266,7 +243,7 @@ export default function LogsPage() {
                   : l.text;
               return (
                 <div
-                  key={l.seq}
+                  key={l.renderKey}
                   style={index >= 30 ? { contentVisibility: "auto", containIntrinsicSize: "0 20px" } : undefined}
                   className={cn(
                     "flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40",

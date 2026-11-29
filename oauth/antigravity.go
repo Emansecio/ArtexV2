@@ -27,7 +27,10 @@ const (
 	agyClientSecretB64 = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY="
 )
 
-var agyLoginNonce atomic.Uint64
+var (
+	agyLoginNonce            atomic.Uint64
+	errAgyCompleteInProgress = errors.New("Antigravity CLI sign-in is already in progress")
+)
 
 type agyPendingLogin struct {
 	cmd      *exec.Cmd
@@ -36,8 +39,52 @@ type agyPendingLogin struct {
 	waitDone chan struct{}
 	waitErr  error
 
-	mu     sync.Mutex
-	closed bool
+	mu         sync.Mutex
+	stdinMu    sync.Mutex
+	closed     bool
+	completing bool
+	activeWG   sync.WaitGroup
+}
+
+func (a *agyPendingLogin) beginComplete() (func(), error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("no active Antigravity CLI login process")
+	}
+	if a.completing {
+		a.mu.Unlock()
+		return nil, errAgyCompleteInProgress
+	}
+	a.completing = true
+	a.activeWG.Add(1)
+	a.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(a.activeWG.Done)
+	}, nil
+}
+
+func (a *agyPendingLogin) closeStdin() {
+	a.stdinMu.Lock()
+	defer a.stdinMu.Unlock()
+	if a.stdin != nil {
+		_ = a.stdin.Close()
+	}
+}
+
+func (a *agyPendingLogin) writeCodeAndCloseStdin(code string) error {
+	a.stdinMu.Lock()
+	defer a.stdinMu.Unlock()
+	if a.stdin == nil {
+		return errors.New("agy login stdin unavailable")
+	}
+	if _, err := io.WriteString(a.stdin, code+"\n"); err != nil {
+		return fmt.Errorf("send authorization code to agy: %w", err)
+	}
+	_ = a.stdin.Close()
+	return nil
 }
 
 func (a *agyPendingLogin) cleanup() {
@@ -52,9 +99,7 @@ func (a *agyPendingLogin) cleanup() {
 	a.closed = true
 	a.mu.Unlock()
 
-	if a.stdin != nil {
-		_ = a.stdin.Close()
-	}
+	a.closeStdin()
 	if a.cmd != nil && a.cmd.Process != nil {
 		select {
 		case <-a.waitDone:
@@ -65,6 +110,7 @@ func (a *agyPendingLogin) cleanup() {
 	if a.waitDone != nil {
 		<-a.waitDone
 	}
+	a.activeWG.Wait()
 	if a.tempDir != "" {
 		_ = os.RemoveAll(a.tempDir)
 	}
@@ -126,12 +172,18 @@ func (m *Manager) startAntigravityLogin() (*StartResult, error) {
 	}
 	urlCh := make(chan urlResult, 1)
 	var sendOnce sync.Once
-	scanStream := func(r io.Reader) {
+	var stderrBuf claudeBoundedBuf
+	var scanWG sync.WaitGroup
+	scanStream := func(r io.Reader, capture *claudeBoundedBuf) {
+		defer scanWG.Done()
 		var parser llm.AgyAuthURLParser
 		buf := make([]byte, 4096)
 		for {
 			n, rerr := r.Read(buf)
 			if n > 0 {
+				if capture != nil {
+					_, _ = capture.Write(buf[:n])
+				}
 				u, perr := parser.Push(string(buf[:n]), false)
 				if perr != nil {
 					sendOnce.Do(func() { urlCh <- urlResult{err: perr} })
@@ -149,12 +201,40 @@ func (m *Manager) startAntigravityLogin() (*StartResult, error) {
 			}
 		}
 	}
-	go scanStream(stdout)
-	go scanStream(stderr)
+	scanWG.Add(2)
+	go scanStream(stdout, nil)
+	go scanStream(stderr, &stderrBuf)
+	go func() {
+		scanWG.Wait()
+		close(urlCh)
+	}()
 
 	var authURL string
 	select {
-	case res := <-urlCh:
+	case res, ok := <-urlCh:
+		if !ok {
+			_ = stdin.Close()
+			waitCh := make(chan error, 1)
+			go func() { waitCh <- cmd.Wait() }()
+			var waitErr error
+			select {
+			case waitErr = <-waitCh:
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				waitErr = <-waitCh
+			}
+			_ = os.RemoveAll(tempDir)
+			if detail := stderrBuf.String(); detail != "" {
+				if runes := []rune(detail); len(runes) > 240 {
+					detail = string(runes[:240]) + "…"
+				}
+				return nil, fmt.Errorf("Antigravity CLI exited before printing authorization URL: %s", detail)
+			}
+			if waitErr != nil {
+				return nil, fmt.Errorf("Antigravity CLI exited before printing authorization URL: %w", waitErr)
+			}
+			return nil, errors.New("Antigravity CLI exited before printing authorization URL")
+		}
 		if res.err != nil {
 			_ = stdin.Close()
 			_ = cmd.Process.Kill()
@@ -183,9 +263,7 @@ func (m *Manager) startAntigravityLogin() (*StartResult, error) {
 	}()
 
 	m.mu.Lock()
-	if old := m.pending[ProviderAntigravity]; old != nil {
-		old.closeResources()
-	}
+	old := m.pending[ProviderAntigravity]
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	pl := &pendingLogin{
 		provider: ProviderAntigravity,
@@ -195,6 +273,9 @@ func (m *Manager) startAntigravityLogin() (*StartResult, error) {
 	m.pending[ProviderAntigravity] = pl
 	delete(m.lastErr, ProviderAntigravity)
 	m.mu.Unlock()
+	if old != nil {
+		old.closeResources()
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -212,10 +293,15 @@ func (m *Manager) completeAntigravityManual(ctx context.Context, pl *pendingLogi
 	if pl.agy == nil {
 		return nil, errors.New("no active Antigravity CLI login process")
 	}
-	if _, err := io.WriteString(pl.agy.stdin, code+"\n"); err != nil {
-		return nil, fmt.Errorf("send authorization code to agy: %w", err)
+	release, err := pl.agy.beginComplete()
+	if err != nil {
+		return nil, err
 	}
-	_ = pl.agy.stdin.Close()
+	defer release()
+
+	if err := pl.agy.writeCodeAndCloseStdin(code); err != nil {
+		return nil, err
+	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -225,6 +311,7 @@ func (m *Manager) completeAntigravityManual(ctx context.Context, pl *pendingLogi
 			return nil, errors.New("Antigravity CLI sign-in failed; please try signing in again")
 		}
 	case <-waitCtx.Done():
+		release()
 		pl.agy.cleanup()
 		return nil, errors.New("Antigravity CLI sign-in timed out")
 	}
@@ -288,11 +375,12 @@ func (m *Manager) refreshAntigravity(ctx context.Context, current *Credential) (
 		return nil, &TransientError{Err: fmt.Errorf("Antigravity CLI refresh body failed: %w", err)}
 	}
 	var parsed struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		Error        string `json:"error"`
+		AccessToken      string `json:"access_token"`
+		RefreshToken     string `json:"refresh_token"`
+		IDToken          string `json:"id_token"`
+		ExpiresIn        int64  `json:"expires_in"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
 	}
 	_ = json.Unmarshal(body, &parsed)
 
@@ -301,8 +389,8 @@ func (m *Manager) refreshAntigravity(ctx context.Context, current *Credential) (
 			(parsed.Error == "invalid_grant" || parsed.Error == "invalid_client" || parsed.Error == "unauthorized_client") {
 			return nil, ErrSessionRevoked
 		}
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, &TransientError{Err: fmt.Errorf("Antigravity CLI refresh failed: HTTP %d", resp.StatusCode)}
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return nil, transientHTTPError("Antigravity CLI refresh", resp, parsed.ErrorDescription, parsed.Error)
 		}
 		return nil, fmt.Errorf("Antigravity CLI refresh failed: HTTP %d", resp.StatusCode)
 	}

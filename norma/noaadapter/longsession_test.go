@@ -22,12 +22,13 @@ import (
 // failure means the system genuinely does not work end to end, not that a test
 // helper drifted from the implementation.
 type simAgent struct {
-	t        *testing.T
-	sess     *Session
-	history  []llm.Message
-	turn     int
-	callSeq  int
-	obeyRate int // compress on 1 of every N nudges; 1 = always
+	t            *testing.T
+	sess         *Session
+	history      []llm.Message
+	turn         int
+	callSeq      int
+	obeyRate     int    // compress on 1 of every N nudges; 1 = always
+	summaryExtra string // optional extra detail appended to summaries
 
 	// Telemetry.
 	viewTokens   []int
@@ -168,7 +169,7 @@ func (a *simAgent) summary(label string) string {
 	return fmt.Sprintf("Summary of %s: read and reviewed several modules under /src. "+
 		"Key files: auth/jwt.go:42 (token issue/verify), auth/middleware.go:18 (context injection). "+
 		"Decision: keep JWT with refresh tokens because session cookies cannot cross the mobile client. "+
-		"Open: the clock-skew leeway is still hard-coded at 60s.", label)
+		"Open: the clock-skew leeway is still hard-coded at 60s.", label) + a.summaryExtra
 }
 
 func findNudge(view []llm.Message) string {

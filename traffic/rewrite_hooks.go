@@ -339,18 +339,21 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	initPath := req.URL.EscapedPath()
+	if initPath == "" {
+		initPath = "/"
+	}
+	initQuery := req.URL.RawQuery
+
 	vmReq := &hookvm.Request{
 		Scheme:   req.URL.Scheme,
 		Host:     req.URL.Hostname(),
 		Port:     req.URL.Port(),
 		Method:   req.Method,
-		Path:     req.URL.Path,
-		RawQuery: req.URL.RawQuery,
+		Path:     initPath,
+		RawQuery: initQuery,
 		Headers:  cloneHeaderMap(req.Header),
 		Body:     append([]byte(nil), req.Body...),
-	}
-	if vmReq.Path == "" {
-		vmReq.Path = "/"
 	}
 	opts := hookvm.RunOptions{MaxSteps: s.maxSteps, MaxMemory: s.maxMemory}
 
@@ -358,7 +361,7 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 		if err := h.prog.RunRequest(ctx, vmReq, opts); err != nil {
 			return req, resp, nil, classifyHookErr(err)
 		}
-		return s.commitRequest(h, req, resp, vmReq, tainted)
+		return s.commitRequest(h, req, resp, vmReq, initPath, initQuery, tainted)
 	}
 
 	vmResp := &hookvm.Response{
@@ -372,7 +375,7 @@ func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Reque
 	return s.commitResponse(h, req, resp, vmResp, tainted)
 }
 
-func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
+func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, initPath, initQuery string, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
 	nextReq := origReq
 	nextReq.Header = origReq.Header.Clone()
 	if nextReq.Header == nil {
@@ -393,20 +396,22 @@ func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origRe
 	}
 
 	// 2. Path & RawQuery (never Scheme/Host/Port)
-	origURI := origReq.URL.RequestURI()
-	wantURI := vmReq.Path
-	if vmReq.RawQuery != "" {
-		wantURI += "?" + vmReq.RawQuery
-	}
-	if wantURI != origURI {
+	if vmReq.Path != initPath || vmReq.RawQuery != initQuery {
+		origURI := origReq.URL.RequestURI()
+		wantURI := vmReq.Path
+		if vmReq.RawQuery != "" {
+			wantURI += "?" + vmReq.RawQuery
+		}
 		u, ok := rewrite.ParsePathQuery(wantURI)
 		if !ok {
 			return origReq, origResp, nil, rewrite.ErrClassInvalidURL
 		}
 		cp := *origReq.URL
-		cp.Path, cp.RawPath, cp.RawQuery = u.Path, u.RawPath, u.RawQuery
-		nextReq.URL = &cp
-		emit("url", []byte(origURI), []byte(cp.RequestURI()))
+		cp.Path, cp.RawPath, cp.RawQuery, cp.ForceQuery = u.Path, u.RawPath, u.RawQuery, u.ForceQuery
+		if cp.RequestURI() != origURI {
+			nextReq.URL = &cp
+			emit("url", []byte(origURI), []byte(cp.RequestURI()))
+		}
 	}
 
 	// 3. Headers (diffed & validated atomically)
@@ -474,11 +479,16 @@ func (s *HookSet) commitResponse(h *compiledHook, origReq rewrite.Request, origR
 }
 
 func (s *HookSet) diffAndValidateHeaders(h *compiledHook, phase rewrite.Phase, orig http.Header, mutated map[string][]string, dst http.Header, tainted map[string]bool, firstLine bool) ([]rewrite.TraceLine, string) {
-	// Canonicalize mutated headers so case variants merge cleanly.
+	// Canonicalize mutated headers in deterministic key order so case variants merge cleanly.
+	mutKeys := make([]string, 0, len(mutated))
+	for k := range mutated {
+		mutKeys = append(mutKeys, k)
+	}
+	sort.Strings(mutKeys)
 	canonMut := http.Header{}
-	for k, vs := range mutated {
+	for _, k := range mutKeys {
 		ck := http.CanonicalHeaderKey(k)
-		canonMut[ck] = append(canonMut[ck], vs...)
+		canonMut[ck] = append(canonMut[ck], mutated[k]...)
 	}
 	allKeys := map[string]bool{}
 	for k := range orig {

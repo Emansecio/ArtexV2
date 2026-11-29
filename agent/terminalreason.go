@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // runTrace retains the latest tool call so an interrupted run can identify the
@@ -34,6 +36,7 @@ var reasonHint = map[harness.TerminalReason]string{
 	harness.ReasonCompleted:         "the model ended this turn normally but left no text summary; facts and assets are as recorded by this turn's tool calls",
 	harness.ReasonMaxTurns:          "reached the turn cap (MaxTurns): the SDK ran the wrap-up and wrote back facts and assets; the intent is marked exhausted so the planner can continue in a different direction, rather than being treated as failed",
 	harness.ReasonTimeout:           "reached this run's wall-clock budget (MaxDuration): at the deadline the in-flight tool is interrupted and the run settles in place, writing back the identified facts and assets; the intent is marked exhausted",
+	harness.ReasonRefusal:           refusalHint,
 	harness.ReasonModelError:        "the model or API call failed (network, auth, rate limiting, provider 5xx, etc.) and retries were exhausted, so the intent is marked blocked — a transport-layer failure means this intent was barely explored; check its execution (get_worker_trace) before deciding whether to redispatch or switch tactics",
 	harness.ReasonBlockingLimit:     "context length hit the hard cap and the request was intercepted before being sent; narrow the intent's granularity or compress tool output",
 	harness.ReasonPromptTooLong:     "the prompt was too long and context-compaction retries were exhausted; cannot continue",
@@ -50,6 +53,24 @@ const refusalHint = "the provider's safety system declined this request, so the 
 // terminalText renders a terminal event with no final text into a compact summary
 // and a Markdown detail block.
 func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (string, string) {
+	if errors.Is(context.Cause(ctx), AbortWaitingForOperator) {
+		sum := "(paused: waiting for operator input" + progressSuffix(term, tr) + ")"
+		var b strings.Builder
+		b.WriteString(sum)
+		b.WriteString("\n\n")
+		fmt.Fprintf(&b, "- **Status**: `%s` - %s\n", AbortWaitingForOperator.Code, AbortWaitingForOperator.Text)
+		if term.Turns > 0 {
+			fmt.Fprintf(&b, "- **Executed**: %d model turns\n", term.Turns)
+		}
+		if !tr.startedAt.IsZero() {
+			fmt.Fprintf(&b, "- **Run duration**: %s\n", roundDur(time.Since(tr.startedAt)))
+		}
+		if u := term.Usage; u.InputTokens+u.OutputTokens+u.CacheReadTokens+u.CacheWriteTokens > 0 {
+			fmt.Fprintf(&b, "- **Total tokens**: input %d / output %d / cache read %d / cache write %d\n",
+				u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
+		}
+		return sum, b.String()
+	}
 	reason := term.Reason
 	aborted := reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools
 	// Prompt may return ctx.Err directly without a terminal event. Preserve the
@@ -60,7 +81,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	// A provider refusal has no text and no tool calls, so the harness ends it as
 	// ReasonCompleted. Only the recorded stop reason tells the two apart.
 	stop := LastStopReason(ctx)
-	refused := reason == harness.ReasonCompleted && IsRefusalStop(stop)
+	refused := reason == harness.ReasonRefusal || (reason == harness.ReasonCompleted && IsRefusalStop(stop))
+	safeguardRefused := reason == harness.ReasonModelError && llm.IsSafeguardRefusal(term.Err)
 
 	var sum string
 	if aborted {
@@ -80,6 +102,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		sum = "(run budget cap reached (" + string(reason) + "); wrap-up wrote back facts" + progressSuffix(term, tr) + "; no text summary this run)"
 	} else if refused {
 		sum = "(no text summary; provider refusal (stop_reason " + stop + "): " + firstLine(refusalHint, 80) + ")"
+	} else if safeguardRefused {
+		sum = "(no text summary; provider safeguard refusal: " + firstLine(refusalHint, 80) + ")"
 	} else {
 		hint := terminalReasonHint(reason)
 		sum = "(no text summary; terminal state " + terminalReasonLabel(reason) + ": " + firstLine(hint, 80) + ")"
@@ -91,6 +115,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	displayReason := terminalReasonLabel(reason)
 	if refused {
 		fmt.Fprintf(&b, "- **Terminal state**: `%s`, but the last model call ended with stop_reason `%s` - %s\n", displayReason, stop, refusalHint)
+	} else if safeguardRefused {
+		fmt.Fprintf(&b, "- **Terminal state**: `%s` - %s\n", displayReason, refusalHint)
 	} else {
 		fmt.Fprintf(&b, "- **Terminal state**: `%s` - %s\n", displayReason, terminalReasonHint(reason))
 	}
@@ -103,7 +129,7 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		}
 	}
 	if term.Err != nil {
-		fmt.Fprintf(&b, "- **Underlying error**: `%v`\n", term.Err)
+		fmt.Fprintf(&b, "- **Underlying error**: `%s`\n", formatInlineCodeErr(term.Err))
 	}
 	if aborted && strings.TrimSpace(term.Text) != "" {
 		b.WriteString("- **Partial output generated before cancellation**:\n\n")
@@ -160,6 +186,11 @@ func progressSuffix(term *harness.Terminal, tr *runTrace) string {
 		return ""
 	}
 	return ", ran for " + strings.Join(parts, " / ")
+}
+
+func formatInlineCodeErr(err error) string {
+	s := strings.ReplaceAll(err.Error(), "`", "'")
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func roundDur(d time.Duration) string {

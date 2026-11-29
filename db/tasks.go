@@ -5,9 +5,111 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
+
+// EngagementCharter stores structured, operator-declared engagement metadata
+// extracted at round 0 (program, authorization basis, scope, bounds, objectives)
+// so planner and worker prompts stay concise and unambiguous without repeating
+// noisy free-text task descriptions.
+type EngagementCharter struct {
+	Program            string   `json:"program,omitempty"`
+	AuthorizationBasis string   `json:"authorization_basis,omitempty"`
+	InScope            []string `json:"in_scope,omitempty"`
+	OutOfScope         []string `json:"out_of_scope,omitempty"`
+	TestingBounds      []string `json:"testing_bounds,omitempty"`
+	Objectives         []string `json:"objectives,omitempty"`
+}
+
+// IsEmpty reports whether no charter field has been populated.
+func (c EngagementCharter) IsEmpty() bool {
+	return strings.TrimSpace(c.Program) == "" &&
+		strings.TrimSpace(c.AuthorizationBasis) == "" &&
+		len(c.InScope) == 0 &&
+		len(c.OutOfScope) == 0 &&
+		len(c.TestingBounds) == 0 &&
+		len(c.Objectives) == 0
+}
+
+// Normalize trims, deduplicates, and bounds every field of the charter so
+// prompt injection stays concise and deterministic.
+func (c EngagementCharter) Normalize() EngagementCharter {
+	const (
+		maxItems = 12
+		maxRunes = 240
+	)
+	trimCap := func(s string) string {
+		s = strings.TrimSpace(s)
+		if r := []rune(s); len(r) > maxRunes {
+			return string(r[:maxRunes])
+		}
+		return s
+	}
+	normList := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(in))
+		out := make([]string, 0, min(len(in), maxItems))
+		for _, item := range in {
+			s := trimCap(item)
+			if s == "" {
+				continue
+			}
+			key := strings.ToLower(s)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, s)
+			if len(out) >= maxItems {
+				break
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	return EngagementCharter{
+		Program:            trimCap(c.Program),
+		AuthorizationBasis: trimCap(c.AuthorizationBasis),
+		InScope:            normList(c.InScope),
+		OutOfScope:         normList(c.OutOfScope),
+		TestingBounds:      normList(c.TestingBounds),
+		Objectives:         normList(c.Objectives),
+	}
+}
+
+func unmarshalEngagementCharter(raw []byte) *EngagementCharter {
+	if len(raw) == 0 {
+		return nil
+	}
+	var c EngagementCharter
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil
+	}
+	c = c.Normalize()
+	if c.IsEmpty() {
+		return nil
+	}
+	return &c
+}
+
+func marshalEngagementCharter(c EngagementCharter) string {
+	norm := c.Normalize()
+	if norm.IsEmpty() {
+		return "{}"
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
 
 // Task is a row in the task registry (1:1 with an exploration).
 type Task struct {
@@ -36,8 +138,15 @@ type Task struct {
 	LLMFailoverReason  string  `json:"llm_failover_reason,omitempty"`
 	// LLMRotate: per-intent chain-head rotation switch (#85); false = classic
 	// ordered failover from the active head.
-	LLMRotate     bool       `json:"llm_rotate"`
-	SourceTaskIDs []int64    `json:"source_task_ids,omitempty"`
+	LLMRotate bool `json:"llm_rotate"`
+	// MaxWorkers is the per-task parallel worker override: 0 = inherit global
+	// setting (m.Workers()); >= 1 = explicit count without an artificial upper cap.
+	MaxWorkers int `json:"max_workers"`
+	// RoleLLMProfiles maps canonical task roles ("planner", "worker", "mainagent")
+	// to explicit llm_profiles.id overrides for this task.
+	RoleLLMProfiles   map[string]int64   `json:"role_llm_profiles,omitempty"`
+	EngagementCharter *EngagementCharter `json:"engagement_charter,omitempty"`
+	SourceTaskIDs   []int64          `json:"source_task_ids,omitempty"`
 	CompanyIDs    []int64    `json:"company_ids,omitempty"`
 	ParentRef     string     `json:"parent_ref,omitempty"` // parent task id (recorded by orchestration spawn; empty=top level)
 	CreatedAt     time.Time  `json:"created_at"`
@@ -179,6 +288,63 @@ type TaskCreateOptions struct {
 	LLMRotate *bool
 	// TargetGate opts the task into the approval gate for asset targets; nil = off.
 	TargetGate *bool
+	// MaxWorkers sets the per-task parallel worker count (0 = inherit global, >= 1 = explicit).
+	MaxWorkers int
+	// RoleLLMProfiles maps task roles ("planner", "worker", "mainagent") to profile IDs.
+	RoleLLMProfiles map[string]int64
+}
+
+// NormalizeRoleLLMProfiles keeps only supported task role keys with positive
+// profile IDs, returning nil when empty so JSONB serializes cleanly as {}.
+func NormalizeRoleLLMProfiles(in map[string]int64) (map[string]int64, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		switch k {
+		case "planner", "worker", "mainagent":
+		default:
+			return nil, fmt.Errorf("unsupported LLM role %q (allowed: planner, worker, mainagent)", k)
+		}
+		if v == 0 {
+			continue
+		}
+		if v < 0 {
+			return nil, fmt.Errorf("invalid profile id %d for role %q", v, k)
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func marshalRoleLLMProfiles(m map[string]int64) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func unmarshalRoleLLMProfiles(raw []byte) map[string]int64 {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]int64
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	norm, err := NormalizeRoleLLMProfiles(m)
+	if err != nil {
+		return nil
+	}
+	return norm
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -206,11 +372,10 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	// it, and the seeded target asset is anchored to it as lineage (the asset graph
 	// is global and shared, not isolated per task). Being a fact (not a special 'begin' kind) lets every
 	// intent uniformly connect to a fact node, including the first ones.
-	originPayload, _ := json.Marshal(map[string]any{
-		"summary":     "Task origin: " + description + "; Goal: " + goal,
-		"description": description,
-		"goal":        goal,
-	})
+	originPayload, err := originFactPayload(description, goal)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
@@ -218,6 +383,13 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
+	}
+	if opts.MaxWorkers < 0 {
+		opts.MaxWorkers = 0
+	}
+	roleProfiles, err := NormalizeRoleLLMProfiles(opts.RoleLLMProfiles)
+	if err != nil {
+		return nil, err
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
@@ -259,16 +431,23 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	t.LLMRotate = rotate
 	t.TargetGate = opts.TargetGate != nil && *opts.TargetGate
+	t.MaxWorkers = opts.MaxWorkers
+	t.RoleLLMProfiles = roleProfiles
+	// Insert the task row with NULL llm_profile_id / active_llm_profile_id first
+	// so no llm_profiles FOR KEY SHARE lock is taken before insertTaskCompanies
+	// (assets) and insertTaskRelations (source tasks). This preserves the
+	// canonical assets -> tasks -> llm_profiles lock order against DeleteProfile
+	// and DeleteTaskCascadePrepared.
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, max_workers, role_llm_profiles)
+VALUES ($1,$2,$3,$4,$5,NULL,NULL,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, t.MaxWorkers, marshalRoleLLMProfiles(roleProfiles)).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	// Run insertTaskCompanies (which updates assets) before insertTaskRelations
-	// (which takes FOR KEY SHARE on source tasks via FK) to preserve the
-	// canonical assets -> tasks lock order against DeleteTaskCascadePrepared
-	// and CompleteTaskArchive.
+	// (which takes FOR KEY SHARE on source tasks) to preserve the canonical
+	// assets -> tasks lock order against DeleteTaskCascadePrepared and
+	// CompleteTaskArchive.
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
 		return nil, err
 	}
@@ -277,6 +456,14 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
 		return nil, err
+	}
+	if err := lockRoleLLMProfiles(tx, roleProfiles); err != nil {
+		return nil, err
+	}
+	if active != nil {
+		if _, err := tx.Exec(`UPDATE tasks SET llm_profile_id=$2, active_llm_profile_id=$2 WHERE id=$1`, t.ID, active); err != nil {
+			return nil, err
+		}
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
 		return nil, err
@@ -351,12 +538,46 @@ SET source=EXCLUDED.source,
 }
 
 func insertTaskRelations(tx *sql.Tx, taskID int64, sourceIDs []int64) error {
-	seen := map[int64]bool{}
+	if len(sourceIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]bool, len(sourceIDs))
+	sortedIDs := make([]int64, 0, len(sourceIDs))
 	for _, sourceID := range sourceIDs {
 		if sourceID <= 0 || sourceID == taskID || seen[sourceID] {
 			return fmt.Errorf("invalid or duplicate source task id %d", sourceID)
 		}
 		seen[sourceID] = true
+		sortedIDs = append(sortedIDs, sourceID)
+	}
+	slices.Sort(sortedIDs)
+	// Pre-lock live source tasks in ascending id order so concurrent DeleteProfile
+	// (which locks referencing tasks ORDER BY id FOR UPDATE) cannot deadlock on
+	// unsorted SourceTaskIDs.
+	rows, err := tx.Query(`SELECT id FROM tasks WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL ORDER BY id FOR KEY SHARE`, sortedIDs)
+	if err != nil {
+		return err
+	}
+	locked := make(map[int64]bool, len(sortedIDs))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		locked[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, sourceID := range sourceIDs {
+		if !locked[sourceID] {
+			return fmt.Errorf("source task %d not found", sourceID)
+		}
 		res, err := tx.Exec(`INSERT INTO task_relations(task_id, source_task_id)
 SELECT $1, id FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID)
 		if err != nil {
@@ -385,15 +606,107 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(max_workers,0), COALESCE(role_llm_profiles,'{}'::jsonb), COALESCE(engagement_charter,'{}'::jsonb)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate); err != nil {
+	var rawRoleProfiles []byte
+	var rawCharter []byte
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.MaxWorkers, &rawRoleProfiles, &rawCharter); err != nil {
 		return nil, err
 	}
+	t.RoleLLMProfiles = unmarshalRoleLLMProfiles(rawRoleProfiles)
+	t.EngagementCharter = unmarshalEngagementCharter(rawCharter)
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
+}
+
+// UpdateTaskEngagementCharter persists the structured engagement charter extracted
+// at round 0 for a task.
+func (d *DB) UpdateTaskEngagementCharter(id int64, charter EngagementCharter) error {
+	_, err := d.Exec(`UPDATE tasks SET engagement_charter=$2::jsonb WHERE id=$1 AND deleted_at IS NULL`, id, marshalEngagementCharter(charter))
+	return err
+}
+
+// UpdateTaskMaxWorkers persists the per-task parallel worker override
+// (0 = inherit global default, >= 1 = explicit count without artificial cap).
+func (d *DB) UpdateTaskMaxWorkers(id int64, maxWorkers int) error {
+	if maxWorkers < 0 {
+		return fmt.Errorf("max_workers must be >= 0")
+	}
+	_, err := d.Exec(`UPDATE tasks SET max_workers=$2 WHERE id=$1 AND deleted_at IS NULL`, id, maxWorkers)
+	return err
+}
+
+func lockRoleLLMProfiles(tx *sql.Tx, roles map[string]int64) error {
+	if len(roles) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(roles))
+	ids := make([]int64, 0, len(roles))
+	for _, id := range roles {
+		if id <= 0 {
+			return fmt.Errorf("invalid LLM profile id %d", id)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	rows, err := tx.Query(`SELECT id FROM llm_profiles WHERE id = ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	found := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		found++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if found < len(ids) {
+		return ErrLLMProfileNotFound
+	}
+	return nil
+}
+
+// UpdateTaskRoleLLMProfiles persists per-role LLM profile overrides for a task.
+// Locks the task row before acquiring FOR KEY SHARE on referenced llm_profiles
+// to preserve the canonical tasks -> llm_profiles lock order with DeleteProfile.
+func (d *DB) UpdateTaskRoleLLMProfiles(id int64, roles map[string]int64) (map[string]int64, error) {
+	norm, err := NormalizeRoleLLMProfiles(roles)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("task %d not found", id)
+		}
+		return nil, err
+	}
+	if err := lockRoleLLMProfiles(tx, norm); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET role_llm_profiles=$2::jsonb, llm_chain_revision=llm_chain_revision+1 WHERE id=$1 AND deleted_at IS NULL`, id, marshalRoleLLMProfiles(norm)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return norm, nil
 }
 
 // SetParentRef records a task's parent task id (orchestration agent spawn_task association).
@@ -460,6 +773,52 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Pla
 		return nil, err
 	}
 	return task, nil
+}
+
+func originFactPayload(description, goal string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"summary":     "Task origin: " + description + "; Goal: " + goal,
+		"description": description,
+		"goal":        goal,
+	})
+}
+
+// UpdateTaskTexts persists updated description and goal strings for an alive task
+// (used when promoting pre-task staging uploads from data/drafts/<uuid>/uploads
+// into data/tasks/<id>/uploads), keeping explorations and the origin fact node
+// in sync.
+func (d *DB) UpdateTaskTexts(id int64, description, goal string) error {
+	originPayload, err := originFactPayload(description, goal)
+	if err != nil {
+		return err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var expID int64
+	if err := tx.QueryRow(`UPDATE tasks SET description=$2, goal=$3 WHERE id=$1 AND deleted_at IS NULL RETURNING exploration_id`, id, description, goal).Scan(&expID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE explorations SET description=$2, goal=$3 WHERE id=$1`, expID, description, goal); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+UPDATE exploration_nodes
+SET payload = COALESCE(payload, '{}'::jsonb) || $2::jsonb,
+    content_version = content_version + 1
+WHERE exploration_id=$1 AND kind='fact' AND state='origin'`, expID, string(originPayload)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.BumpGraphVersion()
+	return nil
 }
 
 // GetTask returns one alive task (nil if not found/deleted).
@@ -616,6 +975,14 @@ func (d *DB) DeleteTaskCascadePrepared(
 		return result, err
 	}
 	defer tx.Rollback()
+	// Acquire lockCompanyScopeRead before locking assets/exploration_anchors so
+	// task deletion follows the canonical companyScopeMutationLock (shared) ->
+	// assets/exploration_anchors -> tasks lock order (matching restoreTaskArchive)
+	// and serializes cleanly against DeleteCompanyWithAssets (which holds
+	// lockCompanyScopeMutation before cascading through assets/companies/task_scope).
+	if err := lockCompanyScopeRead(tx); err != nil {
+		return result, err
+	}
 	// SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE on these
 	// tables and with another coordinated deletion. Acquire the table locks
 	// before FOR UPDATE on tasks so deletion follows the same assets -> tasks
@@ -713,12 +1080,17 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
-	// Target pins and approval rows are kept as history too: the pins are revoked,
-	// the open target requests settled, in this transaction.
+	// Target pins and approval rows are kept as history too: settle open target
+	// requests before revoking pins so lock order matches ResolveTargetRequest
+	// (intercept_pending -> target_pins), preventing AB-BA deadlocks and
+	// ensuring any pin committed by a concurrent approval is revoked here.
+	if err := settleTaskTargetRequests(tx, id); err != nil {
+		return result, err
+	}
 	if err := revokeTaskPins(tx, id); err != nil {
 		return result, err
 	}
-	if err := settleTaskTargetRequests(tx, id); err != nil {
+	if _, err := tx.Exec(`DELETE FROM pending_chat_turns WHERE task_id=$1`, id); err != nil {
 		return result, err
 	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {

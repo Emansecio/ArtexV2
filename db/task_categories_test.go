@@ -187,3 +187,85 @@ func TestSetTasksCategoryRejectsBadInputAtomically(t *testing.T) {
 		t.Fatalf("rejected batch mutated task: %+v", loaded)
 	}
 }
+
+func TestSetTaskCategoryReturnsUpdatedTaskCount(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	stamp := time.Now().UnixNano()
+	catA, err := d.CreateTaskCategory(fmt.Sprintf("CountA %d", stamp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	catB, err := d.CreateTaskCategory(fmt.Sprintf("CountB %d", stamp))
+	if err != nil {
+		_, _ = d.DeleteTaskCategory(catA.ID)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, err := d.DeleteTaskCategory(catA.ID)
+		cleanupErr(t, "catA", err)
+		_, err = d.DeleteTaskCategory(catB.ID)
+		cleanupErr(t, "catB", err)
+	})
+
+	task1, err := d.CreateTaskWithOptions(fmt.Sprintf("cat-count-1-%d", stamp), "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task2, err := d.CreateTaskWithOptions(fmt.Sprintf("cat-count-2-%d", stamp), "goal", TaskCreateOptions{})
+	if err != nil {
+		_ = d.DeleteTask(task1.ID)
+		t.Fatal(err)
+	}
+	deletedTask, err := d.CreateTaskWithOptions(fmt.Sprintf("cat-count-del-%d", stamp), "goal", TaskCreateOptions{CategoryID: &catB.ID})
+	if err != nil {
+		_ = d.DeleteTask(task2.ID)
+		_ = d.DeleteTask(task1.ID)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupErr(t, "task1", d.DeleteTask(task1.ID))
+		cleanupErr(t, "task2", d.DeleteTask(task2.ID))
+		cleanupErr(t, "deletedTask", d.DeleteTask(deletedTask.ID))
+	})
+	if _, err := d.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, deletedTask.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uncategorized -> catA: must return post-update TaskCount == 1.
+	got, err := d.SetTaskCategory(task1.ID, &catA.ID)
+	if err != nil || got == nil || got.TaskCount != 1 {
+		t.Fatalf("uncategorized -> catA: got=%+v err=%v, want TaskCount=1", got, err)
+	}
+	// Second uncategorized task -> catA: must return TaskCount == 2.
+	got, err = d.SetTaskCategory(task2.ID, &catA.ID)
+	if err != nil || got == nil || got.TaskCount != 2 {
+		t.Fatalf("second uncategorized -> catA: got=%+v err=%v, want TaskCount=2", got, err)
+	}
+	// Idempotent assignment to same category: must remain TaskCount == 2.
+	got, err = d.SetTaskCategory(task1.ID, &catA.ID)
+	if err != nil || got == nil || got.TaskCount != 2 {
+		t.Fatalf("idempotent catA -> catA: got=%+v err=%v, want TaskCount=2", got, err)
+	}
+	// Move from catA -> catB (soft-deleted task in catB must not be counted): TaskCount == 1.
+	got, err = d.SetTaskCategory(task1.ID, &catB.ID)
+	if err != nil || got == nil || got.TaskCount != 1 {
+		t.Fatalf("catA -> catB: got=%+v err=%v, want TaskCount=1", got, err)
+	}
+	refreshedA, err := d.GetTaskCategory(catA.ID)
+	if err != nil || refreshedA == nil || refreshedA.TaskCount != 1 {
+		t.Fatalf("catA after move: got=%+v err=%v, want TaskCount=1", refreshedA, err)
+	}
+	// Missing task / missing category errors.
+	missingID := int64(1 << 62)
+	if _, err := d.SetTaskCategory(missingID, &catA.ID); !errors.Is(err, ErrTaskCategoryTaskNotFound) {
+		t.Fatalf("missing task err=%v, want ErrTaskCategoryTaskNotFound", err)
+	}
+	if _, err := d.SetTaskCategory(task1.ID, &missingID); !errors.Is(err, ErrTaskCategoryNotFound) {
+		t.Fatalf("missing category err=%v, want ErrTaskCategoryNotFound", err)
+	}
+}

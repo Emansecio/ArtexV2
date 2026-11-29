@@ -1,10 +1,13 @@
 package server
 
 import (
+	"errors"
+	"math/rand/v2"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpool"
 )
 
 // Server-side resolution of the retry policy; see docs/llm-retry-design.md. Of the five layers:
@@ -62,21 +65,71 @@ func (s *Server) applyRetryPolicy() {
 	}
 }
 
+// modelErrorExhaustedBackoff is the progressive wait ladder used when every
+// member of an LLM failover pool is temporarily cooling down and no shorter
+// breaker reopen time is known.
+var modelErrorExhaustedBackoff = []time.Duration{
+	5 * time.Second,
+	20 * time.Second,
+	45 * time.Second,
+}
+
 // modelErrorRetryPolicy resolves the intent-level replay knobs (layer ⑤): how
 // many times a model_error work is re-run and how long to back off between runs.
 func (e *Engine) modelErrorRetryPolicy() (retries int, backoff time.Duration) {
+	retries, backoff, _, _ = e.modelErrorRetryConfig()
+	return retries, backoff
+}
+
+func (e *Engine) modelErrorRetryConfig() (retries int, backoff time.Duration, customAttempts, customInterval bool) {
 	retries, backoff = modelErrorRetries, modelErrorRetryBackoff
 	if e == nil || e.m == nil || e.m.pg == nil {
-		return retries, backoff
+		return retries, backoff, false, false
 	}
 	rule := e.m.pg.LLMRetryPolicy().Intent
 	if rule.Attempts != 0 {
 		retries = max(rule.Attempts, 0)
+		customAttempts = true
 	}
 	if d := rule.Interval(); d > 0 {
 		backoff = d
+		customInterval = true
 	}
-	return retries, backoff
+	return retries, backoff, customAttempts, customInterval
+}
+
+// modelErrorRetryWait computes the delay before worker intent rerun attempt
+// (1-based). Explicit operator intervals are honored directly (with half-to-full
+// jitter). When using built-in defaults and the failure is llmpool.ErrExhausted
+// (all providers cooling down), the wait aligns to the earliest breaker reopen
+// within 60s (with small positive jitter to avoid a stampede) or climbs the
+// progressive 5s → 20s → 45s ladder so simultaneous rate limits don't exhaust
+// retries in 6 seconds.
+func (e *Engine) modelErrorRetryWait(attempt int, baseBackoff time.Duration, customInterval bool, err error) time.Duration {
+	if !customInterval && errors.Is(err, llmpool.ErrExhausted) {
+		if e != nil && e.llmHealth != nil {
+			if reopen := e.llmHealth.EarliestReopen(nil); reopen > 0 && reopen <= 60*time.Second {
+				wait := max(reopen+time.Second, 3*time.Second)
+				// Positive jitter [0, 2s) ensures we wake after OpenUntil while
+				// spreading concurrent workers so they don't stampede the half-open probe.
+				return wait + time.Duration(rand.Int64N(int64(2*time.Second)))
+			}
+		}
+		idx := max(attempt-1, 0)
+		if idx >= len(modelErrorExhaustedBackoff) {
+			idx = len(modelErrorExhaustedBackoff) - 1
+		}
+		wait := modelErrorExhaustedBackoff[idx]
+		if half := wait / 2; half > 0 {
+			return half + time.Duration(rand.Int64N(int64(half)+1))
+		}
+		return wait
+	}
+	wait := baseBackoff
+	if half := wait / 2; half > 0 {
+		wait = half + time.Duration(rand.Int64N(int64(half)+1))
+	}
+	return wait
 }
 
 // emptyTurnNudgeLimit resolves how many empty-turn continuations one work may

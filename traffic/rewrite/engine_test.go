@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -704,5 +707,270 @@ func TestSensitiveFingerprint(t *testing.T) {
 	}
 	if none := apply(nil); none.AfterHash != "" || none.BeforeHash != sha256Hex([]byte("old")) || none.After != nil {
 		t.Fatalf("without a key the fingerprint must be absent: %+v", none)
+	}
+}
+
+func TestExpandReplaceBackrefBombBoundedBeforeAlloc(t *testing.T) {
+	// A 1 MiB body matched once with 2000 "$0" backreferences would expand to ~2 GiB
+	// if re.Expand ran before checking MaxExpansion. Pre-checking must reject it immediately.
+	src := bytes.Repeat([]byte("a"), MaxBodySize)
+	re := regexp.MustCompile(".*")
+	bomb := strings.Repeat("$0", 2000)
+
+	if out, ok := expandReplace(re, src, bomb); ok || out != nil {
+		t.Fatalf("backref bomb unexpectedly succeeded: ok=%v len=%d", ok, len(out))
+	}
+
+	// End-to-end through Engine.Apply: fails open with expansion_limit and preserves original body.
+	s := compile(t, Options{},
+		rule(1, PhaseRequest, 0, Matchers{}, Action{Type: ActionReplaceBody, Regex: ".*", Value: bomb}))
+	res := s.Apply(PhaseRequest, Input{Request: request("POST", "http://h.example/", nil, string(src))})
+	wantLines(t, res.Lines, "1:replace_body:body:error:expansion_limit")
+	if !bytes.Equal(res.Request.Body, src) {
+		t.Fatalf("body mutated on expansion_limit: got len=%d want %d", len(res.Request.Body), len(src))
+	}
+
+	// Tail length overflow must also be rejected before appending the tail.
+	tailSrc := append([]byte("x"), bytes.Repeat([]byte("z"), MaxExpansion-10)...)
+	if out, ok := expandReplace(regexp.MustCompile("^x"), tailSrc, strings.Repeat("y", 11)); ok || out != nil {
+		t.Fatalf("tail overflow unexpectedly succeeded: ok=%v len=%d", ok, len(out))
+	}
+	if out, ok := expandReplace(regexp.MustCompile("^x"), tailSrc, strings.Repeat("y", 10)); !ok || len(out) != MaxExpansion {
+		t.Fatalf("exact MaxExpansion with tail = (ok=%v, len=%d), want (true, %d)", ok, len(out), MaxExpansion)
+	}
+}
+
+// R4-TRF-01: expandReplace must compute exact projected expansion length so
+// valid capture-group or escaped-$$ replacements on large bodies are not falsely
+// rejected by a coarse numDollars*matchLen bound.
+func TestExpandReplaceExactLength(t *testing.T) {
+	// 1. Large body (75% of MaxExpansion) shrunk via a capture group or replaced with $$.
+	// Previously numDollars*matchLen rejected both even though output <= MaxExpansion.
+	bigTail := bytes.Repeat([]byte("a"), MaxExpansion*3/4)
+	src := append([]byte("PREFIX:"), bigTail...)
+
+	reShrink := regexp.MustCompile(`^(PREFIX):a+$`)
+	out, ok := expandReplace(reShrink, src, "$1-kept-$$")
+	if !ok || string(out) != "PREFIX-kept-$" {
+		t.Fatalf("shrinking capture/$$ replace failed: ok=%v got=%q", ok, string(out))
+	}
+
+	// Preserving size with two small captures + escaped $$ on a 750 KiB match.
+	rePreserve := regexp.MustCompile(`^(?P<head>PREFIX):(?P<tail>a+)$`)
+	out, ok = expandReplace(rePreserve, src, "${head}:$$:${tail}")
+	if !ok || len(out) != len(src)+2 {
+		t.Fatalf("preserving replace failed: ok=%v len=%d want %d", ok, len(out), len(src)+2)
+	}
+
+	// Truly exceeding MaxExpansion must still be rejected cleanly.
+	if out, ok := expandReplace(rePreserve, src, "${tail}${tail}"); ok || out != nil {
+		t.Fatalf("overflowing capture replace unexpectedly succeeded: ok=%v len=%d", ok, len(out))
+	}
+
+	// 2. Exact parity with stdlib regexp.Expand across edge cases.
+	re := regexp.MustCompile(`(?P<g>foo)(?P<opt>bar)?(?P<tail_3>baz)|(?P<g>qux)`)
+	sample := []byte("foobaz")
+	m := re.FindSubmatchIndex(sample)
+	names := re.SubexpNames()
+	templates := []string{
+		"",
+		"plain",
+		"$$",
+		"$$$$",
+		"trail$",
+		"$",
+		"$0",
+		"$1",
+		"$2",
+		"$3",
+		"$99",
+		"$01",
+		"$100000000",
+		"${g}",
+		"${opt}",
+		"${tail_3}",
+		"$α",
+		"${α}",
+		"${missing}",
+		"${unclosed",
+		"${}",
+		"$!",
+		"a$1b$$c${g}d$2e$",
+	}
+	for _, tmpl := range templates {
+		want := len(re.Expand(nil, []byte(tmpl), sample, m))
+		got, ok := expandedLen(names, tmpl, m, int64(want))
+		if !ok || int(got) != want {
+			t.Errorf("expandedLen(%q, limit=%d) = (%d, %v), want (%d, true)", tmpl, want, got, ok, want)
+		}
+		if want > 0 {
+			if _, ok := expandedLen(names, tmpl, m, int64(want-1)); ok {
+				t.Errorf("expandedLen(%q, limit=%d) succeeded, want false", tmpl, want-1)
+			}
+		}
+	}
+
+	// Duplicate named group where first occurrence did not participate in match.
+	sample2 := []byte("qux")
+	m2 := re.FindSubmatchIndex(sample2)
+	want2 := len(re.Expand(nil, []byte("${g}"), sample2, m2))
+	if got, ok := expandedLen(names, "${g}", m2, int64(want2)); !ok || int(got) != want2 {
+		t.Fatalf("duplicate named group expandedLen = (%d, %v), want (%d, true)", got, ok, want2)
+	}
+}
+
+// R5-TRF-02: expandReplace must scan matches incrementally so patterns with
+// hundreds of empty capture groups cannot materialize multi-GiB [][]int match
+// tables before MaxExpansion aborts, while preserving exact stdlib ReplaceAll
+// semantics across anchors, boundaries, UTF-8 runes, and empty matches.
+func TestExpandReplaceIncrementalAndStdlibParity(t *testing.T) {
+	// 1. Adversarial 400-capture empty-match pattern on a 1 MiB body must abort
+	// cleanly once MaxExpansion is reached without allocating a full match table.
+	bigBody := bytes.Repeat([]byte("a"), MaxBodySize)
+	manyGroups := regexp.MustCompile(strings.Repeat("()", 400))
+	repl := "${1}" + strings.Repeat("X", 1024)
+	if out, ok := expandReplace(manyGroups, bigBody, repl); ok || out != nil {
+		t.Fatalf("400-group empty-match expansion unexpectedly succeeded: ok=%v len=%d", ok, len(out))
+	}
+	// Multiline anchor variant with many capture groups on 1 MiB of newlines.
+	bigLines := bytes.Repeat([]byte("\n"), MaxBodySize)
+	mlManyGroups := regexp.MustCompile("(?m)^" + strings.Repeat("()", 390))
+	if out, ok := expandReplace(mlManyGroups, bigLines, repl); ok || out != nil {
+		t.Fatalf("multiline 390-group empty-match expansion unexpectedly succeeded: ok=%v len=%d", ok, len(out))
+	}
+
+	// 2. Exact byte-for-byte parity with stdlib regexp.ReplaceAll across anchors,
+	// word/non-word boundaries, empty matches, captures, and UTF-8 / invalid bytes.
+	cases := []struct {
+		pat  string
+		src  string
+		tmpl string
+	}{
+		{"^", "abc", "Bearer "},
+		{"^", "a\nb", "X"},
+		{"^a", "aba\na", "Z"},
+		{"^foo|bar", "foobar\nfoo bar", "[$0]"},
+		{"(?m)^", "a\nb\nc", ">"},
+		{"(?m)^$", "a\n\nb\n\n", "EMPTY"},
+		{"(?m)^(\\w+)", "one\ntwo\nthree", "[$1]"},
+		{"(?m)$", "a\nb", "!"},
+		{"$", "abc", "!"},
+		{`\A(.)`, "hello", "[$1]"},
+		{`(.)\z`, "hello", "[$1]"},
+		{`\b`, "foo bar", "|"},
+		{`\B`, "foo bar", "."},
+		{`\b(\w+)\b`, "foo bar_1 baz", "<$1>"},
+		{`\B(\w+)\B`, "foobar baz", "[$1]"},
+		{"a*", "ab", "X"},
+		{"a*", "aba", "[$0]"},
+		{"(?U)a*", "aba", "[$0]"},
+		{".*", "hello", "[$0]"},
+		{"", "", "X"},
+		{"", "a", "X"},
+		{"", "é🎉a", "|"},
+		{"()", "café🎉", "$1|"},
+		{`(?P<k>foo)(?P<opt>bar)?`, "foo foobar", "${k}:${opt}$$"},
+		{`\b(\w+)`, "\xfffoo\xfe bar", "[$1]"},
+		{"zzz", "no match here", "$0"},
+	}
+	for _, tc := range cases {
+		re := regexp.MustCompile(tc.pat)
+		src := []byte(tc.src)
+		want := re.ReplaceAll(src, []byte(tc.tmpl))
+		got, ok := expandReplace(re, src, tc.tmpl)
+		if !ok {
+			t.Errorf("expandReplace(%q, %q, %q) failed, want %q", tc.pat, tc.src, tc.tmpl, want)
+			continue
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("expandReplace(%q, %q, %q) = %q, want %q", tc.pat, tc.src, tc.tmpl, got, want)
+		}
+	}
+}
+
+// R6-TRF-02: replace actions must precompute hasDollar, hasLeft, mustBeginText,
+// reNext, subexpNames, and tmpl once during Compile (compileAction) instead of
+// reparsing regex syntax or compiling reNext on every matching message/header.
+func TestR6TRF02CompiledReplacePrecomputedAtRuleCompile(t *testing.T) {
+	set := Compile([]Rule{
+		{
+			ID:      1,
+			Name:    "replace-precompiled",
+			Enabled: true,
+			Phase:   PhaseRequest,
+			Actions: []Action{
+				{Type: ActionReplaceURL, Regex: `\b(v1|v2)\b`, Value: "api-$1"},
+				{Type: ActionReplaceHeader, Name: "X-Multi", Regex: `(?m)^`, Value: "p:"},
+				{Type: ActionReplaceBody, Regex: `^start`, Value: "BEGIN"},
+				{Type: ActionReplaceBody, Regex: `(?P<word>\w+)`, Value: "[${word}]"},
+			},
+		},
+	}, Options{TraceKey: testKey})
+	if errs := set.LoadErrors(); len(errs) != 0 {
+		t.Fatalf("Compile load errors: %v", errs)
+	}
+	if len(set.request) != 1 || len(set.request[0].actions) != 4 {
+		t.Fatalf("unexpected compiled structure: rules=%d", len(set.request))
+	}
+	acts := set.request[0].actions
+
+	// Actions are stably sorted by execution class: URL -> Header -> Body (x2).
+	urlRepl := &acts[0].repl
+	if !urlRepl.hasLeft || urlRepl.mustBeginText || !urlRepl.hasDollar || urlRepl.reNext == nil || len(urlRepl.subexpNames) != 2 || string(urlRepl.tmpl) != "api-$1" {
+		t.Fatalf("URL action repl not precompiled as expected: %+v", *urlRepl)
+	}
+	hdrRepl := &acts[1].repl
+	if !hdrRepl.hasLeft || hdrRepl.mustBeginText || hdrRepl.hasDollar || hdrRepl.reNext == nil || hdrRepl.subexpNames != nil || hdrRepl.tmpl != nil {
+		t.Fatalf("Header action repl not precompiled as expected: %+v", *hdrRepl)
+	}
+	beginRepl := &acts[2].repl
+	if !beginRepl.hasLeft || !beginRepl.mustBeginText || beginRepl.hasDollar || beginRepl.reNext != nil {
+		t.Fatalf("Body ^start action repl not precompiled as expected: %+v", *beginRepl)
+	}
+	wordRepl := &acts[3].repl
+	if wordRepl.hasLeft || wordRepl.mustBeginText || !wordRepl.hasDollar || wordRepl.reNext != nil || len(wordRepl.subexpNames) != 2 || string(wordRepl.tmpl) != "[${word}]" {
+		t.Fatalf("Body word action repl not precompiled as expected: %+v", *wordRepl)
+	}
+
+	urlReNextPtr := urlRepl.reNext
+	hdrReNextPtr := hdrRepl.reNext
+
+	// Concurrent Apply calls must share the immutable precompiled regexes safely
+	// and produce exact stdlib ReplaceAll output across URL, header, and body.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				u, _ := url.Parse("https://example.test/v1/items/v2?x=v1")
+				res := set.Apply(PhaseRequest, Input{
+					Request: Request{
+						Method: http.MethodPost,
+						URL:    u,
+						Header: http.Header{"X-Multi": {"a\nb", "c\nd"}},
+						Body:   []byte("start foo bar"),
+					},
+				})
+				if !res.Changed {
+					t.Errorf("expected Apply to change request")
+					return
+				}
+				if got, want := res.Request.URL.RequestURI(), "/api-v1/items/api-v2?x=api-v1"; got != want {
+					t.Errorf("URL = %q, want %q", got, want)
+				}
+				if got := res.Request.Header.Values("X-Multi"); !reflect.DeepEqual(got, []string{"p:a\np:b", "p:c\np:d"}) {
+					t.Errorf("X-Multi = %v, want [p:a\\np:b p:c\\np:d]", got)
+				}
+				if got, want := string(res.Request.Body), "[BEGIN] [foo] [bar]"; got != want {
+					t.Errorf("Body = %q, want %q", got, want)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if urlRepl.reNext != urlReNextPtr || hdrRepl.reNext != hdrReNextPtr {
+		t.Fatal("reNext pointer changed during Apply")
 	}
 }

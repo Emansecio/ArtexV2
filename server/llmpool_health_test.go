@@ -95,7 +95,7 @@ func TestHealthSyncRetriesFailedSave(t *testing.T) {
 		},
 		func(int64) error { return nil },
 	)
-	h.retryAfter = 20 * time.Millisecond
+	h.setRetryAfter(20 * time.Millisecond)
 	h.enqueue(3, healthOp{st: llmpool.State{Fails: 2, LastError: "blip"}})
 	select {
 	case <-done:

@@ -76,6 +76,9 @@ const (
 	FormatDevin Format = "devin"
 	// FormatAntigravity delegates authenticated inference to Google's `agy acp` subprocess.
 	FormatAntigravity Format = "antigravity-cli"
+	// FormatClaudeCLI delegates authenticated inference to the local `claude` CLI
+	// strictly as a thin transport pipe (host retains system prompt, history & tools).
+	FormatClaudeCLI Format = "claude-cli"
 )
 
 // MaxTokensFieldCompletion is the Config.MaxTokensField value that moves the
@@ -161,7 +164,7 @@ type Config struct {
 	StripOldReasoning bool
 	// StreamIdleTimeout bounds how long an open SSE stream may go without
 	// delivering any data frame before timing out and allowing failover.
-	// 0 uses the default (45s, or NORMA_STREAM_IDLE_TIMEOUT_SEC); negative disables.
+	// 0 uses the default (120s, or NORMA_STREAM_IDLE_TIMEOUT_SEC); negative disables.
 	StreamIdleTimeout time.Duration
 	// TokenFunc, when set, dynamically resolves an OAuth Bearer access token
 	// before each request (and is re-invoked with forceRefresh=true once on 401).
@@ -181,20 +184,161 @@ type Config struct {
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }
 
-type maxRetriesCtxKey struct{}
+// RetryBudget overrides connect-phase retry behavior for a single call context
+// (used by llmpool and server replay loops).
+type RetryBudget struct {
+	MaxRetries int
+	MaxWait    time.Duration
+	Skip429    bool
+}
+
+type retryBudgetCtxKey struct{}
 
 // WithMaxRetries overrides Config.MaxRetries for a single call context (used by
 // llmpool to fail over immediately when fallback profiles exist).
 func WithMaxRetries(ctx context.Context, n int) context.Context {
-	return context.WithValue(ctx, maxRetriesCtxKey{}, n)
+	return WithRetryBudget(ctx, RetryBudget{MaxRetries: max(n, 0)})
 }
 
-func maxRetriesFromContext(ctx context.Context) (int, bool) {
-	if ctx == nil {
-		return 0, false
+// WithRetryBudget overrides connect-phase retry bounds for a single call context.
+func WithRetryBudget(ctx context.Context, b RetryBudget) context.Context {
+	if b.MaxRetries < 0 {
+		b.MaxRetries = 0
 	}
-	v, ok := ctx.Value(maxRetriesCtxKey{}).(int)
+	return context.WithValue(ctx, retryBudgetCtxKey{}, b)
+}
+
+func retryBudgetFromContext(ctx context.Context) (RetryBudget, bool) {
+	if ctx == nil {
+		return RetryBudget{}, false
+	}
+	v, ok := ctx.Value(retryBudgetCtxKey{}).(RetryBudget)
 	return v, ok
+}
+
+func resolveConnectRetryBudget(ctx context.Context, cfg Config) (retries int, maxWait time.Duration, skip429 bool) {
+	retries = cfg.retries()
+	if b, ok := retryBudgetFromContext(ctx); ok {
+		retries = max(b.MaxRetries, 0)
+		maxWait = b.MaxWait
+		skip429 = b.Skip429
+		if cfg.MaxRetries < 0 {
+			retries = 0
+		}
+	}
+	return retries, maxWait, skip429
+}
+
+// failedProviderTracker records profile IDs that failed mid-stream (after
+// non-text thinking, before visible output) on the current turn so harness
+// MidStreamRetries immediately routes the retry to the next fallback model.
+type failedProviderTracker struct {
+	mu              sync.Mutex
+	ids             map[int64]bool
+	failoverPending bool
+	onSoftRefusal   func(reason string) bool
+}
+
+type failedProviderCtxKey struct{}
+
+// WithFailedProviderTracker attaches a per-turn failed-provider tracker to ctx.
+func WithFailedProviderTracker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, failedProviderCtxKey{}, &failedProviderTracker{ids: map[int64]bool{}})
+}
+
+// MarkProviderFailed records that profile id failed on this turn so subsequent
+// retries within the same turn try other healthy pool members first.
+func MarkProviderFailed(ctx context.Context, id int64) {
+	MarkProviderFailover(ctx, id, false)
+}
+
+// MarkProviderFailover records that profile id failed on this turn and, when
+// hasAlternate is true, signals the harness that another untried pool member
+// is available for immediate failover retry (without waiting on the dead
+// provider's Retry-After or failing on provider-specific 401/402/403).
+func MarkProviderFailover(ctx context.Context, id int64, hasAlternate bool) {
+	if ctx == nil || id == 0 {
+		return
+	}
+	tr, ok := ctx.Value(failedProviderCtxKey{}).(*failedProviderTracker)
+	if !ok || tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	tr.ids[id] = true
+	if hasAlternate {
+		tr.failoverPending = true
+	}
+	tr.mu.Unlock()
+}
+
+// ConsumeProviderFailover atomically reports and clears whether a pool member
+// signaled that an alternate healthy fallback member is ready for an immediate
+// retry on this turn.
+func ConsumeProviderFailover(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	tr, ok := ctx.Value(failedProviderCtxKey{}).(*failedProviderTracker)
+	if !ok || tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	pending := tr.failoverPending
+	tr.failoverPending = false
+	tr.mu.Unlock()
+	return pending
+}
+
+// RegisterTurnSoftRefusalHandler binds a per-turn callback used by a pool to
+// record telemetry and decide whether an untried alternate model is available
+// when the harness detects a zero-tool-call refusal after an HTTP 200 turn.
+func RegisterTurnSoftRefusalHandler(ctx context.Context, fn func(reason string) bool) {
+	if ctx == nil {
+		return
+	}
+	tr, ok := ctx.Value(failedProviderCtxKey{}).(*failedProviderTracker)
+	if !ok || tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	tr.onSoftRefusal = fn
+	tr.mu.Unlock()
+}
+
+// ReportTurnSoftRefusal invokes the registered per-turn soft-refusal handler
+// once (if any) and returns true when an alternate fallback model can retry.
+func ReportTurnSoftRefusal(ctx context.Context, reason string) bool {
+	if ctx == nil {
+		return false
+	}
+	tr, ok := ctx.Value(failedProviderCtxKey{}).(*failedProviderTracker)
+	if !ok || tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	fn := tr.onSoftRefusal
+	tr.onSoftRefusal = nil
+	tr.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn(reason)
+}
+
+// ProviderFailedOnTurn reports whether profile id already failed on this turn.
+func ProviderFailedOnTurn(ctx context.Context, id int64) bool {
+	if ctx == nil || id == 0 {
+		return false
+	}
+	tr, ok := ctx.Value(failedProviderCtxKey{}).(*failedProviderTracker)
+	if !ok || tr == nil {
+		return false
+	}
+	tr.mu.Lock()
+	failed := tr.ids[id]
+	tr.mu.Unlock()
+	return failed
 }
 
 func (c Config) streamIdleTimeout() time.Duration {
@@ -212,7 +356,7 @@ func (c Config) streamIdleTimeout() time.Duration {
 			return time.Duration(sec) * time.Second
 		}
 	}
-	return 45 * time.Second
+	return 120 * time.Second
 }
 
 func (c Config) promptCacheEnabled() bool {
@@ -319,8 +463,10 @@ func NewProvider(cfg Config) (Provider, error) {
 		return newDevinProvider(cfg), nil
 	case FormatAntigravity:
 		return newAntigravityProvider(cfg), nil
+	case FormatClaudeCLI:
+		return newClaudeCLIProvider(cfg), nil
 	default:
-		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai, openai-responses, devin or antigravity-cli)", cfg.Format)
+		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai, openai-responses, devin, antigravity-cli or claude-cli)", cfg.Format)
 	}
 }
 

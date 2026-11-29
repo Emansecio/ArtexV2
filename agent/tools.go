@@ -133,6 +133,11 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		if ys := yieldsOf[n.ID]; len(ys) > 0 {
 			m["yields"] = ys // downstream: which facts/findings this intent produced
 		}
+		if mode, ok := p["mode"].(string); ok {
+			if norm := NormalizeIntentMode(mode); norm != "" {
+				m["mode"] = norm
+			}
+		}
 		out = append(out, m)
 	}
 	return out
@@ -161,6 +166,7 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
+	mu        sync.Mutex // protects GoalMet, Reason, and writes
 	GoalMet   bool
 	Reason    string
 	writes    WriteCounts
@@ -258,7 +264,19 @@ func (w WriteCounts) String() string {
 // Writes reports what this run wrote back, split by node kind (so the engine can
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
-func (t *ToolSet) Writes() WriteCounts { return t.writes }
+func (t *ToolSet) Writes() WriteCounts {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.writes
+}
+
+// GoalStatus reports whether a goal-completion tool marked the task complete
+// and the accompanying reason. Safe for concurrent use with in-flight tools.
+func (t *ToolSet) GoalStatus() (bool, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.GoalMet, t.Reason
+}
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
@@ -503,16 +521,16 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			// graph mutation counter (zero Postgres round-trips on cache hits).
 			if gv := t.ts.GraphVersion(); gv > 0 {
 				fp = fmt.Sprintf("gv:%d", gv)
-				cacheKey = fmt.Sprintf("%d:%d:%v", t.ts.ID(), t.taskID, t.coverageDisabled)
+				cacheKey = fmt.Sprintf("%d:%d:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil)
 			}
 		}
 		if fp == "" {
 			if sfp, ferr := t.ts.OverviewFingerprint(); ferr == nil && sfp != "" {
-				fp = sfp
+				fp = fmt.Sprintf("%s|gv:%d", sfp, t.ts.GraphVersion())
 				// The snapshot folds related-task overviews, so it must be keyed on
 				// the sources' fingerprints too — a source's writes have to bust it.
 				var kb strings.Builder
-				fmt.Fprintf(&kb, "%d:%d:%v", t.ts.ID(), t.taskID, t.coverageDisabled)
+				fmt.Fprintf(&kb, "%d:%d:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil)
 				if serr == nil {
 					for _, src := range srcs {
 						sfp2, _ := src.Store.OverviewFingerprint()
@@ -577,7 +595,7 @@ func (t *ToolSet) computeGraphOverviewData(cacheKey, fp string) map[string]any {
 		hasCov     bool
 		hosts      []string
 		hasHosts   bool
-		creds      any
+		creds      []map[string]any
 	)
 
 	sem := make(chan struct{}, 6)
@@ -816,7 +834,7 @@ func (t *ToolSet) computeGraphOverviewData(cacheKey, fp string) map[string]any {
 			out["coverage"] = m
 		}
 	}
-	if creds != nil {
+	if len(creds) > 0 {
 		out["task_credentials"] = creds
 		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
 	}
@@ -1330,6 +1348,7 @@ type intentItem struct {
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
+	Mode      string            `json:"mode,omitempty"`
 }
 
 // addOneIntent creates one intent node, links its upstream lineage, and returns the id.
@@ -1378,6 +1397,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	if mode := NormalizeIntentMode(it.Mode); mode != "" {
+		payload["mode"] = mode
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
@@ -1399,14 +1421,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n"+
+	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore, verify, or assess.\n"+
 		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority/mode). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
+			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction evaluates (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global discovery with truly no concrete target assets."},
+			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new discovery direction (it is automatically attached to the task's origin fact)."},
 			"priority":   intp("priority 0-10, default 5"),
+			"mode":       str("optional capability profile: static_analysis | passive_discovery | active_verification | reporting (omit for active_verification)"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1529,8 +1552,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					}
 				}
 				if allMet {
+					t.mu.Lock()
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
+					t.mu.Unlock()
 					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goal)), nil
 				}
 			}
@@ -1559,8 +1584,10 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 			if open > 0 {
 				return actool.Errorf(fmt.Sprintf("goal_met refused: %d of %d goals of this task are still open; the task stays open. Prove each one with prove_goal(goal_id, evidence_id, reason): the task completes automatically when its last goal is marked met.", open, len(goals))), nil
 			}
+			t.mu.Lock()
 			t.GoalMet = true
 			t.Reason = a.Reason
+			t.mu.Unlock()
 			return actool.Text("acknowledged: goal marked met"), nil
 		})
 }
@@ -1630,7 +1657,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		} else if t.notify != nil {
 			t.notify()
 		}
+		t.mu.Lock()
 		t.writes.Findings++
+		t.mu.Unlock()
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
@@ -1741,7 +1770,9 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
+	t.mu.Lock()
 	t.writes.Facts++
+	t.mu.Unlock()
 	return id, nil
 }
 
@@ -1889,7 +1920,7 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 // bindable per agent.
 func (t *ToolSet) setGoals() actool.CoreTool {
 	return writeTool("set_goals",
-		"Add exploration goals (goals) to [this task]. A goal = a final deliverable/verifiable result, not an attack step or recon action.\n"+
+		"Add exploration goals (goals) to [this task]. A goal = a final deliverable/verifiable result, not an individual test step or discovery action.\n"+
 			"★Batch preferred: put multiple goals in the goals array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single goal, omit goals and pass the top-level text.\n"+
 			"vulnclass is optional: the corresponding vulnerability class (e.g. SQLi/IDOR); leave empty for business-logic goals. Whether a goal is met is judged and marked met by the system; this tool only adds.",
 		obj(map[string]any{
@@ -1990,7 +2021,7 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 func (t *ToolSet) setConstraints() actool.CoreTool {
 	return writeTool("set_constraints",
 		"Add operation constraints to [this task] to bound exploration: type=allow (operations permitted) or deny (operations forbidden).\n"+
-			"A constraint = a rule about 'which operations may/may not be performed' (e.g. 'test only the current port, don't scan others' / 'no write operations on the production database' / 'passive reconnaissance only') — not a goal, not an attack step.\n"+
+			"A constraint = a rule about 'which operations may/may not be performed' (e.g. 'inspect only port 443, do not scan other ports' / 'no write operations on the production database' / 'read-only checks only') — not a goal, not an individual test step.\n"+
 			"★Batch preferred: put multiple constraints in the constraints array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single constraint, omit constraints and pass the top-level text/type.\n"+
 			"Register only constraints [explicitly stated] in the task goal/description — don't invent any; when unsure about the type, use deny (more conservative).",
 		obj(map[string]any{

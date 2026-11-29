@@ -122,6 +122,23 @@ func TestControlWorkCarriesUserActionCause(t *testing.T) {
 	}
 }
 
+func TestRequestPauseWorkCarriesWaitingForOperatorCause(t *testing.T) {
+	e := NewEngine(nil)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	e.registerWork("t1", 42, cancel)
+	if err := e.RequestPauseWork(42); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _, ok := agent.AbortReason(ctx); !ok || code != "waiting_for_operator" {
+		t.Fatalf("code=%q ok=%v, want waiting_for_operator", code, ok)
+	}
+	action, complete := e.detachWork(42)
+	if action != "pause" {
+		t.Fatalf("action=%q, want pause", action)
+	}
+	complete(nil)
+}
+
 func TestControlWorkReturnsSettlementError(t *testing.T) {
 	e := NewEngine(nil)
 	ctx, cancel := context.WithCancelCause(context.Background())

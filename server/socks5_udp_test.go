@@ -53,10 +53,57 @@ func TestManagerSOCKS5UDPOptInAndAssetBlockRuleDropsDatagram(t *testing.T) {
 		t.Fatalf("expected SOCKS5+UDP enabled, got addr=%q udp=%v", socksAddr, mOn.traffic.SOCKS5UDPEnabled())
 	}
 
-	// Block 127.0.0.2 via global asset intercept rule; leave 127.0.0.1 allowed.
+	// Pick a second local IPv4 address for the blocked echo server: 127.0.0.2 on
+	// Linux, or another non-127.0.0.1 local IPv4 on macOS where lo0 lacks 127.0.0.2.
+	pickBlockedIP := func() (string, *net.UDPConn) {
+		t.Helper()
+		candidates := []string{"127.0.0.2"}
+		if addrs, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				v4 := ipNet.IP.To4()
+				if v4 == nil || v4.String() == "127.0.0.1" {
+					continue
+				}
+				candidates = append(candidates, v4.String())
+			}
+		}
+		for _, ip := range candidates {
+			ua, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(ip, "0"))
+			if err != nil {
+				continue
+			}
+			ln, err := net.ListenUDP("udp4", ua)
+			if err == nil {
+				return ip, ln
+			}
+		}
+		t.Skip("no second local IPv4 address available for blocked UDP echo target")
+		return "", nil
+	}
+
+	blockedIP, blockedLn := pickBlockedIP()
+	var blockedCount atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			rn, from, rerr := blockedLn.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			blockedCount.Add(1)
+			_, _ = blockedLn.WriteToUDP(append([]byte("OK:"), buf[:rn]...), from)
+		}
+	}()
+	t.Cleanup(func() { _ = blockedLn.Close() })
+
+	// Block blockedIP via global asset intercept rule; leave 127.0.0.1 allowed.
 	rule, err := mOn.pg.CreateAssetInterceptRule(
 		"exact_ip",
-		"127.0.0.2",
+		blockedIP,
 		fmt.Sprintf("p41c-udp-block-%d", time.Now().UnixNano()),
 		true,
 	)
@@ -91,7 +138,6 @@ func TestManagerSOCKS5UDPOptInAndAssetBlockRuleDropsDatagram(t *testing.T) {
 		return ln, &n
 	}
 
-	blockedLn, blockedCount := startEcho("127.0.0.2:0")
 	allowedLn, allowedCount := startEcho("127.0.0.1:0")
 	blockedAddr := blockedLn.LocalAddr().(*net.UDPAddr)
 	allowedAddr := allowedLn.LocalAddr().(*net.UDPAddr)
@@ -156,7 +202,7 @@ func TestManagerSOCKS5UDPOptInAndAssetBlockRuleDropsDatagram(t *testing.T) {
 		t.Fatalf("reply = %q, want OK:allowed-udp", got)
 	}
 	if blockedCount.Load() != 0 {
-		t.Fatalf("blocked 127.0.0.2 received %d datagrams, want 0", blockedCount.Load())
+		t.Fatalf("blocked %s received %d datagrams, want 0", blockedIP, blockedCount.Load())
 	}
 	if allowedCount.Load() != 1 {
 		t.Fatalf("allowed 127.0.0.1 received %d datagrams, want 1", allowedCount.Load())
@@ -171,8 +217,8 @@ func TestManagerSOCKS5UDPOptInAndAssetBlockRuleDropsDatagram(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if nBlocked, err := mOn.traffic.CountRawUDPDatagrams("", "127.0.0.2"); err != nil || nBlocked != 0 {
-		t.Fatalf("blocked host recorded %d rows (err=%v), want 0", nBlocked, err)
+	if nBlocked, err := mOn.traffic.CountRawUDPDatagrams("", blockedIP); err != nil || nBlocked != 0 {
+		t.Fatalf("blocked host %s recorded %d rows (err=%v), want 0", blockedIP, nBlocked, err)
 	}
 	if nAllowed, err := mOn.traffic.CountRawUDPDatagrams("", "127.0.0.1"); err != nil || nAllowed != 2 {
 		t.Fatalf("allowed host recorded %d rows (err=%v), want 2", nAllowed, err)

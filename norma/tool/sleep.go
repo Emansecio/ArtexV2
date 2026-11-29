@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const maxSleepSeconds = 300
+
 // NewSleep returns a tool that waits N seconds, interruptible via context. It pairs
 // with background task execution: after spawning long-running work (e.g. a Bash
 // command with run_in_background), an agent can sleep, then read partial output with
@@ -21,7 +23,7 @@ func NewSleep() CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"seconds": map[string]any{"type": "integer", "description": "Seconds to wait, 1-3600."},
+				"seconds": map[string]any{"type": "integer", "description": "Seconds to wait, 1-300."},
 			},
 			"required": []string{"seconds"},
 		},
@@ -40,8 +42,8 @@ func runSleep(ctx context.Context, in json.RawMessage, _ *ToolContext) (Result, 
 	if a.Seconds < 1 {
 		a.Seconds = 1
 	}
-	if a.Seconds > 3600 {
-		a.Seconds = 3600
+	if a.Seconds > maxSleepSeconds {
+		a.Seconds = maxSleepSeconds
 	}
 	select {
 	case <-time.After(time.Duration(a.Seconds) * time.Second):

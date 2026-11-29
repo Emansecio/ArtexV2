@@ -42,8 +42,8 @@ func TestCompactionConfigOptimizations(t *testing.T) {
 	if cfg.SummaryMaxTokens != defaultSummaryMaxTokens {
 		t.Fatalf("SummaryMaxTokens=%d, want %d", cfg.SummaryMaxTokens, defaultSummaryMaxTokens)
 	}
-	if !strings.Contains(cfg.CustomSummaryPrompt, "penetration-testing") {
-		t.Fatalf("expected pentest summary prompt")
+	if !strings.Contains(cfg.CustomSummaryPrompt, "authorized security-assessment session") {
+		t.Fatalf("expected authorized security-assessment summary prompt")
 	}
 	for _, tool := range []string{
 		"traffic_get", "traffic_search", "traffic_blob", "traffic_messages",

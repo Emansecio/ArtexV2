@@ -10,8 +10,11 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const regexpCompileCost = 32 << 10
@@ -142,40 +145,251 @@ func (e *vm) checkQueryBudget(m map[string][]string) {
 	}
 }
 
-func (e *vm) boundedRegexpReplaceAll(re *regexp.Regexp, s, repl string) string {
-	if !strings.Contains(repl, "$") {
-		e.alloc(int64(len(s)))
-		return re.ReplaceAllStringFunc(s, func(match string) string {
-			if d := int64(len(repl)) - int64(len(match)); d > 0 {
-				e.alloc(d)
-			}
-			return repl
-		})
+// regexLeftContext reports whether pat contains any zero-width assertion that
+// inspects text to the left of the match start (^, \A, (?m)^, \b, \B), and
+// whether every match must begin at byte offset 0 (\A or non-multiline ^).
+func regexLeftContext(pat string) (hasLeft, mustBeginText bool) {
+	parsed, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return true, false
 	}
-	numDollars := int64(strings.Count(repl, "$"))
-	matches := re.FindAllStringSubmatchIndex(s, -1)
+	parsed = parsed.Simplify()
+	if prog, err := syntax.Compile(parsed); err == nil {
+		if prog.StartCond()&syntax.EmptyBeginText != 0 {
+			return true, true
+		}
+	}
+	var walk func(*syntax.Regexp) bool
+	walk = func(r *syntax.Regexp) bool {
+		switch r.Op {
+		case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return true
+		}
+		for _, sub := range r.Sub {
+			if walk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(parsed), false
+}
+
+func (e *vm) chargeSteps(n int) {
+	if n <= 1 {
+		e.step()
+		return
+	}
+	e.steps += n
+	if e.steps > e.maxSteps {
+		e.fail(ErrStepLimit)
+	}
+	if e.ctx.Err() != nil {
+		e.fail(ErrTimeout)
+	}
+}
+
+func (e *vm) boundedRegexpReplaceAll(re *regexp.Regexp, s, repl string) string {
+	hasDollar := strings.Contains(repl, "$")
+	hasLeft, mustBeginText := regexLeftContext(re.String())
+	var reNext *regexp.Regexp
+	var subexpNames []string
+	if hasDollar {
+		subexpNames = re.SubexpNames()
+	}
+	matchStepCost := 1
+	if hasDollar || hasLeft {
+		matchStepCost += re.NumSubexp()
+	}
+
 	var out []byte
-	last := 0
-	for _, m := range matches {
-		lit := s[last:m[0]]
+	lastMatchEnd := 0
+	searchPos := 0
+	for searchPos <= len(s) {
+		e.chargeSteps(matchStepCost)
+		var m []int
+		if searchPos == 0 {
+			if hasDollar {
+				m = re.FindStringSubmatchIndex(s)
+			} else {
+				m = re.FindStringIndex(s)
+			}
+		} else if mustBeginText {
+			break
+		} else if !hasLeft {
+			if hasDollar {
+				m = re.FindStringSubmatchIndex(s[searchPos:])
+			} else {
+				m = re.FindStringIndex(s[searchPos:])
+			}
+			for i := range m {
+				if m[i] >= 0 {
+					m[i] += searchPos
+				}
+			}
+		} else {
+			if reNext == nil {
+				var err error
+				reNext, err = regexp.Compile(`(?s:\A.+?)(` + re.String() + `)`)
+				if err != nil {
+					e.fail(err)
+				}
+				e.alloc(regexpCompileCost + int64(len(re.String()))*32)
+			}
+			_, prevWidth := utf8.DecodeLastRuneInString(s[:searchPos])
+			base := searchPos - prevWidth
+			full := reNext.FindStringSubmatchIndex(s[base:])
+			if len(full) >= 4 {
+				m = full[2:]
+				for i := range m {
+					if m[i] >= 0 {
+						m[i] += base
+					}
+				}
+			}
+		}
+		if len(m) == 0 {
+			break
+		}
+		lit := s[lastMatchEnd:m[0]]
 		e.alloc(int64(len(lit)))
 		out = append(out, lit...)
-		rem := e.memLimit - e.memUsed
-		matchLen := int64(m[1] - m[0])
-		if int64(len(repl)) > rem || (matchLen > 0 && numDollars > (rem-int64(len(repl)))/matchLen) {
-			e.fail(ErrMemoryLimit)
+		if m[1] > lastMatchEnd || m[0] == 0 {
+			if !hasDollar {
+				e.alloc(int64(len(repl)))
+				out = append(out, repl...)
+			} else {
+				rem := e.memLimit - e.memUsed
+				if _, ok := expandedLen(subexpNames, repl, m, rem); !ok {
+					e.fail(ErrMemoryLimit)
+				}
+				before := len(out)
+				out = re.ExpandString(out, repl, s, m)
+				if added := int64(len(out) - before); added > 0 {
+					e.alloc(added)
+				}
+			}
 		}
-		before := len(out)
-		out = re.ExpandString(out, repl, s, m)
-		if added := int64(len(out) - before); added > 0 {
-			e.alloc(added)
+		lastMatchEnd = m[1]
+		_, width := utf8.DecodeRuneInString(s[searchPos:])
+		if searchPos+width > m[1] {
+			searchPos += width
+		} else if searchPos+1 > m[1] {
+			searchPos++
+		} else {
+			searchPos = m[1]
 		}
-		last = m[1]
 	}
-	tail := s[last:]
+	tail := s[lastMatchEnd:]
 	e.alloc(int64(len(tail)))
 	out = append(out, tail...)
 	return string(out)
+}
+
+// expandedLen computes the exact byte length re.ExpandString would append for
+// template against match, returning false as soon as the projected length
+// exceeds limit. Mirrors stdlib regexp.(*Regexp).expand + extract with zero
+// allocations.
+func expandedLen(subexpNames []string, template string, match []int, limit int64) (int64, bool) {
+	if limit < 0 {
+		return 0, false
+	}
+	var total int64
+	add := func(n int64) bool {
+		if n > limit-total {
+			return false
+		}
+		total += n
+		return true
+	}
+	for len(template) > 0 {
+		before, after, ok := strings.Cut(template, "$")
+		if !ok {
+			if !add(int64(len(template))) {
+				return 0, false
+			}
+			return total, true
+		}
+		if !add(int64(len(before))) {
+			return 0, false
+		}
+		template = after
+		if template != "" && template[0] == '$' {
+			if !add(1) {
+				return 0, false
+			}
+			template = template[1:]
+			continue
+		}
+		name, num, rest, ok := extractExpandName(template)
+		if !ok {
+			if !add(1) {
+				return 0, false
+			}
+			continue
+		}
+		template = rest
+		if num >= 0 {
+			if 2*num+1 < len(match) && match[2*num] >= 0 {
+				if !add(int64(match[2*num+1] - match[2*num])) {
+					return 0, false
+				}
+			}
+		} else {
+			for i, namei := range subexpNames {
+				if name == namei && 2*i+1 < len(match) && match[2*i] >= 0 {
+					if !add(int64(match[2*i+1] - match[2*i])) {
+						return 0, false
+					}
+					break
+				}
+			}
+		}
+	}
+	return total, true
+}
+
+func extractExpandName(str string) (name string, num int, rest string, ok bool) {
+	if str == "" {
+		return
+	}
+	brace := false
+	if str[0] == '{' {
+		brace = true
+		str = str[1:]
+	}
+	i := 0
+	for i < len(str) {
+		r, size := utf8.DecodeRuneInString(str[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return
+	}
+	name = str[:i]
+	if brace {
+		if i >= len(str) || str[i] != '}' {
+			return
+		}
+		i++
+	}
+	num = 0
+	for j := 0; j < len(name); j++ {
+		if name[j] < '0' || '9' < name[j] || num >= 1e8 {
+			num = -1
+			break
+		}
+		num = num*10 + int(name[j]) - '0'
+	}
+	if name[0] == '0' && len(name) > 1 {
+		num = -1
+	}
+	rest = str[i:]
+	ok = true
+	return
 }
 
 func (e *vm) callPkg(pkg, fn string, args []any) any {
@@ -204,8 +418,18 @@ func (e *vm) callPkg(pkg, fn string, args []any) any {
 				return strings.TrimSuffix(e.str(args[0]), e.str(args[1]))
 			case "Split":
 				a, sep := e.str(args[0]), e.str(args[1])
+				var cnt int64
+				if sep == "" {
+					cnt = int64(utf8.RuneCountInString(a))
+				} else {
+					cnt = int64(strings.Count(a, sep)) + 1
+				}
+				rem := e.memLimit - e.memUsed
+				if rem < 0 || cnt > rem/32 {
+					e.fail(ErrMemoryLimit)
+				}
+				e.alloc(int64(len(a)) + cnt*32)
 				parts := strings.Split(a, sep)
-				e.alloc(int64(len(a)) + int64(len(parts))*16)
 				out := make([]any, len(parts))
 				for i, p := range parts {
 					out[i] = p

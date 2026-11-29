@@ -82,17 +82,20 @@ func validateValue(schema map[string]any, v any, path string) error {
 }
 
 func toStrings(v any) []string {
-	arr, ok := v.([]any)
-	if !ok {
+	switch arr := v.(type) {
+	case []string:
+		return arr
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, e := range arr {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
 		return nil
 	}
-	out := make([]string, 0, len(arr))
-	for _, e := range arr {
-		if s, ok := e.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func join(path, key string) string {

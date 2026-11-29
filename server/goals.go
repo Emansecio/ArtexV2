@@ -56,11 +56,14 @@ func (s *Server) startTaskEngine(t *Task) {
 	if active, err := t.Store.HasActiveIntent(); err == nil && active {
 		seeded = true
 		gate = make(chan struct{})
-		t.goalsGate = gate
+		t.setGoalsGate(gate)
 		s.engine.Run(s.ctx, t)
 	}
 	if gate != nil {
-		defer close(gate)
+		defer func() {
+			close(gate)
+			t.clearGoalsGate(gate)
+		}()
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "round 0 goal decomposition"})
@@ -100,6 +103,44 @@ func (s *Server) startTaskEngine(t *Task) {
 	s.engine.Run(s.ctx, t)
 }
 
+func (s *Server) markAdmittingLocked(taskID string) {
+	if s.admitting == nil {
+		s.admitting = make(map[string]int)
+	}
+	s.admitting[taskID]++
+}
+
+func (s *Server) unmarkAdmitting(taskID string) {
+	s.concMu.Lock()
+	if n := s.admitting[taskID]; n <= 1 {
+		delete(s.admitting, taskID)
+	} else {
+		s.admitting[taskID] = n - 1
+	}
+	s.concMu.Unlock()
+}
+
+func (s *Server) isAdmittingLocked(taskID string) bool {
+	return len(s.admitting) > 0 && s.admitting[taskID] > 0
+}
+
+func (s *Server) shouldResumeAdmittedLocked(t *Task) bool {
+	if t == nil {
+		return false
+	}
+	if s.m != nil {
+		current, exists := s.m.Task(t.ID)
+		if !exists || current != t {
+			return false
+		}
+	}
+	if s.engine.IsDeleting(t.ID) {
+		return false
+	}
+	lc := t.lifecycleSnapshot()
+	return !lc.Paused && !lc.Queued && !isTerminalStatus(lc.Status)
+}
+
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	if t == nil {
 		return false
@@ -113,6 +154,12 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	// during the drain window could over-admit if deletion later aborts and the
 	// persisted running task is restored.
 	if s.engine.IsDeleting(t.ID) {
+		return true
+	}
+	// An admitted task whose loops are starting outside concMu (e.g. waiting for a
+	// retiring runtime to drain before lifting its admission pause barrier) already
+	// owns its concurrency slot.
+	if s.isAdmittingLocked(t.ID) {
 		return true
 	}
 	return !s.engine.IsPaused(t.ID) && (s.engine.ReadyFor(t) || s.engine.ActiveLLMCalls(t.ID) > 0)
@@ -149,25 +196,35 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
+	promoted := false
+	defer func() {
+		if promoted {
+			s.resumeDeferredPendingChatTurns()
+		}
+	}()
 	s.concMu.Lock()
-	defer s.concMu.Unlock()
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
 	current, exists := s.m.Task(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
+		s.concMu.Unlock()
 		return false, fmt.Errorf("task is being deleted")
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
+		s.concMu.Unlock()
 		return false, fmt.Errorf("task is being deleted")
 	}
-	defer s.engine.decInflight(t.ID)
 	lifecycle := t.lifecycleSnapshot()
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
+			s.engine.decInflight(t.ID)
+			s.concMu.Unlock()
 			return false, fmt.Errorf("a terminal task cannot be resumed")
 		}
 		if !lifecycle.Paused {
+			s.engine.decInflight(t.ID)
+			s.concMu.Unlock()
 			return false, fmt.Errorf("only a paused task can be resumed")
 		}
 		mode = s.resumeAdmissionMode(t)
@@ -187,8 +244,16 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// reported as a successful follow-up admission.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+			s.engine.decInflight(t.ID)
+			s.concMu.Unlock()
 			return false, err
 		}
+		s.markAdmittingLocked(t.ID)
+		s.concMu.Unlock()
+		defer func() {
+			s.unmarkAdmitting(t.ID)
+			s.engine.decInflight(t.ID)
+		}()
 		s.startAdmittedTask(t, "resume")
 		return false, nil
 	}
@@ -224,6 +289,8 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
+		s.engine.decInflight(t.ID)
+		s.concMu.Unlock()
 		return false, err
 	}
 	if lifecycle.Status == "timeout" && status == "running" {
@@ -233,8 +300,10 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		s.engine.resetTimeoutRevival(t.ID)
 	}
 	if wasTerminal && status == "running" {
-		// done/failed -> running: the previous run's settle state must not gate the new one.
+		// done/failed -> running: the previous run's settle state must not gate the new one,
+		// and any lingering runtime from the finished run is retired before revival.
 		s.engine.resetSettledRun(t.ID)
+		s.engine.retireTaskLoops(t.ID)
 	}
 	if shouldQueue {
 		if !wasQueued {
@@ -247,8 +316,20 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 			}
 			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 		}
+		s.engine.decInflight(t.ID)
+		s.concMu.Unlock()
 		return true, nil
 	}
+	promoted = wasQueued
+	s.markAdmittingLocked(t.ID)
+	s.concMu.Unlock()
+	defer func() {
+		s.unmarkAdmitting(t.ID)
+		s.engine.decInflight(t.ID)
+	}()
+	// Start loops outside concMu so Engine.Run / startDeadlineCoordinator can wait
+	// on retiring task goroutines (which may themselves acquire concMu) without an
+	// AB-BA deadlock or stalling unrelated task lifecycle operations.
 	s.startAdmittedTask(t, mode)
 	return false, nil
 }
@@ -265,9 +346,20 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
 	if mode == "bootstrap" {
-		if !s.engine.beginTaskOperation(t.ID) {
+		s.concMu.Lock()
+		if !s.shouldResumeAdmittedLocked(t) {
+			s.concMu.Unlock()
 			return
 		}
+		if !s.engine.beginTaskOperation(t.ID) {
+			s.concMu.Unlock()
+			return
+		}
+		// Claim the per-task bootstrap slot BEFORE Resume(t), whose Notify ->
+		// WakeWorkers wakes any sleeping deferTaskBootstrap goroutine so it
+		// observes isBootstrapping == true and exits instead of launching a
+		// duplicate Round-0 run.
+		prevDone, done := s.engine.claimBootstrap(t.ID)
 		// A first-run task may have kept the Engine pause barrier while waiting
 		// in the concurrency queue. Clear it only after operation admission, or
 		// startTaskEngine's first execContextFor call would return a cancelled
@@ -275,23 +367,75 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		if s.engine.IsPaused(t.ID) {
 			s.engine.Resume(t)
 		}
+		s.concMu.Unlock()
 		go func() {
 			defer s.engine.decInflight(t.ID)
+			defer s.engine.endBootstrap(t.ID, done)
+			if prevDone != nil {
+				if s.ctx != nil {
+					select {
+					case <-prevDone:
+					case <-s.ctx.Done():
+						return
+					}
+				} else {
+					<-prevDone
+				}
+				if !s.engine.isCurrentBootstrap(t.ID, done) || s.engine.IsDeleting(t.ID) || s.engine.IsPaused(t.ID) {
+					return
+				}
+				if t.Store != nil {
+					if hasGoal, err := t.Store.HasAnyGoal(); err == nil && hasGoal {
+						s.engine.Run(s.ctx, t)
+						return
+					}
+				}
+			}
 			s.startTaskEngine(t)
 		}()
 		return
 	}
+	s.concMu.Lock()
+	if !s.shouldResumeAdmittedLocked(t) {
+		s.concMu.Unlock()
+		return
+	}
+	s.concMu.Unlock()
+
 	s.engine.Run(s.ctx, t)
-	s.engine.Resume(t)
-	// Run returns early for an already-started task. Explicitly ensure a timeout
-	// coordinator exists after resume; resetTimeoutRevival cleared the completed
-	// coordinator's marker and the next real call will stamp a fresh deadline.
-	s.engine.startDeadlineCoordinator(s.ctx, t)
+
+	// Re-check lifecycle state under concMu before lifting the admission pause
+	// barrier so a concurrent pause, re-queue, terminal transition, or delete
+	// that committed while Engine.Run waited on a retiring runtime is never
+	// overwritten.
+	s.concMu.Lock()
+	shouldResume := s.shouldResumeAdmittedLocked(t)
+	if shouldResume {
+		s.engine.Resume(t)
+	}
+	s.concMu.Unlock()
+	if shouldResume {
+		// Run returns early for an already-started task. Explicitly ensure a timeout
+		// coordinator exists after resume; resetTimeoutRevival cleared the completed
+		// coordinator's marker and the next real call will stamp a fresh deadline.
+		s.engine.startDeadlineCoordinator(s.ctx, t)
+	}
 }
 
 func (s *Server) reconcileConcurrency() {
+	if s.reconcileConcurrencyLocked() {
+		s.resumeDeferredPendingChatTurns()
+	}
+}
+
+func (s *Server) reconcileConcurrencyLocked() bool {
+	type admittedStart struct {
+		task *Task
+		mode string
+	}
+	var toStart []admittedStart
+
 	s.concMu.Lock()
-	defer s.concMu.Unlock()
 	enabled, limit := s.m.ConcurrencyLimit()
 
 	// A task whose provider chain becomes unavailable cannot do useful work and
@@ -301,7 +445,7 @@ func (s *Server) reconcileConcurrency() {
 		for _, task := range s.m.List() {
 			lifecycle := task.lifecycleSnapshot()
 			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
-				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
+				s.isAdmittingLocked(task.ID) || isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
 			mode := s.resumeAdmissionMode(task)
@@ -353,6 +497,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		slots = limit - s.runningTaskCount("")
 	}
+	promoted := false
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
@@ -379,10 +524,19 @@ func (s *Server) reconcileConcurrency() {
 			s.engine.decInflight(task.ID)
 			continue
 		}
-		s.startAdmittedTask(task, mode)
-		s.engine.decInflight(task.ID)
+		s.markAdmittingLocked(task.ID)
+		toStart = append(toStart, admittedStart{task: task, mode: mode})
 		slots--
+		promoted = true
 	}
+	s.concMu.Unlock()
+
+	for _, item := range toStart {
+		s.startAdmittedTask(item.task, item.mode)
+		s.unmarkAdmitting(item.task.ID)
+		s.engine.decInflight(item.task.ID)
+	}
+	return promoted
 }
 
 // reviveTask brings a stopped task back to running: pull a terminal state (done/failed/timeout) back to running,
@@ -426,7 +580,10 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	var goalProv llm.Provider = goalRuntime
 	goalNonStream := goalRuntime.nonStreaming()
 	goalMaxTok := goalRuntime.maxTokens()
-	if strings.TrimSpace(os.Getenv("ARTEX_GOALS_USE_SUMMARY_LLM")) != "0" {
+	state := t.llmStateSnapshot()
+	_, hasTaskRole := taskRoleOverrideProfileID(state.RoleProfiles, "goals")
+	hasTaskChain := len(state.ProfileIDs) > 0
+	if strings.TrimSpace(os.Getenv("ARTEX_GOALS_USE_SUMMARY_LLM")) != "0" && !hasTaskRole && !hasTaskChain {
 		if _, _, _, bound := s.agentBindingProvider("goals"); !bound {
 			if sp, _, ok := agent.SummaryProviderFromEnv(); ok && sp != nil {
 				goalProv = sp
@@ -435,8 +592,17 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			}
 		}
 	}
-	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalProv, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalNonStream, goalMaxTok, emit)
+	goalMidAttempts, goalMidInterval := goalRuntime.midStreamRetry()
+	decomposed, charter := agent.DecomposeGoalsAndCharterWithRetry(ctx, goalProv, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalNonStream, goalMaxTok, goalMidAttempts, goalMidInterval, emit)
 	s.engine.EndLLMCall(t.ID)
+	if ctx.Err() != nil || (s.engine != nil && s.engine.IsDeleting(t.ID)) {
+		return nil
+	}
+	if !charter.IsEmpty() {
+		if err := s.m.SetTaskEngagementCharter(t.ID, charter); err != nil {
+			log.Printf("[goals] task %s: persist engagement charter failed: %v", t.ID, err)
+		}
+	}
 	for _, g := range decomposed {
 		if strings.TrimSpace(g.Text) != "" {
 			specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})

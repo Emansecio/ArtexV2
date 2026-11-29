@@ -2,11 +2,14 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/norma/permission"
 )
 
 func TestNewWebSearchConfig(t *testing.T) {
@@ -365,5 +368,71 @@ func TestParseDeepSeekStreamLimitAndErrors(t *testing.T) {
 	// An empty but well-formed stream is "no results", not a failure.
 	if res, err := parseDeepSeekStream(strings.NewReader("data: [DONE]\n\n"), 5); err != nil || len(res) != 0 {
 		t.Fatalf("empty stream should yield no results and no error, got %v / %v", res, err)
+	}
+}
+
+// Regression test for RT3-02: web_search makes external network requests and
+// must enforce permission approval rather than auto-allowing via IsReadOnly.
+func TestWebSearchPermissionsEnforced(t *testing.T) {
+	ws, err := NewWebSearch(WebSearchConfig{Backend: "ddgs"})
+	if err != nil {
+		t.Fatalf("NewWebSearch: %v", err)
+	}
+	in := json.RawMessage(`{"query":"golang"}`)
+	if ws.IsReadOnly(in) {
+		t.Fatal("web_search must not report IsReadOnly=true (bypasses permission.Evaluate)")
+	}
+	if !ws.IsConcurrencySafe(in) {
+		t.Fatal("web_search should remain concurrency-safe")
+	}
+
+	ctx := context.Background()
+	eval := func(mode permission.Mode, ask permission.CanUseTool, allowed []string) permission.Decision {
+		pctx := permission.Context{Mode: mode, Allowed: allowed}
+		td := ws.CheckPermissions(ctx, in, pctx)
+		if td.Behavior != permission.Ask {
+			t.Fatalf("CheckPermissions = %v, want Ask", td.Behavior)
+		}
+		return permission.Evaluate(ctx, permission.Request{
+			ToolName:     ws.Name(),
+			Input:        in,
+			IsReadOnly:   ws.IsReadOnly(in),
+			ToolDecision: td,
+			Ctx:          pctx,
+			Ask:          ask,
+		})
+	}
+
+	// Non-interactive / read-only modes must deny.
+	for _, mode := range []permission.Mode{permission.ModePlan, permission.ModeDontAsk, permission.ModeAuto} {
+		if dec := eval(mode, nil, nil); dec.Behavior != permission.Deny {
+			t.Errorf("mode %q: behavior = %v, want Deny", mode, dec.Behavior)
+		}
+	}
+
+	// ModeDefault without an Ask callback must deny.
+	if dec := eval(permission.ModeDefault, nil, nil); dec.Behavior != permission.Deny {
+		t.Errorf("ModeDefault without Ask: behavior = %v, want Deny", dec.Behavior)
+	}
+
+	// ModeDefault with an Ask callback must invoke it.
+	asked := false
+	askAllow := func(_ context.Context, name string, _ json.RawMessage, _ permission.Context) permission.Decision {
+		asked = true
+		if name != "web_search" {
+			t.Errorf("Ask toolName = %q, want web_search", name)
+		}
+		return permission.Allowed()
+	}
+	if dec := eval(permission.ModeDefault, askAllow, nil); dec.Behavior != permission.Allow || !asked {
+		t.Errorf("ModeDefault with approving Ask: behavior=%v asked=%v, want Allow/true", dec.Behavior, asked)
+	}
+
+	// ModeBypass and explicit Allowed rules still allow.
+	if dec := eval(permission.ModeBypass, nil, nil); dec.Behavior != permission.Allow {
+		t.Errorf("ModeBypass: behavior = %v, want Allow", dec.Behavior)
+	}
+	if dec := eval(permission.ModeDefault, nil, []string{"web_search"}); dec.Behavior != permission.Allow {
+		t.Errorf("explicit Allowed: behavior = %v, want Allow", dec.Behavior)
 	}
 }

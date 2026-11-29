@@ -35,7 +35,10 @@ func NewGlob() CoreTool {
 	})
 }
 
-func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGlob(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
 	var in struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -55,7 +58,10 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		mod  int64
 	}
 	var matches []match
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}
@@ -78,6 +84,9 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return Result{}, walkErr
+	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
 	if len(matches) == 0 {
 		return Text("No files found"), nil
@@ -166,7 +175,10 @@ func NewGrep() CoreTool {
 	})
 }
 
-func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
 	var in struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -223,12 +235,12 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 
 	// Prefer the ripgrep binary when available; fall back to the Go walk below.
 	if rg := RipgrepPath(); rg != "" {
-		if res, ok := runWithRipgrep(rg, ripgrepReq{
+		if res, rerr, ok := runWithRipgrep(ctx, rg, ripgrepReq{
 			pattern: in.Pattern, glob: in.Glob, typ: in.Type, mode: mode,
 			ignoreCase: in.IgnoreCase, multiline: in.Multiline, showLines: showLines,
 			before: before, after: after, root: root, headLimit: in.HeadLimit, offset: in.Offset,
 		}, tc); ok {
-			return res, nil
+			return res, rerr
 		}
 	}
 
@@ -245,7 +257,10 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
 	}
 	if info.IsDir() {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				return nil
 			}
@@ -267,7 +282,13 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			scan(p, root)
 			return nil
 		})
+		if walkErr != nil {
+			return Result{}, walkErr
+		}
 	} else {
+		if ctx != nil && ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
 		scan(root, filepath.Dir(root))
 	}
 	if len(results) == 0 {
@@ -403,13 +424,14 @@ func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, mult
 			off += len(ln) + 1 // + newline
 		}
 		hit := make([]bool, len(lines))
+		lineIdx := 0
 		for _, loc := range re.FindAllIndex(data, -1) {
 			s, e := loc[0], loc[1]
-			for i := range lines {
-				ls, le := lineStart[i], lineStart[i]+len(lines[i])
-				if s <= le && e > ls {
-					hit[i] = true
-				}
+			for lineIdx < len(lines) && lineStart[lineIdx]+len(lines[lineIdx]) < s {
+				lineIdx++
+			}
+			for i := lineIdx; i < len(lines) && lineStart[i] < e; i++ {
+				hit[i] = true
 			}
 		}
 		for i, h := range hit {

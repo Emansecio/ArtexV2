@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -428,6 +429,36 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'
 	return n, nil
 }
 
+// ResetAllRunningIntents unconditionally resets every 'running' intent of this
+// exploration back to 'open' regardless of last_heartbeat_at. Called only on
+// process startup (restoreTaskRuntimes) when no worker from the previous run is
+// alive, so interrupted workers resume immediately instead of waiting for
+// IntentClaimTTL to expire.
+func (s *ExplorationStore) ResetAllRunningIntents() (int64, error) {
+	res, err := s.db.DB.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		s.db.BumpGraphVersion()
+	}
+	return n, nil
+}
+
+// HasAnyGoal reports whether this exploration already has at least one goal node
+// (distinguishing a task whose round-0 goal decomposition was interrupted by a
+// restart before persisting any goals).
+func (s *ExplorationStore) HasAnyGoal() (bool, error) {
+	var exists bool
+	err := s.db.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal')`, s.expID).Scan(&exists)
+	return exists, err
+}
+
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
 // back to 'open' so a worker re-claims it (graph writes it already produced stay).
 // The worker resumes from its prior LLM transcript instead of restarting from scratch.
@@ -505,6 +536,14 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 	}
 	defer tx.Rollback()
 
+	// Lock the owning task row FOR SHARE before locking exploration_nodes so
+	// SoftDeleteIntent follows the canonical tasks -> exploration_nodes ->
+	// side_question_sessions lock order (matching lockSideParent) and serializes
+	// cleanly against DeleteTaskCascadePrepared and CompleteTaskArchive.
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(new(int64)); err != nil && err != sql.ErrNoRows {
+		return "", err
+	}
+
 	var state string
 	var rawPayload []byte
 	if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes
@@ -558,177 +597,188 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 // writes.
 func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	var out IntentCleanup
-	tx, err := s.db.Begin()
-	if err != nil {
-		return out, err
-	}
-	defer tx.Rollback()
+	err := s.db.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
+		// Acquire ROW EXCLUSIVE on exploration_anchors and FOR SHARE on the owning
+		// tasks row before row-locking exploration_nodes so CancelIntent follows
+		// the canonical WithEvidenceTx -> exploration_anchors -> tasks ->
+		// exploration_nodes -> side_question_sessions/findings lock order and
+		// cannot AB-BA deadlock with DeleteTaskCascadePrepared /
+		// CompleteTaskArchive / RestoreTaskArchive.
+		if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(new(int64)); err != nil && err != sql.ErrNoRows {
+			return err
+		}
 
-	// Lock the intent row to confirm it exists (idempotent: already deleted → not
-	// found). State is not checked — hard deletion is valid for any state; the
-	// caller stops a running worker first.
-	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
-		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
-		if err == sql.ErrNoRows {
-			return out, fmt.Errorf("intent not found")
+		// Lock the intent row to confirm it exists (idempotent: already deleted -> not
+		// found). State is not checked — hard deletion is valid for any state; the
+		// caller stops a running worker first.
+		if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
+			WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
+			if err == sql.ErrNoRows {
+				return fmt.Errorf("intent not found")
+			}
+			return err
 		}
-		return out, err
-	}
 
-	// Load the whole graph's nodes (to decide protected) and edges (to compute
-	// downward reachability + the parent sets). The graph is small for real tasks.
-	kind := map[int64]string{}
-	protected := map[int64]bool{}
-	nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
-	if err != nil {
-		return out, err
-	}
-	for nrows.Next() {
-		var nid int64
-		var k, st string
-		if err := nrows.Scan(&nid, &k, &st); err != nil {
-			nrows.Close()
-			return out, err
+		// Load the whole graph's nodes (to decide protected) and edges (to compute
+		// downward reachability + the parent sets). The graph is small for real tasks.
+		kind := map[int64]string{}
+		protected := map[int64]bool{}
+		nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+		if err != nil {
+			return err
 		}
-		kind[nid] = k
-		if k == KindGoal || (k == KindFact && st == StateOrigin) {
-			protected[nid] = true // goals and task root facts are never deleted with an intent
+		for nrows.Next() {
+			var nid int64
+			var k, st string
+			if err := nrows.Scan(&nid, &k, &st); err != nil {
+				nrows.Close()
+				return err
+			}
+			kind[nid] = k
+			if k == KindGoal || (k == KindFact && st == StateOrigin) {
+				protected[nid] = true // goals and task root facts are never deleted with an intent
+			}
 		}
-	}
-	nrows.Close()
-	if err := nrows.Err(); err != nil {
-		return out, err
-	}
+		nrows.Close()
+		if err := nrows.Err(); err != nil {
+			return err
+		}
 
-	parentsOf := map[int64][]int64{} // dst -> src of every edge pointing at it (any rel, including covers: members covered by a digest thus have a digest parent and are kept)
-	downOf := map[int64][]int64{}    // src -> downward neighbors along yields/derived_from
-	erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
-	if err != nil {
-		return out, err
-	}
-	for erows.Next() {
-		var src, dst int64
-		var rel string
-		if err := erows.Scan(&src, &rel, &dst); err != nil {
-			erows.Close()
-			return out, err
+		parentsOf := map[int64][]int64{} // dst -> src of every edge pointing at it (any rel, including covers: members covered by a digest thus have a digest parent and are kept)
+		downOf := map[int64][]int64{}    // src -> downward neighbors along yields/derived_from
+		erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
+		if err != nil {
+			return err
 		}
-		parentsOf[dst] = append(parentsOf[dst], src)
-		if rel == RelYields || rel == RelDerivedFrom {
-			downOf[src] = append(downOf[src], dst)
+		for erows.Next() {
+			var src, dst int64
+			var rel string
+			if err := erows.Scan(&src, &rel, &dst); err != nil {
+				erows.Close()
+				return err
+			}
+			parentsOf[dst] = append(parentsOf[dst], src)
+			if rel == RelYields || rel == RelDerivedFrom {
+				downOf[src] = append(downOf[src], dst)
+			}
 		}
-	}
-	erows.Close()
-	if err := erows.Err(); err != nil {
-		return out, err
-	}
+		erows.Close()
+		if err := erows.Err(); err != nil {
+			return err
+		}
 
-	// Exclusive cascade: expand downward from the intent; a node joins the
-	// deletion set if and only if it is unprotected and every parent of it is
-	// already in the set (i.e. it has no incoming path except through deleted
-	// nodes). Iterate to a fixed point.
-	del := map[int64]bool{id: true}
-	for changed := true; changed; {
-		changed = false
-		for src := range del {
-			for _, dst := range downOf[src] {
-				if del[dst] || protected[dst] {
-					continue
-				}
-				exclusive := true
-				for _, p := range parentsOf[dst] {
-					if !del[p] {
-						exclusive = false
-						break
+		// Exclusive cascade: expand downward from the intent; a node joins the
+		// deletion set if and only if it is unprotected and every parent of it is
+		// already in the set (i.e. it has no incoming path except through deleted
+		// nodes). Iterate to a fixed point.
+		del := map[int64]bool{id: true}
+		for changed := true; changed; {
+			changed = false
+			for src := range del {
+				for _, dst := range downOf[src] {
+					if del[dst] || protected[dst] {
+						continue
+					}
+					exclusive := true
+					for _, p := range parentsOf[dst] {
+						if !del[p] {
+							exclusive = false
+							break
+						}
+					}
+					if exclusive {
+						del[dst] = true
+						changed = true
 					}
 				}
-				if exclusive {
-					del[dst] = true
-					changed = true
+			}
+		}
+
+		// Bucket by kind.
+		var res IntentCleanup
+		var ids, intentIDs, findingIDs []int64
+		for nid := range del {
+			ids = append(ids, nid)
+			switch kind[nid] {
+			case KindIntent:
+				intentIDs = append(intentIDs, nid)
+				res.Intents++
+			case KindFact:
+				res.Facts++
+			case KindFinding:
+				findingIDs = append(findingIDs, nid)
+				res.Findings++
+			}
+		}
+
+		// Each deleted intent: token rollup (preserving irreversible metering), then
+		// clear activity. The rollup row's node_id is NULL, so the node_id-based
+		// deletion below does not hit it.
+		for _, iid := range intentIDs {
+			tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
+			if err != nil {
+				return err
+			}
+			actRes, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
+			if err != nil {
+				return err
+			}
+			if n, _ := actRes.RowsAffected(); n > 0 {
+				res.Activities += n
+			}
+			for _, bucket := range tokenBuckets {
+				metadata, _ := json.Marshal(map[string]any{
+					"cancelled_intent_id": iid,
+					"token_day":           bucket.Day.Format(time.DateOnly),
+					"token_rollup":        true,
+				})
+				if _, err := tx.Exec(`INSERT INTO activity(
+					exploration_id, worker, kind, summary, metadata,
+					input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+					VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
+					s.expID, fmt.Sprintf("Token metering for cancelled intent #%d", iid), metadata,
+					bucket.Usage.InputTokens, bucket.Usage.OutputTokens,
+					bucket.Usage.CacheReadTokens, bucket.Usage.CacheWriteTokens, bucket.Day); err != nil {
+					return err
 				}
 			}
-		}
-	}
-
-	// Bucket by kind.
-	var ids, intentIDs, findingIDs []int64
-	for nid := range del {
-		ids = append(ids, nid)
-		switch kind[nid] {
-		case KindIntent:
-			intentIDs = append(intentIDs, nid)
-			out.Intents++
-		case KindFact:
-			out.Facts++
-		case KindFinding:
-			findingIDs = append(findingIDs, nid)
-			out.Findings++
-		}
-	}
-
-	// Each deleted intent: token rollup (preserving irreversible metering), then
-	// clear activity. The rollup row's node_id is NULL, so the node_id-based
-	// deletion below does not hit it.
-	for _, iid := range intentIDs {
-		tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
-		if err != nil {
-			return out, err
-		}
-		res, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
-		if err != nil {
-			return out, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			out.Activities += n
-		}
-		for _, bucket := range tokenBuckets {
-			metadata, _ := json.Marshal(map[string]any{
-				"cancelled_intent_id": iid,
-				"token_day":           bucket.Day.Format(time.DateOnly),
-				"token_rollup":        true,
-			})
-			if _, err := tx.Exec(`INSERT INTO activity(
-				exploration_id, worker, kind, summary, metadata,
-				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
-				VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
-				s.expID, fmt.Sprintf("Token metering for cancelled intent #%d", iid), metadata,
-				bucket.Usage.InputTokens, bucket.Usage.OutputTokens,
-				bucket.Usage.CacheReadTokens, bucket.Usage.CacheWriteTokens, bucket.Day); err != nil {
-				return out, err
+			if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
+				return err
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
-			return out, err
-		}
-	}
 
-	// Delete the findings-table row before deleting the finding node (otherwise a
-	// node_id=NULL orphan is left behind).
-	for _, fid := range findingIDs {
-		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
-			return out, err
+		// Delete the findings-table row before deleting the finding node (otherwise a
+		// node_id=NULL orphan is left behind).
+		for _, fid := range findingIDs {
+			if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
+				return err
+			}
 		}
-	}
 
-	// Delete the nodes (edges are cleaned up via CASCADE). Delete one by one and
-	// verify row counts to guard against concurrent changes.
-	var removed int64
-	for _, nid := range ids {
-		res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
-		if err != nil {
-			return out, err
+		// Delete the nodes (edges are cleaned up via CASCADE). Delete one by one and
+		// verify row counts to guard against concurrent changes.
+		var removed int64
+		for _, nid := range ids {
+			delRes, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
+			if err != nil {
+				return err
+			}
+			if n, _ := delRes.RowsAffected(); n > 0 {
+				removed += n
+			}
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			removed += n
+		if removed != int64(len(ids)) {
+			return fmt.Errorf("intent cleanup changed concurrently")
 		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return IntentCleanup{}, err
 	}
-	if removed != int64(len(ids)) {
-		return out, fmt.Errorf("intent cleanup changed concurrently")
-	}
-	if err := tx.Commit(); err != nil {
-		return out, err
-	}
-	s.db.BumpGraphVersion()
 	return out, nil
 }
 
@@ -1292,6 +1342,17 @@ func (s *ExplorationStore) HasActiveIntent() (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.expID).Scan(&exists)
 	return exists, err
+}
+
+// ActiveIntentCounts returns the number of open and running intents for this
+// exploration using the raw DB handle so quiet-mode checks never thrash caches.
+func (s *ExplorationStore) ActiveIntentCounts() (openCount, runningCount int, err error) {
+	err = s.db.DB.QueryRow(`SELECT
+COUNT(*) FILTER (WHERE state = 'open'),
+COUNT(*) FILTER (WHERE state = 'running')
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')`, s.expID).Scan(&openCount, &runningCount)
+	return openCount, runningCount, err
 }
 
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
@@ -2058,6 +2119,8 @@ func (s *ExplorationStore) ActivityListForTerminalIntent(nodeID, sinceID int64, 
 //     The Goal Agent's round-0 decomposition is also persisted with
 //     worker="planner", so the Plan session fully covers Goal+Planner.
 //   - NodeID != nil → a Worker session, filtered by node_id (= intent id).
+//   - System == true → task-level system/audit events (worker="system" or
+//     kind IN ("llm_switch", "llm_failover")).
 //
 // A zero value (all empty) matches the whole task (no session filter).
 type ActivitySessionFilter struct {
@@ -2065,6 +2128,7 @@ type ActivitySessionFilter struct {
 	NodeID  *int64
 	Main    bool // main-agent session
 	MainSeg *int // segment for the main session (nil == current, resolved by caller; 0 == original)
+	System  bool // task-level system/audit events
 }
 
 func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
@@ -2080,6 +2144,8 @@ func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
 			return " AND worker='mainagent' AND COALESCE(main_seg,0)=0", nil
 		}
 		return fmt.Sprintf(" AND worker='mainagent' AND main_seg=$%d", argStart), []any{seg}
+	case f.System:
+		return " AND (worker='system' OR kind IN ('llm_switch','llm_failover'))", nil
 	case f.Worker != "":
 		return fmt.Sprintf(" AND worker=$%d", argStart), []any{f.Worker}
 	default:

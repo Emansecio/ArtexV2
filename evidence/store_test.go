@@ -497,3 +497,47 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 		t.Fatalf("prepare with broken exchange_rewrites = %v, want rewrite provenance error", err)
 	}
 }
+
+// TestEvidenceReadOperationsDoNotBumpGraphVersion verifies DB-007 for
+// read-only evidence consumers (WithBinding, Binding, StageFindingsExport,
+// CopySnapshots).
+func TestEvidenceReadOperationsDoNotBumpGraphVersion(t *testing.T) {
+	s, in, dir := evidenceFixture(t)
+	ctx := context.Background()
+	seedExchange(t, s, "read-op-1", []byte("body-bytes"), false)
+	rec, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "read-op-1", Role: "proof"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	beforeVer := s.DB.GraphVersion()
+
+	b, err := s.Binding(ctx, rec.FindingID, rec.Traffic.Bindings[0].ID)
+	if err != nil || b.ID != rec.Traffic.Bindings[0].ID {
+		t.Fatalf("Binding: %+v err=%v", b, err)
+	}
+	if err := s.WithBinding(ctx, rec.FindingID, b.ID, func(got db.FindingTrafficBinding) error {
+		if got.SnapshotID != b.SnapshotID {
+			return fmt.Errorf("snapshot mismatch: %s vs %s", got.SnapshotID, b.SnapshotID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.DB.GetFinding(rec.FindingID)
+	if err != nil || f == nil {
+		t.Fatalf("GetFinding: %v", err)
+	}
+	exportDir := filepath.Join(dir, "stage-export")
+	if err := s.StageFindingsExport(ctx, []*db.DBFinding{f}, exportDir, true); err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(dir, "copy-snaps")
+	if err := s.CopySnapshots(ctx, []db.TrafficEvidenceSnapshot{b.Snapshot}, copyDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if afterVer := s.DB.GraphVersion(); afterVer != beforeVer {
+		t.Fatalf("read-only evidence operations bumped graphVer from %d to %d", beforeVer, afterVer)
+	}
+}

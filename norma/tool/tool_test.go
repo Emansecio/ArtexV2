@@ -156,4 +156,12 @@ func TestSchemaValidation(t *testing.T) {
 	if err := ValidateInput(NewRead().InputSchema(), raw); err == nil {
 		t.Fatal("expected type error")
 	}
+	// Regression test for RT-09: schemas storing "required" as []string
+	// (such as shell_open / agent tools) must also enforce required properties.
+	if err := ValidateInput(NewShellOpen().InputSchema(), []byte(`{}`)); err == nil {
+		t.Fatal("expected missing required property 'command' error for []string schema")
+	}
+	if err := ValidateInput(NewShellOpen().InputSchema(), []byte(`{"command":"python3"}`)); err != nil {
+		t.Fatalf("valid shell_open input rejected: %v", err)
+	}
 }

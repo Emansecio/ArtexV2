@@ -66,6 +66,7 @@ export function ProviderIcon({
       return <DevinIcon className={className} />;
     case "anthropic":
     case "anthropic-oauth":
+    case "claude-cli":
       return <SparklesIcon className={className} />;
     case "ollama":
       return <ServerIcon className={className} />;

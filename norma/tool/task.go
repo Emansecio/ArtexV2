@@ -493,7 +493,7 @@ func (m *Manager) RunForeground(ctx context.Context, spec SpawnSpec, timeout tim
 	defer timer.Stop()
 	select {
 	case <-t.done:
-		out, _ := m.Output(t.ID, 0)
+		out, _ := m.FullOutput(t.ID)
 		return t, true, out, nil
 	case <-timer.C:
 		return t, false, "", nil
@@ -596,6 +596,20 @@ func (m *Manager) Output(id string, maxBytes int) (string, error) {
 	return tailFile(t.OutputPath, maxBytes)
 }
 
+// FullOutput reads a task's complete output file from the start, bounded to
+// maxTaskOutputBytes. Used for foreground commands whose output is passed
+// through Capture (and spilled to ToolOutputDir if oversized) before Forget
+// deletes the task's output file.
+func (m *Manager) FullOutput(id string) (string, error) {
+	m.mu.Lock()
+	t, ok := m.tasks[id]
+	m.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("unknown task %q", id)
+	}
+	return readFileBounded(t.OutputPath, maxTaskOutputBytes)
+}
+
 // DrainNotifications returns and clears the pending completion notifications.
 func (m *Manager) DrainNotifications() []Notification {
 	m.mu.Lock()
@@ -675,6 +689,29 @@ func tailFile(path string, maxBytes int) (string, error) {
 	// limit. cutTail drops the partial leading rune.
 	tail := string(b)[runeSafeStart(b):]
 	return fmt.Sprintf("[%d KB of earlier output omitted — read the output file directly for full output]\n", off/1024) + tail, nil
+}
+
+// readFileBounded reads a file from offset 0 up to maxBytes (defaulting to
+// maxTaskOutputBytes). When the file exceeds maxBytes, it truncates cleanly on
+// a UTF-8 rune boundary and appends a truncation notice.
+func readFileBounded(path string, maxBytes int64) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxTaskOutputBytes
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(b)) > maxBytes {
+		b = b[:runeSafeLen(b, int(maxBytes))]
+		return string(b) + fmt.Sprintf("\n[output truncated at %d bytes limit]", maxBytes), nil
+	}
+	return string(b), nil
 }
 
 // shellCmd returns the platform shell and the argument flags that precede the

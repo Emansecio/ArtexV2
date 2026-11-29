@@ -277,3 +277,78 @@ func TestUserAgentAndEnv(t *testing.T) {
 		}
 	}
 }
+
+// R6-SRV-06: Governor.flights must enforce entry/byte bounds via eviction and
+// sweep expired cached entries during Governor.report() when idle.
+func TestR6_SRV06_FlightCacheBoundsAndReportSweep(t *testing.T) {
+	t.Run("bounds_entries_and_bytes", func(t *testing.T) {
+		p := open
+		p.CacheTTL = time.Minute
+		g := New(p)
+		g.maxCachedEntries = 3
+		g.maxCachedBytes = 256
+
+		s := newServer(t, 0, func(_ int64, w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/big") {
+				_, _ = io.WriteString(w, strings.Repeat("x", 300))
+				return
+			}
+			_, _ = io.WriteString(w, strings.Repeat("a", 100))
+		})
+
+		// 4 distinct 100-byte responses with maxCachedBytes=256 can retain at most 2 entries (200 bytes).
+		for _, path := range []string{"/1", "/2", "/3", "/4"} {
+			code, body := do(t, g, task("t1"), "GET", s.URL+path)
+			if code != 200 || len(body) != 100 {
+				t.Fatalf("GET %s: code=%d len=%d", path, code, len(body))
+			}
+			time.Sleep(2 * time.Millisecond) // ensure distinct exp timestamps for deterministic oldest eviction
+		}
+
+		g.mu.Lock()
+		entries, cachedBytes, mapLen := g.cachedEntries, g.cachedBytes, len(g.flights)
+		g.mu.Unlock()
+		if entries > 2 || mapLen > 2 || cachedBytes > 256 {
+			t.Fatalf("cache exceeded byte bound: entries=%d mapLen=%d bytes=%d (maxBytes=256)", entries, mapLen, cachedBytes)
+		}
+
+		// Oversized response (> maxCachedBytes) must succeed but must not be stored in g.flights.
+		code, body := do(t, g, task("t1"), "GET", s.URL+"/big")
+		if code != 200 || len(body) != 300 {
+			t.Fatalf("GET /big: code=%d len=%d", code, len(body))
+		}
+		g.mu.Lock()
+		entriesAfterBig, bytesAfterBig := g.cachedEntries, g.cachedBytes
+		g.mu.Unlock()
+		if entriesAfterBig > 2 || bytesAfterBig > 256 {
+			t.Fatalf("oversized entry broke cache bounds: entries=%d bytes=%d", entriesAfterBig, bytesAfterBig)
+		}
+	})
+
+	t.Run("report_sweeps_expired_entries_when_idle", func(t *testing.T) {
+		p := open
+		p.CacheTTL = 50 * time.Millisecond
+		g := New(p)
+		s := newServer(t, 0, nil)
+
+		do(t, g, task("t1"), "GET", s.URL+"/a")
+		do(t, g, task("t1"), "GET", s.URL+"/b")
+
+		g.mu.Lock()
+		before := len(g.flights)
+		g.mu.Unlock()
+		if before != 2 {
+			t.Fatalf("expected 2 cached flights, got %d", before)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		_ = g.report()
+
+		g.mu.Lock()
+		after, entries, cachedBytes := len(g.flights), g.cachedEntries, g.cachedBytes
+		g.mu.Unlock()
+		if after != 0 || entries != 0 || cachedBytes != 0 {
+			t.Fatalf("report() did not sweep expired flights: mapLen=%d entries=%d bytes=%d", after, entries, cachedBytes)
+		}
+	})
+}

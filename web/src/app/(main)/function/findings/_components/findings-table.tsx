@@ -175,6 +175,7 @@ interface FindingsTableProps {
   expandedKey: string | null;
   onToggleRow: (finding: Finding) => void;
   reports: Record<string, FindingReport>;
+  onRetryReport?: (finding: Finding) => void;
   edit: FindingEdit | null;
   onEditChange: React.Dispatch<React.SetStateAction<FindingEdit | null>>;
   saving: boolean;
@@ -199,6 +200,7 @@ export function FindingsTable({
   expandedKey,
   onToggleRow,
   reports,
+  onRetryReport,
   edit,
   onEditChange,
   saving,
@@ -529,7 +531,23 @@ export function FindingsTable({
                             if (!rep || rep.status === "loading")
                               return <p className="text-xs text-muted-foreground">{t("Loading…")}</p>;
                             if (rep.status === "error")
-                              return <p className="text-xs text-muted-foreground">{t("Failed to load the report.")}</p>;
+                              return (
+                                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                  <span>{t("Failed to load the report.")}</span>
+                                  {onRetryReport && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-6 px-2 text-xs"
+                                      onClick={() => onRetryReport(f)}
+                                    >
+                                      <RotateCcwIcon className="size-3" />
+                                      {t("Retry")}
+                                    </Button>
+                                  )}
+                                </div>
+                              );
                             if (!rep.text.trim())
                               return <p className="text-xs text-muted-foreground">{t("No detailed report yet.")}</p>;
                             return (

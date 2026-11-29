@@ -199,3 +199,43 @@ func TestUncooperativeLongSessionStaysUnderToolBudget(t *testing.T) {
 	t.Logf("final=%d of %d (70%% = %d), lastTruncatedCount=%d, trimmed copies in request=%d",
 		estimateMessages(view), window, window*7/10, sess.lastTruncatedCount, marked)
 }
+
+// Regression test for RT-08: boundToolCopies updates its running size in O(1)
+// per trimmed candidate instead of invoking size(out) (a full Reassemble) on
+// every candidate.
+func TestBoundToolCopiesAvoidsPerCandidateSizeCalls(t *testing.T) {
+	const numCandidates = 40
+	view := make([]noa.CoreMessage, 0, numCandidates)
+	for i := range numCandidates {
+		view = append(view, noa.CoreMessage{
+			ID:          string(rune('a'+i%26)) + strings.Repeat("x", i),
+			ContentType: noa.CTToolResult,
+			ToolName:    "Bash",
+			Text:        strings.Repeat("output line ", 200), // 2400 bytes -> 600 tokens
+		})
+	}
+	calls := 0
+	size := func(v []noa.CoreMessage) int {
+		calls++
+		total := 0
+		for _, m := range v {
+			total += len(m.Text) / 4
+		}
+		return total
+	}
+	initial := size(view)
+	calls = 0
+
+	// Target requires trimming ~20 of the 40 candidates.
+	target := initial / 2
+	out, trimmed := boundToolCopies(view, target, size)
+	if trimmed < 10 {
+		t.Fatalf("expected many candidates trimmed, got %d", trimmed)
+	}
+	if calls > 3 {
+		t.Fatalf("boundToolCopies invoked size %d times for %d trimmed candidates; want O(1) calls (<=3)", calls, trimmed)
+	}
+	if got := size(out); got > target {
+		t.Fatalf("post-trim size %d exceeds target %d", got, target)
+	}
+}

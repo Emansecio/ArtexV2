@@ -23,6 +23,28 @@ WHERE name = $2 AND pattern = $3`,
 			)
 			_ = d.SetSetting("intercept_persistence_rules_v2", "done")
 		}
+		// One-time upgrade for existing DBs: enable a bounded 90s deny timeout on
+		// untouched built-in persistence rules so unattended background tasks never
+		// stall forever awaiting an interactive approval.
+		if v3, _, _ := d.GetSetting("intercept_persistence_rules_v3"); v3 != "done" {
+			if _, err := d.Exec(`
+UPDATE intercept_rules
+SET timeout_enabled = true, timeout_seconds = 90, timeout_action = 'deny'
+WHERE name IN ($1, $2, $3)
+  AND action = 'ask'
+  AND timeout_enabled = false
+  AND timeout_seconds = 60
+  AND timeout_action = 'deny'`,
+				"[built-in] Persistent change: custom tool",
+				"[built-in] Persistent change: MCP server",
+				"[built-in] Persistent change: skill",
+			); err != nil {
+				return fmt.Errorf("migrate persistence rule timeouts: %w", err)
+			}
+			if err := d.SetSetting("intercept_persistence_rules_v3", "done"); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	rules := []struct {
@@ -52,12 +74,14 @@ WHERE name = $2 AND pattern = $3`,
 	for _, r := range rules {
 		if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, 95, 'tool_name', 'regex', $2, 'ask', $3, false, 60, 'deny'
+SELECT $1, true, 95, 'tool_name', 'regex', $2, 'ask', $3, true, 90, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 			r.name, r.pattern, r.message,
 		); err != nil {
 			return fmt.Errorf("rule %q: %w", r.name, err)
 		}
 	}
+	_ = d.SetSetting("intercept_persistence_rules_v2", "done")
+	_ = d.SetSetting("intercept_persistence_rules_v3", "done")
 	return d.SetSetting("intercept_persistence_rules_v1", "done")
 }

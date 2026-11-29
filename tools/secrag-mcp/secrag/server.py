@@ -29,13 +29,10 @@ READONLY_ANNOTATIONS = ToolAnnotations(
 mcp = _MCPServer(
     "secrag",
     instructions=(
-        "Local offline Cybersecurity Knowledge Base (HackTricks, HackTricks Cloud, The Hacker Recipes, "
-        "HackingTheCloud, Stratus Red Team, PayloadsAllTheThings, InternalAllTheThings, PortSwigger Labs, "
-        "HackerOne Disclosed Reports, HowToHunt, OWASP WSTG/MASTG/API/ASVS/LLM/CheatSheets, GTFOBins, LOLBAS, "
-        "WADComs, MITRE ATT&CK, Atomic Red Team, SigmaHQ, Semgrep Whitebox Rules, Nuclei Templates, Vulhub PoCs, "
-        "Metasploit Module Docs, CISA KEV, Exploit-DB, Trickest CVE PoCs, PoC-in-GitHub, GHSA Advisories, CVEListV5). "
-        "Use concise English technical keywords in kb_search, then kb_read_section to "
-        "expand promising hits, or kb_lookup_cve for exact CVE intelligence."
+        "Local offline security reference library indexing OWASP standards (WSTG/MASTG/API/ASVS/LLM/CheatSheets), "
+        "public vulnerability disclosures, CVE/GHSA/CISA KEV advisories, static-analysis rules (Semgrep, Sigma), "
+        "and technical security checklists. Use concise English technical keywords in kb_search, then "
+        "kb_read_section to read full documentation sections, or kb_lookup_cve for exact CVE advisory records."
     ),
 )
 
@@ -157,16 +154,15 @@ def kb_search(
     focus: str = "",
     top_k: int = 5,
 ) -> str:
-    """Search ArtexV2's local offline Cybersecurity Knowledge Base (~482k docs) with intent-aware 3-stage hybrid retrieval (BM25 + synonym expansion + dense vectors + cross-encoder reranker + cross-source diversity).
+    """Search the local offline security reference library (~482k docs) using 3-stage hybrid retrieval (BM25 + dense embeddings + cross-encoder reranker).
 
-    Always available, instant (<500ms), zero network noise. Use concise English technical keywords
-    (e.g. "SSTI Jinja2 filter bypass", "OAuth redirect_uri account takeover", "single-packet race condition",
-    "HTTP/2 request smuggling cache poisoning", "Kubernetes RBAC privilege escalation", "ADCS ESC8 relay",
-    "Next.js middleware auth bypass").
-    Optional focus (auto-detected if omitted): bounty, exploit, whitebox, cloud, ad, bypass, cve.
-    Optional category filter: web, api, cloud, ad, privesc, mobile, network, binary, cve, mitre, detection, exploits, writeups, threat-intel (aliases like bounty/whitebox/k8s/poc/ghsa are auto-normalized).
-    Optional source filter: hacktricks, hacktricks-cloud, the-hacker-recipes, hacking-the-cloud, payloads, portswigger-labs, bounty-methodology, hackerone-disclosed, bugbounty-writeups, owasp, privesc-bins, mitre-attack, atomic-red-team, nuclei, vulhub-pocs, metasploit-docs, cisa-kev, exploitdb, trickest-cve, poc-in-github, ghsa-advisories, cvelist-v5, sigma-rules, semgrep-rules.
-    Returns ranked cross-source excerpts with doc_id and section_id; call kb_read_section(doc_id, section_id) to read the full section of the winning hit.
+    Read-only local index with zero network traffic. Use concise English technical keywords
+    (e.g. "OAuth redirect_uri validation", "GraphQL authorization checks", "HTTP/2 cache key normalization",
+    "Kubernetes RBAC audit", "Next.js middleware authorization").
+    Optional focus (auto-detected if omitted): bounty, whitebox, cloud, ad, cve, exploit, bypass.
+    Optional category filter: web, api, cloud, ad, privesc, mobile, network, binary, cve, mitre, detection, exploits, writeups, threat-intel (common aliases are auto-normalized).
+    Optional source filter: restrict to a specific indexed documentation or advisory source name (see kb_stats).
+    Returns ranked excerpts with doc_id and section_id; call kb_read_section(doc_id, section_id) to read the full section.
     """
     cat = category.strip().lower()
     if cat in CATEGORY_ALIASES:
@@ -225,18 +221,18 @@ def kb_search(
         )
     if surfaced_cves and res.get("intent") != "cve":
         lines.append(
-            f"\n> Next-step tip: call `kb_read_section(doc_id, section_id)` for full payloads/commands, "
-            f"or `kb_lookup_cve({surfaced_cves[0]!r})` for full KEV/Vulhub/Nuclei/Metasploit/PoC intelligence."
+            f"\n> Next-step tip: call `kb_read_section(doc_id, section_id)` for the full reference section, "
+            f"or `kb_lookup_cve({surfaced_cves[0]!r})` for indexed CVE advisory details."
         )
     return "\n".join(lines)
 
 
 @mcp.tool(annotations=READONLY_ANNOTATIONS)
 def kb_read_section(doc_id: int, section_id: int = 0) -> str:
-    """Read the full content of a document section returned by kb_search or kb_lookup_cve.
+    """Read the full content of a reference section returned by kb_search or kb_lookup_cve.
 
-    Pass both doc_id and section_id for the complete section (including full command blocks and bypasses).
-    Pass section_id=0 to read the document overview and see its section outline.
+    Pass both doc_id and section_id for the complete section text and verification notes.
+    Pass section_id=0 to read the document overview and section outline.
     """
     sec_arg = int(section_id) if section_id and int(section_id) > 0 else None
     data = _get_store().read_section(int(doc_id), section_id=sec_arg)
@@ -273,9 +269,9 @@ def kb_read_section(doc_id: int, section_id: int = 0) -> str:
 
 @mcp.tool(annotations=READONLY_ANNOTATIONS)
 def kb_lookup_cve(cve_id: str) -> str:
-    """Direct indexed lookup for a specific CVE (e.g. 'CVE-2024-3094') across CISA KEV, Vulhub PoCs, Nuclei Templates, Metasploit Docs, Exploit-DB, Trickest CVE PoCs, PoC-in-GitHub, HackerOne Disclosed Reports, GHSA Advisories, CVEListV5, and HackTricks.
+    """Direct indexed lookup for a specific CVE identifier (e.g. 'CVE-2024-3094') across CISA KEV, GHSA advisories, CVEListV5, public disclosures, and technical security references.
 
-    Prefer this tool whenever you encounter a concrete CVE identifier or want to check whether a CVE is in CISA KEV or has a Nuclei template / Vulhub / Metasploit / GitHub PoC.
+    Use this tool whenever you encounter a concrete CVE identifier or want to check advisory status and CISA KEV presence.
     """
     if not cve_id or not cve_id.strip():
         return "Please provide a valid CVE identifier (e.g. 'CVE-2024-3094')."

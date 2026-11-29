@@ -1,16 +1,19 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/traffic/rewrite"
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
 func advHeaderValue(hs []ReplayHeader, name string) string {
@@ -331,4 +334,146 @@ func TestAdversarialReplayCancelCleansUp(t *testing.T) {
 		})
 		return empty
 	})
+}
+
+// R6-TRF-01: go-mitmproxy streams request bodies >= 5 MiB (StreamLargeBodies)
+// and skips addon.Request(f), forwarding f.Request.Header verbatim to the
+// target. Requestheaders must unconditionally strip X-ARTEX-Replay-Nonce on
+// every request (including 5-8 MiB replays and >= 5 MiB forged requests),
+// record bypass markers when a live nonce matches, and clean them up across
+// StreamResponseModifier/Response/RequestError.
+func TestR6TRF01LargeBodyReplayStripsNonceAndCleansUpBypass(t *testing.T) {
+	var mu sync.Mutex
+	var seenNonces []string
+	var seenBodyLen int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		seenNonces = append([]string{}, r.Header.Values(replayNonceHeader)...)
+		for k, vs := range r.Header {
+			if strings.EqualFold(k, replayNonceHeader) && k != http.CanonicalHeaderKey(replayNonceHeader) {
+				seenNonces = append(seenNonces, vs...)
+			}
+		}
+		seenBodyLen = n
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(target.Close)
+
+	tr, s, proxyURL := startProxy(t)
+	tr.SetRewriteRules(rules(t, nil, nil,
+		rewrite.Rule{ID: 1, Phase: rewrite.PhaseRequest, Actions: []rewrite.Action{
+			{Type: rewrite.ActionSetHeader, Name: "X-Rule", Value: "applied"},
+		}},
+		rewrite.Rule{ID: 2, Phase: rewrite.PhaseResponse, Actions: []rewrite.Action{
+			{Type: rewrite.ActionSetHeader, Name: "X-Rule-Resp", Value: "applied"},
+		}},
+	))
+
+	// 1. 5.5 MiB Replay (between 5 MiB StreamLargeBodies and 8 MiB maxReplayBody)
+	// with default ApplyRules=false must NOT leak the live X-ARTEX-Replay-Nonce
+	// header to the upstream target and must clean up both nonce and bypass state.
+	largeBody := bytes.Repeat([]byte("A"), 5*1024*1024+512*1024)
+	res, err := tr.Replay(context.Background(), ReplayRequest{
+		Method: http.MethodPost,
+		URL:    target.URL + "/large-replay",
+		Body:   largeBody,
+	})
+	if err != nil {
+		t.Fatalf("large replay: %v", err)
+	}
+	if res.Status != http.StatusOK {
+		t.Fatalf("large replay status = %d, want 200", res.Status)
+	}
+	mu.Lock()
+	gotNonces := append([]string{}, seenNonces...)
+	gotLen := seenBodyLen
+	seenNonces = nil
+	seenBodyLen = 0
+	mu.Unlock()
+	if len(gotNonces) != 0 {
+		t.Fatalf("large replay leaked X-ARTEX-Replay-Nonce to target: %v", gotNonces)
+	}
+	if gotLen != int64(len(largeBody)) {
+		t.Fatalf("large replay body len = %d, want %d", gotLen, len(largeBody))
+	}
+	if replayNonceCount() != 0 {
+		t.Fatalf("nonce registry not empty after large replay: %d", replayNonceCount())
+	}
+	waitFor(t, "bypass marker cleanup after large replay", func() bool {
+		empty := true
+		s.bypass.Range(func(_, _ any) bool {
+			empty = false
+			return false
+		})
+		return empty
+	})
+
+	// 2. Normal proxied request >= 5 MiB carrying forged X-ARTEX-Replay-Nonce
+	// headers must still have them stripped unconditionally before forwarding.
+	cli := proxyClient(t, tr, proxyURL)
+	req, err := http.NewRequest(http.MethodPost, target.URL+"/large-forged", bytes.NewReader(largeBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header[replayNonceHeader] = []string{"forged-1", "forged-2"}
+	req.Header["x-artex-replay-nonce"] = []string{"forged-3"}
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("large forged POST: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	mu.Lock()
+	gotNonces = append([]string{}, seenNonces...)
+	mu.Unlock()
+	if len(gotNonces) != 0 {
+		t.Fatalf("large forged POST leaked X-ARTEX-Replay-Nonce to target: %v", gotNonces)
+	}
+
+	// 3. Direct sink.Request call (without Requestheaders) still strips and honours
+	// a live nonce safely, and Requestheaders -> Request does not double-consume.
+	u, _ := url.Parse("http://example.test/direct")
+	n1, err := registerReplayNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := &mproxy.Flow{Request: &mproxy.Request{Method: http.MethodGet, URL: u, Header: http.Header{replayNonceHeader: {n1}}}}
+	f1.Id[0] = 0x11
+	s.Request(f1)
+	if f1.Request.Header.Get(replayNonceHeader) != "" {
+		t.Fatal("direct Request did not strip nonce header")
+	}
+	if f1.Request.Header.Get("X-Rule") != "" {
+		t.Fatal("direct Request applied rule despite live nonce")
+	}
+	if _, ok := s.bypass.Load(keyOf(f1)); !ok {
+		t.Fatal("direct Request did not store bypass marker")
+	}
+	s.RequestError(f1, io.EOF)
+	if _, ok := s.bypass.Load(keyOf(f1)); ok {
+		t.Fatal("RequestError did not delete bypass marker")
+	}
+
+	n2, err := registerReplayNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := &mproxy.Flow{Request: &mproxy.Request{Method: http.MethodGet, URL: u, Header: http.Header{replayNonceHeader: {n2}}}}
+	f2.Id[0] = 0x22
+	s.Requestheaders(f2)
+	if f2.Request.Header.Get(replayNonceHeader) != "" {
+		t.Fatal("Requestheaders did not strip nonce header")
+	}
+	s.Request(f2)
+	if f2.Request.Header.Get("X-Rule") != "" {
+		t.Fatal("Requestheaders->Request applied rule despite live nonce")
+	}
+	f2.Stream = true
+	s.StreamResponseModifier(f2, nil)
+	if _, ok := s.bypass.Load(keyOf(f2)); ok {
+		t.Fatal("StreamResponseModifier did not delete bypass marker")
+	}
 }

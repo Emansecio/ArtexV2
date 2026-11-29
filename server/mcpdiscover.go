@@ -79,18 +79,24 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 // yet (notably the seeded browser MCP on first run). Runs sequentially in one
 // goroutine so we never spawn many stdio servers at once, and never blocks
 // startup. Best-effort: a failure leaves the cache empty to retry next start.
-func (s *Server) discoverEmptyMCPsOnStartup() {
+func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] startup auto-discovery: failed to read the list: %v", err)
 		return
 	}
 	for _, m := range servers {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		if !m.Enabled || len(m.Tools) > 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
-		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
+		discCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		if err := s.discoverAndCacheMCP(discCtx, m); err != nil {
 			log.Printf("[mcp] startup auto-discovery of %s failed: %v", m.Name, err)
 		}
 		cancel()

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/traffic/rewrite"
 	"github.com/gorilla/websocket"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
@@ -634,4 +635,186 @@ func TestLibMutexFound(t *testing.T) {
 	if _, ok := lockLib(&struct{ Messages []int }{}); ok {
 		t.Fatal("lockLib reported a lock on a type without mu")
 	}
+}
+
+// TRAFFIC-001: empty or single-chunk SSE responses close f.Done() without
+// invoking go-mitmproxy's SSEEnd hook. The sweeper must still detach the flow
+// from sink.streams, drain any unread SSE events, and call finishStream.
+func TestEmptyAndSingleChunkSSECleanedUpFromStreams(t *testing.T) {
+	tr, _, proxyURL := startProxy(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/single" {
+			_, _ = io.WriteString(w, "event: ping\ndata: solo\n\n")
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := proxyClient(t, tr, proxyURL)
+	for _, path := range []string{"/empty", "/single"} {
+		resp, err := client.Get(localhostURL(srv.URL) + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	waitFor(t, "all finished SSE flows swept from sink.streams", func() bool {
+		return !tr.sink.hasStreams() && len(streamExchanges(t, tr, "%event-stream%")) == 2
+	})
+
+	exs := streamExchanges(t, tr, "%event-stream%")
+	var single *streamExchange
+	for i := range exs {
+		if strings.HasSuffix(exs[i].url, "/single") {
+			single = &exs[i]
+		}
+	}
+	if single == nil {
+		t.Fatalf("missing /single SSE exchange in %+v", exs)
+	}
+	if single.respLen == 0 {
+		t.Fatalf("/single resp_len = 0, want > 0 from finishStream")
+	}
+	msgs := allMessages(t, tr, single.id)
+	if len(msgs) != 1 || msgs[0].Event != "ping" || msgs[0].Payload != "solo" {
+		t.Fatalf("/single messages = %+v, want single ping/solo event", msgs)
+	}
+}
+
+func TestSpillNoIndexSkipsFTSIndex(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	// Repeated-byte text payload: indexed spill() must produce collapsed FTS index text,
+	// whereas wantIndex=false (stream messages and rewrite traces) must skip building it.
+	small := bytes.Repeat([]byte("A"), 512)
+	large := append(bytes.Repeat([]byte("B"), maxStreamInline+4096), []byte("tail")...)
+
+	// 1. Indexed HTTP body spill preserves collapseIndexRuns (256 cap).
+	indexedSmall := tr.spill(small, "text/plain")
+	if len(indexedSmall.index) != 256 || indexedSmall.index != strings.Repeat("A", 256) {
+		t.Fatalf("spill(small) index len=%d, want 256 collapsed A's", len(indexedSmall.index))
+	}
+
+	// 2. Non-indexed inline & spilled stream bodies skip FTS index while keeping inline/hash.
+	noIdxInline := tr.spillAt(small, "text/plain", maxStreamInline, false)
+	if noIdxInline.index != "" || !bytes.Equal(noIdxInline.inline, small) || noIdxInline.hash != "" {
+		t.Fatalf("spillAt(wantIndex=false, inline) = %+v, want empty index + full inline", noIdxInline)
+	}
+	noIdxSpilled := tr.spillAt(large, "text/plain", maxStreamInline, false)
+	if noIdxSpilled.index != "" || noIdxSpilled.hash == "" || len(noIdxSpilled.inline) == 0 {
+		t.Fatalf("spillAt(wantIndex=false, spilled) = {index:%d hash:%q inline:%d}, want empty index + blob hash + preview",
+			len(noIdxSpilled.index), noIdxSpilled.hash, len(noIdxSpilled.inline))
+	}
+
+	// 3. spillTrace skips FTS index for both inline and spilled rewrite trace After blobs.
+	bigAfter := bytes.Repeat([]byte("C"), maxInlineBody+4096)
+	traces := tr.spillTrace([]rewrite.TraceLine{
+		{After: small},
+		{After: bigAfter},
+	})
+	if len(traces) != 2 {
+		t.Fatalf("spillTrace len = %d, want 2", len(traces))
+	}
+	if traces[0].index != "" || !bytes.Equal(traces[0].inline, small) || traces[0].hash != "" {
+		t.Fatalf("spillTrace[0] = %+v, want inline without FTS index", traces[0])
+	}
+	if traces[1].index != "" || traces[1].hash == "" || len(traces[1].inline) == 0 {
+		t.Fatalf("spillTrace[1] = {index:%d hash:%q inline:%d}, want spilled without FTS index",
+			len(traces[1].index), traces[1].hash, len(traces[1].inline))
+	}
+}
+
+// R5-TRF-01: wsMessagesSince and sseEventsSince must clear go-mitmproxy's
+// unbounded Messages/Events slices under the library lock so consumed payloads
+// are released for GC immediately, including after per-stream storage limits stop
+// SQLite persistence.
+func TestStreamDrainsLibrarySlicesOnConsume(t *testing.T) {
+	t.Run("websocket", func(t *testing.T) {
+		tr, s, f := unitStream(t, "drain-ws.test")
+		addWS(f, true, websocket.TextMessage, []byte("first"))
+		addWS(f, false, websocket.TextMessage, []byte("second"))
+		s.WebSocketMessage(f)
+		if len(f.WebScoket.Messages) != 0 || cap(f.WebScoket.Messages) != 0 {
+			t.Fatalf("WebSocketData.Messages not cleared after drain: len=%d cap=%d", len(f.WebScoket.Messages), cap(f.WebScoket.Messages))
+		}
+
+		// Exceed maxStreamMessages so st.dropped becomes true, then keep draining.
+		for i := 0; i < maxStreamMessages; i++ {
+			addWS(f, true, websocket.TextMessage, []byte("x"))
+		}
+		s.WebSocketMessage(f)
+		if len(f.WebScoket.Messages) != 0 || cap(f.WebScoket.Messages) != 0 {
+			t.Fatalf("WebSocketData.Messages not cleared after cap burst: len=%d cap=%d", len(f.WebScoket.Messages), cap(f.WebScoket.Messages))
+		}
+
+		// Post-limit frames must still be drained and cleared from library memory.
+		addWS(f, false, websocket.TextMessage, bytes.Repeat([]byte("z"), 4096))
+		s.WebSocketMessage(f)
+		if len(f.WebScoket.Messages) != 0 || cap(f.WebScoket.Messages) != 0 {
+			t.Fatalf("WebSocketData.Messages not cleared after drop: len=%d cap=%d", len(f.WebScoket.Messages), cap(f.WebScoket.Messages))
+		}
+		s.WebSocketEnd(f)
+
+		id := onlyExchange(t, tr)
+		msgs := allMessages(t, tr, id)
+		if len(msgs) != maxStreamMessages+1 {
+			t.Fatalf("got %d rows, want %d + 1 meta row", len(msgs), maxStreamMessages)
+		}
+		if msgs[0].Payload != "first" || msgs[1].Payload != "second" {
+			t.Fatalf("first two payloads = %q, %q; want first, second", msgs[0].Payload, msgs[1].Payload)
+		}
+		droppedMsgs, droppedBytes := metaCounts(t, msgs[len(msgs)-1])
+		if droppedMsgs != 3 || droppedBytes != 2+4096 {
+			t.Fatalf("meta dropped_messages=%d dropped_bytes=%d, want 3 and %d", droppedMsgs, droppedBytes, 2+4096)
+		}
+	})
+
+	t.Run("sse", func(t *testing.T) {
+		tr, err := Open(t.TempDir(), "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tr.Close() })
+		u, _ := url.Parse("https://drain-sse.test/events")
+		f := &mproxy.Flow{
+			Request:  &mproxy.Request{Method: "GET", URL: u, Proto: "HTTP/1.1", Header: http.Header{}},
+			Response: &mproxy.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}},
+			SSE:      &mproxy.SSEData{},
+		}
+		s := tr.proxy.Addons[0].(*sink)
+		s.SSEStart(f)
+
+		f.SSE.Events = append(f.SSE.Events,
+			&mproxy.SSEEvent{ID: "1", Event: "msg", Data: "alpha", Raw: "data: alpha\n\n", Time: time.Now()},
+			&mproxy.SSEEvent{ID: "2", Event: "msg", Data: "beta", Raw: "data: beta\n\n", Time: time.Now()},
+		)
+		s.SSEMessage(f)
+		if len(f.SSE.Events) != 0 || cap(f.SSE.Events) != 0 {
+			t.Fatalf("SSEData.Events not cleared after drain: len=%d cap=%d", len(f.SSE.Events), cap(f.SSE.Events))
+		}
+
+		f.SSE.Events = append(f.SSE.Events,
+			&mproxy.SSEEvent{ID: "3", Event: "done", Data: "gamma", Raw: "data: gamma\n\n", Time: time.Now()},
+		)
+		s.SSEEnd(f)
+		if len(f.SSE.Events) != 0 || cap(f.SSE.Events) != 0 {
+			t.Fatalf("SSEData.Events not cleared after end drain: len=%d cap=%d", len(f.SSE.Events), cap(f.SSE.Events))
+		}
+
+		exs := streamExchanges(t, tr, "%event-stream%")
+		if len(exs) != 1 {
+			t.Fatalf("got %d SSE exchanges, want 1", len(exs))
+		}
+		msgs := allMessages(t, tr, exs[0].id)
+		if len(msgs) != 3 || msgs[0].Payload != "alpha" || msgs[1].Payload != "beta" || msgs[2].Payload != "gamma" {
+			t.Fatalf("SSE messages = %+v, want alpha/beta/gamma", msgs)
+		}
+	})
 }

@@ -12,6 +12,7 @@ interface SubEntry {
   getSince?: () => number;
   onEvent: (event: string, data: unknown) => void;
   onState?: (connected: boolean) => void;
+  lastNotifiedState?: boolean;
 }
 
 const channels = new Map<string, Set<SubEntry>>();
@@ -40,12 +41,20 @@ function sendControl(msg: { op: "sub" | "unsub" | "ping"; channel?: string; sinc
   }
 }
 
+function notifyEntryState(entry: SubEntry, next: boolean) {
+  if (entry.lastNotifiedState === next) return;
+  entry.lastNotifiedState = next;
+  entry.onState?.(next);
+}
+
 function notifyConnection(next: boolean) {
-  if (connected === next) return;
+  const changed = connected !== next;
   connected = next;
-  for (const fn of connListeners) fn(next);
+  if (changed) {
+    for (const fn of connListeners) fn(next);
+  }
   for (const subs of channels.values()) {
-    for (const s of subs) s.onState?.(next);
+    for (const s of subs) notifyEntryState(s, next);
   }
 }
 
@@ -77,6 +86,7 @@ function ensureSocket() {
   try {
     ws = new WebSocket(buildWSUrl());
   } catch {
+    notifyConnection(false);
     scheduleReconnect();
     return;
   }
@@ -156,9 +166,7 @@ function ensureSocket() {
   ws.onclose = handleClose;
   ws.onerror = () => {
     if (socket !== ws) return;
-    for (const subs of channels.values()) {
-      for (const s of subs) s.onState?.(false);
-    }
+    notifyConnection(false);
     try {
       ws.close();
     } catch {
@@ -207,13 +215,16 @@ export function subscribeWS(channel: string, opts: WSSubscribeOpts): () => void 
   set.add(entry);
 
   if (connected) {
-    entry.onState?.(true);
+    notifyEntryState(entry, true);
     if (first) {
       const curSince = entry.getSince ? entry.getSince() : entry.since;
       sendControl({ op: "sub", channel, since: curSince || undefined });
     }
   } else {
     ensureSocket();
+    if (!connected && (!socket || socket.readyState !== WebSocket.CONNECTING)) {
+      notifyEntryState(entry, false);
+    }
   }
 
   let closed = false;

@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // stopProvider ends every streamed call with the given stop reason and no content,
@@ -109,5 +111,44 @@ func TestTerminalTextNamesProviderRefusal(t *testing.T) {
 	summary, _ = terminalText(ctx, &harness.Terminal{Reason: harness.ReasonMaxTurns}, trace)
 	if !strings.Contains(summary, "run budget cap") {
 		t.Fatalf("max_turns relabelled by a refusal stop: %q", summary)
+	}
+}
+
+// Regression test for RT-05: captureRunSession must return the stop reason
+// observed by its internal stopTracker so Worker.execute -> isWorkerRefusal
+// sees provider refusal stop reasons ("refusal" / "content_filter").
+func TestCaptureRunSessionReturnsObservedStopReasonForWorkerRefusal(t *testing.T) {
+	for _, stop := range []string{"refusal", "content_filter"} {
+		rec := llmrec.Wrap(stopProvider{stop: stop}, nil, "model", "profile", "", "", func() bool { return false })
+		s := agentcore.NewSession(agentcore.Options{
+			Provider: rec,
+			Tools:    []actool.CoreTool{},
+		})
+		_, reason, stopReason, err := captureRunSession(context.Background(), s, "probe", nil)
+		s.Close()
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", stop, err)
+		}
+		if stopReason != stop {
+			t.Fatalf("%s: captureRunSession stopReason = %q, want %q", stop, stopReason, stop)
+		}
+		if !isWorkerRefusal(stopReason, reason, err) {
+			t.Fatalf("%s: isWorkerRefusal(%q, %q, nil) = false, want true", stop, stopReason, reason)
+		}
+	}
+
+	// Control: normal end_turn must not be classified as a refusal.
+	rec := llmrec.Wrap(stopProvider{stop: "end_turn"}, nil, "model", "profile", "", "", func() bool { return false })
+	s := agentcore.NewSession(agentcore.Options{
+		Provider: rec,
+		Tools:    []actool.CoreTool{},
+	})
+	_, reason, stopReason, err := captureRunSession(context.Background(), s, "probe", nil)
+	s.Close()
+	if stopReason != "end_turn" {
+		t.Fatalf("stopReason = %q, want end_turn", stopReason)
+	}
+	if isWorkerRefusal(stopReason, reason, err) {
+		t.Fatalf("isWorkerRefusal(%q, %q, nil) = true, want false", stopReason, reason)
 	}
 }

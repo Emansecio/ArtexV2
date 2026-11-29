@@ -97,10 +97,14 @@ export function TaskScopeRulesSection({ taskId }: { taskId: string }) {
   const [editingConId, setEditingConId] = React.useState<string | null>(null);
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
+  const scopeReqSeqRef = React.useRef(0);
+  const constraintsReqSeqRef = React.useRef(0);
 
   const loadScope = React.useCallback(async () => {
+    const seq = ++scopeReqSeqRef.current;
     try {
       const resp = await api.taskScope(taskId);
+      if (seq !== scopeReqSeqRef.current) return;
       setScope(resp.scope);
     } catch {
       // Ignore: without an asset store the endpoint 503s and the scope card stays empty
@@ -108,8 +112,10 @@ export function TaskScopeRulesSection({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   const loadConstraints = React.useCallback(async () => {
+    const seq = ++constraintsReqSeqRef.current;
     try {
       const resp = await api.taskConstraints(taskId);
+      if (seq !== constraintsReqSeqRef.current) return;
       setConstraints(resp.constraints);
     } catch {
       // Ignore: transient error, the next poll retries
@@ -119,10 +125,12 @@ export function TaskScopeRulesSection({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     void loadScope();
     void loadConstraints();
-    const stopPolling = setVisibleInterval(() => {
-      void loadConstraints();
-    }, 5000);
-    return stopPolling;
+    const stopPolling = setVisibleInterval(() => loadConstraints(), 5000);
+    return () => {
+      stopPolling();
+      scopeReqSeqRef.current += 1;
+      constraintsReqSeqRef.current += 1;
+    };
   }, [loadScope, loadConstraints]);
 
   const addConstraint = async () => {
@@ -451,10 +459,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
+  const tokensReqSeqRef = React.useRef(0);
+  const goalsReqSeqRef = React.useRef(0);
 
   const loadTokens = React.useCallback(async () => {
+    const seq = ++tokensReqSeqRef.current;
     try {
       const resp = await api.tokensByModel(taskId);
+      if (seq !== tokensReqSeqRef.current) return;
       setModelTokens(resp.models);
     } catch {
       // Ignore: without PG the endpoint errors and the card stays empty
@@ -462,8 +474,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   const loadGoals = React.useCallback(async () => {
+    const seq = ++goalsReqSeqRef.current;
     try {
       const resp = await api.taskGoals(taskId);
+      if (seq !== goalsReqSeqRef.current) return;
       setGoals(resp.goals);
     } catch {
       // Ignore: transient error, the next poll retries
@@ -607,13 +621,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void load();
     void loadTokens();
     void loadGoals();
-    const stopPolling = setVisibleInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-    }, 3000);
+    const stopPolling = setVisibleInterval(() => Promise.allSettled([load(), loadTokens(), loadGoals()]), 3000);
     return () => {
       cancelled = true;
+      tokensReqSeqRef.current += 1;
+      goalsReqSeqRef.current += 1;
       stopPolling();
     };
   }, [taskId, loadTokens, loadGoals]);
@@ -682,6 +694,81 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           ) : null}
         </CardContent>
       </Card>
+
+      {/* 1.5 Engagement charter (structured round-0 scope & bounds, shown when present) */}
+      {task?.engagement_charter &&
+        (task.engagement_charter.program ||
+          task.engagement_charter.authorization_basis ||
+          (task.engagement_charter.in_scope?.length ?? 0) > 0 ||
+          (task.engagement_charter.out_of_scope?.length ?? 0) > 0 ||
+          (task.engagement_charter.testing_bounds?.length ?? 0) > 0 ||
+          (task.engagement_charter.objectives?.length ?? 0) > 0) && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Engagement charter")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-3 text-sm sm:grid-cols-2">
+              {task.engagement_charter.program ? (
+                <div>
+                  <div className="text-xs text-muted-foreground">{t("Program")}</div>
+                  <div className="mt-0.5 font-medium">{task.engagement_charter.program}</div>
+                </div>
+              ) : null}
+              {task.engagement_charter.authorization_basis ? (
+                <div>
+                  <div className="text-xs text-muted-foreground">{t("Authorization")}</div>
+                  <div className="mt-0.5">{task.engagement_charter.authorization_basis}</div>
+                </div>
+              ) : null}
+              {(task.engagement_charter.in_scope?.length ?? 0) > 0 ? (
+                <div>
+                  <div className="text-xs text-muted-foreground">{t("In scope")}</div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {task.engagement_charter.in_scope!.map((item) => (
+                      <span key={item} className="rounded bg-muted px-2 py-0.5 font-mono text-xs">
+                        {item}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {(task.engagement_charter.out_of_scope?.length ?? 0) > 0 ? (
+                <div>
+                  <div className="text-xs text-muted-foreground">{t("Out of scope")}</div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {task.engagement_charter.out_of_scope!.map((item) => (
+                      <span key={item} className="rounded bg-destructive/10 px-2 py-0.5 font-mono text-xs text-destructive">
+                        {item}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {(task.engagement_charter.testing_bounds?.length ?? 0) > 0 ? (
+                <div className="sm:col-span-2">
+                  <div className="text-xs text-muted-foreground">{t("Testing bounds")}</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs">
+                    {task.engagement_charter.testing_bounds!.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {(task.engagement_charter.objectives?.length ?? 0) > 0 ? (
+                <div className="sm:col-span-2">
+                  <div className="text-xs text-muted-foreground">{t("Objectives")}</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs">
+                    {task.engagement_charter.objectives!.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
+        )}
 
       {/* 2. Blocked intents — immediate action when failures occur */}
       {blocked.length > 0 && (
@@ -1090,10 +1177,14 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const [editKind, setEditKind] = React.useState<AssetInterceptKind>("fuzzy_domain");
   const [editPattern, setEditPattern] = React.useState("");
   const [editNote, setEditNote] = React.useState("");
+  const rulesReqSeqRef = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const seq = ++rulesReqSeqRef.current;
     try {
-      setRules(await api.taskInterceptRules(taskId));
+      const rows = await api.taskInterceptRules(taskId);
+      if (seq !== rulesReqSeqRef.current) return;
+      setRules(rows);
     } catch {
       // Ignore transient errors
     }
@@ -1101,6 +1192,9 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     void load();
+    return () => {
+      rulesReqSeqRef.current += 1;
+    };
   }, [load]);
 
   async function add() {

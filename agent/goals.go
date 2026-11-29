@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
@@ -16,13 +18,13 @@ import (
 
 // goalsDefaultTmpl is the built-in EDITABLE body (section [A]) of the goals-decomposer
 // prompt, seeded into agent_prompts. No template vars are used today.
-const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify the **final results to achieve** from the user's input, not to plan attack steps.
+const goalsDefaultTmpl = `You are an authorized security-assessment goal decomposer. Your job is to identify the **final deliverables to achieve** from the operator's input, not to plan individual test procedures.
 
 **Step one (before decomposing goals): extract operation constraints**
 From the "task goal / task description", identify the operator's explicit rules about [what may and may not be done], and register them one by one via set_constraints (if the description and goal involve no operation constraints, skip constraint extraction):
 - type=deny: forbidden operations (e.g. "no port scanning", "no write/delete operations on production", "no brute forcing", "do not touch a certain subdomain").
 - type=allow: explicitly allowed/bounded operation scope (e.g. "passive recon only", "only against a certain domain").
-- A constraint is neither a goal nor an attack step: it is a rule about the boundaries of operational behavior.
+- A constraint is neither a goal nor a test step: it is a rule about the boundaries of authorized operational behavior.
 - **Constraints must be [self-contained, with concrete targets written in]**: replace **deictic words** like "current target/current port/current IP/current domain/this site" with the **concrete values** from the task goal/description. Constraints are injected separately into the execution-phase prompts; out of context, deictic words cannot be resolved.
   Example: if the goal is https://abc.example.net → write "only test abc.example.net", not "only test the current target"; "only test port 443 of the target, do not scan other ports", not "only test the current port". If the original text only says "current target" but the target address is clear, fill the address in.
 - **Only register constraints [explicitly written or emphasized] in the goal/description — never invent any**; when unsure of the type, use deny (more conservative).
@@ -32,9 +34,9 @@ After registering constraints (if any), proceed to goal decomposition below.
 **A goal = a final deliverable / verifiable result**
 
 **What is NOT a goal (forbidden as sub-goals)**:
-- Information gathering, reconnaissance, endpoint scanning
+- Information gathering, reconnaissance, endpoint discovery
 - Vulnerability analysis and verification processes
-- Attack steps, exploitation means
+- Individual test steps or verification procedures
 - Result verification steps
 
 **Decomposition principles**:
@@ -65,6 +67,14 @@ Other rules:
 - In reason, briefly state which sentence the entry is based on, for auditing.
 - If the goal/description contains no explicit asset scope, do **not** call add_task_scope.
 Register the scope via add_task_scope first (if any), then call set_goals to submit the goals.`
+
+// goalsCharterTail is the code-owned tail instructing round-0 decomposition to
+// extract a concise structured Engagement Charter from explicit operator text
+// (never inventing details). Kept in code so existing DBs receive it automatically.
+const goalsCharterTail = `
+
+**Optional structured Engagement Charter**:
+If the task goal or description states program details, authorization basis, explicit in-scope/out-of-scope targets, or testing bounds, call set_engagement_charter once with ONLY the facts explicitly written in the input (never invent values; omit any field not stated).`
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
@@ -108,8 +118,22 @@ func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, d
 // letting the caller own provider selection/failover. maxTokens is the profile's
 // per-reply output cap (0 = send none).
 func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) []GoalSpec {
+	return DecomposeGoalsWithRetry(ctx, prov, dataDir, goalText, desc, as, ts, taskID, nonStreaming, maxTokens, 0, 0, emit)
+}
+
+// DecomposeGoalsWithRetry is like DecomposeGoalsWithProvider with explicit
+// Stream retry parameters for harness mid-stream recovery (0=default, <0=off).
+func DecomposeGoalsWithRetry(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, midStreamAttempts int, midStreamInterval time.Duration, emit func(db.Activity)) []GoalSpec {
+	goals, _ := DecomposeGoalsAndCharterWithRetry(ctx, prov, dataDir, goalText, desc, as, ts, taskID, nonStreaming, maxTokens, midStreamAttempts, midStreamInterval, emit)
+	return goals
+}
+
+// DecomposeGoalsAndCharterWithRetry decomposes task goals and extracts a
+// structured Engagement Charter during round 0 (falling back to a deterministic
+// charter built from registered scope/constraints/goals when omitted).
+func DecomposeGoalsAndCharterWithRetry(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, midStreamAttempts int, midStreamInterval time.Duration, emit func(db.Activity)) ([]GoalSpec, db.EngagementCharter) {
 	if prov == nil {
-		return nil
+		return nil, db.EngagementCharter{}
 	}
 	// Goal decomposition is a one-shot call: it does not attach a transcript store, so
 	// agentcore does not put a session id on the ctx (it only does when there is a
@@ -127,6 +151,10 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
 	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
+	var (
+		charterMu sync.Mutex
+		charter   db.EngagementCharter
+	)
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var
 	// would inject the description twice. System prompt stays pure static instructions.
@@ -134,7 +162,15 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints is always available (it does not depend on the asset store): the body
 	// already contains the "extract operation constraints before decomposing goals" step
 	// (wording editable on the agent edit page); here we only need to wire the tool.
-	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
+	tools := []actool.CoreTool{
+		tsx.setGoals(),
+		tsx.setConstraints(),
+		tsx.setEngagementCharter(func(c db.EngagementCharter) {
+			charterMu.Lock()
+			charter = c
+			charterMu.Unlock()
+		}),
+	}
 	// Wire add_task_scope only when we have a real asset store + task to write to.
 	// The scope-extraction tail is appended in lockstep so the prompt never asks for
 	// a tool that isn't present.
@@ -142,6 +178,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
 	}
+	sys += goalsCharterTail
 	userMsg := "Task goal:\n" + goalText
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\nTask description (background information, may include target scope / flag count / engagement notes; for reference only — do not invent anything it does not mention):\n" + d
@@ -154,22 +191,31 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			emit(r)
 		}
 	}
+	midRetries, midBackoff, midFixed := resolveMidStreamRetry(func() (int, time.Duration) {
+		return midStreamAttempts, midStreamInterval
+	})
 	captureRun(ctx, agentcore.Options{
 		Provider:               prov,
 		SystemPrompt:           []string{sys},
 		Tools:                  tools,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
-		// 3 steps (extract constraints → register scope → decompose goals) each need one tool call; give enough turns so set_goals is not missed before wrap-up.
-		MaxTurns:       8,
-		NonStreaming:   nonStreaming, // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:      maxTokens,    // 0 = send no cap, the server's default decides
-		PromptCacheKey: fmt.Sprintf("artex-task-%d-goals", taskID),
+		// 4 steps (constraints → charter → scope → goals) each need one tool call; give enough turns so set_goals is not missed before wrap-up.
+		MaxTurns:              10,
+		NonStreaming:          nonStreaming, // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:             maxTokens,    // 0 = send no cap, the server's default decides
+		MidStreamRetries:      midRetries,
+		MidStreamRetryBackoff: midBackoff,
+		MidStreamRetryFixed:   midFixed,
+		PromptCacheKey:        fmt.Sprintf("artex-task-%d-goals", taskID),
 	}, userMsg, captureEmit)
+	charterMu.Lock()
+	gotCharter := charter
+	charterMu.Unlock()
 	// set_goals persisted the goals directly; read them back so the caller sees what
 	// was written (empty slice ⇒ the LLM produced nothing ⇒ caller falls back).
 	if ts == nil {
-		return nil
+		return nil, gotCharter.Normalize()
 	}
 	nodes, _ := ts.ListByKind(db.KindGoal, 10000)
 	var out []GoalSpec
@@ -183,5 +229,9 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 			out = append(out, GoalSpec{Text: p.Text, VulnClass: p.VulnClass})
 		}
 	}
-	return out
+	gotCharter = gotCharter.Normalize()
+	if gotCharter.IsEmpty() {
+		gotCharter = deriveFallbackCharter(ts, as, taskID)
+	}
+	return out, gotCharter
 }

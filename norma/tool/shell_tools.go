@@ -20,15 +20,22 @@ func ShellSessionTools() []CoreTool {
 	return []CoreTool{NewShellOpen(), NewShellSend(), NewShellRead(), NewShellClose(), NewShellList()}
 }
 
-func sessTool(name, desc string, schema map[string]any, readOnly bool, run func(context.Context, json.RawMessage, *ToolContext) (Result, error)) CoreTool {
+func sessTool(name, desc string, schema map[string]any, readOnly bool, perms func(context.Context, json.RawMessage, permission.Context) permission.Decision, run func(context.Context, json.RawMessage, *ToolContext) (Result, error)) CoreTool {
+	if perms == nil {
+		if readOnly {
+			perms = allowReadOnly
+		} else {
+			perms = func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+				return permission.AskUser("interactive shell: " + name)
+			}
+		}
+	}
 	return Build(Spec{
 		Name: name, Description: desc, Schema: schema,
-		ReadOnly:   func(json.RawMessage) bool { return readOnly },
-		Concurrent: func(json.RawMessage) bool { return readOnly },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: run,
+		ReadOnly:    func(json.RawMessage) bool { return readOnly },
+		Concurrent:  func(json.RawMessage) bool { return readOnly },
+		Permissions: perms,
+		Run:         run,
 	})
 }
 
@@ -86,7 +93,7 @@ func NewShellOpen() CoreTool {
 		"quiet_ms":         intProp("optional: milliseconds of silence that count as complete (default 8000)"),
 		"startup_grace_ms": intProp("optional: startup grace in milliseconds, during which silence detection does not trigger (default 15000)"),
 	}, "command")
-	return sessTool("shell_open", desc, schema, false, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessTool("shell_open", desc, schema, false, bashPermissions, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
@@ -147,7 +154,7 @@ func NewShellOpen() CoreTool {
 		quiet, grace := ms(a.QuietMs, sessDefQuietMs), ms(a.StartupGraceMs, sessDefGraceMs)
 		switch mode {
 		case "interactive":
-			by := s.waitComplete(ctx, quiet, grace, ms(0, sessWaitCapMs), pr, "")
+			by := s.waitComplete(ctx, 0, quiet, grace, ms(0, sessWaitCapMs), pr, "")
 			out, cur, _ := s.readSince(0, 0, sessDefReadByte*4, false)
 			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": out, "cursor": cur, "running": s.running()})
 		case "dispatch":
@@ -177,7 +184,7 @@ func NewShellSend() CoreTool {
 		"quiet_ms":     intProp("optional: silence threshold in milliseconds (default 8000)"),
 		"timeout_ms":   intProp("optional: hard timeout for wait in milliseconds (default 120000)"),
 	}, "session_id")
-	return sessTool("shell_send", desc, schema, false, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessTool("shell_send", desc, schema, false, nil, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
@@ -202,7 +209,7 @@ func NewShellSend() CoreTool {
 		if !s.running() {
 			return Errorf("session has ended (exit " + fmtExit(s.exit()) + "); use shell_read to read the tail of the output, or shell_close"), nil
 		}
-		before := s.total
+		before := s.totalBytes()
 		// build & write input in order: text, submit(\r), keys, hex, paste
 		var payload []byte
 		if a.Text != "" {
@@ -229,7 +236,7 @@ func NewShellSend() CoreTool {
 		if len(payload) == 0 {
 			return Errorf("nothing to send (give at least one of text/submit/keys/hex/paste)"), nil
 		}
-		if _, err := s.ptmx.Write(payload); err != nil {
+		if _, err := s.writeInput(payload); err != nil {
 			return Errorf("write failed: " + err.Error()), nil
 		}
 		wait := a.Wait == nil || *a.Wait
@@ -242,7 +249,7 @@ func NewShellSend() CoreTool {
 				pr = re
 			}
 		}
-		by := s.waitComplete(ctx, ms(a.QuietMs, sessDefQuietMs), 0, ms(a.TimeoutMs, sessWaitCapMs), pr, "")
+		by := s.waitComplete(ctx, before, ms(a.QuietMs, sessDefQuietMs), 0, ms(a.TimeoutMs, sessWaitCapMs), pr, "")
 		out, cur, omitted := s.readSince(before, 0, sessDefReadByte, false)
 		return jsonResult(map[string]any{"session_id": s.id, "output": out, "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
 	})
@@ -260,7 +267,7 @@ func NewShellRead() CoreTool {
 		"drain":        boolProp("stream: true = return the whole raw stream since the last read (ignores the limits)"),
 	}, "session_id")
 	// per-session read cursor kept here (tool-side) so unspecified reads continue.
-	return sessTool("shell_read", desc, schema, true, func(_ context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessTool("shell_read", desc, schema, true, nil, func(_ context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
@@ -309,7 +316,7 @@ func NewShellRead() CoreTool {
 // NewShellClose closes a session.
 func NewShellClose() CoreTool {
 	schema := obj(map[string]any{"session_id": strProp("session id")}, "session_id")
-	return sessTool("shell_close", "Close an interactive session (kills the process and releases the PTY).", schema, false, func(_ context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessTool("shell_close", "Close an interactive session (kills the process and releases the PTY).", schema, false, nil, func(_ context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
@@ -333,7 +340,7 @@ func NewShellClose() CoreTool {
 
 // NewShellList lists sessions.
 func NewShellList() CoreTool {
-	return sessTool("shell_list", "List all current interactive sessions and their status.", obj(map[string]any{}), true, func(_ context.Context, _ json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessTool("shell_list", "List all current interactive sessions and their status.", obj(map[string]any{}), true, nil, func(_ context.Context, _ json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil

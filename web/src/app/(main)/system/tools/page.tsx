@@ -341,7 +341,7 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
         )}
         {tool.deferred && (
           <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-            {t("deferred")}
+            {t("on demand")}
           </Badge>
         )}
         {!tool.enabled && (
@@ -779,7 +779,7 @@ function CustomToolDialog({
                 </div>
                 <label className="mt-4 flex items-center gap-2 text-sm">
                   <Checkbox checked={ex.use_recording_proxy} onCheckedChange={(v) => setEx({ ...ex, use_recording_proxy: !!v })} />
-                  {t("Use recording proxy")}
+                  {t("Record traffic via local proxy")}
                 </label>
               </div>
             </div>
@@ -825,7 +825,8 @@ function CustomToolDialog({
             </label>
             {kind !== "shell" && (
               <label className="flex items-center gap-2 text-sm">
-                <Switch checked={deferred} onCheckedChange={setDeferred} /> {t("deferred (enable only for many rarely-used tools)")}
+                <Switch checked={deferred} onCheckedChange={setDeferred} />{" "}
+                {t("Load on demand (save prompt tokens for rarely used tools)")}
               </label>
             )}
           </div>

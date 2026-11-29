@@ -15,35 +15,38 @@ import { api } from "@/lib/api";
 import type { NoiseProfileName, NoiseStatus } from "@/lib/types";
 
 // Mirrors egress.Profiles in egress/egress.go; the jitter of one send is
-// min(Jitter/RPS, 250 ms).
-const profiles: { value: NoiseProfileName; label: string; limits: string }[] = [
-  { value: "off", label: t("Off"), limits: t("Off: requests and their timing are unchanged, and nothing is counted.") },
-  {
-    value: "quiet",
-    label: t("Quiet"),
-    limits: t(
-      "2 req/s per host (burst 4), 1 in flight per host, 8 overall, jitter up to 250 ms, identical GETs of a task cached 60 s, up to 3 retries on 429/503.",
-    ),
-  },
-  {
-    value: "balanced",
-    label: t("Balanced"),
-    limits: t(
-      "5 req/s per host (burst 10), 2 in flight per host, 16 overall, jitter up to 40 ms, identical GETs of a task cached 30 s, up to 3 retries on 429/503.",
-    ),
-  },
-  {
-    value: "aggressive",
-    label: t("Aggressive"),
-    limits: t(
-      "20 req/s per host (burst 40), 4 in flight per host, 32 overall, jitter up to 5 ms, identical GETs of a task cached 10 s, up to 2 retries on 429/503.",
-    ),
-  },
-];
+// min(Jitter/RPS, 250 ms). Evaluated at render time so locale changes apply.
+function getProfiles(): { value: NoiseProfileName; label: string; limits: string }[] {
+  return [
+    { value: "off", label: t("Off"), limits: t("Off: full speed, no throttling or request counting.") },
+    {
+      value: "quiet",
+      label: t("Quiet"),
+      limits: t(
+        "2 req/s per host (burst 4), 1 in flight per host, 8 overall, jitter up to 250 ms, identical GETs of a task cached 60 s, up to 3 retries on 429/503.",
+      ),
+    },
+    {
+      value: "balanced",
+      label: t("Balanced"),
+      limits: t(
+        "5 req/s per host (burst 10), 2 in flight per host, 16 overall, jitter up to 40 ms, identical GETs of a task cached 30 s, up to 3 retries on 429/503.",
+      ),
+    },
+    {
+      value: "aggressive",
+      label: t("Aggressive"),
+      limits: t(
+        "20 req/s per host (burst 40), 4 in flight per host, 32 overall, jitter up to 5 ms, identical GETs of a task cached 10 s, up to 2 retries on 429/503.",
+      ),
+    },
+  ];
+}
 
 // NoiseProfileCard sets the target noise profile and shows the per-host
 // counters of the current minute.
 export function NoiseProfileCard() {
+  const profiles = getProfiles();
   const [status, setStatus] = React.useState<NoiseStatus | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -80,12 +83,22 @@ export function NoiseProfileCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <GaugeIcon className="size-4" />
-          {t("Target noise")}
+          {t("Target request pacing")}
         </CardTitle>
         <CardDescription>
           {t(
-            "Paces the requests ARTEX itself sends to targets (WebFetch, http custom tools, the enrich probe) and sets the low-and-slow guidance in agent prompts. With traffic capture on, Bash commands that use the proxy (curl, wget, python-requests…) are paced too, by rate and jitter only: the in-flight, cache and retry limits apply to ARTEX's own requests. Raw scanners such as nmap, and commands that bypass the proxy, are not paced; this is best effort, not a security boundary. This setting takes precedence over ARTEX_NOISE_PROFILE and applies to the next request.",
+            "Throttles request speed to targets to reduce load and avoid WAF blocks, and tells agents how aggressively to probe. Applies immediately to the next request.",
           )}
+          <details className="mt-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+              {t("Details")}
+            </summary>
+            <p className="mt-1">
+              {t(
+                "Limits ARTEX's own requests (WebFetch, HTTP tools, probes) by rate, concurrency, GET cache, and retries. With traffic capture on, proxied Bash tools (curl, wget, python) are also rate-limited. Raw scanners like nmap and direct connections are not throttled — best-effort pacing, not a hard security limit.",
+              )}
+            </p>
+          </details>
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -147,7 +160,9 @@ export function NoiseProfileCard() {
           </Table>
         ) : (
           <p className="text-muted-foreground text-sm">
-            {status?.profile === "off" ? t("Off counts no request.") : t("No paced request yet.")}
+            {status?.profile === "off"
+              ? t("Request counting is disabled while pacing is off.")
+              : t("No paced request yet.")}
           </p>
         )}
       </CardContent>

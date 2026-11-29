@@ -43,7 +43,7 @@ import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { setVisibleInterval } from "@/lib/polling";
+import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import { t } from "@/i18n";
 
 const PAGE_SIZES = [25, 50, 100, 200];
@@ -370,14 +370,20 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [addOpen, setAddOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
-  const assetsRequestRef = React.useRef(0);
+  const [loadGate] = React.useState(createLatestRequestGate);
   const dslMode = query.trim() !== "";
 
   React.useEffect(() => {
+    void taskId;
     setPage(0);
     setRows([]);
+    setTotal(0);
+    setCounts({});
+    setQuery("");
+    setDslError("");
+    setRemoveTarget(null);
     setLoaded(false);
-  }, []);
+  }, [taskId]);
 
   // Switching type tabs resets the search (DSL fields differ per type; matches
   // the global asset view).
@@ -393,11 +399,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
-    let active = true;
     const dsl = query.trim();
-    const request = ++assetsRequestRef.current;
-    const load = async () => {
-      setLoading(true);
+    const load = async (opts?: { background?: boolean }) => {
+      const seq = loadGate.begin(opts);
+      if (seq === null) return;
+      if (!opts?.background) setLoading(true);
       try {
         // The search always stays within this task's assets: taskAssets and
         // searchTaskAssets both pin task_id server-side.
@@ -407,23 +413,25 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             : api.taskAssets(taskId, tab, size, page * size),
           api.assetCounts(taskId),
         ]);
-        if (!active || assetsRequestRef.current !== request) return;
+        if (!loadGate.isCurrent(seq)) return;
         setRows(current.assets);
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         setDslError("");
       } catch (reason) {
-        if (!active || assetsRequestRef.current !== request) return;
-        const message = String((reason as Error)?.message ?? reason);
-        if (dsl) {
-          setDslError(message);
-          setRows([]);
-          setTotal(0);
-        } else {
-          toast.error(t("Failed to load task assets: {error}", { error: message }));
+        if (!loadGate.isCurrent(seq)) return;
+        if (!opts?.background) {
+          const message = String((reason as Error)?.message ?? reason);
+          if (dsl) {
+            setDslError(message);
+            setRows([]);
+            setTotal(0);
+          } else {
+            toast.error(t("Failed to load task assets: {error}", { error: message }));
+          }
         }
       } finally {
-        if (active && assetsRequestRef.current === request) {
+        if (loadGate.finish(seq)) {
           setLoading(false);
           setLoaded(true);
         }
@@ -431,13 +439,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     };
     // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
     const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const stopPolling = setVisibleInterval(() => void load(), 10_000);
+    const stopPolling = setVisibleInterval(() => load({ background: true }), 10_000);
     return () => {
-      active = false;
       clearTimeout(debounce);
       stopPolling();
+      loadGate.reset();
     };
-  }, [page, query, refreshKey, size, tab, taskId]);
+  }, [loadGate, page, query, refreshKey, size, tab, taskId]);
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);

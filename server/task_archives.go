@@ -72,6 +72,7 @@ func (s *Server) startTaskArchiveWorker() {
 		log.Printf("[task-archive] worker disabled because startup recovery is incomplete")
 		return
 	}
+	ctx := s.ctx
 	s.remoteJournalDirty.Store(true)
 	s.archiveWG.Add(1)
 	go func() {
@@ -79,11 +80,14 @@ func (s *Server) startTaskArchiveWorker() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
-			if err := s.runOneTaskArchiveJob(); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.runOneTaskArchiveJobWithContext(ctx); err != nil {
 				log.Printf("[task-archive] worker: %v", err)
 			}
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-s.archiveWake:
 			case <-ticker.C:
@@ -104,8 +108,12 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	if s.ctx.Err() != nil {
-		return s.ctx.Err()
+	return s.runOneTaskArchiveJobWithContext(s.ctx)
+}
+
+func (s *Server) runOneTaskArchiveJobWithContext(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	// Retry deferred remote cleanup only when startup or a prior failure
 	// marked remote journals as dirty, avoiding idle directory scans.
@@ -115,7 +123,7 @@ func (s *Server) runOneTaskArchiveJob() error {
 			log.Printf("[task-archive] deferred object cleanup: %v", err)
 		}
 	}
-	job, err := s.m.pg.ClaimTaskArchiveJob(s.ctx)
+	job, err := s.m.pg.ClaimTaskArchiveJob(ctx)
 	if err != nil || job == nil {
 		return err
 	}

@@ -167,10 +167,10 @@ func (d *DB) InsertLLMRecord(r *LLMRecord) error {
 	_, err := d.Exec(`
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
+		utf8Clean(r.Model), nullIfEmpty(utf8Clean(r.ProfileName)), utf8Clean(r.SessionID), nullIfEmpty(utf8Clean(r.TaskID)), nullIfEmpty(utf8Clean(r.Worker)),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
-		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
-		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+		utf8Clean(r.Status), nullIfEmpty(utf8Clean(r.Error)), nullIfEmpty(utf8Clean(r.RequestBody)), nullIfEmpty(utf8Clean(r.ResponseBody)),
+		nullIfEmpty(utf8Clean(r.RawRequest)), nullIfEmpty(utf8Clean(r.RawResponse)))
 	return err
 }
 

@@ -142,13 +142,22 @@ func startReporter() {
 	})
 }
 
+const (
+	defaultMaxCachedFlights = 256
+	defaultMaxCachedBytes   = 32 << 20
+)
+
 // Governor holds the per-host state and the per-task response cache.
 type Governor struct {
-	p       Profile
-	global  chan struct{}
-	mu      sync.Mutex
-	hosts   map[string]*hostState
-	flights map[string]*flight
+	p                Profile
+	global           chan struct{}
+	mu               sync.Mutex
+	hosts            map[string]*hostState
+	flights          map[string]*flight
+	cachedEntries    int
+	cachedBytes      int
+	maxCachedEntries int
+	maxCachedBytes   int
 }
 
 type hostState struct {
@@ -161,10 +170,11 @@ type hostState struct {
 }
 
 type flight struct {
-	done chan struct{}
-	val  any
-	err  error
-	exp  time.Time // zero until cached
+	done  chan struct{}
+	val   any
+	err   error
+	exp   time.Time // zero until cached
+	bytes int       // cached payload size when exp is non-zero
 }
 
 // New builds a Governor for p.
@@ -283,10 +293,12 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// report returns one noise line per active host and starts a new minute.
+// report returns one noise line per active host, starts a new minute, and
+// sweeps expired response-cache entries so idle governors release memory.
 func (g *Governor) report() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.sweepExpiredFlightsLocked(time.Now())
 	var out []string
 	for key, h := range g.hosts {
 		if h.sent == 0 && h.dupes == 0 {
@@ -332,15 +344,78 @@ func (g *Governor) Snapshot() []HostNoise {
 
 var errNotShared = errors.New("egress: response not shared")
 
+func (g *Governor) cacheLimits() (int, int) {
+	entries := g.maxCachedEntries
+	if entries <= 0 {
+		entries = defaultMaxCachedFlights
+	}
+	maxBytes := g.maxCachedBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxCachedBytes
+	}
+	return entries, maxBytes
+}
+
+func cachedValueSize(v any) int {
+	switch x := v.(type) {
+	case *stored:
+		if x != nil {
+			return len(x.body)
+		}
+	case []byte:
+		return len(x)
+	case string:
+		return len(x)
+	}
+	return 0
+}
+
+func (g *Governor) deleteFlightLocked(k string, f *flight) {
+	delete(g.flights, k)
+	if f != nil && !f.exp.IsZero() {
+		g.cachedEntries--
+		g.cachedBytes -= f.bytes
+	}
+}
+
+func (g *Governor) sweepExpiredFlightsLocked(now time.Time) {
+	for k, o := range g.flights {
+		if !o.exp.IsZero() && now.After(o.exp) {
+			g.deleteFlightLocked(k, o)
+		}
+	}
+}
+
+func (g *Governor) evictOldestCachedLocked() bool {
+	var oldestKey string
+	var oldest *flight
+	for k, o := range g.flights {
+		if o.exp.IsZero() {
+			continue
+		}
+		if oldest == nil || o.exp.Before(oldest.exp) {
+			oldestKey = k
+			oldest = o
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	g.deleteFlightLocked(oldestKey, oldest)
+	return true
+}
+
 // share runs fn once for the concurrent callers of key and keeps its value for
 // the ttl fn returns. A caller that waited on a flight that failed for a reason
 // of the leader's own (its context, a response too large to share) runs fn
 // itself, uncached; fn paces its own send (transport.send goes through
 // acquire), so that request is paced like any other.
 func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, time.Duration, error)) (any, error) {
+	now := time.Now()
 	g.mu.Lock()
 	f := g.flights[key]
-	if f != nil && !f.exp.IsZero() && time.Now().After(f.exp) {
+	if f != nil && !f.exp.IsZero() && now.After(f.exp) {
+		g.deleteFlightLocked(key, f)
 		f = nil
 	}
 	if f != nil {
@@ -361,18 +436,31 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 		return f.val, f.err
 	}
 	f = &flight{done: make(chan struct{})}
+	g.sweepExpiredFlightsLocked(now)
 	g.flights[key] = f
-	for k, o := range g.flights {
-		if !o.exp.IsZero() && time.Now().After(o.exp) {
-			delete(g.flights, k)
-		}
-	}
 	g.mu.Unlock()
 	v, ttl, err := fn()
 	f.val, f.err = v, err
 	g.mu.Lock()
-	if err == nil && ttl > 0 {
-		f.exp = time.Now().Add(ttl)
+	if err == nil && ttl > 0 && g.flights[key] == f {
+		doneAt := time.Now()
+		g.sweepExpiredFlightsLocked(doneAt)
+		maxEntries, maxBytes := g.cacheLimits()
+		sz := cachedValueSize(v)
+		if sz <= maxBytes {
+			for (g.cachedEntries >= maxEntries || g.cachedBytes+sz > maxBytes) && g.evictOldestCachedLocked() {
+			}
+			if g.cachedEntries < maxEntries && g.cachedBytes+sz <= maxBytes {
+				f.exp = doneAt.Add(ttl)
+				f.bytes = sz
+				g.cachedEntries++
+				g.cachedBytes += sz
+			} else {
+				delete(g.flights, key)
+			}
+		} else {
+			delete(g.flights, key)
+		}
 	} else if g.flights[key] == f {
 		delete(g.flights, key)
 	}

@@ -341,7 +341,11 @@ func (s *Server) toolInstallSkill() actool.CoreTool {
 				if !a.Overwrite {
 					return actool.Errorf("skill already exists: " + skillName + " (set overwrite=true to replace)"), nil
 				}
-				if err := os.WriteFile(filepath.Join(target, "SKILL.md"), data, 0o644); err != nil {
+				skillExists, fileCP, err := resolveSkillFile(s.skillDir, skillName, "SKILL.md")
+				if err != nil || !skillExists || fileCP.realPath == fileCP.realRoot {
+					return actool.Errorf("invalid skill path"), nil
+				}
+				if err := os.WriteFile(fileCP.realPath, data, 0o644); err != nil {
 					return actool.Errorf(safeFSErr(err)), nil
 				}
 				return actool.Text("skill updated: " + skillName), nil
@@ -542,27 +546,29 @@ func enabledWord(b bool) string {
 // ---- MCP ----
 
 type mcpToolInput struct {
-	ID        int64           `json:"id"`
-	Name      string          `json:"name"`
-	Transport string          `json:"transport"`
-	Command   string          `json:"command"`
-	Args      json.RawMessage `json:"args"`
-	Env       json.RawMessage `json:"env"`
-	URL       string          `json:"url"`
-	Enabled   *bool           `json:"enabled"`
-	Insecure  *bool           `json:"insecure"`
+	ID             int64           `json:"id"`
+	Name           string          `json:"name"`
+	Transport      string          `json:"transport"`
+	Command        string          `json:"command"`
+	Args           json.RawMessage `json:"args"`
+	Env            json.RawMessage `json:"env"`
+	URL            string          `json:"url"`
+	Enabled        *bool           `json:"enabled"`
+	Insecure       *bool           `json:"insecure"`
+	TimeoutSeconds *int            `json:"timeout_seconds"`
 }
 
 func mcpSchema(withID bool) map[string]any {
 	props := map[string]any{
-		"name":      strParam("MCP server name"),
-		"transport": strParam("stdio | http / sse"),
-		"command":   strParam("launch command for stdio (e.g. npx)"),
-		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "array of command arguments"},
-		"env":       map[string]any{"type": "object", "description": "environment variables {KEY:VALUE}"},
-		"url":       strParam("URL for http/sse"),
-		"enabled":   map[string]any{"type": "boolean", "description": "whether enabled (default true)"},
-		"insecure":  map[string]any{"type": "boolean", "description": "http: skip TLS certificate verification (set true for self-signed certificates, default false)"},
+		"name":            strParam("MCP server name"),
+		"transport":       strParam("stdio | http / sse"),
+		"command":         strParam("launch command for stdio (e.g. npx)"),
+		"args":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "array of command arguments"},
+		"env":             map[string]any{"type": "object", "description": "environment variables {KEY:VALUE}"},
+		"url":             strParam("URL for http/sse"),
+		"enabled":         map[string]any{"type": "boolean", "description": "whether enabled (default true)"},
+		"insecure":        map[string]any{"type": "boolean", "description": "http: skip TLS certificate verification (set true for self-signed certificates, default false)"},
+		"timeout_seconds": map[string]any{"type": "integer", "description": "per-call timeout in seconds (optional; preserves existing timeout on update)"},
 	}
 	required := []string{"name", "transport"}
 	if withID {
@@ -581,9 +587,14 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 	if a.Insecure != nil {
 		insecure = *a.Insecure
 	}
+	timeoutSeconds := 0
+	if a.TimeoutSeconds != nil {
+		timeoutSeconds = *a.TimeoutSeconds
+	}
 	return &db.MCPServer{
 		ID: a.ID, Name: a.Name, Transport: a.Transport, Command: a.Command,
 		Args: a.Args, Env: a.Env, URL: a.URL, Enabled: enabled, Insecure: insecure,
+		TimeoutSeconds: timeoutSeconds,
 	}
 }
 
@@ -597,10 +608,18 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport are required"), nil
 			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
+			row := a.toDB()
+			if err := unmaskMCPEnv(s.m.pg, row); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id, err := s.m.pg.SaveMCP(row)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if s.mcpPool != nil {
+				s.mcpPool.Invalidate(id)
+			}
+			invalidateMCPHealthCache(id)
 			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
 		})
 }
@@ -614,8 +633,32 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 			if a.ID == 0 {
 				return actool.Errorf("id is required"), nil
 			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+			var prev *db.MCPServer
+			if all, err := s.m.pg.ListMCP(); err == nil {
+				for _, cur := range all {
+					if cur.ID == a.ID {
+						prev = cur
+						break
+					}
+				}
+			}
+			row := a.toDB()
+			if a.TimeoutSeconds == nil && prev != nil {
+				row.TimeoutSeconds = prev.TimeoutSeconds
+			}
+			if err := unmaskMCPEnv(s.m.pg, row); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			configChanged := mcpConfigChanged(prev, row)
+			if _, err := s.m.pg.SaveMCP(row); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if s.mcpPool != nil {
+				s.mcpPool.Invalidate(a.ID)
+			}
+			invalidateMCPHealthCache(a.ID)
+			if configChanged {
+				_ = s.m.pg.SaveMCPTools(a.ID, nil)
 			}
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})

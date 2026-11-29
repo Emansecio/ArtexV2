@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -714,5 +715,77 @@ func TestListTasksOrderByIDDesc(t *testing.T) {
 	// Newest (largest id) first.
 	if seen[0] != ids[2] || seen[1] != ids[1] || seen[2] != ids[0] {
 		t.Fatalf("order=%v, want descending %v", seen, []int64{ids[2], ids[1], ids[0]})
+	}
+}
+
+// TestUpdateTaskTextsSyncsExplorationOriginAndGraphVersion verifies DB2-03:
+// UpdateTaskTexts atomically updates tasks, explorations, and the origin fact
+// node payload in exploration_nodes, and bumps graphVer after commit.
+func TestUpdateTaskTextsSyncsExplorationOriginAndGraphVersion(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	oldDesc := "inspect data/drafts/uuid-1/uploads/spec.txt"
+	oldGoal := "verify data/drafts/uuid-1/uploads/goal.txt"
+	tk, err := d.CreateTask(oldDesc, oldGoal, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(tk.ID)) })
+
+	newDesc := fmt.Sprintf("inspect data/tasks/%d/uploads/spec.txt", tk.ID)
+	newGoal := fmt.Sprintf("verify data/tasks/%d/uploads/goal.txt", tk.ID)
+	verBefore := d.GraphVersion()
+	if err := d.UpdateTaskTexts(tk.ID, newDesc, newGoal); err != nil {
+		t.Fatalf("UpdateTaskTexts: %v", err)
+	}
+	if verAfter := d.GraphVersion(); verAfter <= verBefore {
+		t.Fatalf("GraphVersion did not bump: before=%d after=%d", verBefore, verAfter)
+	}
+
+	got, err := d.GetTask(tk.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetTask: got=%+v err=%v", got, err)
+	}
+	if got.Description != newDesc || got.Goal != newGoal {
+		t.Fatalf("tasks row not updated: desc=%q goal=%q", got.Description, got.Goal)
+	}
+
+	var expDesc, expGoal string
+	if err := d.QueryRow(`SELECT description, goal FROM explorations WHERE id=$1`, tk.ExplorationID).Scan(&expDesc, &expGoal); err != nil {
+		t.Fatal(err)
+	}
+	if expDesc != newDesc || expGoal != newGoal {
+		t.Fatalf("explorations row stale: desc=%q goal=%q", expDesc, expGoal)
+	}
+
+	var payloadRaw []byte
+	var contentVersion int
+	if err := d.QueryRow(`SELECT payload, content_version FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND state='origin'`, tk.ExplorationID).
+		Scan(&payloadRaw, &contentVersion); err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(payloadRaw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	wantSummary := "Task origin: " + newDesc + "; Goal: " + newGoal
+	if payload["description"] != newDesc || payload["goal"] != newGoal || payload["summary"] != wantSummary {
+		t.Fatalf("origin fact payload stale: %#v", payload)
+	}
+	if contentVersion != 1 {
+		t.Fatalf("origin fact content_version=%d, want 1", contentVersion)
+	}
+
+	// Non-existent task ID is a clean no-op and does not bump graphVer.
+	verBeforeMissing := d.GraphVersion()
+	if err := d.UpdateTaskTexts(999999999999, "x", "y"); err != nil {
+		t.Fatalf("UpdateTaskTexts missing task: %v", err)
+	}
+	if verAfterMissing := d.GraphVersion(); verAfterMissing != verBeforeMissing {
+		t.Fatalf("missing task bumped GraphVersion: %d -> %d", verBeforeMissing, verAfterMissing)
 	}
 }

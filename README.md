@@ -37,9 +37,10 @@ justify it, and every autonomous action passes through scope rules, approval gat
 - **Native macOS Desktop App (`/Applications/Artex.app`)**: Lightweight Swift + `WKWebView` wrapper
   (`desktop/macos/`) that auto-starts PostgreSQL 17 and `./artex` on `127.0.0.1:8797` (proxy on
   `127.0.0.1:8798`), with Dock integration and local loopback passwordless setup.
-- **Expanded LLM Providers & Real Connection LEDs**: First-class support for **Devin** (PKCE OAuth +
-  Connect/Protobuf with native prompt caching), **Antigravity CLI** (`agy acp` pooled sessions + TCP
-  MCP bridge), **ChatGPT / Codex OAuth**, **Claude OAuth**, **Anthropic**, **OpenAI**, **OpenCode**,
+- **Expanded LLM Providers & Real Connection LEDs**: First-class support for **Claude Code (CLI)**
+  (thin-pipe `claude -p stream-json` with `--tools ""` + in-process loopback HTTP MCP bridge, auto-detecting local `claude auth status`),
+  **Devin** (PKCE OAuth + Connect/Protobuf with native prompt caching), **Antigravity CLI** (`agy acp` pooled sessions + TCP
+  MCP bridge), **ChatGPT / Codex OAuth**, **Anthropic**, **OpenAI**, **OpenCode**,
   OpenAI-compatible gateways, and keyless local **Ollama** — with live green/red/amber connection
   status LEDs and a "Check connections" probe.
 - **Patchright Browser MCP (Stealth Default)**: Built-in `browser` MCP server powered exclusively by
@@ -136,10 +137,10 @@ Supported providers:
 
 | Provider | Auth Method | Transport / Notes |
 | --- | --- | --- |
+| **Claude Code (CLI)** | Local CLI (`claude auth login --claudeai`, auto-detected) | Thin-pipe `claude -p stream-json` (`--tools ""`, `--setting-sources ""`) + in-process loopback HTTP MCP bridge, pooled per-session processes (`ARTEX_CLAUDE_CLI_PATH`, `ARTEX_CLAUDE_CLI_MAX_PROCS`), live model & context discovery |
 | **Devin** | OAuth (PKCE loopback) | Connect + Protobuf (`server.codeium.com`), native ephemeral prompt caching, dynamic model catalog |
 | **Antigravity CLI** | OAuth (`agy acp --login`) | Pooled `agy acp` sessions + TCP MCP tool bridge, SHA-512 auto-download or `ARTEX_AGY_PATH` |
 | **ChatGPT / Codex** | OAuth | OpenAI Responses API |
-| **Claude OAuth** | OAuth | Anthropic Messages API |
 | **Anthropic** | API Key | Base URL **without** `/v1` (e.g. `https://api.anthropic.com`) |
 | **OpenAI / Gateways** | API Key | Base URL **with** `/v1` (e.g. `https://api.openai.com/v1`); supports any OpenAI-compatible gateway |
 | **OpenCode** | OAuth / API Key | Multi-model routing |
@@ -223,6 +224,15 @@ flowchart LR
   `argv`-prefix rules.
 - **Budgets & Noise Governor**: Per-task and per-intent token/turn budgets (`ARTEX_TASK_BUDGET_*`,
   `ARTEX_INTENT_BUDGET_*`), plus `ARTEX_NOISE_PROFILE=quiet|balanced|aggressive` rate limiting.
+- **Unattended Overnight Resilience**: Cross-provider `tool_use.id` sanitization, context-overflow,
+  mid-text pre-tool, `422`/provider-specific, and empty-refusal pool failover, automatic transient
+  task-chain recovery (~10h self-healing horizon + immediate wake on provider recovery), proactive
+  OAuth token refresh, bounded background approval waits (`ARTEX_BG_ASK_TIMEOUT_SEC`, default
+  `300s`), planner and main-agent round safety caps (`ARTEX_PLANNER_SAFETY_MAX_TURNS` /
+  `ARTEX_MAINAGENT_SAFETY_MAX_TURNS`, default `40`), transient Main Agent chat retries, optional
+  non-pausing autonomous mode (`ARTEX_UNATTENDED_MODE=1` or `PUT /api/settings
+  {"unattended_mode": true}`), and native macOS anti-App Nap / anti-idle-sleep + backend crash
+  watchdog in `Artex.app`.
 - **Untrusted-Output Boundary**: Tool results are wrapped in nonce-tagged `UNTRUSTED_OUTPUT` markers
   by default (`ARTEX_UNTRUSTED_BOUNDARY=1`).
 - **ScopeSentry Sync & Reports**: Import target scope, track asset coverage, and export encrypted

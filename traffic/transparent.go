@@ -12,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Opt-in environment flags for the Linux transparent TCP inbound listener (P4.1b).
@@ -57,7 +59,7 @@ type TransparentTCPConfig struct {
 	MaxBytesPerDir int64
 	// PreviewBytes caps inline SQLite preview per direction before blob spill (default 8 KiB).
 	PreviewBytes int
-	// IdleTimeout bounds per-direction read/write inactivity during relay (default 2m).
+	// IdleTimeout closes a relayed stream after no bytes move in either direction (default 2m).
 	IdleTimeout time.Duration
 	// HandshakeTimeout bounds original-destination recovery before dialing (default 10s).
 	HandshakeTimeout time.Duration
@@ -65,9 +67,10 @@ type TransparentTCPConfig struct {
 	DialTimeout time.Duration
 	// PaceTimeout bounds waiting on the egress governor before refusing (default 30s).
 	PaceTimeout time.Duration
-	// DialContext dials the recovered original destination. In production the
-	// server wires intercept.Interceptor.DialSOCKS5 so asset block rules and
-	// target pinning are enforced before any socket is opened.
+	// DialContext dials the recovered original destination. Defaults to
+	// intercept.PinnedDialer("transparent", false). In production the server
+	// wires intercept.Interceptor.DialSOCKS5 so asset block rules and target
+	// pinning are enforced before any socket is opened.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// BaseContext optionally supplies a parent context for outbound dials.
 	BaseContext func() context.Context
@@ -127,8 +130,7 @@ func (c TransparentTCPConfig) withDefaults() TransparentTCPConfig {
 		c.PaceTimeout = DefaultSOCKS5PaceTimeout
 	}
 	if c.DialContext == nil {
-		var d net.Dialer
-		c.DialContext = d.DialContext
+		c.DialContext = intercept.PinnedDialer("transparent", false)
 	}
 	if c.origDst == nil {
 		c.origDst = originalDstIPv4
@@ -365,16 +367,19 @@ func (s *transparentServer) handleConn(client net.Conn) {
 	c2sCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
 	s2cCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
 	var relayWG sync.WaitGroup
 	relayWG.Add(2)
 	go func() {
 		defer relayWG.Done()
-		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout)
+		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout, &lastActive)
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer relayWG.Done()
-		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout)
+		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout, &lastActive)
 		closeWrite(client)
 	}()
 	relayWG.Wait()

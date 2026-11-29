@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func runTC(t *testing.T, tl CoreTool, tc *ToolContext, in any) Result {
@@ -194,6 +195,34 @@ func TestMonitorBackgrounds(t *testing.T) {
 	}
 }
 
+// Regression test for RT-03: Monitor must forward tc.Env into SpawnSpec.
+func TestMonitorPassesToolContextEnv(t *testing.T) {
+	m := newTestManager(t)
+	tc := &ToolContext{
+		Tasks: m,
+		Env:   []string{"ARTEX_MONITOR_ENV_TEST=monitor-env-ok"},
+	}
+	res := runTC(t, NewMonitor(), tc, map[string]any{
+		"command":     `printf "%s\n" "$ARTEX_MONITOR_ENV_TEST"`,
+		"description": "env check",
+	})
+	if res.IsError {
+		t.Fatalf("Monitor error: %s", res.Flatten())
+	}
+	tasks := m.List()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 monitor task, got %d", len(tasks))
+	}
+	out := runTC(t, NewTaskOutput(), tc, map[string]any{
+		"task_id":    tasks[0].ID,
+		"block":      true,
+		"timeout_ms": 5000,
+	}).Flatten()
+	if !strings.Contains(out, "monitor-env-ok") {
+		t.Fatalf("Monitor did not forward tc.Env; output=%q", out)
+	}
+}
+
 // TaskOutput block=true waits for completion.
 func TestTaskOutputBlock(t *testing.T) {
 	m := newTestManager(t)
@@ -355,4 +384,212 @@ func countKey(env []string, key string) int {
 		}
 	}
 	return n
+}
+
+func extractTestSpillPath(t *testing.T, out string) string {
+	t.Helper()
+	const (
+		savedMarker = "Full output saved to "
+		endMarker   = "</persisted-output>"
+	)
+	if !strings.HasSuffix(out, endMarker) {
+		t.Fatalf("expected output to end with %q, got tail: %q", endMarker, out[max(0, len(out)-160):])
+	}
+	body := strings.TrimSuffix(out, endMarker)
+	idx := strings.LastIndex(body, savedMarker)
+	if idx < 0 {
+		t.Fatalf("missing spill path marker in output: %q", out[max(0, len(out)-200):])
+	}
+	p := strings.TrimSpace(body[idx+len(savedMarker):])
+	if p == "" {
+		t.Fatalf("empty spill path in output: %q", out[max(0, len(out)-200):])
+	}
+	return p
+}
+
+// Regression test for RT6-01: foreground Bash commands producing >30 KB must
+// read full output (up to maxTaskOutputBytes) before Forget deletes t.OutputPath,
+// so Capture preserves the true head+tail and spills the complete output.
+func TestBashForegroundLargeOutputPreservesHeadAndSpillsFull(t *testing.T) {
+	m := newTestManager(t)
+	spillDir := t.TempDir()
+	tc := &ToolContext{
+		Tasks:          m,
+		OutputDir:      spillDir,
+		MaxOutputChars: 8000,
+	}
+	cmd := `awk 'BEGIN{print "HEAD_MARKER_START"; for(i=1;i<=1200;i++) printf "line-%05d-0123456789abcdefghijklmnopqrstuvwxyz\n", i; print "TAIL_MARKER_END"}'`
+	res := runTC(t, NewBash(), tc, map[string]any{"command": cmd})
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Flatten())
+	}
+	out := res.Flatten()
+	if strings.Contains(out, "earlier output omitted") {
+		t.Fatalf("foreground output was truncated by tailFile before Capture:\n%s", out[:min(len(out), 300)])
+	}
+	if !strings.Contains(out, "HEAD_MARKER_START") {
+		t.Fatalf("preview missing true start of output:\n%s", out[:min(len(out), 300)])
+	}
+	if !strings.Contains(out, "TAIL_MARKER_END") {
+		t.Fatalf("preview missing true end of output:\n%s", out[max(0, len(out)-400):])
+	}
+	spillPath := extractTestSpillPath(t, out)
+	fullBytes, err := os.ReadFile(spillPath)
+	if err != nil {
+		t.Fatalf("read spill file %q: %v", spillPath, err)
+	}
+	full := string(fullBytes)
+	if len(full) <= defaultMaxOutput {
+		t.Fatalf("spilled file too small (%d bytes), expected >%d bytes", len(full), defaultMaxOutput)
+	}
+	if strings.Contains(full, "earlier output omitted") {
+		t.Fatalf("spilled file contains tailFile omission notice")
+	}
+	if !strings.HasPrefix(full, "HEAD_MARKER_START\n") || !strings.Contains(full, "TAIL_MARKER_END") {
+		t.Fatalf("spilled file missing full head/tail content")
+	}
+	if tasks := m.List(); len(tasks) != 0 {
+		t.Fatalf("foreground task should be forgotten, got %d", len(tasks))
+	}
+}
+
+// Regression test for RT6-01: readFileBounded reads files under the cap verbatim
+// and truncates oversized files cleanly on UTF-8 rune boundaries.
+func TestReadFileBoundedTruncatesAtLimitUTF8Safe(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.txt")
+	content := strings.Repeat("é", 40) // 80 bytes (2 bytes per rune)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full, err := readFileBounded(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full != content {
+		t.Fatalf("under-limit read mismatch: got len=%d want len=%d", len(full), len(content))
+	}
+	// Odd byte cap splits a 2-byte UTF-8 rune; must back off to valid UTF-8.
+	clipped, err := readFileBounded(path, 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.ValidString(clipped) {
+		t.Fatalf("clipped output is not valid UTF-8: %q", clipped)
+	}
+	if !strings.Contains(clipped, "output truncated at 21 bytes limit") {
+		t.Fatalf("missing truncation notice: %q", clipped)
+	}
+	if !strings.HasPrefix(clipped, strings.Repeat("é", 10)+"\n") {
+		t.Fatalf("unexpected clipped prefix: %q", clipped)
+	}
+}
+
+// Regression test for RT6-01 & RT6-02: large failing or timed-out Bash commands
+// (both managed and sync) must append the exit/timeout notice before Capture so
+// the tool result ends strictly with </persisted-output> (for MicroCompact's
+// extractPersistedPath) while preserving head, tail, and full spilled output.
+func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
+	largeAwk := `awk 'BEGIN{print "HEAD_MARKER_START"; for(i=1;i<=1200;i++) printf "line-%05d-0123456789abcdefghijklmnopqrstuvwxyz\n", i; print "TAIL_MARKER_END"}'`
+
+	t.Run("managed_nonzero_exit", func(t *testing.T) {
+		m := newTestManager(t)
+		spillDir := t.TempDir()
+		tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 2000}
+		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + "; exit 7"})
+		if !res.IsError {
+			t.Fatal("expected IsError=true for non-zero exit")
+		}
+		out := res.Flatten()
+		if !strings.Contains(out, "HEAD_MARKER_START") || !strings.Contains(out, "TAIL_MARKER_END") || !strings.Contains(out, "[exit code 7]") {
+			t.Fatalf("preview missing head/tail/exit notice:\n%s", out)
+		}
+		if strings.Contains(out, "earlier output omitted") {
+			t.Fatalf("unexpected tailFile omission notice in managed output")
+		}
+		spillPath := extractTestSpillPath(t, out)
+		fullBytes, err := os.ReadFile(spillPath)
+		if err != nil {
+			t.Fatalf("read spill file: %v", err)
+		}
+		full := string(fullBytes)
+		if len(full) <= defaultMaxOutput || !strings.HasPrefix(full, "HEAD_MARKER_START\n") || !strings.Contains(full, "[exit code 7]") {
+			t.Fatalf("spill file missing full output or exit code (len=%d)", len(full))
+		}
+	})
+
+	t.Run("managed_timeout_killed", func(t *testing.T) {
+		m := newTestManager(t)
+		spillDir := t.TempDir()
+		tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 2000}
+		// Leading `sleep` keeps the command on disallowedAutoBackground so timeout kills and captures inline.
+		cmd := "sleep 0 && " + largeAwk + " && sleep 5"
+		res := runTC(t, NewBash(), tc, map[string]any{"command": cmd, "timeout_ms": 400})
+		if !res.IsError {
+			t.Fatal("expected IsError=true for timed-out sleep command")
+		}
+		out := res.Flatten()
+		if !strings.Contains(out, "HEAD_MARKER_START") || !strings.Contains(out, "TAIL_MARKER_END") || !strings.Contains(out, "[command timed out after") {
+			t.Fatalf("preview missing head/tail/timeout notice:\n%s", out)
+		}
+		if strings.Contains(out, "earlier output omitted") {
+			t.Fatalf("unexpected tailFile omission notice in timed-out output")
+		}
+		spillPath := extractTestSpillPath(t, out)
+		fullBytes, err := os.ReadFile(spillPath)
+		if err != nil {
+			t.Fatalf("read spill file: %v", err)
+		}
+		full := string(fullBytes)
+		if len(full) <= defaultMaxOutput || !strings.HasPrefix(full, "HEAD_MARKER_START\n") || !strings.Contains(full, "[command timed out after") {
+			t.Fatalf("spill file missing full output or timeout notice (len=%d)", len(full))
+		}
+		if tasks := m.List(); len(tasks) != 0 {
+			t.Fatalf("timed-out killed task should be forgotten, got %d", len(tasks))
+		}
+	})
+
+	t.Run("sync_nonzero_exit", func(t *testing.T) {
+		spillDir := t.TempDir()
+		tc := &ToolContext{OutputDir: spillDir, MaxOutputChars: 2000}
+		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + "; exit 9"})
+		if !res.IsError {
+			t.Fatal("expected IsError=true for sync non-zero exit")
+		}
+		out := res.Flatten()
+		if !strings.Contains(out, "HEAD_MARKER_START") || !strings.Contains(out, "TAIL_MARKER_END") || !strings.Contains(out, "[exit code 9]") {
+			t.Fatalf("preview missing head/tail/exit notice:\n%s", out)
+		}
+		spillPath := extractTestSpillPath(t, out)
+		fullBytes, err := os.ReadFile(spillPath)
+		if err != nil {
+			t.Fatalf("read spill file: %v", err)
+		}
+		full := string(fullBytes)
+		if len(full) <= defaultMaxOutput || !strings.HasPrefix(full, "HEAD_MARKER_START\n") || !strings.Contains(full, "[exit code 9]") {
+			t.Fatalf("spill file missing full output or exit code (len=%d)", len(full))
+		}
+	})
+
+	t.Run("sync_timeout", func(t *testing.T) {
+		spillDir := t.TempDir()
+		tc := &ToolContext{OutputDir: spillDir, MaxOutputChars: 2000}
+		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + " && sleep 5", "timeout_ms": 400})
+		if !res.IsError {
+			t.Fatal("expected IsError=true for sync timeout")
+		}
+		out := res.Flatten()
+		if !strings.Contains(out, "HEAD_MARKER_START") || !strings.Contains(out, "TAIL_MARKER_END") || !strings.Contains(out, "[command timed out after") {
+			t.Fatalf("preview missing head/tail/timeout notice:\n%s", out)
+		}
+		spillPath := extractTestSpillPath(t, out)
+		fullBytes, err := os.ReadFile(spillPath)
+		if err != nil {
+			t.Fatalf("read spill file: %v", err)
+		}
+		full := string(fullBytes)
+		if len(full) <= defaultMaxOutput || !strings.HasPrefix(full, "HEAD_MARKER_START\n") || !strings.Contains(full, "[command timed out after") {
+			t.Fatalf("spill file missing full output or timeout notice (len=%d)", len(full))
+		}
+	})
 }

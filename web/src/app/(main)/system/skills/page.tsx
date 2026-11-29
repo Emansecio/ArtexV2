@@ -312,8 +312,16 @@ export default function SkillsPage() {
   // file editor
   const [fileContent, setFileContent] = React.useState("");
   const [fileLoading, setFileLoading] = React.useState(false);
+  const [fileError, setFileError] = React.useState("");
+  const [fileReloadNonce, setFileReloadNonce] = React.useState(0);
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const selectedRef = React.useRef<Selected | null>(selected);
+  const fileContentRef = React.useRef(fileContent);
+  React.useLayoutEffect(() => {
+    selectedRef.current = selected;
+    fileContentRef.current = fileContent;
+  }, [selected, fileContent]);
 
   // inline create — using a ref to avoid stale closure in onBlur
   const [creating, setCreating] = React.useState<Creating>(null);
@@ -350,21 +358,64 @@ export default function SkillsPage() {
   const [missing, setMissing] = React.useState<MissingSkill[]>([]);
 
   // ── Data ──────────────────────────────────────────────────────────────────
+  const loadSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  const visToggleSeqRef = React.useRef<Record<string, number>>({});
+
   const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
-    api.mcpServers().then(setMcpOptions).catch(() => {});
-    api.missingSkills().then(setMissing).catch(() => {});
-    api.skills().then((ss) => {
-      setSkills(ss);
-      ss.forEach((s) =>
-        api.skillVisibility(s.name)
-          .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-          .catch(() => {}),
-      );
-    }).catch(() => {});
+    const seq = ++loadSeqRef.current;
+    api
+      .agents()
+      .then((items) => {
+        if (seq === loadSeqRef.current) setAgents(items);
+      })
+      .catch(() => {});
+    api
+      .mcpServers()
+      .then((items) => {
+        if (seq === loadSeqRef.current) setMcpOptions(items);
+      })
+      .catch(() => {});
+    api
+      .missingSkills()
+      .then((items) => {
+        if (seq === loadSeqRef.current) setMissing(items);
+      })
+      .catch(() => {});
+    api
+      .skills()
+      .then(async (ss) => {
+        if (seq !== loadSeqRef.current) return;
+        setSkills(ss);
+        const results = await Promise.allSettled(
+          ss.map((s) => api.skillVisibility(s.name).then((ids) => [s.name, ids] as const)),
+        );
+        if (seq !== loadSeqRef.current) return;
+        setVisibility((prev) => {
+          const next: Record<string, string[]> = {};
+          for (let i = 0; i < ss.length; i++) {
+            const r = results[i];
+            const name = ss[i].name;
+            if (r.status === "fulfilled") {
+              next[name] = r.value[1];
+            } else if (prev[name] !== undefined) {
+              next[name] = prev[name];
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
   }, []);
 
-  React.useEffect(() => { load(); }, [load]);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    load();
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, [load]);
 
   // ── Upload a .zip skill ───────────────────────────────────────────────────
   async function uploadZip(file: File, overwrite = false) {
@@ -422,15 +473,36 @@ export default function SkillsPage() {
   }, [selected]);
 
   React.useEffect(() => {
-    if (!selected || selected.path === null) { setFileContent(""); setDirty(false); return; }
+    if (!selected || selected.path === null) {
+      setFileContent("");
+      setFileError("");
+      setDirty(false);
+      setFileLoading(false);
+      return;
+    }
     let active = true;
+    setFileContent("");
+    setFileError("");
+    setDirty(false);
     setFileLoading(true);
     api.readSkillFile(selected.skill, selected.path)
-      .then((c) => { if (!active) return; setFileContent(c); setDirty(false); })
-      .catch(() => { if (active) toast.error(t("Failed to read the file")); })
-      .finally(() => { if (active) setFileLoading(false); });
+      .then((c) => {
+        if (!active) return;
+        setFileContent(c);
+        setFileError("");
+        setDirty(false);
+      })
+      .catch((e) => {
+        if (!active) return;
+        const msg = (e as Error)?.message?.trim();
+        setFileError(msg ? t("Failed to load: {error}", { error: msg }) : t("Failed to read the file"));
+        toast.error(t("Failed to read the file"));
+      })
+      .finally(() => {
+        if (active) setFileLoading(false);
+      });
     return () => { active = false; };
-  }, [selected]);
+  }, [selected, fileReloadNonce]);
 
   // ── Expand helpers ────────────────────────────────────────────────────────
   function toggleExpanded(key: string) {
@@ -538,12 +610,21 @@ export default function SkillsPage() {
   }
 
   async function saveFile() {
-    if (!selected || selected.path === null) return;
+    if (!selected || selected.path === null || fileLoading || fileError) return;
+    const targetSkill = selected.skill;
+    const targetPath = selected.path;
+    const contentToSave = fileContent;
     setSaving(true);
     try {
-      await api.writeSkillFile(selected.skill, selected.path, fileContent);
+      await api.writeSkillFile(targetSkill, targetPath, contentToSave);
       toast.success(t("Saved"));
-      setDirty(false);
+      if (
+        selectedRef.current?.skill === targetSkill &&
+        selectedRef.current?.path === targetPath &&
+        fileContentRef.current === contentToSave
+      ) {
+        setDirty(false);
+      }
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     } finally { setSaving(false); }
@@ -567,15 +648,20 @@ export default function SkillsPage() {
 
   async function toggleVisibility(skillName: string, agentId: string, agentName: string) {
     const on = (visibility[skillName] ?? []).includes(agentId);
+    const toggleSeq = (visToggleSeqRef.current[skillName] ?? 0) + 1;
+    visToggleSeqRef.current[skillName] = toggleSeq;
     try {
       await api.toggleSkillVisibility(agentId, skillName, !on);
+      loadSeqRef.current += 1;
       toast.success(
         on
           ? t('Revoked visibility to "{name}"', { name: agentName })
           : t('Granted visibility to "{name}"', { name: agentName }),
       );
       const ids = await api.skillVisibility(skillName);
-      setVisibility((v) => ({ ...v, [skillName]: ids }));
+      if (mountedRef.current && visToggleSeqRef.current[skillName] === toggleSeq) {
+        setVisibility((v) => ({ ...v, [skillName]: ids }));
+      }
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
@@ -987,12 +1073,30 @@ export default function SkillsPage() {
                 <span className="font-medium text-foreground">{selected.skill}</span>
                 <span>/</span>
                 <span className="font-mono">{selected.path}</span>
-                <Button size="sm" className="ml-auto" onClick={saveFile} disabled={!dirty || saving}>
+                <Button
+                  size="sm"
+                  className="ml-auto"
+                  onClick={saveFile}
+                  disabled={!dirty || saving || fileLoading || !!fileError}
+                >
                   {saving ? t("Saving…") : t("Save")}
                 </Button>
               </div>
               {fileLoading ? (
                 <p className="text-xs text-muted-foreground">{t("Loading…")}</p>
+              ) : fileError ? (
+                <div className="flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                  <AlertTriangleIcon className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 break-words">{fileError}</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-xs"
+                    onClick={() => setFileReloadNonce((n) => n + 1)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
               ) : (
                 <Textarea
                   className="flex-1 resize-none font-mono text-xs"

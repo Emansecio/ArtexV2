@@ -1,11 +1,55 @@
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var activityToken: NSObjectProtocol?
+
+    // Backend lifecycle state — mutable fields guarded by stateLock so Cmd+Q
+    // never blocks waiting on backendQueue's startup health-polling loop.
+    // spawnLock serializes proc.run() with applicationWillTerminate (lock order:
+    // always acquire spawnLock before stateLock).
+    private let backendQueue = DispatchQueue(label: "com.emansecio.artex.backend")
+    private let spawnLock = NSLock()
+    private let stateLock = NSLock()
+    private let terminationGroup = DispatchGroup()
     private var serverProcess: Process?
     private var startedByApp = false
+    private var backendWasHealthy = false
+    private var isQuitting = false
+    private var crashRestartCount = 0
+    private var lastBackendStartAt = Date()
+
+    // Main-thread rate-limit state for WKWebView WebContent process crash recovery.
+    private var webContentCrashCount = 0
+    private var lastWebContentCrashAt = Date.distantPast
+
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
+    // Must be called while holding stateLock. Atomically claims serverProcess so
+    // at most one thread ever terminates it.
+    private func claimServerProcessToStopLocked(matching target: Process? = nil) -> Process? {
+        guard startedByApp, let proc = serverProcess else { return nil }
+        if let target = target, proc !== target {
+            return nil
+        }
+        serverProcess = nil
+        startedByApp = false
+        backendWasHealthy = false
+        terminationGroup.enter()
+        return proc
+    }
+
+    private func stopClaimedProcess(_ proc: Process?) {
+        guard let proc = proc else { return }
+        defer { terminationGroup.leave() }
+        terminateProcess(proc)
+    }
 
     private let appDir = "/Users/thiagomacbookpro/ArtexV2"
     private let serverAddr = "127.0.0.1:8797"
@@ -14,11 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     private var healthURL: URL { URL(string: "http://\(serverAddr)/api/health")! }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent macOS App Nap and idle system sleep while Artex runs unattended tasks.
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled, .automaticTerminationDisabled],
+            reason: "ArtexV2 autonomous background tasks"
+        )
         buildMenus()
         setupWindow()
         loadSplashHTML(message: "Iniciando ArtexV2...")
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        backendQueue.async {
             self.ensureBackendRunning { ok, errMsg in
                 DispatchQueue.main.async {
                     if ok {
@@ -31,20 +80,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         }
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Hide window instead of terminating so background tasks keep running (Cmd+Q quits).
+        sender.orderOut(nil)
+        return false
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        guard startedByApp, let proc = serverProcess, proc.isRunning else { return }
+    private func terminateProcess(_ proc: Process) {
+        guard proc.isRunning else { return }
         proc.terminate()
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(5.0)
         while proc.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
         if proc.isRunning {
             kill(proc.processIdentifier, SIGKILL)
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
+        let procToStop: Process? = {
+            spawnLock.lock()
+            defer { spawnLock.unlock() }
+            return withStateLock {
+                isQuitting = true
+                return claimServerProcessToStopLocked()
+            }
+        }()
+        stopClaimedProcess(procToStop)
+        terminationGroup.wait()
     }
 
     private func setupWindow() {
@@ -65,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             defer: false
         )
         window.title = "Artex"
+        window.delegate = self
         window.minSize = NSSize(width: 960, height: 640)
         window.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
         window.setFrameAutosaveName("ArtexMainWindow")
@@ -148,14 +229,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = 1.0
         let sem = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
         var ok = false
-        URLSession.shared.dataTask(with: req) { _, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { _, resp, err in
             if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                resultLock.lock()
                 ok = true
+                resultLock.unlock()
             }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 1.5)
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 1.5) == .timedOut {
+            task.cancel()
+            return false
+        }
+        resultLock.lock()
+        defer { resultLock.unlock() }
         return ok
     }
 
@@ -164,20 +254,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         check.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         check.arguments = ["pg_isready", "-h", "127.0.0.1", "-p", "5432"]
         check.environment = env
-        check.standardOutput = Pipe()
-        check.standardError = Pipe()
+        check.standardOutput = FileHandle.nullDevice
+        check.standardError = FileHandle.nullDevice
         if (try? check.run()) != nil {
             check.waitUntilExit()
             if check.terminationStatus == 0 {
                 return
             }
         }
+        var brewEnv = env
+        brewEnv["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         let start = Process()
         start.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         start.arguments = ["brew", "services", "start", "postgresql@17"]
-        start.environment = env
-        start.standardOutput = Pipe()
-        start.standardError = Pipe()
+        start.environment = brewEnv
+        start.standardOutput = FileHandle.nullDevice
+        start.standardError = FileHandle.nullDevice
         if (try? start.run()) != nil {
             start.waitUntilExit()
             Thread.sleep(forTimeInterval: 1.0)
@@ -185,8 +277,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     }
 
     private func ensureBackendRunning(completion: @escaping (Bool, String?) -> Void) {
+        if withStateLock({ isQuitting }) {
+            return
+        }
         if isHealthy() {
-            startedByApp = false
+            withStateLock {
+                startedByApp = false
+                backendWasHealthy = true
+            }
             completion(true, nil)
             return
         }
@@ -218,30 +316,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             proc.standardOutput = fh
             proc.standardError = fh
         }
-
-        do {
-            try proc.run()
-        } catch {
-            completion(false, error.localizedDescription)
-            return
+        proc.terminationHandler = { [weak self] terminated in
+            guard let self = self else { return }
+            self.backendQueue.async {
+                self.handleBackendExit(terminated: terminated)
+            }
         }
 
-        serverProcess = proc
-        startedByApp = true
+        enum SpawnResult {
+            case skippedQuitting
+            case started
+            case failed(Error)
+        }
+        let spawnResult: SpawnResult = {
+            spawnLock.lock()
+            defer { spawnLock.unlock() }
+            if withStateLock({ isQuitting }) {
+                return .skippedQuitting
+            }
+            do {
+                try proc.run()
+            } catch {
+                return .failed(error)
+            }
+            withStateLock {
+                serverProcess = proc
+                startedByApp = true
+                backendWasHealthy = false
+                lastBackendStartAt = Date()
+            }
+            return .started
+        }()
+        switch spawnResult {
+        case .skippedQuitting:
+            return
+        case .failed(let error):
+            completion(false, error.localizedDescription)
+            return
+        case .started:
+            break
+        }
 
         let deadline = Date().addingTimeInterval(20.0)
         while Date() < deadline {
+            if withStateLock({ isQuitting }) {
+                let procToStop = withStateLock { claimServerProcessToStopLocked(matching: proc) }
+                stopClaimedProcess(procToStop)
+                return
+            }
             if !proc.isRunning {
+                withStateLock {
+                    if serverProcess === proc {
+                        serverProcess = nil
+                        startedByApp = false
+                        backendWasHealthy = false
+                    }
+                }
                 completion(false, "O processo ./artex encerrou com código \(proc.terminationStatus). Veja \(logPath)")
                 return
             }
             if isHealthy() {
+                let (quittingNow, procToStop): (Bool, Process?) = withStateLock {
+                    if isQuitting {
+                        return (true, claimServerProcessToStopLocked(matching: proc))
+                    }
+                    backendWasHealthy = true
+                    return (false, nil)
+                }
+                if quittingNow {
+                    stopClaimedProcess(procToStop)
+                    return
+                }
                 completion(true, nil)
                 return
             }
             Thread.sleep(forTimeInterval: 0.2)
         }
+        let (quittingAtTimeout, procToStop): (Bool, Process?) = withStateLock {
+            (isQuitting, claimServerProcessToStopLocked(matching: proc))
+        }
+        stopClaimedProcess(procToStop)
+        if quittingAtTimeout {
+            return
+        }
         completion(false, "Timeout aguardando http://\(serverAddr)/api/health. Veja \(logPath)")
+    }
+
+    private func handleBackendExit(terminated: Process) {
+        let status = terminated.terminationStatus
+        let maxRestarts = 5
+        enum Action {
+            case ignore
+            case exhausted
+            case restart(attempt: Int, delay: TimeInterval)
+        }
+        let action: Action = withStateLock {
+            guard !isQuitting, backendWasHealthy, serverProcess === terminated else {
+                return .ignore
+            }
+            serverProcess = nil
+            backendWasHealthy = false
+            guard status != 0 else {
+                return .ignore
+            }
+            if Date().timeIntervalSince(lastBackendStartAt) > 60.0 {
+                crashRestartCount = 0
+            }
+            crashRestartCount += 1
+            if crashRestartCount > maxRestarts {
+                return .exhausted
+            }
+            let backoff: [TimeInterval] = [2.0, 5.0, 10.0, 20.0, 30.0]
+            let delay = backoff[min(crashRestartCount - 1, backoff.count - 1)]
+            return .restart(attempt: crashRestartCount, delay: delay)
+        }
+
+        switch action {
+        case .ignore:
+            return
+        case .exhausted:
+            DispatchQueue.main.async {
+                self.loadSplashHTML(message: "O backend ./artex encerrou inesperadamente \(maxRestarts) vezes seguidas (código \(status)). Veja ~/Library/Logs/Artex/server.log")
+            }
+        case .restart(let attempt, let delay):
+            DispatchQueue.main.async {
+                self.loadSplashHTML(message: "Backend ArtexV2 encerrou (código \(status)). Reiniciando automaticamente (\(attempt)/\(maxRestarts))...")
+            }
+            backendQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.withStateLock({ self.isQuitting }) else { return }
+                self.ensureBackendRunning { ok, errMsg in
+                    DispatchQueue.main.async {
+                        if ok {
+                            self.webView.load(URLRequest(url: self.baseURL))
+                        } else {
+                            self.loadSplashHTML(message: "Falha ao reiniciar o servidor ArtexV2:\n\(errMsg ?? "erro desconhecido")")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Menus
@@ -298,7 +511,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         NSApp.mainMenu = mainMenu
     }
 
-    @objc private func reloadPage() { webView.reload() }
+    @objc private func reloadPage() {
+        webContentCrashCount = 0
+        if let url = webView.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            webView.reload()
+        } else {
+            webView.load(URLRequest(url: baseURL))
+        }
+    }
     @objc private func goBack() { webView.goBack() }
     @objc private func goForward() { webView.goForward() }
     @objc private func zoomIn() { webView.pageZoom = min(2.0, webView.pageZoom + 0.1) }
@@ -331,7 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https") {
             if url.host == "127.0.0.1" || url.host == "localhost" {
                 webView.load(navigationAction.request)
             } else {
@@ -369,6 +591,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
     }
 
     // MARK: - WKNavigationDelegate & Downloads
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard !withStateLock({ isQuitting }) else { return }
+
+        let now = Date()
+        if now.timeIntervalSince(lastWebContentCrashAt) > 60.0 {
+            webContentCrashCount = 0
+        }
+        webContentCrashCount += 1
+        lastWebContentCrashAt = now
+
+        let maxReloads = 5
+        if webContentCrashCount > maxReloads {
+            loadSplashHTML(message: "O processo WebKit encerrou inesperadamente várias vezes. Pressione Cmd+R para recarregar.")
+            return
+        }
+
+        let reloadAction = { [weak self, weak webView] in
+            guard let self = self, let webView = webView, !self.withStateLock({ self.isQuitting }) else { return }
+            if let url = webView.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                webView.reload()
+            } else {
+                webView.load(URLRequest(url: self.baseURL))
+            }
+        }
+
+        if webContentCrashCount == 1 {
+            reloadAction()
+        } else {
+            let backoff: [TimeInterval] = [1.0, 2.0, 4.0, 8.0]
+            let delay = backoff[min(webContentCrashCount - 2, backoff.count - 1)]
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: reloadAction)
+        }
+    }
 
     func webView(
         _ webView: WKWebView,

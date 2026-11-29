@@ -45,65 +45,69 @@ type LayerMeta = {
   offHint: string;
 };
 
-export const RETRY_LAYERS = {
-  connect: {
-    title: t("Connect retry"),
-    where: t("SDK · before a 200 arrives"),
-    trigger: t("Cannot connect or no 200 yet: network-layer errors such as connection reset / read-write timeout / DNS failure, plus HTTP 408, 429, 500, 502, 503, 504."),
-    skips: t("The remaining status codes (400 / 401 / 403 / 404 / 413 / 422 etc.) are deterministic rejections — resending fails the same way, so they bubble up directly."),
-    desc: t("Resends the same request verbatim. Once the stream has started (a 200 was received), a mid-stream drop is no longer this layer's business."),
-    attemptsLabel: t("Retry attempts"),
-    defAttempts: 3,
-    defInterval: t("0.5s→1s→2s exponential (capped at 8s)"),
-    offHint: t("-1 = no retries at all; the failure bubbles up immediately"),
-  },
-  empty: {
-    title: t("Empty-response retry"),
-    where: t("SDK · openai format only"),
-    trigger: t("HTTP 200 with a normal stop finish_reason, yet not a single content block in the response — gateway empty frames, dropped thinking-field frames and sampling hiccups all look like this."),
-    skips: t("Empty because of max_tokens truncation does not count (fix that by raising the output cap; resending just hits it again)."),
-    desc: t("Resends the entire prompt, so it is relatively expensive on long contexts; keep the count small."),
-    attemptsLabel: t("Retry attempts"),
-    defAttempts: 2,
-    defInterval: t("0.5s→1s→2s exponential (capped at 8s)"),
-    offHint: t("-1 = hand the empty response through as-is"),
-  },
-  stream: {
-    title: t("Same-provider safe-window retry"),
-    where: t("This project · before any output is delivered"),
-    trigger: t("Trouble only after the stream is established (a 200 received): mid-stream disconnects, provider overloaded, in-stream 429 / 5xx error events — while not a single token has been handed to the caller yet."),
-    skips: t("Quota exhausted (402 / insufficient_quota, handed to the pool to switch configs), context too long (413 / context length, handed to compression), and deterministic rejections (400 / 401 / 403 / 404 / 422) are never retried."),
-    desc: t("Replays the same request on the same config. Since no output has been delivered yet, the replay cannot duplicate model output or tool executions."),
-    attemptsLabel: t("Retry attempts"),
-    defAttempts: 2,
-    defInterval: t("0.5s→1s exponential (capped at 4s)"),
-    offHint: t("-1 = a broken stream goes straight to the outer intent rerun"),
-  },
-  breaker: {
-    title: t("Pool breaker"),
-    where: t("This project · process-level, one global copy"),
-    trigger: t("Trips when transient failures (429, 5xx, network errors) accumulate consecutively to the threshold; deterministic failures — insufficient balance (402), dead key (401 / 403), missing model (404) — ignore the threshold and trip on the first occurrence."),
-    skips: t("One success resets the counter, so an occasionally flaky config is not slowly ground into tripping."),
-    desc: t("After tripping it enters cooldown, and while cooling the pool skips the config outright. State is persisted, surviving restarts."),
-    attemptsLabel: t("Consecutive failures to trip"),
-    defAttempts: 3,
-    defInterval: t("1min→5min→30min gradient"),
-    offHint: t("-1 = transient failures never trip (deterministic failures still do)"),
-  },
-  intent: {
-    title: t("Intent rerun"),
-    where: t("This project · process-level, one global copy"),
-    trigger: t("The earlier layers could not save it: the worker ends with model_error — inner retries all exhausted, or the stream broke only after output delivery had started (when replay is unsafe and only a full rerun works)."),
-    skips: t("Quota exhaustion is already handled by the pool switching configs and is not rerun here; when the task is paused / aborted / wrapping up it yields immediately, spending no backoff time."),
-    desc: t("Reruns the whole intent from scratch. It is the outermost layer, so one rerun multiplies the inner layers' attempt counts once more."),
-    attemptsLabel: t("Rerun attempts"),
-    defAttempts: 2,
-    defInterval: t("Fixed 3s"),
-    offHint: t("-1 = no rerun; the intent is marked blocked outright"),
-  },
-} satisfies Record<string, LayerMeta>;
+type LayerKey = "connect" | "empty" | "stream" | "breaker" | "intent";
 
-type LayerKey = keyof typeof RETRY_LAYERS;
+const LAYER_KEYS: readonly LayerKey[] = ["connect", "empty", "stream", "breaker", "intent"];
+
+export function getRetryLayers(): Record<LayerKey, LayerMeta> {
+  return {
+    connect: {
+      title: t("Connect retry"),
+      where: t("SDK · before a 200 arrives"),
+      trigger: t("Cannot connect or no 200 yet: network-layer errors such as connection reset / read-write timeout / DNS failure, plus HTTP 408, 429, 500, 502, 503, 504, 520, 522, 524, 529."),
+      skips: t("The remaining status codes (400 / 401 / 403 / 404 / 413 / 422 etc.) are deterministic rejections — resending fails the same way, so they bubble up directly."),
+      desc: t("Resends the same request verbatim. Once the stream has started (a 200 was received), a mid-stream drop is no longer this layer's business."),
+      attemptsLabel: t("Retry attempts"),
+      defAttempts: 3,
+      defInterval: t("0.5s→1s→2s exponential (capped at 8s)"),
+      offHint: t("-1 = no retries at all; the failure bubbles up immediately"),
+    },
+    empty: {
+      title: t("Empty-response retry"),
+      where: t("SDK · openai format only"),
+      trigger: t("HTTP 200 with a normal stop finish_reason, yet not a single content block in the response — gateway empty frames, dropped thinking-field frames and sampling hiccups all look like this."),
+      skips: t("Empty because of max_tokens truncation does not count (fix that by raising the output cap; resending just hits it again)."),
+      desc: t("Resends the entire prompt, so it is relatively expensive on long contexts; keep the count small."),
+      attemptsLabel: t("Retry attempts"),
+      defAttempts: 2,
+      defInterval: t("0.5s→1s→2s exponential (capped at 8s)"),
+      offHint: t("-1 = hand the empty response through as-is"),
+    },
+    stream: {
+      title: t("Same-provider safe-window retry"),
+      where: t("This project · before visible output or tool calls"),
+      trigger: t("Trouble only after the stream is established (a 200 received): mid-stream disconnects, stream idle timeouts, provider overloaded, and in-stream 429 / 5xx error events — before visible text or tool calls are emitted."),
+      skips: t("Quota exhausted (402 / insufficient_quota, handed to the pool to switch configs), context too long (413 / context length, handed to compression), and deterministic rejections (400 / 401 / 403 / 404 / 422) are never retried."),
+      desc: t("Replays the same request on the same config across both the pre-commit safe window and pre-text mid-stream drops without duplicating output or tool calls. Connect errors already exhausted in the Connect layer are not retried again here."),
+      attemptsLabel: t("Retry attempts"),
+      defAttempts: 2,
+      defInterval: t("0.5s→1s exponential (capped at 4s)"),
+      offHint: t("-1 = disable both pre-commit and mid-stream retries; failures go straight to the outer intent rerun"),
+    },
+    breaker: {
+      title: t("Pool breaker"),
+      where: t("This project · process-level, one global copy"),
+      trigger: t("Trips when transient failures (429, 5xx, network errors) accumulate consecutively to the threshold; deterministic failures — insufficient balance (402), dead key (401 / 403), missing model (404) — ignore the threshold and trip on the first occurrence."),
+      skips: t("One success resets the counter, so an occasionally flaky config is not slowly ground into tripping."),
+      desc: t("After tripping it enters cooldown, and while cooling the pool skips the config outright. State is persisted, surviving restarts."),
+      attemptsLabel: t("Consecutive failures to trip"),
+      defAttempts: 3,
+      defInterval: t("1min→5min→30min gradient"),
+      offHint: t("-1 = transient failures never trip (deterministic failures still do)"),
+    },
+    intent: {
+      title: t("Intent rerun"),
+      where: t("This project · process-level, one global copy"),
+      trigger: t("The earlier layers could not save it: the worker ends with model_error — inner retries all exhausted, or the stream broke only after output delivery had started (when replay is unsafe and only a full rerun works)."),
+      skips: t("Quota exhaustion is already handled by the pool switching configs and is not rerun here; when the task is paused / aborted / wrapping up it yields immediately, spending no backoff time."),
+      desc: t("Reruns the whole intent from scratch. It is the outermost layer, so one rerun multiplies the inner layers' attempt counts once more."),
+      attemptsLabel: t("Rerun attempts"),
+      defAttempts: 2,
+      defInterval: t("Fixed 3s"),
+      offHint: t("-1 = no rerun; the intent is marked blocked outright"),
+    },
+  };
+}
 
 function humanMs(ms: number) {
   if (!Number.isFinite(ms) || ms <= 0) return "";
@@ -160,7 +164,7 @@ export function RetryRuleFields({
   onChange: (r: LLMRetryRule) => void;
   compact?: boolean;
 }) {
-  const meta = RETRY_LAYERS[layer];
+  const meta = getRetryLayers()[layer];
   const human = humanMs(value.interval_ms);
   return (
     <div className={compact ? "grid gap-2" : "grid gap-3 rounded-xl border bg-card p-4 transition-colors hover:border-foreground/20"}>
@@ -296,7 +300,7 @@ export function RetryPolicyPanel() {
     <div className="grid gap-4 animate-in fade-in-0 slide-in-from-bottom-1 duration-200">
       <div className="rounded-xl border bg-muted/30 p-3.5 text-muted-foreground text-xs leading-relaxed">
         {t(
-          "A failed model call passes through five retry layers in turn, innermost to outermost: <b>connect → empty response → same-provider safe window → pool breaker → intent rerun</b>. An outer layer only gets what the inner ones exhausted, so the attempt counts <b>multiply</b> — max out every layer and a single hiccup can burn dozens of requests. Leaving everything empty keeps the current defaults, identical to the behavior before this page existed. The first three layers can be overridden per model profile.",
+          "A failed model call passes through five retry layers in turn, innermost to outermost: <b>connect → empty response → same-provider safe window → pool breaker → intent rerun</b>. Connect and stream retries handle separate phases and do not multiply each other; intent rerun is outermost and can still repeat a failed worker run. Leaving everything empty keeps the built-in defaults. The first three layers can be overridden per model profile.",
         )
           .split(/<b>(.*?)<\/b>/)
           .map((part, i) =>
@@ -312,7 +316,7 @@ export function RetryPolicyPanel() {
       </div>
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {(Object.keys(RETRY_LAYERS) as LayerKey[]).map((k) => (
+        {LAYER_KEYS.map((k) => (
           <RetryRuleFields key={k} layer={k} idPrefix="gl" value={policy[k]} onChange={set(k)} />
         ))}
       </div>

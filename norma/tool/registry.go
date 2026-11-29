@@ -27,12 +27,18 @@ func (r *Registry) Add(t CoreTool) {
 
 // Get returns the named tool.
 func (r *Registry) Get(name string) (CoreTool, bool) {
+	if r == nil {
+		return nil, false
+	}
 	t, ok := r.byName[name]
 	return t, ok
 }
 
 // List returns all tools in registration order.
 func (r *Registry) List() []CoreTool {
+	if r == nil {
+		return nil
+	}
 	out := make([]CoreTool, 0, len(r.order))
 	for _, n := range r.order {
 		out = append(out, r.byName[n])
@@ -43,6 +49,9 @@ func (r *Registry) List() []CoreTool {
 // Schemas renders the registry into provider-facing tool definitions, merging
 // each tool's extended Prompt into its description.
 func (r *Registry) Schemas() []llm.ToolSchema {
+	if r == nil {
+		return nil
+	}
 	tools := r.List()
 	out := make([]llm.ToolSchema, 0, len(tools))
 	for _, t := range tools {

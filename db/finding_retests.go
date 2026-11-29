@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -97,7 +98,13 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	var snapshot []byte
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), 'Uncategorized'),
 	jsonb_build_object('finding', to_jsonb(f),
-	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE f.asset_ids @> to_jsonb(ARRAY[a.id])), '[]'::jsonb),
+	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE a.id IN (
+		SELECT elem::bigint
+		FROM jsonb_array_elements_text(
+			CASE WHEN jsonb_typeof(f.asset_ids)='array' THEN f.asset_ids ELSE '[]'::jsonb END
+		) AS elem
+		WHERE elem ~ '^[0-9]+$'
+	 )), '[]'::jsonb),
 	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
 	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot)
 	if err != nil {
@@ -169,8 +176,146 @@ func (d *DB) FindingRetestForConversation(ctx context.Context, conversationID in
 	if err != nil || r == nil {
 		return r, err
 	}
-	err = d.QueryRowContext(ctx, `SELECT snapshot FROM finding_retests WHERE id=$1`, r.ID).Scan(&r.Snapshot)
+	if err = d.QueryRowContext(ctx, `SELECT snapshot FROM finding_retests WHERE id=$1`, r.ID).Scan(&r.Snapshot); err != nil {
+		return r, err
+	}
+	r.Snapshot, err = openRetestSnapshotAuth(r.Snapshot)
 	return r, err
+}
+
+// openRetestSnapshotAuth decrypts any sealed assets.auth elements inside a
+// retest snapshot so the retester sees clear credentials while the stored
+// snapshot stays sealed at rest.
+func openRetestSnapshotAuth(raw json.RawMessage) (json.RawMessage, error) {
+	if !bytes.Contains(raw, []byte(sealedJSONKey)) {
+		return raw, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, nil
+	}
+	assetsRaw, ok := doc["assets"]
+	if !ok || !bytes.Contains(assetsRaw, []byte(sealedJSONKey)) {
+		return raw, nil
+	}
+	var assets []map[string]json.RawMessage
+	if err := json.Unmarshal(assetsRaw, &assets); err != nil {
+		return raw, nil
+	}
+	changed := false
+	for _, a := range assets {
+		authRaw, ok := a["auth"]
+		if !ok || !bytes.Contains(authRaw, []byte(sealedJSONKey)) {
+			continue
+		}
+		opened, err := openAssetAuthJSON(authRaw)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := json.Marshal(opened)
+		if err != nil {
+			return nil, err
+		}
+		a["auth"] = encoded
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	encodedAssets, err := json.Marshal(assets)
+	if err != nil {
+		return nil, err
+	}
+	doc["assets"] = encodedAssets
+	return json.Marshal(doc)
+}
+
+// sealRetestSnapshotAuth seals any unsealed assets[].auth entries inside a
+// finding_retests.snapshot under colAssetAuth and verifies already-sealed
+// entries open under the key (never double-sealing). When box is nil, it uses
+// the active secret box.
+func sealRetestSnapshotAuth(raw json.RawMessage, box *secretBox) (json.RawMessage, bool, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw, false, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false, nil
+	}
+	assetsRaw, ok := doc["assets"]
+	if !ok {
+		return raw, false, nil
+	}
+	trimmedAssets := bytes.TrimSpace(assetsRaw)
+	if len(trimmedAssets) == 0 || bytes.Equal(trimmedAssets, []byte("null")) {
+		return raw, false, nil
+	}
+	var assets []map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedAssets, &assets); err != nil || len(assets) == 0 {
+		return raw, false, nil
+	}
+	b := box
+	changed := false
+	for _, a := range assets {
+		authRaw, ok := a["auth"]
+		if !ok {
+			continue
+		}
+		trimmedAuth := bytes.TrimSpace(authRaw)
+		if len(trimmedAuth) == 0 || bytes.Equal(trimmedAuth, []byte("null")) {
+			continue
+		}
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmedAuth, &elems); err != nil || len(elems) == 0 {
+			continue
+		}
+		if b == nil {
+			b = activeSecretBox.Load()
+			if b == nil {
+				return nil, false, errNoSecretKey
+			}
+		}
+		authChanged := false
+		for i, elem := range elems {
+			s := string(elem)
+			if isSealed(colAssetAuth, s) {
+				if _, err := b.open(colAssetAuth, s); err != nil {
+					return nil, false, err
+				}
+				continue
+			}
+			sealed, err := b.seal(colAssetAuth, s)
+			if err != nil {
+				return nil, false, err
+			}
+			if sealed == s {
+				continue
+			}
+			elems[i] = json.RawMessage(sealed)
+			authChanged = true
+		}
+		if authChanged {
+			encodedAuth, err := json.Marshal(elems)
+			if err != nil {
+				return nil, false, err
+			}
+			a["auth"] = encodedAuth
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	encodedAssets, err := json.Marshal(assets)
+	if err != nil {
+		return nil, false, err
+	}
+	doc["assets"] = encodedAssets
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 // FailPendingRetestForConversation seals a conversation's unfinished retest when

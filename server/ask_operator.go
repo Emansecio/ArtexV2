@@ -69,18 +69,49 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
+			unattended := s.m != nil && s.m.UnattendedMode()
 			text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+			if unattended {
+				text = "[UNATTENDED — NOT PAUSED] OPERATOR INPUT REQUESTED: " + q + " (unattended mode is active; logged for later operator review while exploration continues)"
+			}
 			act := askOperatorActivity(text, att, targetDerivedHosts(q, goalTargets(t.Goal)))
 			node := ri.IntentID
 			act.NodeID = &node
 			s.engine.emitActivity(t, act)
-			// The control call runs on a detached context: pausing may cancel the
-			// run's context, and the pause bookkeeping itself must complete.
-			if _, err := s.applyIntentControl(context.Background(), t, ri.IntentID, "pause", firstLine(q, 120), ""); err != nil {
+			if unattended {
+				t.Notify()
+				return actool.Text("Unattended mode is active: no human operator is currently present, so this intent will NOT pause. Your request has been logged for later review. Record everything you already learned with record_fact, try any valid alternative in-scope approach that does not require human input, or finish this intent cleanly so the planner can advance other directions."), nil
+			}
+			// Self-pause without waiting on run.done: ask_operator executes inside the
+			// worker goroutine, so blocking on run.done would self-deadlock until
+			// workControlWaitTimeout. Cancelling workCtx here lets norma/harness record
+			// this tool result, unwind Execute immediately, and let runIntent settle
+			// the intent claim to "paused".
+			if err := s.requestIntentSelfPause(t, ri.IntentID); err != nil {
 				return actool.Errorf("Error: question delivered but pausing the intent failed: " + err.Error()), nil
 			}
+			// Wake the planner immediately so other fronts can advance without
+			// waiting for the 10-minute heartbeat while this intent awaits a human.
+			t.Notify()
 			return actool.Text("Question delivered to the operator. This intent is pausing now: finish your current step, record everything you already know as facts, and stop. The operator's reply will resume this run and arrive as your next input."), nil
 		})
+}
+
+func (s *Server) requestIntentSelfPause(t *Task, iid int64) error {
+	node, err := t.Store.GetNode(iid)
+	if err != nil {
+		return err
+	}
+	if node == nil {
+		return fmt.Errorf("intent not found")
+	}
+	if node.Kind != db.KindIntent {
+		return fmt.Errorf("node is not an intent")
+	}
+	if node.State != "running" {
+		return fmt.Errorf("only running intents can be paused")
+	}
+	return s.engine.RequestPauseWork(iid)
 }
 
 // commandTargets reads the network targets of a free text with the gate's

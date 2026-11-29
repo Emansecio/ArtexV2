@@ -178,10 +178,15 @@ type Options struct {
 	// (MaxTurns/MaxDuration) is hit — injecting the prompt and hiding DisabledTools —
 	// so a budget-terminated run checkpoints its findings. See harness.Settlement.
 	Settlement     *harness.Settlement
-	MaxTokens      int
-	Temperature    *float64
-	MaxConcurrency int
-	WorkingDir     string
+	MaxTokens             int
+	Temperature           *float64
+	MaxConcurrency        int
+	WorkingDir            string
+	MidStreamRetries      int
+	MidStreamRetryBackoff time.Duration
+	MidStreamRetryFixed   bool
+	// DetectSoftRefusal enables zero-tool-call refusal detection & failover in harness.
+	DetectSoftRefusal bool
 
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content preserved) and the tool return a head + pointer instead of
@@ -316,6 +321,9 @@ func NewSession(opts Options) *Session {
 			sumMax = opts.Compaction.SummaryMaxTokens
 		}
 		ccfg := *opts.Compaction
+		if ccfg.MicroSpillDir == "" && opts.ToolOutputDir != "" {
+			ccfg.MicroSpillDir = opts.ToolOutputDir
+		}
 		sumOpts := compaction.SummaryOptions{
 			MaxOutputTokens: sumMax,
 			NonStreaming:    opts.NonStreaming,
@@ -443,6 +451,29 @@ func (s *Session) Usage() llm.Usage { return s.usage }
 
 // Reset clears the conversation.
 func (s *Session) Reset() { s.messages = nil; s.usage = llm.Usage{} }
+
+// ResetWithBoundary inserts a non-destructive compact boundary marker into the
+// session so the next Prompt sends only post-boundary messages to the model
+// while keeping full prior history in the transcript. Returns false when the
+// session uses a custom ContextView compactor (e.g. NOA) that owns its own view.
+func (s *Session) ResetWithBoundary(trigger string) bool {
+	if _, ok := s.compactor.(harness.ContextView); ok {
+		return false
+	}
+	active := llm.MessagesForAPI(s.messages)
+	meta := llm.BoundaryMeta{
+		Trigger:            trigger,
+		PreTokens:          compaction.EstimateTokens(active),
+		MessagesSummarized: len(active),
+	}
+	boundary := llm.BoundaryMessage(meta)
+	s.messages = append(s.messages, boundary)
+	if s.writer != nil {
+		s.writer.RecordBoundary(meta)
+		s.writer.RecordMessage(boundary, llm.Usage{})
+	}
+	return true
+}
 
 // SessionID returns the transcript session id (empty if persistence is off).
 func (s *Session) SessionID() string { return s.sessionID }
@@ -613,6 +644,10 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		TokenBudget:             s.opts.TokenBudget,
 		EscalateMaxTokens:       s.opts.EscalateMaxTokens,
 		NonStreaming:            s.opts.NonStreaming,
+		MidStreamRetries:        s.opts.MidStreamRetries,
+		MidStreamRetryBackoff:   s.opts.MidStreamRetryBackoff,
+		MidStreamRetryFixed:     s.opts.MidStreamRetryFixed,
+		DetectSoftRefusal:       s.opts.DetectSoftRefusal,
 	}
 	if s.writer != nil {
 		in.Recorder = s.writer
@@ -625,7 +660,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		for ev, err := range inner {
 			if ev.Kind == harness.KindResult && ev.Terminal != nil {
 				s.messages = ev.Terminal.Messages
-				s.usage = ev.Terminal.Usage
+				s.usage.Add(ev.Terminal.Usage)
 			}
 			if !yield(ev, err) {
 				return

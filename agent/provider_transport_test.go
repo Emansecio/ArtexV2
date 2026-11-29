@@ -16,6 +16,19 @@ func TestSharedLLMTransportHTTP2PingAndIdle(t *testing.T) {
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != 15*time.Second || tr.HTTP2.PingTimeout != 5*time.Second {
 		t.Errorf("HTTP2=%+v, want SendPingTimeout=15s PingTimeout=5s", tr.HTTP2)
 	}
+	if tr.ResponseHeaderTimeout != streamingResponseHeaderTimeout {
+		t.Errorf("streaming ResponseHeaderTimeout=%v, want %v", tr.ResponseHeaderTimeout, streamingResponseHeaderTimeout)
+	}
+	nonStreamTr, err := sharedLLMTransportMode("", true)
+	if err != nil {
+		t.Fatalf("sharedLLMTransportMode non-streaming: %v", err)
+	}
+	if nonStreamTr.ResponseHeaderTimeout != nonStreamingResponseHeaderTimeout {
+		t.Errorf("non-streaming ResponseHeaderTimeout=%v, want %v", nonStreamTr.ResponseHeaderTimeout, nonStreamingResponseHeaderTimeout)
+	}
+	if nonStreamTr == tr {
+		t.Errorf("non-streaming transport must not alias streaming transport")
+	}
 }
 
 func TestSharedLLMTransportPromptCacheTTLEnv(t *testing.T) {

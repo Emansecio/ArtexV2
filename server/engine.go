@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -71,20 +71,57 @@ func preview(s string, n int) string {
 // "tried but unfinished" nor a real failure — it is external jitter, so permanently blocking it
 // would waste an intent; this terminal state gets a few extra reruns with backoff, and a pause/kill/cancel arriving mid-retry yields to its branch at once.
 const (
-	modelErrorRetries      = 2               // extra reruns after a model_error finish
-	modelErrorRetryBackoff = 3 * time.Second // backoff before each retry
-	workControlWaitTimeout = 30 * time.Second
+	modelErrorRetries          = 2               // extra reruns after a model_error finish
+	modelErrorExhaustedRetries = 3               // extra reruns when all pool profiles are temporarily cooling down
+	modelErrorRetryBackoff     = 3 * time.Second // backoff before each retry
+	maxAutoReopenPerIntent     = 24              // bounded overnight self-healing reopens per intent (~10h horizon with 30m tail)
+	workControlWaitTimeout     = 30 * time.Second
 )
+
+// autoReopenLadder controls the progressive cooldown before claimSweepLoop
+// automatically reopens an intent blocked by a transient LLM/network outage.
+var autoReopenLadder = []time.Duration{
+	45 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
+}
+
+// plannerErrorRetryLadder controls how soon plannerLoop retries after a
+// transient LLM failure instead of sleeping for the full 10-minute heartbeat.
+var plannerErrorRetryLadder = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+}
+
+// emptyFrontierRetryLadder controls how soon plannerLoop re-runs when a round
+// completed without error and without marking goals met, yet left open goals
+// with zero active intents (empty frontier).
+var emptyFrontierRetryLadder = []time.Duration{
+	30 * time.Second,
+	60 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+}
 
 var errWorkControlConflict = errors.New("work control conflict")
 
 // retryableWorkerModelError excludes errors already handled by the task router.
 // In particular, a quota error after partial streaming advances the task cursor
 // for the next LLM call but must not replay this whole intent on the backup.
-// A NOA budget refusal is deterministic and never reached the provider, so a
-// rerun would only fail the same way.
+// A NOA budget refusal or upstream safeguard refusal is deterministic for the
+// same model/prompt, so rerunning immediately would only fail again and burn
+// cache-write tokens.
 func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
-	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err) && !errors.Is(err, agent.ErrNoaBudget)
+	return reason == harness.ReasonModelError &&
+		!isTaskLLMRuntimeError(err) &&
+		!errors.Is(err, agent.ErrNoaBudget) &&
+		!llm.IsSafeguardRefusal(err)
 }
 
 // Engine drives the event-driven exploration loop with real LLM agents
@@ -122,6 +159,14 @@ type Engine struct {
 	runtimeMu sync.Mutex
 	draining  bool
 	runtimes  map[string]*taskRuntime
+	retiring  map[string][]*taskRuntime
+
+	// Per-task single-flight guard for Round-0 startTaskEngine bootstraps.
+	// Prevents deferTaskBootstrap and startAdmittedTask("bootstrap") from running
+	// duplicate concurrent Round-0 goal decompositions, and serializes a resumed
+	// bootstrap behind an unwinding cancelled one.
+	bootstrapMu   sync.Mutex
+	bootstrapping map[string]chan struct{}
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -146,12 +191,13 @@ type Engine struct {
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md):
-	settling     sync.Map // taskID -> bool, the task has entered the settlement sequence (stop dispatching/claiming intents)
-	deadline     sync.Map // taskID -> int64 unix, absolute deadline (stamped on first run; 0/missing = no limit)
-	stamped      sync.Map // taskID -> bool, whether first_run_at has been stamped (once per process)
-	inflight     sync.Map // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (for drain)
-	coordStarted sync.Map // taskID -> bool, whether the deadline coordinator has started (deduplicated across Run/reload)
-	budgets      sync.Map // taskID -> *agent.BudgetLedger, run budget meter (nil = no budget configured; see engine_budget.go)
+	settling             sync.Map      // taskID -> bool, the task has entered the settlement sequence (stop dispatching/claiming intents)
+	stamped              sync.Map      // taskID -> bool, whether first_run_at has been stamped (once per process)
+	inflight             sync.Map      // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (for drain)
+	coordStarted         sync.Map      // taskID -> *byte, unique token for the active deadline coordinator (deduplicated across Run/reload)
+	budgets              sync.Map      // taskID -> *agent.BudgetLedger, run budget meter (nil = no budget configured; see engine_budget.go)
+	deadlinePollOverride      time.Duration // test seam: overrides deadlinePollInterval when > 0
+	settlePlannerWaitOverride time.Duration // test seam: overrides settlePlannerWaitGrace when > 0
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -160,8 +206,10 @@ type Engine struct {
 	resolveAuthoritative bool
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
-	readiness func() bool
-	deltaHub  *DeltaHub
+	readiness        func() bool
+	deltaHub         *DeltaHub
+	llmHealth        *llmpool.Registry
+	recoverTaskChain func(t *Task) bool
 
 	// Bounded async writer for "usage" activity rows: every LLM turn emits one,
 	// and they carry no pairing/ordering constraints (unlike tool_use↔tool_result),
@@ -171,6 +219,13 @@ type Engine struct {
 	// task deletion, archiving, or shutdown.
 	usageMu sync.Mutex
 	usageQ  chan usageActivityWrite
+
+	// Overnight self-healing counter: tracks how many times claimSweepLoop has
+	// auto-reopened an intent blocked by a transient LLM outage (keyed by taskID
+	// -> intentID -> attempts). Bounded by maxAutoReopenPerIntent; cleared on
+	// completion, manual recovery, or task delete.
+	autoRecoverMu sync.Mutex
+	autoRecover   map[string]map[int64]int
 }
 
 // usageActivityWrite is one queued "usage" activity row bound to its task.
@@ -182,10 +237,18 @@ type usageActivityWrite struct {
 
 func (e *Engine) SetDeltaHub(h *DeltaHub) { e.deltaHub = h }
 
+func (e *Engine) SetLLMHealth(r *llmpool.Registry) { e.llmHealth = r }
+
+func (e *Engine) SetTaskChainRecovery(fn func(t *Task) bool) { e.recoverTaskChain = fn }
+
 type taskRuntime struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	wg     sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelCauseFunc
+	wg          sync.WaitGroup
+	retired     chan struct{} // closed by retireTaskLoops after rt is removed from e.retiring
+	workersMu   sync.Mutex
+	nextSlotGen uint64
+	activeSlots map[int]uint64
 }
 
 type workExecution struct {
@@ -222,6 +285,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	}
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
+	e.resetAutoRecoverForTask(taskID)
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
 	return true
 }
@@ -232,6 +296,10 @@ func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
 		e.deleteMu.Unlock()
 		return
 	}
+	// Clear deleting before paused under deleteMu.Lock(): IsPausedOutsideDelete
+	// holds deleteMu.RLock() so it never sees the intermediate state, whereas
+	// lock-free readers like workerLoop must not observe IsPaused==false while
+	// IsDeleting is still true.
 	e.deleting.Delete(taskID)
 	if !keepPaused {
 		e.paused.Delete(taskID)
@@ -239,14 +307,116 @@ func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
 	e.deleteMu.Unlock()
 	if !keepPaused && e.m != nil {
 		if t, ok := e.m.Task(taskID); ok {
+			e.ReconcileTaskWorkers(t)
 			t.Notify()
 		}
 	}
 }
 
+func (e *Engine) isDraining() bool {
+	if e == nil {
+		return false
+	}
+	e.runtimeMu.Lock()
+	draining := e.draining
+	e.runtimeMu.Unlock()
+	return draining
+}
+
+// isBootstrapping reports whether a Round-0 startTaskEngine bootstrap is
+// currently claimed or running for taskID.
+func (e *Engine) isBootstrapping(taskID string) bool {
+	if e == nil {
+		return false
+	}
+	e.bootstrapMu.Lock()
+	_, ok := e.bootstrapping[taskID]
+	e.bootstrapMu.Unlock()
+	return ok
+}
+
+// bootstrapDone returns the active Round-0 bootstrap completion channel for
+// taskID, or nil if no bootstrap is in flight.
+func (e *Engine) bootstrapDone(taskID string) <-chan struct{} {
+	if e == nil {
+		return nil
+	}
+	e.bootstrapMu.Lock()
+	ch := e.bootstrapping[taskID]
+	e.bootstrapMu.Unlock()
+	return ch
+}
+
+// tryBeginBootstrap claims the single-flight Round-0 bootstrap slot for taskID
+// only if none is active. Callers must release the returned token via endBootstrap.
+func (e *Engine) tryBeginBootstrap(taskID string) (chan struct{}, bool) {
+	if e == nil {
+		return nil, false
+	}
+	e.bootstrapMu.Lock()
+	defer e.bootstrapMu.Unlock()
+	if e.bootstrapping == nil {
+		e.bootstrapping = map[string]chan struct{}{}
+	}
+	if _, active := e.bootstrapping[taskID]; active {
+		return nil, false
+	}
+	done := make(chan struct{})
+	e.bootstrapping[taskID] = done
+	return done, true
+}
+
+// claimBootstrap installs a new Round-0 bootstrap slot for an explicit task
+// admission. If an earlier bootstrap is still unwinding (for example, cancelled
+// by a pause right before resume), prevDone is returned so the caller waits for
+// it to finish before executing startTaskEngine, guaranteeing single-flight
+// execution without stranding the resumed task.
+func (e *Engine) claimBootstrap(taskID string) (prevDone, done chan struct{}) {
+	e.bootstrapMu.Lock()
+	defer e.bootstrapMu.Unlock()
+	if e.bootstrapping == nil {
+		e.bootstrapping = map[string]chan struct{}{}
+	}
+	prevDone = e.bootstrapping[taskID]
+	done = make(chan struct{})
+	e.bootstrapping[taskID] = done
+	return prevDone, done
+}
+
+func (e *Engine) isCurrentBootstrap(taskID string, done chan struct{}) bool {
+	if e == nil || done == nil {
+		return false
+	}
+	e.bootstrapMu.Lock()
+	cur := e.bootstrapping[taskID]
+	e.bootstrapMu.Unlock()
+	return cur == done
+}
+
+func (e *Engine) endBootstrap(taskID string, done chan struct{}) {
+	if e == nil || done == nil {
+		return
+	}
+	e.bootstrapMu.Lock()
+	if e.bootstrapping[taskID] == done {
+		delete(e.bootstrapping, taskID)
+	}
+	e.bootstrapMu.Unlock()
+	close(done)
+}
+
 func (e *Engine) IsDeleting(taskID string) bool {
 	_, ok := e.deleting.Load(taskID)
 	return ok
+}
+
+// IsPausedOutsideDelete reports whether a task is paused for a reason other
+// than an active delete barrier. Holding deleteMu for reading prevents observing
+// a torn pause/delete pair across BeginDelete or AbortDelete.
+func (e *Engine) IsPausedOutsideDelete(taskID string) bool {
+	e.deleteMu.RLock()
+	defer e.deleteMu.RUnlock()
+	return e.IsPaused(taskID) && !e.IsDeleting(taskID)
 }
 
 // registerTaskRoutines reserves count goroutines in the task runtime. Callers
@@ -260,11 +430,126 @@ func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, cou
 	rt := e.runtimes[taskID]
 	if rt == nil {
 		ctx, cancel := context.WithCancelCause(parent)
-		rt = &taskRuntime{ctx: ctx, cancel: cancel}
+		rt = &taskRuntime{ctx: ctx, cancel: cancel, activeSlots: map[int]uint64{}}
 		e.runtimes[taskID] = rt
 	}
 	rt.wg.Add(count)
 	return rt
+}
+
+// effectiveTaskWorkers returns the desired parallel worker count for task t:
+// the task's own unrestricted max_workers override when > 0, otherwise the
+// global workers setting (always >= 1).
+func (e *Engine) effectiveTaskWorkers(t *Task) int {
+	if t != nil {
+		if n := t.MaxWorkers(); n > 0 {
+			return n
+		}
+	}
+	if e != nil && e.m != nil {
+		if n := e.m.Workers(); n > 0 {
+			return n
+		}
+	}
+	return defaultWorkers
+}
+
+// ReconcileTaskWorkers live-scales a running task's worker pool to match
+// effectiveTaskWorkers(t). Scaling up spawns only missing slots 1..desired;
+// scaling down wakes idle workers so slots > desired exit cleanly before
+// claiming another intent while busy workers finish their current intent first.
+func (e *Engine) ReconcileTaskWorkers(t *Task) {
+	if e == nil || t == nil {
+		return
+	}
+	e.deleteMu.RLock()
+	if e.IsDeleting(t.ID) || !e.Started(t.ID) {
+		e.deleteMu.RUnlock()
+		return
+	}
+	e.runtimeMu.Lock()
+	if e.draining {
+		e.runtimeMu.Unlock()
+		e.deleteMu.RUnlock()
+		return
+	}
+	rt := e.runtimes[t.ID]
+	if rt == nil || rt.ctx.Err() != nil {
+		e.runtimeMu.Unlock()
+		e.deleteMu.RUnlock()
+		return
+	}
+	type slotSpawn struct {
+		slot int
+		gen  uint64
+	}
+	rt.workersMu.Lock()
+	if rt.activeSlots == nil {
+		rt.activeSlots = map[int]uint64{}
+	}
+	desired := e.effectiveTaskWorkers(t)
+	var toSpawn []slotSpawn
+	for slot := 1; slot <= desired; slot++ {
+		if _, active := rt.activeSlots[slot]; !active {
+			rt.nextSlotGen++
+			gen := rt.nextSlotGen
+			rt.activeSlots[slot] = gen
+			rt.wg.Add(1)
+			toSpawn = append(toSpawn, slotSpawn{slot: slot, gen: gen})
+		}
+	}
+	rt.workersMu.Unlock()
+	e.runtimeMu.Unlock()
+	e.deleteMu.RUnlock()
+
+	for _, sp := range toSpawn {
+		s, g := sp.slot, sp.gen
+		go func() {
+			defer func() {
+				rt.workersMu.Lock()
+				if rt.activeSlots[s] == g {
+					delete(rt.activeSlots, s)
+				}
+				rt.workersMu.Unlock()
+				rt.wg.Done()
+			}()
+			e.workerLoop(rt.ctx, t, rt, s, g)
+		}()
+	}
+	// Wake idle workers immediately so any slot > desired exits right away
+	// and newly spawned/existing slots pick up open intents.
+	t.WakeWorkers()
+}
+
+// shouldExitWorkerSlot atomically checks whether slot exceeds the task's
+// current desired worker count and, if so, releases the slot under workersMu
+// only if this goroutine's generation still owns it.
+func (e *Engine) shouldExitWorkerSlot(rt *taskRuntime, t *Task, slot int, gen uint64) bool {
+	if rt == nil {
+		return false
+	}
+	rt.workersMu.Lock()
+	defer rt.workersMu.Unlock()
+	if slot > e.effectiveTaskWorkers(t) {
+		if rt.activeSlots[slot] == gen {
+			delete(rt.activeSlots, slot)
+		}
+		return true
+	}
+	return false
+}
+
+// activeWorkerSlots reports the number of currently active worker slots for a task.
+func (e *Engine) activeWorkerSlots(taskID string) int {
+	e.runtimeMu.Lock()
+	rt := e.runtimes[taskID]
+	e.runtimeMu.Unlock()
+	if rt == nil {
+		return 0
+	}
+	rt.workersMu.Lock()
+	defer rt.workersMu.Unlock()
+	return len(rt.activeSlots)
 }
 
 func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
@@ -277,14 +562,70 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 // retireTaskLoops cancels the task's background loops (planner, claim sweeper,
 // workers) once the task reaches a terminal state so finished tasks hold zero
 // idle goroutines or DB polling timers. Engine.Run recreates them if resumed.
+// Retiring runtimes stay tracked until their WaitGroup drains so Wait, StopTask,
+// and an immediate Engine.Run revival never race with unwinding goroutines.
 func (e *Engine) retireTaskLoops(taskID string) {
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
-	delete(e.runtimes, taskID)
+	var retired chan struct{}
+	if rt != nil {
+		delete(e.runtimes, taskID)
+		if rt.retired == nil {
+			rt.retired = make(chan struct{})
+		}
+		retired = rt.retired
+		if e.retiring == nil {
+			e.retiring = map[string][]*taskRuntime{}
+		}
+		e.retiring[taskID] = append(e.retiring[taskID], rt)
+		e.started.Delete(taskID)
+	}
 	e.runtimeMu.Unlock()
-	e.started.Delete(taskID)
 	if rt != nil {
 		rt.cancel(agent.AbortGoalMet)
+		go func() {
+			rt.wg.Wait()
+			e.runtimeMu.Lock()
+			list := e.retiring[taskID]
+			for i, r := range list {
+				if r == rt {
+					list = append(list[:i], list[i+1:]...)
+					break
+				}
+			}
+			if len(list) == 0 {
+				delete(e.retiring, taskID)
+			} else {
+				e.retiring[taskID] = list
+			}
+			close(retired)
+			e.runtimeMu.Unlock()
+		}()
+	}
+}
+
+func (e *Engine) waitRetiringTask(ctx context.Context, taskID string) error {
+	for {
+		e.runtimeMu.Lock()
+		list := append([]*taskRuntime(nil), e.retiring[taskID]...)
+		e.runtimeMu.Unlock()
+		if len(list) == 0 {
+			return nil
+		}
+		for _, rt := range list {
+			if rt == nil {
+				continue
+			}
+			if rt.retired != nil {
+				select {
+				case <-rt.retired:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			} else if err := waitGroup(ctx, &rt.wg); err != nil {
+				return err
+			}
+		}
 	}
 }
 
@@ -301,7 +642,7 @@ func (e *Engine) Wait(ctx context.Context) error {
 	}
 	e.runtimeMu.Lock()
 	e.draining = true
-	groups := make([]*sync.WaitGroup, 0, len(e.runtimes))
+	groups := make([]*sync.WaitGroup, 0, len(e.runtimes)+len(e.retiring))
 	for _, rt := range e.runtimes {
 		if rt == nil {
 			continue
@@ -310,6 +651,17 @@ func (e *Engine) Wait(ctx context.Context) error {
 			rt.cancel(agent.AbortShutdown)
 		}
 		groups = append(groups, &rt.wg)
+	}
+	for _, list := range e.retiring {
+		for _, rt := range list {
+			if rt == nil {
+				continue
+			}
+			if rt.cancel != nil {
+				rt.cancel(agent.AbortShutdown)
+			}
+			groups = append(groups, &rt.wg)
+		}
 	}
 	e.runtimeMu.Unlock()
 	for _, wg := range groups {
@@ -358,9 +710,20 @@ func (e *Engine) StopTask(taskID string) {
 	if rt != nil {
 		rt.cancel(agent.AbortTaskDeleted)
 	}
+	retiring := append([]*taskRuntime(nil), e.retiring[taskID]...)
+	for _, r := range retiring {
+		if r != nil && r.cancel != nil {
+			r.cancel(agent.AbortTaskDeleted)
+		}
+	}
 	e.runtimeMu.Unlock()
 	if rt != nil {
 		rt.wg.Wait()
+	}
+	for _, r := range retiring {
+		if r != nil {
+			r.wg.Wait()
+		}
 	}
 
 	e.execMu.Lock()
@@ -378,13 +741,15 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 
 	e.started.Delete(taskID)
+	e.bootstrapMu.Lock()
+	delete(e.bootstrapping, taskID)
+	e.bootstrapMu.Unlock()
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
 	e.settling.Delete(taskID)
-	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
@@ -511,7 +876,7 @@ func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: plannerDebounceDuration(), bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}}
+		runtimes: map[string]*taskRuntime{}, bootstrapping: map[string]chan struct{}{}}
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -595,6 +960,28 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 		e.releaseWorkControl(intentID, run, action)
 		return fmt.Errorf("waiting for intent %d %s to settle: %w", intentID, action, context.DeadlineExceeded)
 	}
+}
+
+// RequestPauseWork initiates a non-blocking pause for a running worker intent
+// from inside that worker's own goroutine (e.g. ask_operator). Unlike
+// ControlWork, it does not block waiting on run.done (which would self-deadlock
+// until workControlWaitTimeout); runIntent settles the intent claim to "paused"
+// once Execute unwinds and calls completeWork (run.done is buffered(1)).
+func (e *Engine) RequestPauseWork(intentID int64) error {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run == nil {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: intent %d currently has no running work (it may have finished or was never claimed)", errWorkControlConflict, intentID)
+	}
+	if run.action != "" {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: intent %d is executing the %s operation", errWorkControlConflict, intentID, run.action)
+	}
+	run.action = "pause"
+	run.cancel(agent.AbortWaitingForOperator)
+	e.workMu.Unlock()
+	return nil
 }
 
 // releaseWorkControl drops only this caller's reservation after its wait is
@@ -1090,7 +1477,6 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
-	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -1098,10 +1484,24 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
+		e.ReconcileTaskWorkers(t)
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
+	e.deleteMu.RUnlock()
+
+	if err := e.waitRetiringTask(ctx, t.ID); err != nil {
+		e.started.Delete(t.ID)
+		return
+	}
+
+	e.deleteMu.RLock()
+	if e.IsDeleting(t.ID) {
+		e.deleteMu.RUnlock()
+		e.started.Delete(t.ID)
+		return
+	}
+	rt := e.registerTaskRoutines(ctx, t.ID, 2)
 	e.deleteMu.RUnlock()
 	if rt == nil {
 		e.started.Delete(t.ID)
@@ -1110,10 +1510,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
-		name := fmt.Sprintf("work#%d", i+1)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
-	}
+	e.ReconcileTaskWorkers(t)
 	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
 	if !e.IsPaused(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status) {
 		e.kickInitialEnrich(ctx, t)
@@ -1174,8 +1571,10 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 
 // quietSkipEdge reports whether an edge-triggered planning round should be
 // dropped (#79): the open-goal set is unchanged since the last completed round
-// AND active work exists (open or running intents). Fails open (false) on any
-// store error: when in doubt, plan, preserving the pre-quiet-mode behavior.
+// AND workers are already saturated (queued open intents remain, or running
+// intents fill all effective worker slots). Fails open (false) on any store
+// error or when worker slots sit idle with an empty open queue so parallel
+// workers never starve behind one long-running intent.
 func (e *Engine) quietSkipEdge(t *Task) bool {
 	fp, err := t.Store.OpenGoalFingerprint()
 	if err != nil {
@@ -1184,8 +1583,14 @@ func (e *Engine) quietSkipEdge(t *Task) bool {
 	if last, ok := e.goalFP.Load(t.ID); !ok || last != fp {
 		return false
 	}
-	active, err := t.Store.HasActiveIntent()
-	return err == nil && active
+	openCount, runningCount, err := t.Store.ActiveIntentCounts()
+	if err != nil {
+		return false
+	}
+	if openCount > 0 {
+		return true
+	}
+	return runningCount > 0 && runningCount >= e.effectiveTaskWorkers(t)
 }
 
 // plannerGateContext tags a planning round's context for the target gate: the
@@ -1209,8 +1614,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
+	var planErrStreak int
+	var emptyFrontierStreak int
+
 	// runRound runs one planning round (with adaptive debounce coalescing + the guards). src is only used to tell the trigger source apart in logs.
-	runRound := func(src string) {
+	// Returns the delay until the next heartbeat wake-up (normally interval; shortened on transient LLM errors so unattended overnight tasks don't stall for 10 minutes).
+	runRound := func(src string) (nextWait time.Duration) {
+		nextWait = interval
 		// Adaptive debounce: when workers are active, coalesce routine bursts into
 		// one round; when no worker is running (initial kick or all workers idle
 		// waiting on intents), run immediately with 0ms debounce. An urgent wake
@@ -1260,11 +1670,24 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// already executing while round-0 goals are still being decomposed —
 		// hold only the planner here. Without it, HasOpenGoal()==false below
 		// would take the goalless branch and settle the task "done" mid-start.
-		if t.goalsGate != nil {
+		if gate := t.goalsGateChan(); gate != nil {
 			select {
-			case <-t.goalsGate:
-				t.goalsGate = nil
+			case <-gate:
+				t.clearGoalsGate(gate)
 			case <-ctx.Done():
+				return
+			}
+		}
+		if done := e.bootstrapDone(t.ID); done != nil {
+			for done != nil {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return
+				}
+				done = e.bootstrapDone(t.ID)
+			}
+			if e.IsPaused(t.ID) || e.IsDeleting(t.ID) || isTerminalStatus(t.lifecycleSnapshot().Status) {
 				return
 			}
 		}
@@ -1299,7 +1722,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// workers are idle, plans for real.
 		// Exception: an urgent pending trigger (finding/hint/goal/cancelled)
 		// always forces a real round — skipping here would silently drop it.
-		if src == "edge" && t.PlanQuietMode && !t.hasUrgentTrigger() && e.quietSkipEdge(t) {
+		if src == "edge" && t.lifecycleSnapshot().PlanQuietMode && !t.hasUrgentTrigger() && e.quietSkipEdge(t) {
 			t.drainTriggers()
 			log.Printf("[planner] task %s quiet: work in flight, goals unchanged, edge round skipped", t.ID)
 			return
@@ -1343,8 +1766,22 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
-			log.Printf("[planner] task %s planning error: %v", t.ID, err)
+			emptyFrontierStreak = 0
+			if !e.IsPaused(t.ID) && !e.isSettling(t.ID) && !errors.Is(err, agent.ErrNoaBudget) && !isTaskLLMChainExhausted(err) && !llm.IsSafeguardRefusal(err) {
+				planErrStreak++
+				nextWait = e.plannerErrorRetryDelay(planErrStreak, interval)
+				log.Printf("[planner] task %s planning error (streak %d), retrying in %v: %v", t.ID, planErrStreak, nextWait, err)
+			} else {
+				log.Printf("[planner] task %s planning error: %v", t.ID, err)
+			}
+			// Do not overwrite goalFP after a failed round (quiet-mode must not treat
+			// an errored round as having already processed the current goal state).
+			t.WakeWorkers()
+			e.touch(t.ID)
+			return nextWait
 		case met:
+			planErrStreak = 0
+			emptyFrontierStreak = 0
 			log.Printf("[planner] task %s judged all goals met: %s", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
@@ -1356,7 +1793,25 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 			e.retireTaskLoops(t.ID)
 		default:
+			planErrStreak = 0
 			log.Printf("[planner] task %s planning finished", t.ID)
+			// If the planner finished without error and without marking goals met, yet
+			// left open goals with zero open/running intents, schedule a short retry
+			// instead of idling for the full 10-minute heartbeat (and do not stamp goalFP).
+			if !e.IsPaused(t.ID) && !e.isSettling(t.ID) && !e.budgetBlocksClaim(t.ID) {
+				hasGoal, gErr := t.Store.HasOpenGoal()
+				hasActive, aErr := t.Store.HasActiveIntent()
+				if gErr == nil && hasGoal && aErr == nil && !hasActive {
+					emptyFrontierStreak++
+					idx := min(emptyFrontierStreak-1, len(emptyFrontierRetryLadder)-1)
+					nextWait = min(emptyFrontierRetryLadder[idx], interval)
+					log.Printf("[planner] task %s open goals remain with empty frontier (streak %d), retrying in %v", t.ID, emptyFrontierStreak, nextWait)
+					t.WakeWorkers()
+					e.touch(t.ID)
+					return nextWait
+				}
+			}
+			emptyFrontierStreak = 0
 		}
 		// Record the post-round open-goal fingerprint for quiet-mode (#79):
 		// goals opened or closed by this round change it, so a later edge can
@@ -1369,21 +1824,168 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		}
 		t.WakeWorkers()
 		e.touch(t.ID)
+		return nextWait
 	}
 
 	for {
+		var nextWait time.Duration
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
-			runRound("edge") // worker finish / finding / kill / resume / seed first round
+			nextWait = runRound("edge") // worker finish / finding / kill / resume / seed first round
 		case <-heartbeat.C:
 			// Periodic safety net: deadlock fallback + wake up to supervise in-flight workers (steer/kill) + periodic recheck.
-			runRound("heartbeat")
+			nextWait = runRound("heartbeat")
 		}
-		// Re-arm the heartbeat after every wake-up (edge or heartbeat): any planning trigger restarts this idle timer.
-		resetPlannerTimer(heartbeat, interval)
+		// Re-arm the heartbeat after every wake-up (edge or heartbeat): normal rounds
+		// restart the full idle timer; failed rounds retry on a short progressive delay.
+		resetPlannerTimer(heartbeat, nextWait)
 	}
+}
+
+func (e *Engine) plannerErrorRetryDelay(streak int, maxInterval time.Duration) time.Duration {
+	if maxInterval <= 0 {
+		maxInterval = time.Duration(db.MinPlanHeartbeatSeconds) * time.Second
+	}
+	idx := max(streak-1, 0)
+	if idx >= len(plannerErrorRetryLadder) {
+		idx = len(plannerErrorRetryLadder) - 1
+	}
+	delay := plannerErrorRetryLadder[idx]
+	if e != nil && e.llmHealth != nil {
+		if reopen := e.llmHealth.EarliestReopen(nil); reopen > 0 && reopen < maxInterval {
+			aligned := max(reopen+2*time.Second, 10*time.Second)
+			if aligned < delay || streak == 1 {
+				delay = min(aligned, 5*time.Minute)
+			}
+		}
+	}
+	if delay > maxInterval {
+		return maxInterval
+	}
+	return delay
+}
+
+func (e *Engine) autoRecoverAttempt(taskID string, intentID int64) int {
+	e.autoRecoverMu.Lock()
+	defer e.autoRecoverMu.Unlock()
+	if m := e.autoRecover[taskID]; m != nil {
+		return m[intentID]
+	}
+	return 0
+}
+
+func (e *Engine) bumpAutoRecoverAttempt(taskID string, intentID int64) int {
+	e.autoRecoverMu.Lock()
+	defer e.autoRecoverMu.Unlock()
+	if e.autoRecover == nil {
+		e.autoRecover = map[string]map[int64]int{}
+	}
+	m := e.autoRecover[taskID]
+	if m == nil {
+		m = map[int64]int{}
+		e.autoRecover[taskID] = m
+	}
+	m[intentID]++
+	return m[intentID]
+}
+
+func (e *Engine) clearAutoRecoverIntent(taskID string, intentID int64) {
+	if e == nil {
+		return
+	}
+	e.autoRecoverMu.Lock()
+	if m := e.autoRecover[taskID]; m != nil {
+		delete(m, intentID)
+		if len(m) == 0 {
+			delete(e.autoRecover, taskID)
+		}
+	}
+	e.autoRecoverMu.Unlock()
+}
+
+func (e *Engine) resetAutoRecoverForTask(taskID string) {
+	if e == nil {
+		return
+	}
+	e.autoRecoverMu.Lock()
+	delete(e.autoRecover, taskID)
+	e.autoRecoverMu.Unlock()
+}
+
+func (e *Engine) autoReopenCooldown(attempt int) time.Duration {
+	idx := max(attempt, 0)
+	if idx >= len(autoReopenLadder) {
+		idx = len(autoReopenLadder) - 1
+	}
+	return autoReopenLadder[idx]
+}
+
+// reopenTransientBlockedIntents checks for worker intents parked in
+// blocked(llm_transient) after an extended LLM/network outage and reopens
+// eligible ones on a bounded progressive cooldown (up to maxAutoReopenPerIntent
+// times over ~10h) so unattended overnight tasks self-heal once any provider
+// recovers. Workers resume from their saved transcript.
+func (e *Engine) reopenTransientBlockedIntents(t *Task) int {
+	return e.reopenTransientBlockedIntentsWithMode(t, false)
+}
+
+// reopenTransientBlockedIntentsNow immediately reopens eligible transient-blocked
+// intents without waiting for the ladder cooldown, used when llmpool.Registry.Pass
+// signals that a previously tripped provider just became healthy again.
+func (e *Engine) reopenTransientBlockedIntentsNow(t *Task) int {
+	return e.reopenTransientBlockedIntentsWithMode(t, true)
+}
+
+func (e *Engine) reopenTransientBlockedIntentsWithMode(t *Task, force bool) int {
+	if e == nil || t == nil || t.Store == nil || e.isSettling(t.ID) || e.budgetBlocksClaim(t.ID) {
+		return 0
+	}
+	items, err := t.Store.ListBlockedIntentsByReason(db.IntentBlockedLLMTransient)
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	if !force && e.llmHealth != nil {
+		if open, _ := e.llmHealth.AllOpen(t.llmStateSnapshot().ProfileIDs); open {
+			// Every profile in this task's explicit chain (or all tracked global
+			// profiles when ProfileIDs is empty) is currently cooling down;
+			// preserve auto-recover attempts until at least one cooldown elapses.
+			return 0
+		}
+	}
+	reopenedCount := 0
+	for _, item := range items {
+		attempt := e.autoRecoverAttempt(t.ID, item.ID)
+		if attempt >= maxAutoReopenPerIntent {
+			continue
+		}
+		if !force && item.BlockedFor < e.autoReopenCooldown(attempt) {
+			continue
+		}
+		ok, rerr := t.Store.ReopenIntent(item.ID)
+		if rerr != nil {
+			log.Printf("[engine] task %s auto-reopen intent #%d failed: %v", t.ID, item.ID, rerr)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		nextAttempt := e.bumpAutoRecoverAttempt(t.ID, item.ID)
+		reopenedCount++
+		iid := item.ID
+		e.emitActivity(t, db.Activity{
+			NodeID:  &iid,
+			Worker:  "system",
+			Kind:    "text",
+			Summary: fmt.Sprintf("Auto-reopened intent #%d after transient LLM outage (recovery %d/%d) — resuming from saved transcript", item.ID, nextAttempt, maxAutoReopenPerIntent),
+		})
+	}
+	if reopenedCount > 0 {
+		log.Printf("[engine] task %s auto-reopened %d intent(s) blocked by transient LLM outage", t.ID, reopenedCount)
+		t.WakeWorkers()
+	}
+	return reopenedCount
 }
 
 // claimSweepLoop periodically returns this task's expired intent claims (no
@@ -1391,7 +1993,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 // is gone) to the frontier, where the worker loops re-claim them. The startup
 // reset alone would miss a claim that was still live when this process started.
 func (e *Engine) claimSweepLoop(ctx context.Context, t *Task) {
-	ticker := time.NewTicker(db.IntentClaimHeartbeatInterval)
+	e.claimSweepLoopWithInterval(ctx, t, db.IntentClaimHeartbeatInterval)
+}
+
+func (e *Engine) claimSweepLoopWithInterval(ctx context.Context, t *Task, interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1399,7 +2005,7 @@ func (e *Engine) claimSweepLoop(ctx context.Context, t *Task) {
 			return
 		case <-ticker.C:
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			e.retireTaskLoops(t.ID)
 			return
 		}
@@ -1407,15 +2013,28 @@ func (e *Engine) claimSweepLoop(ctx context.Context, t *Task) {
 			continue
 		}
 		if !e.beginTaskOperation(t.ID) {
-			return
+			// Shutdown sets draining=true and cancels ctx; a transient BeginDelete
+			// barrier may roll back via AbortDelete, so keep the sweeper alive
+			// unless draining or cancelled.
+			if e.isDraining() || ctx.Err() != nil {
+				return
+			}
+			continue
 		}
-		n, err := t.Store.ResetRunningIntents()
+		if t.Store != nil {
+			n, err := t.Store.ResetRunningIntents()
+			if err != nil {
+				log.Printf("[engine] task %s expired-claim sweep failed: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[engine] task %s returned %d expired intent claims to open", t.ID, n)
+				t.WakeWorkers()
+			}
+		}
+		if e.recoverTaskChain != nil {
+			e.recoverTaskChain(t)
+		}
+		e.reopenTransientBlockedIntents(t)
 		e.decInflight(t.ID)
-		if err != nil {
-			log.Printf("[engine] task %s expired-claim sweep failed: %v", t.ID, err)
-		} else if n > 0 {
-			log.Printf("[engine] task %s returned %d expired intent claims to open", t.ID, n)
-		}
 	}
 }
 
@@ -1451,49 +2070,62 @@ func startClaimHeartbeat(store *db.ExplorationStore, interval time.Duration, lab
 	return func() { close(quit); <-done }
 }
 
-func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+func (e *Engine) workerLoop(ctx context.Context, t *Task, rt *taskRuntime, slot int, gen uint64) {
+	name := fmt.Sprintf("work#%d", slot)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
+		// Capture the broadcast wake channel before checking exit/readiness predicates
+		// so a concurrent ReconcileTaskWorkers / WakeWorkers between a check and
+		// waitWorkerWake can never be missed.
+		wakeCh := t.wakeSignal()
+		if e.shouldExitWorkerSlot(rt, t, slot, gen) {
+			return
+		}
 		_, worker := e.snapshotFor(t)
 		if worker == nil {
-			if waitWorkerWake(ctx, t.wakeSignal(), 5*time.Second) {
+			if waitWorkerWake(ctx, wakeCh, 5*time.Second) {
 				return
 			}
 			continue
 		}
-		if e.IsPaused(t.ID) {
-			if waitWorkerWake(ctx, t.wakeSignal(), 5*time.Second) {
+		if e.IsPaused(t.ID) || e.IsDeleting(t.ID) {
+			if waitWorkerWake(ctx, wakeCh, 5*time.Second) {
 				return
 			}
-			continue // user-paused: don't claim/execute intents
+			continue // paused or delete barrier active: don't claim/execute intents
 		}
-		if e.IsDeleting(t.ID) {
+		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			e.retireTaskLoops(t.ID)
 			return
 		}
 		if e.isSettling(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if waitWorkerWake(ctx, wakeCh, 1000*time.Millisecond) {
 				return
 			}
 			continue // task timeout settlement in progress: claim no new intents (running ones settle themselves; the coordinator waits for them to drain)
 		}
 		if e.budgetBlocksClaim(t.ID) {
-			if waitWorkerWake(ctx, t.wakeSignal(), 5*time.Second) {
+			if waitWorkerWake(ctx, wakeCh, 5*time.Second) {
 				return
 			}
 			continue // run budget below one worker's estimate: dispatch no new worker (the planner loop settles the task)
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			e.retireTaskLoops(t.ID)
+		if e.shouldExitWorkerSlot(rt, t, slot, gen) {
 			return
 		}
 		if !e.beginTaskOperation(t.ID) {
-			return
+			// Shutdown sets draining=true and cancels ctx; a transient BeginDelete
+			// barrier may abort via AbortDelete, so wait for wake or ctx cancel
+			// (StopTask) rather than permanently dropping this worker slot.
+			if e.isDraining() || waitWorkerWake(ctx, wakeCh, 5*time.Second) {
+				return
+			}
+			continue
 		}
-		wakeCh := t.wakeSignal()
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
 		if !claimed && waitWorkerWake(ctx, wakeCh, 800*time.Millisecond) {
@@ -1629,16 +2261,19 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// model_error finish → a few extra reruns (retry after backoff). Retry only while
 	// the intent still belongs to this work and the task is not paused/killed/cancelled
 	// [and has not entered settlement]; otherwise yield to the matching branch (no retries during settlement, so backoff does not eat into other workers' graceful-settlement window).
-	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
-		retryableWorkerModelError(reason, err) &&
+	maxRetries, retryBackoff, customAttempts, customInterval := e.modelErrorRetryConfig()
+	for attempt := 1; retryableWorkerModelError(reason, err) &&
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-		wait := retryBackoff
-		if half := wait / 2; half > 0 {
-			wait = half + time.Duration(rand.Int64N(int64(half)+1))
+		limit := maxRetries
+		if !customAttempts && errors.Is(err, llmpool.ErrExhausted) && limit < modelErrorExhaustedRetries {
+			limit = modelErrorExhaustedRetries
 		}
-		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
-			name, t.ID, intent.ID, wait, attempt, maxRetries)
+		if attempt > limit {
+			break
+		}
+		wait := e.modelErrorRetryWait(attempt, retryBackoff, customInterval, err)
+		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d): %v",
+			name, t.ID, intent.ID, wait, attempt, limit, err)
 		if sleepCtx(workCtx, wait) {
 			break // cancelled during backoff (kill/pause) → handled by the branches below
 		}
@@ -1667,7 +2302,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// still settles the stopped run into a recoverable state.
 	if action == "" {
 		switch {
-		case errors.Is(workCause, agent.AbortWorkPausedByUser):
+		case errors.Is(workCause, agent.AbortWorkPausedByUser), errors.Is(workCause, agent.AbortWaitingForOperator):
 			action = "pause"
 		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
 			action = "cancel"
@@ -1755,10 +2390,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
 	}
 	// Terminal routing: hitting the turn cap is not completion. max_turns → exhausted
-	// (so the planner knows this direction was tried but not truly finished and needs a different angle, instead of skipping it forever as covered); error → blocked; normal → done.
+	// (so the planner knows this direction was tried but not truly finished and needs a different angle, instead of skipping it forever as covered); error/refusal → blocked; normal → done.
+	isRefusal := reason == harness.ReasonRefusal || (reason == harness.ReasonModelError && llm.IsSafeguardRefusal(err))
 	state := "done"
 	switch {
-	case err != nil:
+	case err != nil || isRefusal:
 		state = "blocked"
 	case reason == harness.ReasonMaxTurns:
 		state = "exhausted"
@@ -1768,10 +2404,18 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		log.Printf("[worker %s] intent %d ran out of time (exhausted), wrote back %s after settling", name, intent.ID, wrote)
 	}
 	var stateErr error
-	if state == "blocked" && isTaskLLMChainExhausted(err) {
+	switch {
+	case state == "blocked" && isRefusal:
+		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMRefusal)
+	case state == "blocked" && isTaskLLMChainExhausted(err):
 		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMQuota)
-	} else {
+	case state == "blocked" && retryableWorkerModelError(reason, err):
+		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMTransient)
+	default:
 		stateErr = t.Store.SettleIntentClaim(intent.ID, token, state)
+		if stateErr == nil && state != "blocked" {
+			e.clearAutoRecoverIntent(t.ID, intent.ID)
+		}
 	}
 	if stateErr != nil {
 		log.Printf("[worker %s] task %s intent #%d failed to persist terminal state %s: %v", name, t.ID, intent.ID, state, stateErr)
@@ -1781,7 +2425,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
-	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	if isRefusal {
+		refusalDetail := ""
+		if err != nil {
+			refusalDetail = err.Error()
+		} else if out, oerr := t.Store.WorkerOutputText(intent.ID); oerr == nil {
+			refusalDetail = out
+		}
+		if r := []rune(strings.TrimSpace(refusalDetail)); len(r) > 300 {
+			refusalDetail = string(r[:300])
+		}
+		t.NotifyRefused(intent.ID, refusalDetail)
+	} else {
+		t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
+	}
 	return true
 }
 

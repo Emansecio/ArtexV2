@@ -524,14 +524,22 @@ type FindingStatusBatchResult struct {
 // batch back. Notification semantics stay identical to the single-row path: one
 // delivery event per finding whose status actually changed, none for a no-op.
 func (d *DB) SetFindingStatusesWithNotify(ctx context.Context, ids []int64, status string) ([]FindingStatusBatchResult, error) {
-	out := make([]FindingStatusBatchResult, 0, len(ids))
+	out := make([]FindingStatusBatchResult, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	order := sortedFindingIDIndices(ids)
 	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		for _, id := range ids {
+		if err := lockFindingTasksShareTx(ctx, tx, ids); err != nil {
+			return err
+		}
+		for _, idx := range order {
+			id := ids[idx]
 			from, found, changed, notified, err := SetFindingStatusTx(ctx, tx, id, status)
 			if err != nil {
 				return err
 			}
-			out = append(out, FindingStatusBatchResult{ID: id, From: from, Found: found, Changed: changed, Notified: notified})
+			out[idx] = FindingStatusBatchResult{ID: id, From: from, Found: found, Changed: changed, Notified: notified}
 		}
 		return nil
 	})

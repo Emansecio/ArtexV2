@@ -206,34 +206,36 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 	}
 
 	// 1. Flag explicitly OFF (ARTEX_CACHE_PREFIX=0): legacy unsplit layout.
+	// WithUntrustedNote keeps the static untrusted-output note inside the cached region.
 	t.Setenv(CachePrefixEnv, "0")
 	req1Off := runWorker(intent1, "")
 	req2Off := runWorker(intent2, "")
-	if req1Off.DynamicBoundary != 2 || len(req1Off.System) != 3 {
-		t.Fatalf("flag off worker 1: boundary=%d len=%d, want 2/3", req1Off.DynamicBoundary, len(req1Off.System))
+	if req1Off.DynamicBoundary != 3 || len(req1Off.System) != 3 {
+		t.Fatalf("flag off worker 1: boundary=%d len=%d, want 3/3", req1Off.DynamicBoundary, len(req1Off.System))
 	}
 	if req1Off.System[0] == req2Off.System[0] {
 		t.Fatalf("expected flag-off worker system[0] to differ because runDir/intent are inside it")
 	}
 
-	// 2. Flag ON (default when unset): static prefix identical across sibling workers
+	// 2. Flag ON (default when unset): static prefix (System[0] + static untrusted
+	// note at System[1] before DynamicBoundary=2) is identical across sibling workers
 	// and holds all task-stable blocks (constraints, deferred tools, lessons), while
-	// dynamic suffix holds only per-intent volatile data.
+	// dynamic suffix (System[2]) holds only per-intent volatile data.
 	t.Setenv(CachePrefixEnv, "")
 	req1On := runWorker(intent1, "")
 	req2On := runWorker(intent2, "")
 
-	if req1On.DynamicBoundary != 1 || req2On.DynamicBoundary != 1 || len(req1On.System) != 3 || len(req2On.System) != 3 {
-		t.Fatalf("flag on shape: w1=(%d,%d) w2=(%d,%d), want (1,3)",
+	if req1On.DynamicBoundary != 2 || req2On.DynamicBoundary != 2 || len(req1On.System) != 3 || len(req2On.System) != 3 {
+		t.Fatalf("flag on shape: w1=(%d,%d) w2=(%d,%d), want (2,3)",
 			req1On.DynamicBoundary, len(req1On.System), req2On.DynamicBoundary, len(req2On.System))
 	}
-	if req1On.System[2] != req1Off.System[2] || req2On.System[2] != req2Off.System[2] {
+	if req1On.System[1] != req1Off.System[2] || req2On.System[1] != req2Off.System[2] {
 		t.Fatalf("norma untrusted-output note segment changed under ARTEX_CACHE_PREFIX")
 	}
-	if req1On.System[0] != req2On.System[0] {
+	if req1On.System[0] != req2On.System[0] || req1On.System[1] != req2On.System[1] {
 		t.Fatalf("flag on static prefix differs between sibling workers")
 	}
-	if req1On.System[1] == req2On.System[1] {
+	if req1On.System[2] == req2On.System[2] {
 		t.Fatalf("flag on dynamic suffix should differ between sibling workers")
 	}
 
@@ -253,12 +255,12 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 			if !strings.Contains(pair.req.System[0], stable) {
 				t.Errorf("%s static segment missing %q", pair.name, stable)
 			}
-			if strings.Contains(pair.req.System[1], stable) {
+			if strings.Contains(pair.req.System[2], stable) {
 				t.Errorf("%s dynamic segment unexpectedly contains %q", pair.name, stable)
 			}
 		}
 		for _, needle := range []string{pair.runDir, pair.intent, pair.domain, "Start executing the intent above:"} {
-			if !strings.Contains(pair.req.System[1], needle) {
+			if !strings.Contains(pair.req.System[2], needle) {
 				t.Errorf("%s dynamic segment missing %q", pair.name, needle)
 			}
 			if strings.Contains(pair.req.System[0], needle) {

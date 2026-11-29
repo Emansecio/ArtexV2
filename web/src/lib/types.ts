@@ -4,6 +4,15 @@
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
+export interface EngagementCharter {
+  program?: string;
+  authorization_basis?: string;
+  in_scope?: string[];
+  out_of_scope?: string[];
+  testing_bounds?: string[];
+  objectives?: string[];
+}
+
 export interface Task {
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
@@ -36,10 +45,14 @@ export interface Task {
   active_llm_profile_id?: number; // profile used by the next LLM call
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
+  role_llm_profiles?: Record<string, number>;
+  max_workers?: number;
+  effective_workers?: number;
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // asset coverage feature switch (fixed at creation, on by default); false = do not compute/show coverage
+  engagement_charter?: EngagementCharter;
 }
 
 export interface TaskCategory {
@@ -698,7 +711,7 @@ export interface TaskLLMResolution {
   name: string;
   format: string;
   model: string;
-  source: "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
+  source: "task_role" | "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
   available: boolean;
   reason?: string;
 }
@@ -1153,7 +1166,18 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama";
+  format:
+    | "chatgpt"
+    | "claude-cli"
+    | "anthropic-oauth"
+    | "antigravity-cli"
+    | "devin"
+    | "opencode-zen"
+    | "opencode-go"
+    | "anthropic"
+    | "openai"
+    | "openai-responses"
+    | "ollama";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1239,6 +1263,9 @@ export interface LLMPoolMember {
   cooldown_secs: number;
   last_error?: string;
   last_at?: string;
+  safeguard_refusals?: number;
+  last_safeguard_error?: string;
+  last_safeguard_at?: string;
 }
 
 export interface LLMPoolStatus {
@@ -1247,7 +1274,7 @@ export interface LLMPoolStatus {
   chain: LLMPoolMember[];
 }
 
-export type OAuthProviderId = "chatgpt" | "anthropic" | "devin" | "antigravity-cli";
+export type OAuthProviderId = "chatgpt" | "claude-cli" | "devin" | "antigravity-cli";
 
 export type ProviderConnState = "connected" | "disconnected" | "error";
 
@@ -1273,6 +1300,7 @@ export interface OAuthStartResult {
   redirect_uri?: string;
   state?: string;
   manual_required?: boolean;
+  browser_opened_by_cli?: boolean;
 }
 
 export interface ModelDetail {

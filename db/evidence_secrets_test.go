@@ -1,12 +1,14 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -241,5 +243,83 @@ func TestEvidenceHeadsArchiveRoundTrip(t *testing.T) {
 			}
 			assertClearHeads(t, d, fid, s)
 		})
+	}
+}
+
+// TestWithEvidenceReadTxConcurrentReadersAndNoGraphVersionBump verifies DB-007:
+// WithEvidenceReadTx acquires a shared advisory lock (so concurrent readers run
+// in parallel while still serializing with exclusive WithEvidenceTx writers)
+// and does not bump graphVer.
+func TestWithEvidenceReadTxConcurrentReadersAndNoGraphVersionBump(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	_, fid, _ := evidenceFixture(t, d, "readtx", false)
+
+	beforeVer := d.GraphVersion()
+	if _, err := d.GetFindingTraffic(t.Context(), fid); err != nil {
+		t.Fatal(err)
+	}
+	if afterVer := d.GraphVersion(); afterVer != beforeVer {
+		t.Fatalf("GetFindingTraffic bumped graphVer from %d to %d", beforeVer, afterVer)
+	}
+
+	// Two WithEvidenceReadTx calls must enter concurrently (shared lock).
+	r1Entered := make(chan struct{})
+	r2Entered := make(chan struct{})
+	release := make(chan struct{})
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- d.WithEvidenceReadTx(context.Background(), func(tx *sql.Tx) error {
+			close(r1Entered)
+			<-r2Entered
+			<-release
+			return nil
+		})
+	}()
+	go func() {
+		errCh <- d.WithEvidenceReadTx(context.Background(), func(tx *sql.Tx) error {
+			<-r1Entered
+			close(r2Entered)
+			<-release
+			return nil
+		})
+	}()
+
+	select {
+	case <-r2Entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("two concurrent WithEvidenceReadTx readers deadlocked instead of sharing the advisory lock")
+	}
+
+	// Exclusive WithEvidenceTx must wait while shared readers hold the lock.
+	writerDone := make(chan error, 1)
+	go func() {
+		writerDone <- d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
+			return nil
+		})
+	}()
+	select {
+	case err := <-writerDone:
+		close(release)
+		t.Fatalf("WithEvidenceTx bypassed active WithEvidenceReadTx lock (err=%v)", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(release)
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+	if d.GraphVersion() != beforeVer+1 {
+		t.Fatalf("expected exactly one graphVer bump from the single WithEvidenceTx, got %d -> %d", beforeVer, d.GraphVersion())
 	}
 }

@@ -111,3 +111,63 @@ func TestExecuteExtraTool(t *testing.T) {
 		t.Fatalf("invalid params should error, got %+v", r)
 	}
 }
+
+// Regression test for RT5-02: ExecuteExtraTool must honor AcceptsRawInput()
+// opt-out from schema validation and normalize null/omitted params to "{}".
+func TestExecuteExtraToolRawInputAndNullParams(t *testing.T) {
+	var rawReceived string
+	rawTool := Build(Spec{
+		Name:        "raw_record",
+		Description: "Accepts legacy raw input outside published schema.",
+		RawInput:    true,
+		Schema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"facts": map[string]any{"type": "array"}},
+			"required":   []any{"facts"},
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *ToolContext) (Result, error) {
+			rawReceived = string(in)
+			return Text("raw:" + rawReceived), nil
+		},
+	})
+	var nullReceived string
+	noReqTool := Build(Spec{
+		Name:        "no_req",
+		Description: "Accepts empty object.",
+		Schema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *ToolContext) (Result, error) {
+			nullReceived = string(in)
+			return Text("ok:" + nullReceived), nil
+		},
+	})
+
+	reg := NewRegistry(rawTool, noReqTool, echoTool())
+	exec := NewExecuteExtraTool(reg, NewUnlockSet("raw_record", "no_req", "echo"))
+
+	// RawInput tool accepts legacy single-fact payload violating published schema.
+	r, err := exec.Call(context.Background(), json.RawMessage(`{"tool_name":"raw_record","params":{"summary":"legacy"}}`), nil)
+	if err != nil || r.IsError {
+		t.Fatalf("expected raw_record to accept raw input, got res=%+v err=%v", r, err)
+	}
+	if rawReceived != `{"summary":"legacy"}` {
+		t.Fatalf("rawReceived = %q, want legacy JSON", rawReceived)
+	}
+
+	// "params": null is normalized to "{}".
+	r, err = exec.Call(context.Background(), json.RawMessage(`{"tool_name":"no_req","params":null}`), nil)
+	if err != nil || r.IsError {
+		t.Fatalf("expected params:null to normalize to {}, got res=%+v err=%v", r, err)
+	}
+	if nullReceived != "{}" {
+		t.Fatalf("nullReceived = %q, want {}", nullReceived)
+	}
+
+	// Non-RawInput tool with required fields still rejects params:null.
+	r, _ = exec.Call(context.Background(), json.RawMessage(`{"tool_name":"echo","params":null}`), nil)
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "invalid params") {
+		t.Fatalf("expected non-raw echo tool to reject params:null, got %+v", r)
+	}
+}

@@ -267,6 +267,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			// PostgreSQL is already gone. Complete runtime teardown and return the
 			// auditable counts together with the post-commit cleanup warning.
 			s.engine.StopTask(id)
+			clearTaskLLMFailStreaks(id)
 			s.taskAgentMu.Lock()
 			delete(s.taskAgents, id)
 			s.taskAgentMu.Unlock()
@@ -281,6 +282,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
 	// lifecycle maps before releasing the delete barrier.
 	s.engine.StopTask(id)
+	clearTaskLLMFailStreaks(id)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
@@ -552,6 +554,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.Unlock()
 	if on {
 		_ = s.applyLLM(cfg)
+	} else if profileChanged {
+		s.wakeRunnableTasks()
 	}
 	resp := map[string]any{"ok": true}
 	if req.MaxTurns != nil {
@@ -2195,8 +2199,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey    string `json:"api_key"`
-		Streaming *bool  `json:"streaming"`
+		APIKey          string `json:"api_key"`
+		Streaming       *bool  `json:"streaming"`
+		SourceProfileID *int64 `json:"source_profile_id"`
 	}
 	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2206,16 +2211,38 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.APIKey = strings.TrimSpace(body.APIKey)
 	p.Streaming = body.Streaming == nil || *body.Streaming
 	var stored *db.LLMProfile
-	// The list returns the proxy masked: the placeholder sent back keeps the
-	// stored proxy and is never stored itself.
-	if isMaskedSecret(p.Proxy) {
+	var srcProfile *db.LLMProfile
+	if p.ID == 0 && body.SourceProfileID != nil && *body.SourceProfileID > 0 {
 		var err error
-		stored, err = pg.ProfileByID(p.ID)
-		if p.ID == 0 || err != nil || stored == nil {
+		srcProfile, err = pg.ProfileByID(*body.SourceProfileID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if srcProfile == nil {
+			writeErr(w, 400, "source profile not found")
+			return
+		}
+	}
+	// The list returns the proxy masked: the placeholder sent back keeps the
+	// stored proxy (from the profile itself or its duplicate source) and is never
+	// stored literally.
+	if isMaskedSecret(p.Proxy) {
+		switch {
+		case p.ID != 0:
+			var err error
+			stored, err = pg.ProfileByID(p.ID)
+			if err != nil || stored == nil {
+				writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
+				return
+			}
+			p.Proxy = stored.Proxy
+		case srcProfile != nil:
+			p.Proxy = srcProfile.Proxy
+		default:
 			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
 			return
 		}
-		p.Proxy = stored.Proxy
 	}
 	targetCfg := agent.ConfigFrom(p.Format, "", p.BaseURL, "", "")
 	if targetCfg.OAuthProvider() != "" {
@@ -2225,13 +2252,22 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.APIKey = ""
 		p.APIKeyHint = ""
 		p.ClearAPIKey = true
+	} else if p.ID == 0 && p.APIKey == "" && srcProfile != nil && strings.TrimSpace(srcProfile.APIKey) != "" {
+		// Duplicating / batch-adding models from an existing profile may reuse
+		// the stored API key only when targeting the exact same provider endpoint
+		// and not routing through a new or different proxy.
+		if !sameLLMEndpoint(p.Format, p.BaseURL, srcProfile.Format, srcProfile.BaseURL) || !sameLLMProxy(p.Proxy, srcProfile.Proxy) {
+			writeErr(w, 400, "the source profile API key is only valid for its original endpoint and proxy; enter api_key when changing provider, base_url, or proxy")
+			return
+		}
+		p.APIKey = srcProfile.APIKey
 	}
 	// Updating an existing profile with a blank api_key preserves the stored
-	// write-only key in PostgreSQL. Only allow that when the endpoint matches
-	// the one the key was saved for, so changing provider/base_url cannot rebind
-	// the secret to a different host. When switching to a keyless/OAuth format
-	// (!NeedsAPIKey), allow the update without requiring a new key and clear
-	// the previous endpoint's stored key instead of retaining it.
+	// write-only key in PostgreSQL. Only allow that when the endpoint and proxy
+	// match the ones the key was saved for, so changing provider/base_url/proxy
+	// cannot rebind the secret to a different host or proxy. When switching to a
+	// keyless/OAuth format (!NeedsAPIKey), allow the update without requiring a
+	// new key and clear the previous endpoint's stored key instead of retaining it.
 	if p.ID != 0 && p.APIKey == "" {
 		if stored == nil {
 			var err error
@@ -2242,9 +2278,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if stored != nil && strings.TrimSpace(stored.APIKey) != "" &&
-			!sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) {
+			(!sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) || !sameLLMProxy(p.Proxy, stored.Proxy)) {
 			if targetCfg.NeedsAPIKey() {
-				writeErr(w, 400, "the saved API key is only valid for its original endpoint; re-enter api_key when changing provider or base_url")
+				writeErr(w, 400, "the saved API key is only valid for its original endpoint and proxy; re-enter api_key when changing provider, base_url, or proxy")
 				return
 			}
 			p.APIKeyHint = ""
@@ -2319,7 +2355,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// Hot-apply. Not just when the ACTIVE profile changed: with failover on, any
 	// profile's key/model/priority/pool_exclude edit reshapes the chain, so the
 	// engine's provider has to be rebuilt either way.
-	s.reapplyActiveProfile()
+	if !s.reapplyActiveProfile() {
+		s.wakeRunnableTasks()
+	}
+	s.reopenTransientBlockedIntentsOnActiveTasks()
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -2470,7 +2509,9 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	s.restoreTasksAfterProfileDelete(pg)
 	// Cache invalidation also removed the active profile's shared provider entry.
 	// Reapply after task-state sync so the wake-up observes the post-delete chain.
-	s.reapplyActiveProfile()
+	if !s.reapplyActiveProfile() {
+		s.wakeRunnableTasks()
+	}
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -2479,6 +2520,7 @@ func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
 		if taskID, err := strconv.ParseInt(task.ID, 10, 64); err == nil {
 			if pt, err := pg.GetTask(taskID); err == nil && pt != nil {
 				s.syncTaskLLMState(pt)
+				s.invalidateTaskLLMCaches(task.ID)
 				// Deleting the active entry may advance the task to a ready successor,
 				// or clear the explicit chain and restore its Agent/global fallback.
 				// Resume only intents that were blocked by the exhausted chain; a
@@ -2512,6 +2554,7 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateProfileAgents() // active change may affect pinned-task fallbacks
 	s.reapplyActiveProfile()    // switch the running engine to the newly activated profile
+	s.reopenTransientBlockedIntentsOnActiveTasks()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -2546,6 +2589,8 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 			s.llmHealth.Reset(id)
 		}
 	}
+	s.reopenTransientBlockedIntentsOnActiveTasks()
+	s.wakeRunnableTasks()
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
@@ -2624,6 +2669,48 @@ func sameRedirectHost(a, b *url.URL) bool {
 	ha := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Hostname())), ".")
 	hb := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(b.Hostname())), ".")
 	return ha != "" && ha == hb
+}
+
+func sameRedirectAuthTarget(orig, next *url.URL) bool {
+	if !sameRedirectHost(orig, next) {
+		return false
+	}
+	origScheme := strings.ToLower(orig.Scheme)
+	nextScheme := strings.ToLower(next.Scheme)
+	origPort, okA := urlEffectivePort(orig)
+	nextPort, okB := urlEffectivePort(next)
+	if !okA || !okB {
+		return false
+	}
+	if origScheme == nextScheme {
+		return origPort == nextPort
+	}
+	return origScheme == "http" && nextScheme == "https" && origPort == 80 && nextPort == 443
+}
+
+// stripCrossOriginRedirectAuth removes credentials (including custom headers like
+// x-api-key that net/http.Client does not strip automatically) whenever a redirect
+// leaves the original request's host/port or has already bounced off-origin.
+func stripCrossOriginRedirectAuth(req *http.Request, via []*http.Request) {
+	if len(via) == 0 {
+		return
+	}
+	orig := via[0].URL
+	strip := !sameRedirectAuthTarget(orig, req.URL)
+	if !strip {
+		for _, hop := range via[1:] {
+			if !sameRedirectAuthTarget(orig, hop.URL) {
+				strip = true
+				break
+			}
+		}
+	}
+	if strip {
+		req.Header.Del("x-api-key")
+		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
+	}
 }
 
 func (s *Server) isBlockedModelAddr(addr netip.Addr, allowPrivate bool) bool {
@@ -2875,8 +2962,11 @@ func (s *Server) pgListDevinOrAgyModels(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	oauthProv := oauth.ProviderAntigravity
-	if provider == "devin" {
+	switch provider {
+	case "devin":
 		oauthProv = oauth.ProviderDevin
+	case "claude-cli":
+		oauthProv = oauth.ProviderClaudeCLI
 	}
 	if !s.ensureOAuth().IsConnected(oauthProv) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "OAuth account is not signed in; click Sign in first"})
@@ -2902,7 +2992,7 @@ func (s *Server) pgListDevinOrAgyModels(w http.ResponseWriter, r *http.Request, 
 					if bgCtx == nil {
 						bgCtx = context.Background()
 					}
-					ctx, cancel := context.WithTimeout(bgCtx, 30*time.Second)
+					ctx, cancel := context.WithTimeout(bgCtx, 45*time.Second)
 					defer cancel()
 					_, _, _, _ = s.fetchDevinOrAgyLive(ctx, provider, rawProxy, reg, bgGen)
 				}()
@@ -2933,8 +3023,19 @@ func (s *Server) fetchDevinOrAgyLive(ctx context.Context, provider, rawProxy str
 		if err != nil {
 			return nil, nil, false, err.Error()
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
 		tr.Proxy = http.ProxyURL(proxyURL)
+		dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+		if s.modelDialContext != nil {
+			dialCtx = s.modelDialContext
+		}
+		tr.DialContext = dialCtx
+		defer tr.CloseIdleConnections()
 		client = &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	} else {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -2992,6 +3093,101 @@ func (s *Server) fetchDevinOrAgyLive(ctx context.Context, provider, rawProxy str
 			s.commitModelCatalogIfCurrent(provider, expectedGen, oauth.ProviderDevin, models, details, true)
 		}
 		return models, details, err == nil, ""
+	}
+
+	if provider == "claude-cli" {
+		entries, probeErr := llm.ProbeClaudeCLIModels(ctx, strings.TrimSpace(rawProxy))
+		usedFallback := probeErr != nil || len(entries) == 0
+		if usedFallback {
+			entries = llm.ClaudeCLIFallbackCatalog()
+		}
+		aliases := make([]modelDetail, 0, len(entries))
+		pinned := make([]modelDetail, 0, len(entries))
+		for _, e := range entries {
+			src := "api"
+			if usedFallback {
+				src = "known"
+			}
+			thinkingType := ""
+			if e.SupportsAdaptiveThinking {
+				thinkingType = "adaptive"
+			}
+			d := modelDetail{
+				ID:              e.ID,
+				Label:           e.DisplayName,
+				ContextWindow:   e.ContextWindow,
+				ContextWindowK:  tokensToK(e.ContextWindow),
+				MaxOutputTokens: e.MaxOutputTokens,
+				ReasoningLevels: append([]string(nil), e.ReasoningLevels...),
+				ThinkingType:    thinkingType,
+				Source:          src,
+			}
+			lookupID := e.ID
+			if strings.TrimSpace(e.ResolvedModel) != "" {
+				lookupID = e.ResolvedModel
+			}
+			lookupBase, has1MLookup := stripModel1MSuffix(lookupID)
+			_, has1MID := stripModel1MSuffix(e.ID)
+			// Live CLI (and the curated fallback catalog) are authoritative for
+			// effort/thinking support; do not let Anthropic Messages API defaults
+			// invent effort levels or fixed-budget thinking for non-effort models
+			// such as claude-haiku-4-5-20251001.
+			reasoningAuthoritative := !e.SupportsEffort || len(e.ReasoningLevels) > 0
+			mergeEnrichment := func(enr modelDetail) {
+				if reasoningAuthoritative {
+					mergeModelDetailMetadataOnly(&d, enr)
+					return
+				}
+				if enr.ThinkingType == "enabled" {
+					enr.ThinkingType = ""
+				}
+				mergeModelDetailFallback(&d, enr)
+			}
+			if reg != nil {
+				if md, ok := reg.Lookup(provider, lookupBase); ok {
+					mergeEnrichment(md)
+				}
+			}
+			if known, ok := lookupKnownModelSpec(provider, lookupBase); ok {
+				mergeEnrichment(known)
+			}
+			if (has1MLookup || has1MID) && d.ContextWindow < 1_000_000 {
+				d.ContextWindow = 1_000_000
+				d.ContextWindowK = tokensToK(d.ContextWindow)
+			}
+			if len(d.ReasoningLevels) > 0 && d.DefaultReasoningEffort == "" {
+				for _, pref := range []string{"high", "medium", "low"} {
+					if containsStr(d.ReasoningLevels, pref) {
+						d.DefaultReasoningEffort = pref
+						break
+					}
+				}
+			}
+			if d.ContextWindow == 0 {
+				d.ContextWindow = 200_000
+				d.ContextWindowK = tokensToK(d.ContextWindow)
+			}
+			if d.MaxOutputTokens == 0 {
+				d.MaxOutputTokens = 64_000
+			}
+			if !strings.HasPrefix(strings.ToLower(d.ID), "claude-") {
+				aliases = append(aliases, d)
+			} else {
+				pinned = append(pinned, d)
+			}
+		}
+		sortModelDetails(pinned)
+		details := make([]modelDetail, 0, len(aliases)+len(pinned))
+		details = append(details, aliases...)
+		details = append(details, pinned...)
+		models := make([]string, 0, len(details))
+		for _, d := range details {
+			models = append(models, d.ID)
+		}
+		if !usedFallback && len(models) > 0 {
+			s.commitModelCatalogIfCurrent(provider, expectedGen, oauth.ProviderClaudeCLI, models, details, true)
+		}
+		return models, details, !usedFallback, ""
 	}
 
 	// antigravity-cli
@@ -3077,29 +3273,31 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key. The stored key is only
-	// sent to the endpoint it was saved for, since base_url comes from the form.
+	// Resolve stored profile once so masked proxy is unmasked before validating
+	// whether the stored write-only API key can be reused for this request.
 	apiKey := strings.TrimSpace(req.APIKey)
 	withheld := false
-	if apiKey == "" && req.ProfileID != nil {
+	var storedProf *db.LLMProfile
+	if (apiKey == "" || isMaskedSecret(req.Proxy)) && req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if sameLLMEndpoint(req.Provider, req.BaseURL, p.Format, p.BaseURL) {
-				apiKey = p.APIKey
-			} else {
-				withheld = p.APIKey != ""
-			}
+			storedProf = p
 		}
 	}
 	if isMaskedSecret(req.Proxy) { // the form echoes the masked proxy: use the stored one
 		req.Proxy = ""
-		if req.ProfileID != nil {
-			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-				req.Proxy = p.Proxy
-			}
+		if storedProf != nil {
+			req.Proxy = storedProf.Proxy
+		}
+	}
+	if apiKey == "" && storedProf != nil {
+		if sameLLMEndpoint(req.Provider, req.BaseURL, storedProf.Format, storedProf.BaseURL) && sameLLMProxy(req.Proxy, storedProf.Proxy) {
+			apiKey = storedProf.APIKey
+		} else {
+			withheld = storedProf.APIKey != ""
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
-	if provider == "devin" || provider == "antigravity-cli" {
+	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" {
 		s.pgListDevinOrAgyModels(w, r, provider, req.BaseURL, req.Proxy, req.Force)
 		return
 	}
@@ -3124,7 +3322,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if apiKey == "" && provider != "ollama" && provider != "opencode-zen" && provider != "opencode-go" {
 		msg := "no API Key provided"
 		if withheld {
-			msg = "no API Key provided: the saved key is only sent to the endpoint it was saved for; enter the key to list models from a different base URL or provider"
+			msg = "no API Key provided: the saved key is only sent to the endpoint and proxy it was saved for; enter the key to list models from a different base URL, provider, or proxy"
 		}
 		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
@@ -3350,6 +3548,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			if _, err := guard.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
 				return err
 			}
+			stripCrossOriginRedirectAuth(req, via)
 			return nil
 		},
 	}
