@@ -197,11 +197,11 @@ func TestSuccessfulCompressionResetsAttempts(t *testing.T) {
 	}
 
 	args, _ := json.Marshal(map[string]any{
-		"content": []map[string]any{{"startId": "m00001", "endId": "m00008", "summary": longSummary}},
+		"content": []map[string]any{{"startId": "m00001", "endId": "m00012", "summary": longSummary}},
 	})
 	res, _ := runCompress(sess, args, &tool.ToolContext{ToolUseID: "ok"})
 	if noa.PanelBlockCount(res.Content[0].Text) == 0 {
-		t.Skipf("the fixture produced no compressible block: %s", res.Content[0].Text)
+		t.Fatalf("the fixture produced no compressible block: %s", res.Content[0].Text)
 	}
 	if sess.attempts != 0 {
 		t.Fatalf("attempts = %d after a successful compression, want 0", sess.attempts)

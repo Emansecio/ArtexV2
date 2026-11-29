@@ -22,17 +22,24 @@ func TestChatUpload512MiBBoundary(t *testing.T) {
 	if maxChatUpload != 512<<20 {
 		t.Fatal("attachment limit must be 512 MiB")
 	}
+	origLimit, origOverhead := maxChatUpload, chatUploadMultipartOverhead
+	maxChatUpload, chatUploadMultipartOverhead = 64<<10, 16<<10
+	t.Cleanup(func() {
+		maxChatUpload, chatUploadMultipartOverhead = origLimit, origOverhead
+	})
+	const limit = 64 << 10
+	const half = limit / 2
 	cases := []struct {
 		name   string
 		sizes  []int64
 		status int
 	}{
-		{"above previous limit", []int64{129 << 20}, http.StatusOK},
-		{"exactly 512 MiB", []int64{512 << 20}, http.StatusOK},
-		{"single file over limit", []int64{(512 << 20) + 1}, http.StatusRequestEntityTooLarge},
-		{"combined files exactly at limit", []int64{256 << 20, 256 << 20}, http.StatusOK},
-		{"combined files over limit", []int64{256 << 20, (256 << 20) + 1}, http.StatusRequestEntityTooLarge},
-		{"request body over limit", []int64{(513 << 20) + 1}, http.StatusRequestEntityTooLarge},
+		{"above previous limit", []int64{half + 1}, http.StatusOK},
+		{"exactly at limit", []int64{limit}, http.StatusOK},
+		{"single file over limit", []int64{limit + 1}, http.StatusRequestEntityTooLarge},
+		{"combined files exactly at limit", []int64{half, half}, http.StatusOK},
+		{"combined files over limit", []int64{half, half + 1}, http.StatusRequestEntityTooLarge},
+		{"request body over limit", []int64{limit + chatUploadMultipartOverhead + 1}, http.StatusRequestEntityTooLarge},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

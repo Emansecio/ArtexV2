@@ -738,6 +738,8 @@ func (c *Client) Alive() bool {
 
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
 // Streamable HTTP spec). Servers that don't track sessions simply ignore it.
+var streamableCloseTimeout = 3 * time.Second
+
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
@@ -764,7 +766,7 @@ func (c *Client) Close() error {
 	if sid == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), streamableCloseTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url, nil)
 	if err != nil {

@@ -421,17 +421,18 @@ func TestTruncateRemovesMostOfLargeOutputs(t *testing.T) {
 // This is why the valve is explicitly a last resort rather than a strategy: only
 // compression removes messages from the request entirely.
 func TestTruncateFloorAccumulatesWithoutCompression(t *testing.T) {
-	window := 40000
+	t.Parallel()
+	window := 8000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1000000)
 
-	for range 60 {
+	for range 45 {
 		a.work(40000)
 		a.observe()
 	}
 	last := a.viewTokens[len(a.viewTokens)-1]
 	if last <= window {
-		t.Skip("the fixture stayed under the window; the floor was not reached")
+		t.Fatalf("the fixture stayed under the window (%d <= %d); the floor was not reached", last, window)
 	}
 	// Even overflowing, truncation must still have done its work — the failure
 	// mode is an accumulated floor, not an inactive valve.
@@ -459,7 +460,8 @@ func TestTruncateFloorAccumulatesWithoutCompression(t *testing.T) {
 // the view, sees it did not shrink, and returns false so the run ends with a
 // clean ReasonPromptTooLong instead of a 413 retry loop.
 func TestTruncateCannotHelpWithManyMediumMessages(t *testing.T) {
-	window := 40000
+	t.Parallel()
+	window := 6000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1000000)
 
@@ -472,7 +474,7 @@ func TestTruncateCannotHelpWithManyMediumMessages(t *testing.T) {
 		peak = max(peak, n)
 	}
 	if peak <= window {
-		t.Skip("the fixture did not reach the window; the limitation is not exercised")
+		t.Fatalf("the fixture did not reach the window (%d <= %d); the limitation is not exercised", peak, window)
 	}
 	// Reactive is what turns this into a clean failure rather than a retry loop.
 	c := &Compactor{sess: sess}

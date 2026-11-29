@@ -26,7 +26,7 @@ func TestStreamableClientRequestTimeout(t *testing.T) {
 		case "tools/list":
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"slow_call","description":"slow","inputSchema":{"type":"object"}}]}}`, req.ID)
 		case "tools/call":
-			time.Sleep(3 * time.Second)
+			time.Sleep(1200 * time.Millisecond)
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"done"}]}}`, req.ID)
 		default:
 			http.NotFound(w, r)
@@ -53,26 +53,32 @@ func TestStreamableClientRequestTimeout(t *testing.T) {
 	}
 	_ = c.Close()
 
-	// timeout_seconds=10: the same slow call completes.
-	c2, err := New(ctx, "t", srv.URL, nil, false, 10)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
+	// timeout_seconds=10 and timeout_seconds=0 (120s default) both let the slow call complete.
+	errCh := make(chan error, 2)
+	for _, tc := range []struct {
+		label string
+		sec   int
+	}{{"10s", 10}, {"default", 0}} {
+		go func(label string, sec int) {
+			cl, err := New(ctx, "t", srv.URL, nil, false, sec)
+			if err != nil {
+				errCh <- fmt.Errorf("%s connect: %w", label, err)
+				return
+			}
+			defer cl.Close()
+			got, err := cl.Call(ctx, "slow_call", nil)
+			if err != nil || got != "done" {
+				errCh <- fmt.Errorf("%s Call() = %q, %v", label, got, err)
+				return
+			}
+			errCh <- nil
+		}(tc.label, tc.sec)
 	}
-	got, err := c2.Call(ctx, "slow_call", nil)
-	if err != nil || got != "done" {
-		t.Fatalf("Call() = %q, %v", got, err)
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
 	}
-	_ = c2.Close()
-
-	// timeout_seconds=0: falls back to the 120s default (call completes).
-	c3, err := New(ctx, "t", srv.URL, nil, false, 0)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if got, err := c3.Call(ctx, "slow_call", nil); err != nil || got != "done" {
-		t.Fatalf("default-timeout Call() = %q, %v", got, err)
-	}
-	_ = c3.Close()
 }
 
 // initRequest captures what the client sent for one MCP request.
@@ -371,15 +377,18 @@ func TestStreamableHTTP404ClearsSessionAndCloseBounded(t *testing.T) {
 		t.Fatalf("expected session cleared & sessionExpired set on 404, got sid=%q init=%v exp=%v", sid, initd, exp)
 	}
 
-	// Verify Close() with an active session and hung DELETE returns within bounded timeout (~3s), not 60s.
+	// Verify Close() with an active session and hung DELETE returns within bounded timeout, not 60s.
+	origCloseTimeout := streamableCloseTimeout
+	streamableCloseTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { streamableCloseTimeout = origCloseTimeout })
 	c2, err := New(context.Background(), "s", srv.URL, nil, false, 60)
 	if err != nil {
 		t.Fatalf("New c2: %v", err)
 	}
 	start := time.Now()
 	_ = c2.Close()
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("Close() took %v; expected bounded <=3s timeout", elapsed)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close() took %v; expected bounded <=150ms timeout", elapsed)
 	}
 }
 

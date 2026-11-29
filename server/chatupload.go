@@ -17,13 +17,14 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-const (
+var (
 	// maxChatUpload caps the combined file data in one attachment upload.
-	maxChatUpload = 512 << 20 // 512 MiB
+	maxChatUpload int64 = 512 << 20 // 512 MiB
 	// Allow multipart headers and boundaries in addition to the file data.
-	chatUploadMultipartOverhead = 1 << 20 // 1 MiB
-	chatUploadLimitMessage      = "files exceed the 512 MiB upload limit"
+	chatUploadMultipartOverhead int64 = 1 << 20 // 1 MiB
 )
+
+const chatUploadLimitMessage = "files exceed the 512 MiB upload limit"
 
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.

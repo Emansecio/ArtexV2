@@ -5550,7 +5550,7 @@ func (s *Server) launchTaskMainChat(t *Task, ctx context.Context, cancel context
 			if err == nil || attempt >= mainAgentMaxErrorRetries || !shouldRetryMainAgentError(ctx, err) {
 				break
 			}
-			wait := s.engine.modelErrorRetryWait(attempt+1, modelErrorRetryBackoff, false, err)
+			wait := s.engine.modelErrorRetryWait(attempt+1, mainAgentRetryBackoff, false, err)
 			if wait > mainAgentMaxRetryWait {
 				wait = mainAgentMaxRetryWait
 			}
@@ -5568,6 +5568,8 @@ func (s *Server) launchTaskMainChat(t *Task, ctx context.Context, cancel context
 		}
 	}()
 }
+
+var mainAgentRetryBackoff = modelErrorRetryBackoff
 
 const (
 	mainAgentMaxErrorRetries = 3

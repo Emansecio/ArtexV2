@@ -224,7 +224,7 @@ export function FindingsTable({
 
   return (
     /* Fixed column widths keep expanded content from stretching the table; narrow screens scroll horizontally inside the table only. */
-    <Table className="min-w-[68rem] table-fixed">
+    <Table className="min-w-[82rem] table-fixed">
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">
@@ -235,14 +235,14 @@ export function FindingsTable({
             />
           </TableHead>
           <TableHead className="w-8" />
-          <TableHead className="w-20">{t("Severity")}</TableHead>
-          <TableHead>{t("Vulnerability")}</TableHead>
-          <TableHead className="w-44">{t("Asset")}</TableHead>
-          <TableHead className="w-28">{t("Status")}</TableHead>
+          <TableHead className="w-24">{t("Severity")}</TableHead>
+          <TableHead className="min-w-[18rem]">{t("Vulnerability")}</TableHead>
+          <TableHead className="w-48">{t("Asset")}</TableHead>
+          <TableHead className="w-32">{t("Status")}</TableHead>
           <TableHead className="w-36">{t("Report")}</TableHead>
           <TableHead className="w-32">{t("Task")}</TableHead>
           <TableHead className="w-24">{t("Time")}</TableHead>
-          <TableHead className="w-48">{t("Actions")}</TableHead>
+          <TableHead className="w-44">{t("Actions")}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -281,7 +281,7 @@ export function FindingsTable({
                 <TableCell>
                   <StatusBadge domain="severity" value={f.severity} dot />
                 </TableCell>
-                <TableCell className="max-w-md">
+                <TableCell className="max-w-md overflow-hidden">
                   <div className="flex min-w-0 flex-col gap-0.5">
                     {f.finding_id ? (
                       <Link
@@ -302,13 +302,13 @@ export function FindingsTable({
                     </div>
                   </div>
                 </TableCell>
-                <TableCell>
+                <TableCell className="overflow-hidden">
                   {f.assets && f.assets.length > 0 ? (
-                    <div className="flex flex-wrap gap-1">
+                    <div className="flex min-w-0 flex-col items-start gap-1">
                       {f.assets.slice(0, 3).map((a) => (
                         <code
                           key={a.id}
-                          className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                          className="block max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
                           title={`${a.type} · ${a.label}`}
                         >
                           {a.label}

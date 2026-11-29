@@ -320,6 +320,7 @@ func TestLastReadyProfileNotExhaustedOnTransientError(t *testing.T) {
 				profileID:        7,
 				revision:         1,
 				provider:         prov,
+				retry:            agent.RetryConfig{StreamInterval: time.Millisecond},
 				lastReadyInChain: true,
 			}, nil
 		},
@@ -367,6 +368,9 @@ func (f *flakyMainAgentProvider) Complete(_ context.Context, _ llm.CompletionReq
 }
 
 func TestMainAgentRetriesTransientErrorAndRecovers(t *testing.T) {
+	origBackoff := mainAgentRetryBackoff
+	mainAgentRetryBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { mainAgentRetryBackoff = origBackoff })
 	// 1. Unit check on shouldRetryMainAgentError classification.
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()

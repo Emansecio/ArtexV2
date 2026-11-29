@@ -14,6 +14,7 @@
     "check:fix": "biome check --write",
     "prepare": "husky",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
+    "test": "node scripts/check-i18n.mjs && node --test scripts/*.test.mjs src/lib/*.test.mjs",
     "test:polling": "node --test scripts/polling.test.mjs",
     "test:replay": "node --test scripts/replay.test.mjs",
     "test:tamper-hooks": "node --test scripts/tamper-hooks.test.mjs",

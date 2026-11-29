@@ -19,6 +19,7 @@ import (
 
 // The end-to-end property: a long cooperative session advances past tier 1.
 func TestLongSessionReachesTierTwo(t *testing.T) {
+	t.Parallel()
 	// With GrowthFloor=15K, tier-1 fires frequently enough on a 128K window that
 	// active context stays below the 45% usage floor until accumulated tier-1
 	// summaries cross tier2Threshold (22.5K tokens). Give the simulated agent
@@ -53,10 +54,11 @@ func TestLongSessionReachesTierTwo(t *testing.T) {
 // This pins the format the nudge actually emits, so a change to it fails here
 // rather than showing up as "tiering doesn't work" much later.
 func TestTierNudgeNamesItsTargetsInAReadableFormat(t *testing.T) {
-	sess := simSession(t, 128_000)
+	t.Parallel()
+	sess := simSession(t, 40_000)
 	a := newSimAgent(t, sess, 1)
 
-	for range 182 {
+	for range 120 {
 		a.work(4000)
 		view := sess.View(a.history)
 		nudge := findNudge(view)
@@ -86,7 +88,7 @@ func TestTierNudgeNamesItsTargetsInAReadableFormat(t *testing.T) {
 		}
 		return
 	}
-	t.Skip("no tier nudge fired in this run")
+	t.Fatal("no tier nudge fired in this run")
 }
 
 // Tier 2 consolidation fires on a small window too. This used to be pinned as a
@@ -95,6 +97,7 @@ func TestTierNudgeNamesItsTargetsInAReadableFormat(t *testing.T) {
 // produces tier-2 blocks at a 40K window, so the test asserts that it keeps
 // working, as the old failure message asked.
 func TestTierTwoWorksOnSmallWindows(t *testing.T) {
+	t.Parallel()
 	const window = 40_000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1)
@@ -121,9 +124,10 @@ func TestTierTwoWorksOnSmallWindows(t *testing.T) {
 // Consolidation must actually pay: a tier-2 block has to be smaller than the
 // tier-1 summaries it absorbed, or the ladder costs turns and reclaims nothing.
 func TestTierTwoConsolidationReclaimsTokens(t *testing.T) {
-	sess := simSession(t, 200_000)
+	t.Parallel()
+	sess := simSession(t, 40_000)
 	a := newSimAgent(t, sess, 1)
-	for range 285 {
+	for range 120 {
 		a.work(4000)
 		a.observe()
 	}
@@ -159,7 +163,7 @@ func TestTierTwoConsolidationReclaimsTokens(t *testing.T) {
 			b.BlockID, b.Tier, len(b.DirectBlockIDs), absorbed, own, float64(absorbed)/float64(own))
 	}
 	if checked == 0 {
-		t.Skip("no tier-2 block formed in this run")
+		t.Fatal("no tier-2 block formed in this run")
 	}
 }
 

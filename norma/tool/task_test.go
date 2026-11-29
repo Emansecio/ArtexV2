@@ -523,8 +523,8 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 		spillDir := t.TempDir()
 		tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 2000}
 		// Leading `sleep` keeps the command on disallowedAutoBackground so timeout kills and captures inline.
-		cmd := "sleep 0 && " + largeAwk + " && sleep 5"
-		res := runTC(t, NewBash(), tc, map[string]any{"command": cmd, "timeout_ms": 400})
+		cmd := "sleep 0 && " + largeAwk + " && sleep 1"
+		res := runTC(t, NewBash(), tc, map[string]any{"command": cmd, "timeout_ms": 250})
 		if !res.IsError {
 			t.Fatal("expected IsError=true for timed-out sleep command")
 		}
@@ -574,7 +574,7 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 	t.Run("sync_timeout", func(t *testing.T) {
 		spillDir := t.TempDir()
 		tc := &ToolContext{OutputDir: spillDir, MaxOutputChars: 2000}
-		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + " && sleep 5", "timeout_ms": 400})
+		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + " && sleep 1", "timeout_ms": 250})
 		if !res.IsError {
 			t.Fatal("expected IsError=true for sync timeout")
 		}

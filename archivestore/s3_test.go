@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestS3RoundTripAndIntegrity(t *testing.T) {
@@ -203,6 +204,9 @@ func testRangeStore(t *testing.T, endpoint string) *Store {
 }
 
 func TestS3ReadbackRejectsInvalidRangesAndExhaustedRetries(t *testing.T) {
+	origBase := archiveReadRetryBase
+	archiveReadRetryBase = time.Millisecond
+	t.Cleanup(func() { archiveReadRetryBase = origBase })
 	for _, mode := range []string{"ignored-range", "changed-etag", "changed-object", "truncated"} {
 		t.Run(mode, func(t *testing.T) {
 			data := bytes.Repeat([]byte{0x42}, 1024)

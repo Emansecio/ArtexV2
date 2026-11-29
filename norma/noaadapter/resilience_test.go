@@ -299,11 +299,10 @@ func TestTier1ArchivesContainTheOriginalText(t *testing.T) {
 // If a link is broken, a summary points at a file that points nowhere, and the
 // content is unreachable even though it is still on disk.
 func TestArchiveChainReachesRawContentFromEveryTier(t *testing.T) {
-	// 128K: the smallest window where consolidation actually fires, so the chain
-	// has more than one link to walk. See TestTierTwoIsUnreachableOnSmallWindows.
-	sess := simSession(t, 128_000)
+	t.Parallel()
+	sess := simSession(t, 40_000)
 	a := newSimAgent(t, sess, 1)
-	for range 182 {
+	for range 120 {
 		a.work(4000)
 		a.observe()
 	}
@@ -318,7 +317,7 @@ func TestArchiveChainReachesRawContentFromEveryTier(t *testing.T) {
 		highest = max(highest, int(b.Tier))
 	}
 	if highest < 2 {
-		t.Skip("no block reached tier 2; the chain is not exercised")
+		t.Fatal("no block reached tier 2; the chain is not exercised")
 	}
 
 	var walk func(b noa.CompressionBlock, depth int) bool

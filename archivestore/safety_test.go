@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func archiveSource(t *testing.T, data []byte) (string, string) {
@@ -207,6 +208,9 @@ func TestS3CustomCABundleForBothCredentialModes(t *testing.T) {
 }
 
 func TestS3RangeRetriesHaveOneWireAttemptEach(t *testing.T) {
+	origBase := archiveReadRetryBase
+	archiveReadRetryBase = time.Millisecond
+	t.Cleanup(func() { archiveReadRetryBase = origBase })
 	for _, status := range []int{403, 429, 503} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var gets atomic.Int32
