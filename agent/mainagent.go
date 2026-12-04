@@ -171,6 +171,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
+	tsx.SetKBEnabled(def.KnowledgeBaseGuidance != "")
 	mainTools := withWebFetch(ctx, tools, m.proxyAddr, m.proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
 	def = deferBuiltinTools(mainTools, def, mainagentDeferredBuiltins)
 	// the main run directory <workDir>/tasks/<taskID>/main, created up front.
@@ -187,8 +188,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DynamicBoundary: boundary,
 		PromptCacheKey:  fmt.Sprintf("artex-task-%d-main", taskID),
 		Tools:           mainTools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
+		DeferredTools:      def.Deferred,
+		UnlockSet:          def.Unlock,
+		DeferredSkillHints: def.SkillHints,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.

@@ -130,6 +130,7 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 func (e *Engine) resetSettledRun(taskID string) {
 	e.settling.Delete(taskID)
 	e.budgets.Delete(taskID)
+	e.stopLossTokens.Delete(taskID)
 	if e.m != nil && e.m.pg != nil {
 		if n, err := strconv.ParseInt(taskID, 10, 64); err == nil {
 			if err := e.m.pg.ClearRunEndReason(n); err != nil {
@@ -139,10 +140,21 @@ func (e *Engine) resetSettledRun(taskID string) {
 	}
 }
 
-// stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
-// of a timeout task, once per process. No-op when the task has no timeout.
+func (e *Engine) needsCoordinator(t *Task) bool {
+	if t == nil {
+		return false
+	}
+	if t.TimeoutSeconds > 0 {
+		return true
+	}
+	lc := t.lifecycleSnapshot()
+	return lc.StopLoss.Enabled() && lc.StopLossCheckedAt == 0
+}
+
+// stampFirstRun records first_run_at + deadline_at + run_segment_started_at on
+// the FIRST real run (LLM ready) of a task with timeout or stop-loss, once per process.
 func (e *Engine) stampFirstRun(t *Task) {
-	if t.TimeoutSeconds <= 0 {
+	if t == nil || (t.TimeoutSeconds <= 0 && !t.lifecycleSnapshot().StopLoss.Enabled()) {
 		return
 	}
 	if _, loaded := e.stamped.LoadOrStore(t.ID, true); loaded {
@@ -176,7 +188,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
-	if t == nil || t.TimeoutSeconds <= 0 {
+	if !e.needsCoordinator(t) {
 		return
 	}
 	if err := e.waitRetiringTask(ctx, t.ID); err != nil {
@@ -204,10 +216,8 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	})
 }
 
-// deadlineCoordinator waits until the task's deadline, then runs the settle
-// sequence. Pauses freeze the timeout budget: while paused, the coordinator
-// idles without settling and recomputes remaining time from the refreshed
-// deadline once resumed.
+// deadlineCoordinator waits until the task's deadline or stop-loss checkpoint,
+// freezing both budgets while paused or queued.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	for {
 		select {
@@ -219,41 +229,89 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		if isTerminalStatus(lifecycle.Status) || (e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID))) {
 			return // already finished (goals met / failed) — nothing to time out
 		}
-		if lifecycle.Paused || e.IsPaused(t.ID) {
-			if sleepCtx(ctx, e.deadlinePoll()) {
+		if lifecycle.Paused || lifecycle.Queued || e.IsPaused(t.ID) {
+			if waitCtxOrWake(ctx, e.deadlinePoll(), t.stopLossWakeChan()) {
 				return
 			}
 			continue
 		}
-		dl := e.taskDeadline(t)
-		if dl <= 0 {
-			if sleepCtx(ctx, e.deadlinePoll()) { // not yet stamped (task hasn't really run)
-				return
+
+		wait := deadlineMaxSleep
+		if t.TimeoutSeconds > 0 {
+			dl := e.taskDeadline(t)
+			if dl <= 0 {
+				if e.deadlinePoll() < wait {
+					wait = e.deadlinePoll()
+				}
+			} else {
+				remaining := time.Until(time.Unix(dl, 0))
+				if remaining <= 0 {
+					if e.settleTask(ctx, t, false) {
+						return
+					}
+					if waitCtxOrWake(ctx, e.deadlinePoll(), t.stopLossWakeChan()) {
+						return
+					}
+					continue
+				}
+				if remaining < wait {
+					wait = remaining
+				}
 			}
-			continue
 		}
-		if remaining := time.Until(time.Unix(dl, 0)); remaining > 0 {
-			nap := remaining
-			if nap > deadlineMaxSleep {
-				nap = deadlineMaxSleep
+
+		if lifecycle.StopLoss.Enabled() && lifecycle.StopLossCheckedAt == 0 {
+			if lifecycle.StopLoss.Tokens > 0 {
+				usedTokens := e.stopLossTokenSpend(t.ID) - lifecycle.StopLossBaseTokens
+				if usedTokens >= lifecycle.StopLoss.Tokens {
+					if e.evaluateAndEnforceStopLoss(ctx, t, "tokens") {
+						return
+					}
+					continue
+				}
 			}
-			if sleepCtx(ctx, nap) {
-				return
+			if lifecycle.StopLoss.Seconds > 0 {
+				if lifecycle.RunSegmentStartedAt == 0 && lifecycle.ActiveRunSeconds <= lifecycle.StopLossBaseSeconds {
+					if e.deadlinePoll() < wait {
+						wait = e.deadlinePoll()
+					}
+				} else {
+					elapsed := lifecycle.activeRunSecondsAt(time.Now().Unix()) - lifecycle.StopLossBaseSeconds
+					if elapsed >= int64(lifecycle.StopLoss.Seconds) {
+						if e.evaluateAndEnforceStopLoss(ctx, t, "time") {
+							return
+						}
+						continue
+					}
+					remSL := time.Duration(int64(lifecycle.StopLoss.Seconds)-elapsed) * time.Second
+					if remSL < wait {
+						wait = remSL
+					}
+				}
 			}
-			continue
 		}
-		e.settleTask(ctx, t, false)
-		return
+
+		if !e.needsCoordinator(t) {
+			return
+		}
+		if waitCtxOrWake(ctx, wait, t.stopLossWakeChan()) {
+			return
+		}
 	}
 }
 
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥). budget = the
 // task run budget is exhausted (budget.go) instead of the deadline: same sequence,
 // the final round carries the budget wrap-up words.
-func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
+func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) (committed bool) {
 	if !e.markSettling(t.ID) {
-		return
+		return false
 	}
+	defer func() {
+		if !committed {
+			e.settling.Delete(t.ID)
+		}
+	}()
 	if budget {
 		log.Printf("[budget] task %s run budget exhausted, entering the settle sequence", t.ID)
 	} else {
@@ -272,14 +330,14 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 			break
 		}
 		if sleepCtx(ctx, 500*time.Millisecond) {
-			return // whole engine shutting down
+			return false // whole engine shutting down
 		}
 	}
 
 	// ⑤ one final planner round (task-timeout words, final goal judgment, no new intents).
 	met := e.runFinalPlannerRound(ctx, t, budget)
 	if !e.beginTaskOperation(t.ID) {
-		return
+		return false
 	}
 	defer e.decInflight(t.ID)
 
@@ -303,14 +361,15 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	switch {
 	case err != nil:
 		log.Printf("[deadline] task %s failed to settle the terminal state: %v", t.ID, err)
+		return false
 	case won:
 		log.Printf("[deadline] task %s settle complete, terminal state=%s", t.ID, status)
 	default:
 		log.Printf("[deadline] task %s was already terminal when settling, keeping the original state", t.ID)
 	}
-	if err == nil {
-		e.retireTaskLoops(t.ID)
-	}
+	committed = true
+	e.retireTaskLoops(t.ID)
+	return true
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the

@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
@@ -97,6 +98,9 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 // low temperature, bounded output) and returns the concatenated text. The
 // budget includes the explanation and complete closing JSON delimiters.
 func streamCollectText(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
+	if transcript.SessionHeaderIDFrom(ctx) == "" {
+		ctx = transcript.WithSessionID(ctx, "judge-"+transcript.NewSessionID())
+	}
 	temp := 0.0
 	req := llm.CompletionRequest{
 		System:      []string{system},

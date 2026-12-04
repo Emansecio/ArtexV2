@@ -201,8 +201,8 @@ func (d *DB) TimedOutTasks() ([]TaskEvent, error) {
 func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT id, description, goal FROM tasks
-WHERE status='timeout' AND deleted_at IS NULL AND id > $1
-ORDER BY id`, lastID)
+WHERE status='timeout' AND COALESCE(end_reason,'') <> $1 AND deleted_at IS NULL AND id > $2
+ORDER BY id`, EndReasonNoResult, lastID)
 	if err != nil {
 		return nil, err
 	}

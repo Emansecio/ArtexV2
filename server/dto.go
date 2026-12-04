@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -40,6 +41,10 @@ type TaskDTO struct {
 	Description        string             `json:"description"`
 	Goal               string             `json:"goal"`
 	Status             string             `json:"status"` // created | running | paused | done | failed
+	EndReason          string             `json:"end_reason,omitempty"`
+	TimeoutSeconds     int                `json:"timeout_seconds"`
+	ActiveRunSeconds   int64              `json:"active_run_seconds"`
+	StopLoss           TaskStopLossDTO    `json:"stop_loss"`
 	CreatedAt          string             `json:"created_at"`
 	CreatedUnix        int64              `json:"created_unix"`       // created_at as unix seconds (for run-duration calc)
 	CompletedAt        string             `json:"completed_at"`       // RFC3339 finish time (done/failed); "" if unfinished
@@ -76,6 +81,21 @@ type FindingSeverityDTO struct {
 	High     int `json:"high"`
 	Medium   int `json:"medium"`
 	Low      int `json:"low"`
+}
+
+// TaskStopLossDTO describes per-task stop-loss configuration and runtime state.
+type TaskStopLossDTO struct {
+	Enabled         bool   `json:"enabled"`
+	Seconds         int    `json:"seconds"`
+	Tokens          int64  `json:"tokens"`
+	MinFindings     int    `json:"min_findings"`
+	MinSeverity     string `json:"min_severity"`
+	RequireVerified bool   `json:"require_verified"`
+	Action          string `json:"action"`
+	BaseSeconds     int64  `json:"base_seconds"`
+	BaseTokens      int64  `json:"base_tokens"`
+	CheckedAt       string `json:"checked_at,omitempty"`
+	TriggerMetric   string `json:"trigger_metric,omitempty"`
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
@@ -124,6 +144,14 @@ func taskDTO(t *Task, status string) TaskDTO {
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
 	maxWorkers := t.MaxWorkers()
+	minFindings := lifecycle.StopLoss.MinFindings
+	if minFindings < 1 {
+		minFindings = 1
+	}
+	action := lifecycle.StopLoss.Action
+	if action == "" {
+		action = db.StopLossActionStop
+	}
 	return TaskDTO{
 		ID:                 t.ID,
 		ExplorationID:      t.ExpID,
@@ -135,6 +163,22 @@ func taskDTO(t *Task, status string) TaskDTO {
 		Description:        t.Description,
 		Goal:               t.Goal,
 		Status:             status,
+		EndReason:          lifecycle.EndReason,
+		TimeoutSeconds:     t.TimeoutSeconds,
+		ActiveRunSeconds:   lifecycle.activeRunSecondsAt(time.Now().Unix()),
+		StopLoss: TaskStopLossDTO{
+			Enabled:         lifecycle.StopLoss.Enabled(),
+			Seconds:         lifecycle.StopLoss.Seconds,
+			Tokens:          lifecycle.StopLoss.Tokens,
+			MinFindings:     minFindings,
+			MinSeverity:     lifecycle.StopLoss.MinSeverity,
+			RequireVerified: lifecycle.StopLoss.RequireVerified,
+			Action:          action,
+			BaseSeconds:     lifecycle.StopLossBaseSeconds,
+			BaseTokens:      lifecycle.StopLossBaseTokens,
+			CheckedAt:       completedRFC(lifecycle.StopLossCheckedAt),
+			TriggerMetric:   lifecycle.StopLossTriggerMetric,
+		},
 		CreatedAt:          rfc3339(time.Unix(t.CreatedAt, 0)),
 		CreatedUnix:        t.CreatedAt,
 		CompletedAt:        completedRFC(lifecycle.CompletedAt),
@@ -335,6 +379,7 @@ type FindingDTO struct {
 	PoELevel              int                        `json:"poe_level"`
 	VerificationStatus    string                     `json:"verification_status"`
 	VerificationNote      string                     `json:"verification_note"`
+	OracleResult          json.RawMessage            `json:"oracle_result,omitempty"`
 	Counterevidence       string                     `json:"counterevidence,omitempty"`      // what was tested and did not work; optional
 	ConfidenceRationale   string                     `json:"confidence_rationale,omitempty"` // why the conclusion holds; optional
 
@@ -357,6 +402,10 @@ type FindingDTO struct {
 	Inherited       bool              `json:"inherited,omitempty"`
 	Assets          []FindingAssetDTO `json:"assets,omitempty"`
 	TS              string            `json:"ts"`
+
+	PlaybookDocID       *int64 `json:"playbook_doc_id,omitempty"`
+	PlaybookExportedAt  string `json:"playbook_exported_at,omitempty"`
+	PlaybookContentHash string `json:"playbook_content_hash,omitempty"`
 }
 
 // FindingAssetDTO is one asset a finding is anchored to, pre-labelled for display.
@@ -491,8 +540,16 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		ReportState: reportState,
 		Summary:     f.Summary,
 		Evidence:    f.Evidence,
-		Report:      f.Report,
-		TS:          rfc3339(f.CreatedAt),
+		Report:              f.Report,
+		TS:                  rfc3339(f.CreatedAt),
+		PlaybookDocID:       f.PlaybookDocID,
+		PlaybookContentHash: f.PlaybookContentHash,
+	}
+	if trimmed := strings.TrimSpace(string(f.OracleResult)); trimmed != "" && trimmed != "{}" {
+		d.OracleResult = json.RawMessage(trimmed)
+	}
+	if f.PlaybookExportedAt != nil {
+		d.PlaybookExportedAt = rfc3339(*f.PlaybookExportedAt)
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {

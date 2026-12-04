@@ -5,7 +5,19 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ArrowLeftIcon,
+  ArrowUpRightIcon,
+  BookOpenIcon,
+  CheckCircle2Icon,
+  Loader2Icon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  SparklesIcon,
+  Trash2Icon,
+  XCircleIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
@@ -17,10 +29,22 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingReportState, FindingStatus, Severity } from "@/lib/types";
@@ -28,13 +52,27 @@ import { intlLocale, t } from "@/i18n";
 
 import {
   FINDING_REPORT_STATES,
-  REPORT_STATE_META,
+  getReportStateMeta,
   ReportStateBadge,
   VerificationBadge,
 } from "../_components/findings-table";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
+const PLAYBOOK_CATEGORIES = [
+  "writeups",
+  "web",
+  "api",
+  "cloud",
+  "mobile",
+  "ad",
+  "privesc",
+  "network",
+  "binary",
+  "detection",
+  "exploits",
+  "cve",
+] as const;
 const FINDING_STATUSES: FindingStatus[] = [
   "pending",
   "in_progress",
@@ -68,6 +106,21 @@ function FindingDetailInner() {
   const [finding, setFinding] = React.useState<Finding | null>(null);
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("overview");
+  const [savingPlaybook, setSavingPlaybook] = React.useState(false);
+  const [removingPlaybook, setRemovingPlaybook] = React.useState(false);
+  const [playbookOpen, setPlaybookOpen] = React.useState(false);
+  const [playbookPreviewLoading, setPlaybookPreviewLoading] = React.useState(false);
+  const [playbookTitle, setPlaybookTitle] = React.useState("");
+  const [playbookCategory, setPlaybookCategory] = React.useState("writeups");
+  const [playbookMarkdown, setPlaybookMarkdown] = React.useState("");
+  const [playbookWarnings, setPlaybookWarnings] = React.useState<string[]>([]);
+  const [playbookForce, setPlaybookForce] = React.useState(false);
+  const [verifyingMode, setVerifyingMode] = React.useState<"oracle" | "full" | null>(null);
+  const [manualOpen, setManualOpen] = React.useState(false);
+  const [manualStatus, setManualStatus] = React.useState<"verified" | "needs_review" | "false_positive">("verified");
+  const [manualPoe, setManualPoe] = React.useState("3");
+  const [manualNote, setManualNote] = React.useState("");
+  const [savingManual, setSavingManual] = React.useState(false);
 
   const loadGenRef = React.useRef(0);
   const load = React.useCallback(() => {
@@ -95,6 +148,10 @@ function FindingDetailInner() {
   React.useEffect(() => {
     setFinding(null);
     setLoaded(false);
+    setSavingPlaybook(false);
+    setRemovingPlaybook(false);
+    setPlaybookPreviewLoading(false);
+    setPlaybookOpen(false);
     load();
     return () => {
       loadGenRef.current += 1;
@@ -143,7 +200,7 @@ function FindingDetailInner() {
       try {
         const updated = await api.setFindingReportState(id, next);
         setFinding(updated);
-        toast.success(t('Report stage changed to "{label}"', { label: REPORT_STATE_META[next].label }));
+        toast.success(t('Report stage changed to "{label}"', { label: getReportStateMeta(next).label }));
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, report_state: prev } : cur));
         toast.error(t("Update failed: {error}", { error: (e as Error).message }));
@@ -151,6 +208,161 @@ function FindingDetailInner() {
     },
     [finding, id],
   );
+
+  const runVerification = React.useCallback(
+    async (mode: "oracle" | "full") => {
+      if (!finding || finding.inherited || verifyingMode) return;
+      const targetId = finding.finding_id ?? id;
+      if (!targetId) return;
+      setVerifyingMode(mode);
+      try {
+        const res = await api.verifyFinding(targetId, mode);
+        if (res.finding) setFinding(res.finding);
+        else load();
+        if (res.retest_queued) {
+          toast.success(t("Blind AI re-verification started"));
+        } else {
+          toast.success(
+            t("Oracle completed: {verdict}", {
+              verdict: res.oracle?.verdict || res.finding?.verification_status || "done",
+            }),
+          );
+        }
+      } catch (e) {
+        toast.error(t("Verification failed: {error}", { error: (e as Error).message }));
+      } finally {
+        setVerifyingMode(null);
+      }
+    },
+    [finding, id, load, verifyingMode],
+  );
+
+  const openManualReview = React.useCallback(
+    (preset: "verified" | "needs_review" | "false_positive") => {
+      setManualStatus(preset);
+      setManualPoe(String(finding?.poe_level && finding.poe_level > 0 ? finding.poe_level : preset === "verified" ? 3 : 0));
+      setManualNote(finding?.verification_note ?? "");
+      setManualOpen(true);
+    },
+    [finding],
+  );
+
+  const submitManualReview = React.useCallback(async () => {
+    if (!finding || finding.inherited || savingManual) return;
+    const targetId = finding.finding_id ?? id;
+    if (!targetId) return;
+    setSavingManual(true);
+    try {
+      const updated = await api.updateFinding(targetId, {
+        verification_status: manualStatus,
+        poe_level: manualStatus === "verified" ? Number(manualPoe) || 3 : 0,
+        verification_note: manualNote.trim(),
+      });
+      setFinding(updated);
+      setManualOpen(false);
+      toast.success(t("Verification status updated"));
+    } catch (e) {
+      toast.error(t("Update failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setSavingManual(false);
+    }
+  }, [finding, id, manualNote, manualPoe, manualStatus, savingManual]);
+
+  const openPlaybookPreview = React.useCallback(async () => {
+    if (!finding || finding.inherited || playbookPreviewLoading || savingPlaybook) return;
+    const targetId = finding.finding_id ?? id;
+    if (!targetId) return;
+    const gen = loadGenRef.current;
+    setPlaybookPreviewLoading(true);
+    try {
+      const res = await api.exportFindingPlaybook(targetId, { dry_run: true });
+      if (gen !== loadGenRef.current) return;
+      setPlaybookTitle(res.title);
+      setPlaybookCategory(res.category || "writeups");
+      setPlaybookMarkdown(res.markdown ?? "");
+      setPlaybookWarnings(res.warnings ?? []);
+      setPlaybookForce(false);
+      setPlaybookOpen(true);
+    } catch (e) {
+      if (gen !== loadGenRef.current) return;
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+    } finally {
+      if (gen === loadGenRef.current) {
+        setPlaybookPreviewLoading(false);
+      }
+    }
+  }, [finding, id, playbookPreviewLoading, savingPlaybook]);
+
+  const confirmPlaybookSave = React.useCallback(async () => {
+    if (!finding || finding.inherited || savingPlaybook) return;
+    const targetId = finding.finding_id ?? id;
+    if (!targetId) return;
+    const gen = loadGenRef.current;
+    setSavingPlaybook(true);
+    try {
+      const res = await api.exportFindingPlaybook(targetId, {
+        title: playbookTitle,
+        category: playbookCategory,
+        markdown: playbookMarkdown,
+        force: playbookForce,
+      });
+      if (gen !== loadGenRef.current) return;
+      const docId = res.doc_id ?? res.playbook_doc_id ?? undefined;
+      setFinding((cur) =>
+        cur
+          ? {
+              ...cur,
+              playbook_doc_id: docId ?? cur.playbook_doc_id,
+              playbook_exported_at: res.playbook_exported_at ?? cur.playbook_exported_at,
+              playbook_content_hash: res.playbook_content_hash ?? cur.playbook_content_hash,
+            }
+          : cur,
+      );
+      setPlaybookOpen(false);
+      if (res.unchanged) {
+        toast.success(t("Playbook already up to date (doc #{id})", { id: docId ?? 0 }));
+      } else {
+        toast.success(t("Saved to Knowledge Base (doc #{id})", { id: docId ?? 0 }));
+      }
+    } catch (e) {
+      if (gen !== loadGenRef.current) return;
+      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+    } finally {
+      if (gen === loadGenRef.current) {
+        setSavingPlaybook(false);
+      }
+    }
+  }, [finding, id, playbookCategory, playbookForce, playbookMarkdown, playbookTitle, savingPlaybook]);
+
+  const removeFromKnowledgeBase = React.useCallback(async () => {
+    if (!finding || finding.inherited || removingPlaybook || savingPlaybook) return;
+    const targetId = finding.finding_id ?? id;
+    if (!targetId) return;
+    const gen = loadGenRef.current;
+    setRemovingPlaybook(true);
+    try {
+      await api.deleteFindingPlaybook(targetId);
+      if (gen !== loadGenRef.current) return;
+      setFinding((cur) =>
+        cur
+          ? {
+              ...cur,
+              playbook_doc_id: undefined,
+              playbook_exported_at: undefined,
+              playbook_content_hash: undefined,
+            }
+          : cur,
+      );
+      toast.success(t("Removed from Knowledge Base"));
+    } catch (e) {
+      if (gen !== loadGenRef.current) return;
+      toast.error(t("Remove failed: {error}", { error: (e as Error).message }));
+    } finally {
+      if (gen === loadGenRef.current) {
+        setRemovingPlaybook(false);
+      }
+    }
+  }, [finding, id, removingPlaybook, savingPlaybook]);
 
   if (!finding) {
     return (
@@ -215,10 +427,146 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || t("(no digest)")}</p>
                 </CardContent>
               </Card>
+
+              {/* Verification & Deterministic Oracle Diagnostics Card */}
+              <Card>
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CardTitle className="text-sm">{t("Verification & Oracle Diagnostics")}</CardTitle>
+                    <VerificationBadge finding={finding} />
+                  </div>
+                  {!finding.inherited && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={verifyingMode !== null}
+                        onClick={() => void runVerification("oracle")}
+                      >
+                        {verifyingMode === "oracle" ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheckIcon className="size-3.5" />
+                        )}
+                        {t("Run oracle")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={verifyingMode !== null}
+                        onClick={() => void runVerification("full")}
+                      >
+                        {verifyingMode === "full" ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : (
+                          <SparklesIcon className="size-3.5" />
+                        )}
+                        {t("Re-verify (AI)")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => openManualReview("verified")}
+                      >
+                        <CheckCircle2Icon className="size-3.5 text-emerald-600" />
+                        {t("Manual review")}
+                      </Button>
+                    </div>
+                  )}
+                </CardHeader>
+                <CardContent className="flex flex-col gap-3">
+                  {/* PoE L0-L4 ladder */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="mr-1 text-muted-foreground">{t("Proof level")}:</span>
+                    {([0, 1, 2, 3, 4] as const).map((lvl) => {
+                      const active = (finding.poe_level ?? 0) === lvl;
+                      const reached = (finding.poe_level ?? 0) >= lvl && (finding.poe_level ?? 0) > 0;
+                      return (
+                        <span
+                          key={lvl}
+                          className={
+                            active
+                              ? "rounded-md border border-primary bg-primary px-2 py-0.5 font-mono font-semibold text-primary-foreground"
+                              : reached
+                                ? "rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-700 dark:text-emerald-300"
+                                : "rounded-md border bg-muted/40 px-2 py-0.5 font-mono text-muted-foreground"
+                          }
+                        >
+                          L{lvl}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {finding.oracle_result?.auth_stale ? (
+                    <Alert variant="destructive">
+                      <AlertTriangleIcon className="size-4" />
+                      <AlertDescription>
+                        {t("Session or authentication credentials appeared stale during oracle replay. Re-verify with fresh auth before confirming or dismissing.")}
+                      </AlertDescription>
+                    </Alert>
+                  ) : null}
+
+                  {finding.verification_note?.trim() ? (
+                    <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap">
+                      <span className="font-medium text-foreground">{t("Verification note")}: </span>
+                      <span className="text-muted-foreground">{finding.verification_note}</span>
+                    </div>
+                  ) : null}
+
+                  {finding.oracle_result?.oracle && finding.oracle_result.oracle !== "none" ? (
+                    <div className="flex flex-col gap-1.5 rounded-md border bg-muted/20 p-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 font-mono">
+                        <Badge variant="outline">{finding.oracle_result.oracle}</Badge>
+                        <Badge
+                          variant={
+                            finding.oracle_result.verdict === "proven"
+                              ? "default"
+                              : finding.oracle_result.verdict === "disproved"
+                                ? "destructive"
+                                : "secondary"
+                          }
+                        >
+                          {finding.oracle_result.verdict}
+                        </Badge>
+                        {finding.oracle_result.controls_used ? (
+                          <span className="text-muted-foreground">
+                            {t("Controls")}: {finding.oracle_result.controls_used}
+                          </span>
+                        ) : null}
+                        {finding.oracle_result.duration_ms ? (
+                          <span className="text-muted-foreground tabular-nums">
+                            {finding.oracle_result.duration_ms}ms
+                          </span>
+                        ) : null}
+                      </div>
+                      {finding.oracle_result.summary ? (
+                        <p className="text-foreground leading-relaxed">{finding.oracle_result.summary}</p>
+                      ) : null}
+                      {finding.oracle_result.details ? (
+                        <details className="mt-1">
+                          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                            {t("Oracle probe details")}
+                          </summary>
+                          <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                            {finding.oracle_result.details}
+                          </pre>
+                        </details>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      {t("No deterministic oracle result recorded yet. Run the oracle to validate bound traffic evidence.")}
+                    </p>
+                  )}
+                </CardContent>
+              </Card>
+
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
-                <CardHeader>
+                <CardHeader className="flex flex-row items-center justify-between gap-2">
                   <CardTitle className="text-sm">{t("Evidence / PoC")}</CardTitle>
+                  {finding.evidence ? <CopyButton text={finding.evidence} successMessage={t("Evidence copied")} /> : null}
                 </CardHeader>
                 <CardContent>
                   {finding.evidence ? (
@@ -259,7 +607,7 @@ function FindingDetailInner() {
               />
               {/* Below evidence: detailed report (rendered Markdown) */}
               <Card>
-                <CardHeader className="flex-row items-center justify-between">
+                <CardHeader className="flex flex-row items-center justify-between gap-2">
                   <CardTitle className="text-sm">{t("Detailed report")}</CardTitle>
                   {finding.report && <CopyButton text={finding.report} successMessage={t("Detailed report copied")} />}
                 </CardHeader>
@@ -352,7 +700,7 @@ function FindingDetailInner() {
                         <SelectGroup>
                           {FINDING_REPORT_STATES.map((st) => (
                             <SelectItem key={st} value={st}>
-                              {REPORT_STATE_META[st].label}
+                              {getReportStateMeta(st).label}
                             </SelectItem>
                           ))}
                         </SelectGroup>
@@ -361,13 +709,21 @@ function FindingDetailInner() {
                   )}
                 </FieldRow>
 
-                {/* Verification: automated outcome; the note explains any state other than verified */}
+                {/* Verification: automated outcome and operator note */}
                 {finding.verification_status && (
                   <FieldRow label={t("Verification")}>
                     <VerificationBadge finding={finding} />
-                    {finding.verification_status !== "verified" && finding.verification_note?.trim() && (
+                    {finding.verification_note?.trim() && (
                       <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
                         {finding.verification_note}
+                      </p>
+                    )}
+                    {finding.oracle_result?.oracle && finding.oracle_result.oracle !== "none" && (
+                      <p className="mt-1 whitespace-pre-wrap break-words font-mono text-muted-foreground text-xs">
+                        {t("Deterministic oracle")}: {finding.oracle_result.oracle} ({finding.oracle_result.verdict})
+                        {finding.oracle_result.controls_used ? ` · ${t("Controls")}: ${finding.oracle_result.controls_used}` : ""}
+                        {finding.oracle_result.duration_ms ? ` · ${finding.oracle_result.duration_ms}ms` : ""}
+                        {finding.oracle_result.summary ? ` - ${finding.oracle_result.summary}` : ""}
                       </p>
                     )}
                   </FieldRow>
@@ -421,9 +777,230 @@ function FindingDetailInner() {
                 <FieldRow label={t("Found at")}>
                   <span className="tabular-nums">{fmtTime(finding.ts)}</span>
                 </FieldRow>
+
+                {!finding.inherited && (
+                  <div className="flex flex-col gap-2 pt-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">{t("Knowledge Base")}</span>
+                      {finding.playbook_doc_id ? (
+                        <Badge variant="secondary">{t("In KB (#{id})", { id: finding.playbook_doc_id })}</Badge>
+                      ) : null}
+                    </div>
+                    {finding.playbook_doc_id ? (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="flex-1 justify-center"
+                          disabled={playbookPreviewLoading || removingPlaybook || savingPlaybook}
+                          onClick={openPlaybookPreview}
+                        >
+                          {playbookPreviewLoading ? (
+                            <Loader2Icon className="size-3.5 animate-spin" />
+                          ) : (
+                            <BookOpenIcon className="size-3.5" />
+                          )}
+                          {t("Update in KB")}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={removingPlaybook || playbookPreviewLoading || savingPlaybook}
+                          onClick={removeFromKnowledgeBase}
+                          title={t("Remove")}
+                        >
+                          {removingPlaybook ? (
+                            <Loader2Icon className="size-3.5 animate-spin" />
+                          ) : (
+                            <Trash2Icon className="size-3.5" />
+                          )}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full justify-center"
+                        disabled={playbookPreviewLoading || savingPlaybook}
+                        onClick={openPlaybookPreview}
+                      >
+                        {playbookPreviewLoading ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : (
+                          <BookOpenIcon className="size-3.5" />
+                        )}
+                        {t("Save to Knowledge Base")}
+                      </Button>
+                    )}
+                    <p className="text-muted-foreground text-xs leading-relaxed">
+                      {t("Target domains, IPs, URLs, and credentials are stripped before indexing.")}
+                    </p>
+                  </div>
+                )}
               </CardContent>
             </Card>
           </div>
+
+          <Dialog
+            open={playbookOpen}
+            onOpenChange={(open) => {
+              if (!savingPlaybook) setPlaybookOpen(open);
+            }}
+          >
+            <DialogContent className="sm:max-w-2xl">
+              <DialogHeader>
+                <DialogTitle>{t("Review Sanitized Playbook")}</DialogTitle>
+                <DialogDescription>
+                  {t("Verify stripped content before indexing into Knowledge Base.")}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="flex flex-col gap-3">
+                {playbookWarnings.length > 0 && (
+                  <Alert>
+                    <AlertDescription className="flex flex-col gap-2 text-xs">
+                      {playbookWarnings.map((w) => (
+                        <p key={w}>{w}</p>
+                      ))}
+                      <label htmlFor="pb-force" className="flex items-center gap-2 font-medium text-foreground">
+                        <Checkbox
+                          id="pb-force"
+                          checked={playbookForce}
+                          onCheckedChange={(v) => setPlaybookForce(v === true)}
+                        />
+                        <span>{t("Confirm exporting a non-confirmed finding")}</span>
+                      </label>
+                    </AlertDescription>
+                  </Alert>
+                )}
+                <div className="grid gap-3 sm:grid-cols-[1fr_11rem]">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="pb-title">{t("Title")}</Label>
+                    <Input
+                      id="pb-title"
+                      value={playbookTitle}
+                      onChange={(e) => setPlaybookTitle(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label>{t("Category")}</Label>
+                    <Select value={playbookCategory} onValueChange={setPlaybookCategory}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {PLAYBOOK_CATEGORIES.map((cat) => (
+                          <SelectItem key={cat} value={cat}>
+                            {cat}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="pb-markdown">{t("Sanitized Markdown")}</Label>
+                  <Textarea
+                    id="pb-markdown"
+                    rows={12}
+                    className="font-mono text-xs"
+                    value={playbookMarkdown}
+                    onChange={(e) => setPlaybookMarkdown(e.target.value)}
+                  />
+                </div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setPlaybookOpen(false)} disabled={savingPlaybook}>
+                  {t("Cancel")}
+                </Button>
+                <Button
+                  onClick={confirmPlaybookSave}
+                  disabled={savingPlaybook || (playbookWarnings.length > 0 && !playbookForce)}
+                >
+                  {savingPlaybook ? <Loader2Icon className="size-3.5 animate-spin" /> : null}
+                  {savingPlaybook ? t("Saving…") : t("Save")}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
+          <Dialog open={manualOpen} onOpenChange={(next) => !savingManual && setManualOpen(next)}>
+            <DialogContent className="sm:max-w-md">
+              <DialogHeader>
+                <DialogTitle>{t("Manual verification review")}</DialogTitle>
+                <DialogDescription>
+                  {t("Override verification status and record a reviewer note.")}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <Label>{t("Verification status")}</Label>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={manualStatus === "verified" ? "default" : "outline"}
+                      onClick={() => setManualStatus("verified")}
+                    >
+                      <CheckCircle2Icon className="size-3.5" />
+                      {t("Verified")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={manualStatus === "needs_review" ? "default" : "outline"}
+                      onClick={() => setManualStatus("needs_review")}
+                    >
+                      <AlertTriangleIcon className="size-3.5" />
+                      {t("Needs review")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={manualStatus === "false_positive" ? "destructive" : "outline"}
+                      onClick={() => setManualStatus("false_positive")}
+                    >
+                      <XCircleIcon className="size-3.5" />
+                      {t("False positive")}
+                    </Button>
+                  </div>
+                </div>
+                {manualStatus === "verified" && (
+                  <div className="flex flex-col gap-1.5">
+                    <Label>{t("Proof level")}</Label>
+                    <Select value={manualPoe} onValueChange={setManualPoe}>
+                      <SelectTrigger size="sm">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="3">L3 · {t("Verified exploit")}</SelectItem>
+                        <SelectItem value="4">L4 · {t("Full impact proven")}</SelectItem>
+                        <SelectItem value="2">L2 · {t("Partial signal")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="manual-verify-note">{t("Verification note")}</Label>
+                  <Textarea
+                    id="manual-verify-note"
+                    rows={3}
+                    placeholder={t("Document why this finding was confirmed or dismissed…")}
+                    value={manualNote}
+                    onChange={(e) => setManualNote(e.target.value)}
+                  />
+                </div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" disabled={savingManual} onClick={() => setManualOpen(false)}>
+                  {t("Cancel")}
+                </Button>
+                <Button disabled={savingManual} onClick={() => void submitManualReview()}>
+                  {savingManual ? <Loader2Icon className="size-3.5 animate-spin" /> : null}
+                  {savingManual ? t("Saving…") : t("Save")}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </TabsContent>
 
         {/* Exploration graph: the attack chain traced back from the task's initial node to this finding's node */}

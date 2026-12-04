@@ -177,17 +177,21 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	midRetries, midBackoff, midFixed := resolveMidStreamRetry(c.midStreamFn)
 	toolOutDir := SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir)
+	kbDedup := newKBReadDedup()
+	compCfg := compactionConfigWithSpill(c.window, toolOutDir)
+	attachKBCompactionReset(compCfg, kbDedup)
 	opts := agentcore.Options{
-		Provider:        c.prov,
-		SummaryProvider: c.summaryProv,
-		SystemPrompt:    system,
+		Provider:           c.prov,
+		SummaryProvider:    c.summaryProv,
+		SystemPrompt:       system,
 		DynamicBoundary:    boundary,
 		PromptCacheKey:     fmt.Sprintf("artex-chat-%s", sessionID),
 		PromptCacheTTL:     "1h",
 		PromptCacheTailTTL: "1h",
-		Tools:              withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
+		Tools:              wrapKBTools(withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), kbDedup, nil, nil), // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
+		DeferredTools:      def.Deferred,
+		UnlockSet:          def.Unlock,
+		DeferredSkillHints: def.SkillHints,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
@@ -205,7 +209,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:            sessionWorkDir,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
-		Compaction:            compactionConfigWithSpill(c.window, toolOutDir),
+		Compaction:            compCfg,
 		Todos:                 actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir, or to the
 		// session's spill directory (spill.go).

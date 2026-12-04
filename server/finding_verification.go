@@ -13,6 +13,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
@@ -33,9 +36,10 @@ const (
 // boundBody is one bound response body, read through the evidence store and
 // normalized for the substring check.
 type boundBody struct {
-	text      string // whitespace-normalized text (only when !nonText)
+	text      string // whitespace-normalized response body text (only when !nonText)
+	headText  string // whitespace-normalized response status line + headers
 	truncated bool   // body was longer than verificationReadCap
-	nonText   bool   // binary or non-UTF-8 content: never claimed as a match
+	nonText   bool   // binary or non-UTF-8 content: never claimed as a match for body
 }
 
 // normalizeEvidenceText trims and collapses every run of whitespace to one space.
@@ -59,7 +63,7 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 		for _, v := range strings.Split(value, ",") {
 			switch v = strings.ToLower(strings.TrimSpace(v)); v {
 			case "", "identity":
-			case "gzip", "deflate":
+			case "gzip", "deflate", "br", "zstd":
 				if coding != "" {
 					return nil, false, fmt.Errorf("unsupported content-encoding: more than one compressed layer")
 				}
@@ -73,19 +77,42 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 		return raw, false, nil
 	}
 	var zr io.Reader
+	var closeFn func()
 	switch {
 	case coding == "gzip":
-		zr, err = gzip.NewReader(bytes.NewReader(raw))
+		gr, gErr := gzip.NewReader(bytes.NewReader(raw))
+		if gErr != nil {
+			return nil, false, fmt.Errorf("%s body: %w", coding, gErr)
+		}
+		zr = gr
+		closeFn = func() { _ = gr.Close() }
+	case coding == "br":
+		zr = brotli.NewReader(bytes.NewReader(raw))
+	case coding == "zstd":
+		dec, zErr := zstd.NewReader(bytes.NewReader(raw))
+		if zErr != nil {
+			return nil, false, fmt.Errorf("%s body: %w", coding, zErr)
+		}
+		zr = dec
+		closeFn = dec.Close
 	case len(raw) >= 2 && raw[0]&0x0f == 8 && raw[0]>>4 <= 7 && (uint(raw[0])<<8|uint(raw[1]))%31 == 0:
 		// HTTP "deflate" is the zlib format (RFC 9110); some servers send a bare
 		// deflate stream instead, told apart by the zlib header.
-		zr, err = zlib.NewReader(bytes.NewReader(raw))
+		zlr, zErr := zlib.NewReader(bytes.NewReader(raw))
+		if zErr != nil {
+			return nil, false, fmt.Errorf("%s body: %w", coding, zErr)
+		}
+		zr = zlr
+		closeFn = func() { _ = zlr.Close() }
 	default:
-		zr = flate.NewReader(bytes.NewReader(raw))
+		fr := flate.NewReader(bytes.NewReader(raw))
+		zr = fr
+		closeFn = func() { _ = fr.Close() }
 	}
-	if err == nil {
-		out, err = io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+	if closeFn != nil {
+		defer closeFn()
 	}
+	out, err = io.ReadAll(io.LimitReader(zr, int64(limit)+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("%s body: %w", coding, err)
 	}
@@ -109,6 +136,9 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 		return boundBody{}, err
 	}
 	var bb boundBody
+	if snap.RespHead != "" {
+		bb.headText = normalizeEvidenceText(snap.RespHead)
+	}
 	if len(raw) > verificationReadCap {
 		bb.truncated = true
 		raw = raw[:verificationReadCap]
@@ -199,6 +229,9 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 func quoteInBodies(nq string, bodies []boundBody) bool {
 	for _, bb := range bodies {
 		if !bb.nonText && strings.Contains(bb.text, nq) {
+			return true
+		}
+		if bb.headText != "" && strings.Contains(bb.headText, nq) {
 			return true
 		}
 	}

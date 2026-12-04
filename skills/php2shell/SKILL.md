@@ -23,9 +23,7 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
    headers, error pages, X-Powered-By). Only targets on PHP 5.4.0-8.5.11
    (any build with session.upload_progress enabled, the default) are
    candidates.
-4. **Lab first**: run chain 1 against the local lab (`lab/setup.sh` builds a
-   vulnerable PHP 8.2 FPM+nginx environment) until the mechanism is
-   understood, then one-shot the authorized target.
+4. **Lab first**: run chain 1 against an isolated local lab VM or native PHP-FPM testbed (note: ArtexV2 is Zero-Docker, so do not assume Docker/compose for local testing; adapt `lab/setup.sh` or use a dedicated lab VM) until the mechanism is understood, then one-shot the authorized target.
 5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch) are LAB-ONLY**:
    never fire memory-corruption or serializer-confusion primitives at a
    remote target. Detection of their preconditions is fine.
@@ -59,5 +57,5 @@ configuration is hardening-relevant, not exploitable. Report posture only.
 - `poc/verify_session_injection.py` - chain 1 end-to-end against a lab URL
 - `poc/verify_handler_mismatch.py` - chain 3 (lab only)
 - `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build (lab only)
-- `lab/setup.sh` - builds the vulnerable docker lab locally
+- `lab/setup.sh` - upstream reference lab script (Docker-based; adapt to a native PHP-FPM testbed or isolated lab VM under ArtexV2's Zero-Docker policy)
 - `docs/ANALYSIS.md`, `README.upstream.md` - the upstream technical writeup

@@ -3,6 +3,7 @@ package compaction
 import (
 	"context"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -323,4 +324,95 @@ func TestPreRunsAutoAndSpeculativeBelowMicroThreshold(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMicroCompactMCPReadOnlySpillAndAutoCompactPreFlush(t *testing.T) {
+	spillDir := t.TempDir()
+	var seenInSummary string
+	cfg := Config{
+		ContextWindow:       12000,
+		MaxOutputTokens:     1000,
+		KeepRecent:          2,
+		MicroThresholdRatio: 0.90,
+		MicroKeepRecent:     1,
+		MicroSpillDir:       spillDir,
+		CompactableMCPFunc: func(name string) bool {
+			return name == "mcp__secrag__kb_lookup_cve" || name == "mcp__secrag__kb_search"
+		},
+	}
+	c := New(cfg, func(_ context.Context, msgs []llm.Message) (string, error) {
+		for _, m := range msgs {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockToolResult {
+					for _, inner := range b.Content {
+						seenInSummary += inner.Text + "\n"
+					}
+				}
+			}
+		}
+		return "DIGEST", nil
+	})
+
+	msgs := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "u_mut", Name: "mcp__browser__browser_click"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "u_mut", Content: []llm.ContentBlock{llm.TextBlock("clicked important state")}}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "u_cve", Name: "mcp__secrag__kb_lookup_cve"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "u_cve", Content: []llm.ContentBlock{llm.TextBlock(strings.Repeat("CVE-2025-1234 KEV ", 22))}}}}, // ~396 chars (>256, <1500)
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "u_new", Name: "mcp__secrag__kb_search"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "u_new", Content: []llm.ContentBlock{llm.TextBlock("recent result")}}}},
+	}
+
+	out, changed := c.microCompactWithFlush(msgs, true)
+	if !changed {
+		t.Fatal("expected microCompactWithFlush to clear u_cve")
+	}
+	// Mutating MCP (browser_click) must NOT be cleared.
+	if out[1].Content[0].Content[0].Text != "clicked important state" {
+		t.Fatalf("mutating MCP result was unexpectedly cleared: %q", out[1].Content[0].Content[0].Text)
+	}
+	// Short secrag result (~396 chars) must spill to disk rather than vanish.
+	clearedText := out[3].Content[0].Content[0].Text
+	if !strings.Contains(clearedText, microClearedSpillPrefix) {
+		t.Fatalf("expected short secrag result to spill to file, got %q", clearedText)
+	}
+	entries, err := os.ReadDir(spillDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected spill file in %s, err=%v", spillDir, err)
+	}
+
+	// AutoCompact fallback must pass preFlush messages (including u_cve body) to summarizer.
+	hugeMsgs := append(append([]llm.Message(nil), msgs...),
+		bigMsg(llm.RoleUser, 30000),
+		bigMsg(llm.RoleAssistant, 500),
+	)
+	_ = c.Pre(context.Background(), hugeMsgs, 11000)
+	if !strings.Contains(seenInSummary, "CVE-2025-1234 KEV") {
+		t.Fatalf("expected AutoCompact summarizer to receive pre-flush CVE text, got:\n%s", seenInSummary)
+	}
+}
+
+func TestPreReturnsFlushedMicroCompactWhenAutoCompactFails(t *testing.T) {
+	cfg := Config{
+		ContextWindow:       12000,
+		MaxOutputTokens:     1000,
+		KeepRecent:          2,
+		MicroThresholdRatio: 0.90,
+		MicroKeepRecent:     1,
+		MicroBatchInterval:  5, // defers normal microCompact so flush path handles it
+	}
+	c := New(cfg, func(context.Context, []llm.Message) (string, error) {
+		return "", context.DeadlineExceeded
+	})
+	msgs := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "u1", Name: "Read"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "u1", Content: []llm.ContentBlock{llm.TextBlock(strings.Repeat("a", 4000))}}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "u2", Name: "Read"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "u2", Content: []llm.ContentBlock{llm.TextBlock("recent")}}}},
+		bigMsg(llm.RoleUser, 25000),
+		bigMsg(llm.RoleAssistant, 500),
+	}
+	out := c.Pre(context.Background(), msgs, 11500)
+	if out[1].Content[0].Content[0].Text != microClearedMessage {
+		t.Fatalf("expected flushed microCompact result to be preserved when AutoCompact fails, got %q", out[1].Content[0].Content[0].Text)
+	}
 }

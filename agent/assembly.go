@@ -21,6 +21,9 @@ type DeferredInfo struct {
 	KnowledgeBaseGuidance string            // derived when local cybersecurity RAG (secrag MCP) tools are active
 	Deferred              []string          // all MCP tool names (schema withheld)
 	GlobalNames           []string          // MCP names to list in the system-prompt block
+	ServerInstructions    map[string]string // optional initialize.instructions keyed by MCP server name
+	DegradedMCPs          map[string]string // enabled MCP servers that failed to connect this run
+	SkillHints            map[string]string // maps skill-gated tool names to the skill name that unlocks them
 	Unlock                *actool.UnlockSet // shared call-gate; nil when no MCP tools
 	UnlockSkill           func(skillName string)
 }
@@ -87,7 +90,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
-	def.KnowledgeBaseGuidance = knowledgeBaseGuidance(out, def.Deferred)
+	def.KnowledgeBaseGuidance = knowledgeBaseGuidance(out, def.Deferred, def.GlobalNames)
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}

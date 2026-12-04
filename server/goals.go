@@ -298,6 +298,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		// matching Engine gates before either parking it in FIFO or starting work;
 		// otherwise the old settling flag would make every worker skip forever.
 		s.engine.resetTimeoutRevival(t.ID)
+		if s.scheduler != nil {
+			if n, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+				s.scheduler.ClearFiredTimeout(n)
+			}
+		}
 	}
 	if wasTerminal && status == "running" {
 		// done/failed -> running: the previous run's settle state must not gate the new one,
@@ -547,6 +552,9 @@ func (s *Server) reconcileConcurrencyLocked() bool {
 // swallows ordinary notifies — graph edits + Notify cannot wake a task judged complete; after a restart its goroutine may be gone, hence Run.
 func (s *Server) reviveTask(t *Task) {
 	if t == nil {
+		return
+	}
+	if t.lifecycleSnapshot().EndReason == db.EndReasonNoResult {
 		return
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {

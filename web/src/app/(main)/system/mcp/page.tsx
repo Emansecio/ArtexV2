@@ -2,27 +2,42 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import {
+  ActivityIcon,
+  AlertTriangleIcon,
+  ChevronDownIcon,
+  PlayIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  ServerIcon,
+  Trash2Icon,
+  ZapIcon,
+} from "lucide-react";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Sheet,
   SheetContent,
+  SheetDescription,
   SheetHeader,
   SheetTitle,
-  SheetDescription,
 } from "@/components/ui/sheet";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import { toneClasses } from "@/lib/status";
+import type { Agent, MCPCallResult, MCPServer, MCPTool } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -46,13 +61,156 @@ const emptyForm: FormState = {
   timeoutSeconds: "",
 };
 
+// Shell-quote-aware argument parser so paths with spaces survive editing.
+function parseShellArgs(text: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let escaping = false;
+  let hasToken = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaping) {
+      cur += ch;
+      escaping = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        out.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) out.push(cur);
+  return out;
+}
+
+function formatShellArgs(args: string[] | undefined): string {
+  return (args ?? [])
+    .map((arg) => {
+      if (!arg) return '""';
+      if (/[\s"'\\]/.test(arg)) return `"${arg.replace(/(["\\])/g, "\\$1")}"`;
+      return arg;
+    })
+    .join(" ");
+}
+
+interface SchemaParamRow {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string;
+  enumValues?: string[];
+}
+
+function extractSchemaParams(schema?: Record<string, unknown>): SchemaParamRow[] {
+  if (!schema || typeof schema !== "object") return [];
+  const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
+  if (!props || typeof props !== "object") return [];
+  const reqSet = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  return Object.entries(props).map(([name, spec]) => {
+    let type = typeof spec?.type === "string" ? spec.type : "any";
+    let enumValues: string[] | undefined;
+    if (Array.isArray(spec?.enum)) {
+      enumValues = spec.enum.map(String);
+    } else if (Array.isArray(spec?.anyOf)) {
+      const types = new Set<string>();
+      for (const opt of spec.anyOf as Record<string, unknown>[]) {
+        if (typeof opt?.type === "string") types.add(opt.type);
+        if (Array.isArray(opt?.enum)) {
+          enumValues = opt.enum.map(String);
+        }
+      }
+      if (types.size > 0) type = [...types].join(" | ");
+    }
+    return {
+      name,
+      type,
+      required: reqSet.has(name),
+      description: typeof spec?.description === "string" ? spec.description : "",
+      enumValues,
+    };
+  });
+}
+
+function buildSampleArguments(schema?: Record<string, unknown>): string {
+  const params = extractSchemaParams(schema);
+  const sample: Record<string, unknown> = {};
+  for (const p of params) {
+    if (!p.required) continue;
+    if (p.enumValues && p.enumValues.length > 0) sample[p.name] = p.enumValues[0];
+    else if (p.type.includes("integer") || p.type.includes("number")) sample[p.name] = 0;
+    else if (p.type.includes("boolean")) sample[p.name] = false;
+    else if (p.type.includes("array")) sample[p.name] = [];
+    else if (p.type.includes("object")) sample[p.name] = {};
+    else sample[p.name] = "";
+  }
+  return JSON.stringify(sample, null, 2);
+}
+
+function getRuntimeBadge(s: MCPServer): { label: string; className: string } {
+  const rt = s.runtime;
+  if (rt?.circuit_state === "open") {
+    const secs = Math.max(1, Math.ceil((rt.retry_after_ms ?? 0) / 1000));
+    return {
+      label: t("Circuit open ({secs}s)", { secs }),
+      className: toneClasses.red,
+    };
+  }
+  if (rt?.state === "connected") {
+    return {
+      label: rt.in_flight > 0 ? t("Connected ({n} active)", { n: rt.in_flight }) : t("Connected"),
+      className: toneClasses.green,
+    };
+  }
+  if (rt?.circuit_state === "half_open") {
+    return { label: t("Recovering"), className: toneClasses.amber };
+  }
+  if (rt?.state === "error" || s.last_connect_ok === false) {
+    return { label: t("Error"), className: toneClasses.red };
+  }
+  if (s.last_connect_ok === true) {
+    return {
+      label: t("ok {time}", {
+        time: s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString(intlLocale) : "",
+      }),
+      className: toneClasses.slate,
+    };
+  }
+  return { label: t("not connected yet"), className: toneClasses.neutral };
+}
+
 export default function MCPPage() {
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
 
   const [open, setOpen] = React.useState(false);
-  const [editingId, setEditingId] = React.useState<number | null>(null); // null = add mode
+  const [editingId, setEditingId] = React.useState<number | null>(null);
   const editing = React.useMemo(
     () => (editingId === null ? null : (servers.find((s) => s.id === editingId) ?? null)),
     [editingId, servers],
@@ -66,6 +224,15 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [testingId, setTestingId] = React.useState<number | null>(null);
+  const [resettingId, setResettingId] = React.useState<number | null>(null);
+
+  // Tools tab search + interactive tool runner
+  const [toolSearch, setToolSearch] = React.useState("");
+  const [activeRunnerTool, setActiveRunnerTool] = React.useState<string | null>(null);
+  const [runnerArgs, setRunnerArgs] = React.useState("{}");
+  const [runnerBusy, setRunnerBusy] = React.useState(false);
+  const [runnerResult, setRunnerResult] = React.useState<MCPCallResult | null>(null);
 
   React.useEffect(() => {
     return () => {
@@ -108,6 +275,7 @@ export default function MCPPage() {
       })
       .catch(() => {});
   }, []);
+
   React.useEffect(() => {
     load();
     return () => {
@@ -132,6 +300,7 @@ export default function MCPPage() {
     }
     return out;
   }
+
   function envToText(env: Record<string, string> | undefined): string {
     return Object.entries(env ?? {})
       .map(([k, v]) => `${k}=${v}`)
@@ -146,11 +315,14 @@ export default function MCPPage() {
     setTools([]);
     setToolsLoading(false);
     setRefreshing(false);
+    setToolSearch("");
+    setActiveRunnerTool(null);
+    setRunnerResult(null);
     setTab("config");
     setOpen(true);
   }
 
-  function openEdit(s: MCPServer) {
+  function openEdit(s: MCPServer, initialTab: "config" | "tools" = "config") {
     toolsReqSeqRef.current += 1;
     editingIdRef.current = s.id;
     setEditingId(s.id);
@@ -158,7 +330,7 @@ export default function MCPPage() {
       name: s.name,
       transport: s.transport,
       command: s.command ?? "",
-      args: (s.args ?? []).join(" "),
+      args: formatShellArgs(s.args),
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
@@ -166,7 +338,10 @@ export default function MCPPage() {
     });
     setTools([]);
     setRefreshing(false);
-    setTab("config");
+    setToolSearch("");
+    setActiveRunnerTool(null);
+    setRunnerResult(null);
+    setTab(initialTab);
     setOpen(true);
     void loadTools(s.id);
   }
@@ -204,6 +379,10 @@ export default function MCPPage() {
     const target = editing;
     setSaving(true);
     try {
+      const timeoutVal =
+        Number.isFinite(Number(form.timeoutSeconds)) && Number(form.timeoutSeconds) > 0
+          ? { timeout_seconds: Number(form.timeoutSeconds) }
+          : {};
       const base =
         form.transport !== "stdio"
           ? {
@@ -211,18 +390,17 @@ export default function MCPPage() {
               url: form.url.trim(),
               command: "",
               args: [] as string[],
-              env: parseEnv(form.env), // in remote mode env holds request headers
+              env: parseEnv(form.env),
               insecure: form.insecure,
-              ...(Number.isFinite(Number(form.timeoutSeconds)) && Number(form.timeoutSeconds) > 0
-                ? { timeout_seconds: Number(form.timeoutSeconds) }
-                : {}),
+              ...timeoutVal,
             }
           : {
               transport: "stdio" as const,
               command: form.command.trim(),
-              args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
+              args: form.args.trim() ? parseShellArgs(form.args.trim()) : [],
               env: parseEnv(form.env),
               insecure: false,
+              ...timeoutVal,
             };
       await api.saveMcpServer({
         ...(target ? { id: target.id } : {}),
@@ -262,6 +440,69 @@ export default function MCPPage() {
     }
   }
 
+  async function testServer(s: MCPServer) {
+    if (testingId !== null) return;
+    setTestingId(s.id);
+    try {
+      const res = await api.testMcpServer(s.id);
+      if (res.ok) {
+        toast.success(
+          t("{name} healthy ({ms}ms, {count} tools)", {
+            name: s.name,
+            ms: res.latency_ms,
+            count: res.tool_count,
+          }),
+        );
+        if (editingIdRef.current === s.id && res.tools) {
+          setTools(res.tools);
+        }
+      } else {
+        toast.error(t("Connection test failed: {error}", { error: res.error || t("connect failed") }));
+      }
+      load();
+    } catch (e) {
+      toast.error(t("Connection test failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setTestingId(null);
+    }
+  }
+
+  async function resetCircuit(s: MCPServer) {
+    if (resettingId !== null) return;
+    setResettingId(s.id);
+    try {
+      await api.resetMcpCircuit(s.id);
+      toast.success(t("Circuit reset for {name}", { name: s.name }));
+      load();
+    } catch (e) {
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setResettingId(null);
+    }
+  }
+
+  async function runToolTest(tool: MCPTool) {
+    if (!editing || runnerBusy) return;
+    let parsed: unknown = {};
+    try {
+      parsed = runnerArgs.trim() ? JSON.parse(runnerArgs) : {};
+    } catch (e) {
+      toast.error(t("Invalid JSON arguments: {error}", { error: (e as Error).message }));
+      return;
+    }
+    setRunnerBusy(true);
+    setRunnerResult(null);
+    try {
+      const res = await api.callMcpTool(editing.id, tool.name, parsed);
+      setRunnerResult(res);
+      load();
+    } catch (e) {
+      setRunnerResult({ output: (e as Error).message, is_error: true, duration_ms: 0 });
+    } finally {
+      setRunnerBusy(false);
+    }
+  }
+
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
@@ -295,8 +536,8 @@ export default function MCPPage() {
       loadSeqRef.current += 1;
       toast.success(
         on
-          ? t("Revoked visibility from \"{agent}\"", { agent: agentName })
-          : t("Granted visibility to \"{agent}\"", { agent: agentName }),
+          ? t('Revoked visibility from "{agent}"', { agent: agentName })
+          : t('Granted visibility to "{agent}"', { agent: agentName }),
       );
       load();
     } catch (e) {
@@ -304,9 +545,104 @@ export default function MCPPage() {
     }
   }
 
+  const filteredTools = React.useMemo(() => {
+    const q = toolSearch.trim().toLowerCase();
+    if (!q) return tools;
+    return tools.filter(
+      (tool) => tool.name.toLowerCase().includes(q) || (tool.description ?? "").toLowerCase().includes(q),
+    );
+  }, [toolSearch, tools]);
+
   function renderForm() {
+    const activeError = editing?.runtime?.last_error || editing?.last_connect_err;
+    const instructions = editing?.runtime?.instructions || editing?.instructions;
     return (
       <div className="grid gap-4 py-4">
+        {editing && (
+          <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(() => {
+                  const rb = getRuntimeBadge(editing);
+                  return (
+                    <span className={cn("inline-flex items-center rounded-md border px-2 py-0.5 font-medium", rb.className)}>
+                      {rb.label}
+                    </span>
+                  );
+                })()}
+                {editing.runtime?.protocol && (
+                  <Badge variant="outline" className="font-mono text-[11px]">
+                    MCP {editing.runtime.protocol}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={testingId === editing.id}
+                  onClick={() => void testServer(editing)}
+                >
+                  <ZapIcon className={cn("size-3.5", testingId === editing.id && "animate-pulse")} />
+                  {t("Test connection")}
+                </Button>
+                {(editing.runtime?.circuit_state === "open" || editing.last_connect_ok === false) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={resettingId === editing.id}
+                    onClick={() => void resetCircuit(editing)}
+                  >
+                    <RotateCcwIcon className="size-3.5" />
+                    {t("Reset circuit")}
+                  </Button>
+                )}
+              </div>
+            </div>
+            {editing.runtime && (editing.runtime.total_calls > 0 || editing.runtime.reconnects > 0) && (
+              <div className="grid grid-cols-4 gap-2 pt-1 text-xs">
+                <div className="rounded bg-background px-2 py-1">
+                  <div className="text-muted-foreground text-[11px]">{t("Calls")}</div>
+                  <div className="font-mono font-medium tabular-nums">{editing.runtime.total_calls}</div>
+                </div>
+                <div className="rounded bg-background px-2 py-1">
+                  <div className="text-muted-foreground text-[11px]">{t("Errors")}</div>
+                  <div className="font-mono font-medium tabular-nums">
+                    {editing.runtime.error_count}
+                    {editing.runtime.timeout_count > 0 ? ` (${editing.runtime.timeout_count} TO)` : ""}
+                  </div>
+                </div>
+                <div className="rounded bg-background px-2 py-1">
+                  <div className="text-muted-foreground text-[11px]">p50 / p95</div>
+                  <div className="font-mono font-medium tabular-nums">
+                    {editing.runtime.p50_ms} / {editing.runtime.p95_ms}ms
+                  </div>
+                </div>
+                <div className="rounded bg-background px-2 py-1">
+                  <div className="text-muted-foreground text-[11px]">{t("Reconnects")}</div>
+                  <div className="font-mono font-medium tabular-nums">{editing.runtime.reconnects}</div>
+                </div>
+              </div>
+            )}
+            {activeError && (
+              <Alert variant="destructive" className="py-2">
+                <AlertTriangleIcon className="size-4" />
+                <AlertDescription className="max-h-28 overflow-auto font-mono text-xs break-all whitespace-pre-wrap">
+                  {activeError}
+                </AlertDescription>
+              </Alert>
+            )}
+            {instructions && (
+              <div className="rounded bg-background/80 px-2.5 py-2 text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">{t("Server instructions")}: </span>
+                {instructions}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="grid gap-2">
           <Label>{t("Transport")}</Label>
           <div className="flex gap-2">
@@ -355,11 +691,11 @@ export default function MCPPage() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="m-args">{t("Arguments (space-separated)")}</Label>
+              <Label htmlFor="m-args">{t("Arguments (supports quotes for spaces)")}</Label>
               <Input
                 id="m-args"
                 className="font-mono"
-                placeholder="-y @modelcontextprotocol/server-filesystem /data"
+                placeholder='-y @modelcontextprotocol/server-filesystem "/path with spaces"'
                 value={form.args}
                 onChange={(e) => setF({ args: e.target.value })}
               />
@@ -382,17 +718,19 @@ export default function MCPPage() {
               />
               {t("Skip TLS certificate verification (self-signed certs)")}
             </label>
-            <Label htmlFor="m-timeout">{t("Request timeout (seconds, default 120)")}</Label>
-            <Input
-              id="m-timeout"
-              type="number"
-              min={5}
-              placeholder="120"
-              value={form.timeoutSeconds}
-              onChange={(e) => setF({ timeoutSeconds: e.target.value })}
-            />
           </div>
         )}
+        <div className="grid gap-2">
+          <Label htmlFor="m-timeout">{t("Request timeout (seconds, default 120)")}</Label>
+          <Input
+            id="m-timeout"
+            type="number"
+            min={5}
+            placeholder="120"
+            value={form.timeoutSeconds}
+            onChange={(e) => setF({ timeoutSeconds: e.target.value })}
+          />
+        </div>
         <div className="grid gap-2">
           <Label htmlFor="m-env">
             {form.transport !== "stdio"
@@ -416,28 +754,161 @@ export default function MCPPage() {
   function renderTools() {
     return (
       <div className="flex flex-col gap-3 py-4">
-        <div className="flex items-center justify-between">
-          <span className="text-muted-foreground text-sm">{t("{count} tools", { count: tools.length })}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[12rem]">
+            <SearchIcon className="text-muted-foreground pointer-events-none absolute top-2.5 left-2.5 size-3.5" />
+            <Input
+              value={toolSearch}
+              onChange={(e) => setToolSearch(e.target.value)}
+              placeholder={t("Search tools by name or description")}
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
+          <span className="text-muted-foreground text-xs tabular-nums">
+            {t("{count} tools", { count: filteredTools.length })}
+          </span>
           <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {t("Refresh")}
+            <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} /> {t("Refresh")}
           </Button>
         </div>
+
         {toolsLoading ? (
           <p className="text-muted-foreground text-sm">{t("Loading…")}</p>
         ) : tools.length === 0 ? (
           <p className="text-muted-foreground text-sm">{t("No tools discovered yet; click refresh to fetch again.")}</p>
+        ) : filteredTools.length === 0 ? (
+          <p className="text-muted-foreground text-sm">{t("No tools match your search.")}</p>
         ) : (
-          <div className="flex flex-col divide-y">
-            {tools.map((tool) => (
-              <div key={tool.name} className="py-2.5">
-                <code className="font-mono text-sm">{tool.name}</code>
-                {tool.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                    {tool.description}
-                  </p>
-                )}
-              </div>
-            ))}
+          <div className="flex flex-col gap-2.5">
+            {filteredTools.map((tool) => {
+              const params = extractSchemaParams(tool.input_schema);
+              const isRunnerOpen = activeRunnerTool === tool.name;
+              const ann = tool.annotations;
+              return (
+                <div key={tool.name} className="rounded-lg border p-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <code className="break-all font-mono text-xs font-semibold">{tool.name}</code>
+                        {ann?.readOnlyHint && (
+                          <span className={cn("rounded border px-1.5 py-0 text-[10px] font-medium", toneClasses.green)}>
+                            {t("Read-only")}
+                          </span>
+                        )}
+                        {ann?.idempotentHint && (
+                          <span className={cn("rounded border px-1.5 py-0 text-[10px] font-medium", toneClasses.blue)}>
+                            {t("Idempotent")}
+                          </span>
+                        )}
+                        {ann?.destructiveHint && (
+                          <span className={cn("rounded border px-1.5 py-0 text-[10px] font-medium", toneClasses.red)}>
+                            {t("Destructive")}
+                          </span>
+                        )}
+                      </div>
+                      {tool.description && (
+                        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                          {tool.description}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={isRunnerOpen ? "secondary" : "outline"}
+                      className="h-7 shrink-0 text-xs"
+                      onClick={() => {
+                        if (isRunnerOpen) {
+                          setActiveRunnerTool(null);
+                          setRunnerResult(null);
+                        } else {
+                          setActiveRunnerTool(tool.name);
+                          setRunnerArgs(buildSampleArguments(tool.input_schema));
+                          setRunnerResult(null);
+                        }
+                      }}
+                    >
+                      <PlayIcon className="size-3" />
+                      {t("Test tool")}
+                    </Button>
+                  </div>
+
+                  {params.length > 0 && (
+                    <details className="mt-2">
+                      <summary className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+                        <ChevronDownIcon className="size-3" />
+                        {t("Parameters ({count})", { count: params.length })}
+                      </summary>
+                      <div className="mt-1.5 overflow-x-auto rounded border bg-muted/20 text-xs">
+                        {params.map((p) => (
+                          <div
+                            key={p.name}
+                            className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 border-b px-2.5 py-1.5 last:border-b-0"
+                          >
+                            <code className="font-mono font-medium">
+                              {p.name}
+                              {p.required && <span className="text-destructive">*</span>}
+                            </code>
+                            <span className="rounded bg-muted px-1 py-0 font-mono text-[11px] text-muted-foreground">
+                              {p.type}
+                            </span>
+                            {p.enumValues && p.enumValues.length > 0 && (
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                [{p.enumValues.slice(0, 6).join(", ")}
+                                {p.enumValues.length > 6 ? ", ..." : ""}]
+                              </span>
+                            )}
+                            {p.description && (
+                              <span className="w-full text-[11px] text-muted-foreground">{p.description}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
+                  {isRunnerOpen && (
+                    <div className="mt-2.5 flex flex-col gap-2 rounded-md border bg-muted/30 p-2.5">
+                      <Label className="text-xs">{t("JSON arguments")}</Label>
+                      <Textarea
+                        rows={4}
+                        className="font-mono text-xs"
+                        value={runnerArgs}
+                        onChange={(e) => setRunnerArgs(e.target.value)}
+                      />
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={runnerBusy}
+                          onClick={() => void runToolTest(tool)}
+                        >
+                          <PlayIcon className="size-3.5" />
+                          {runnerBusy ? t("Running…") : t("Run tool")}
+                        </Button>
+                        {runnerResult && (
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {runnerResult.is_error ? t("Error") : t("OK")} · {runnerResult.duration_ms}ms
+                          </span>
+                        )}
+                      </div>
+                      {runnerResult && (
+                        <pre
+                          className={cn(
+                            "max-h-56 overflow-auto rounded border p-2 font-mono text-[11px] whitespace-pre-wrap break-all",
+                            runnerResult.is_error
+                              ? "border-destructive/40 bg-destructive/5 text-destructive"
+                              : "bg-background",
+                          )}
+                        >
+                          {runnerResult.output || t("(empty output)")}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -451,80 +922,133 @@ export default function MCPPage() {
         <p className="text-muted-foreground text-sm">{t("External MCP tool servers · visibility granted per agent")}</p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <button
           type="button"
           onClick={openAdd}
-          className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
+          className="text-foreground/70 border-foreground/40 hover:bg-muted/60 hover:shadow-sm flex min-h-[140px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
         >
           <PlusIcon className="size-6" />
           <span className="text-sm">{t("Add MCP")}</span>
         </button>
 
-        {servers.map((s) => (
-          <Card
-            key={s.id}
-            onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
-          >
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="uppercase" lang="en">
-                  {s.transport}
-                </Badge>
-                {s.last_connect_ok === false ? (
-                  <Badge variant="destructive" className="max-w-55 truncate font-normal" title={s.last_connect_err ?? t("connect failed")}>
-                    {t("down: {error}", { error: s.last_connect_err ? s.last_connect_err.slice(0, 60) : t("connect failed") })}
+        {servers.map((s) => {
+          const rb = getRuntimeBadge(s);
+          const rt = s.runtime;
+          const errText = rt?.last_error || s.last_connect_err;
+          return (
+            <Card
+              key={s.id}
+              onClick={() => openEdit(s)}
+              className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+            >
+              <CardHeader className="pb-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ServerIcon className="text-muted-foreground size-4 shrink-0" />
+                  <CardTitle className="truncate text-base">{s.name}</CardTitle>
+                  <Badge variant="outline" className="uppercase" lang="en">
+                    {s.transport}
                   </Badge>
-                ) : s.last_connect_ok === true ? (
-                  <Badge variant="secondary" className="font-normal">
-                    {t("ok {time}", { time: s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString(intlLocale) : "" })}
-                  </Badge>
-                ) : (
-                  <Badge variant="outline" className="text-muted-foreground font-normal">
-                    {t("not connected yet")}
-                  </Badge>
-                )}
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch
-                    checked={s.enabled}
-                    onCheckedChange={() => toggleEnabled(s)}
-                    aria-label={t("Enable")}
-                  />
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    aria-label={t("Delete")}
-                    onClick={() => removeServer(s)}
+                  <span
+                    className={cn(
+                      "inline-flex items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium",
+                      rb.className,
+                    )}
                   >
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
+                    {rb.label}
+                  </span>
+                  {rt?.protocol && (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {rt.protocol}
+                    </Badge>
+                  )}
+                  <div className="ml-auto flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-7"
+                      title={t("Test connection")}
+                      aria-label={t("Test connection")}
+                      disabled={testingId === s.id}
+                      onClick={() => void testServer(s)}
+                    >
+                      <ZapIcon className={cn("size-3.5", testingId === s.id && "animate-pulse")} />
+                    </Button>
+                    {(rt?.circuit_state === "open" || s.last_connect_ok === false) && (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        title={t("Reset circuit")}
+                        aria-label={t("Reset circuit")}
+                        disabled={resettingId === s.id}
+                        onClick={() => void resetCircuit(s)}
+                      >
+                        <RotateCcwIcon className="size-3.5" />
+                      </Button>
+                    )}
+                    <Switch
+                      checked={s.enabled}
+                      onCheckedChange={() => toggleEnabled(s)}
+                      aria-label={t("Enable")}
+                    />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      className="size-7"
+                      aria-label={t("Delete")}
+                      onClick={() => removeServer(s)}
+                    >
+                      <Trash2Icon className="text-destructive size-3.5" />
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? t("{count} tools", { count: s.tools.length }) : t("No tools discovered yet")}
-              </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
-                <span className="text-muted-foreground text-xs">{t("Visibility (granted per agent)")}</span>
-                <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+              </CardHeader>
+              <CardContent className="grid gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span>
+                    {s.tools && s.tools.length > 0
+                      ? t("{count} tools", { count: s.tools.length })
+                      : t("No tools discovered yet")}
+                  </span>
+                  {rt && rt.total_calls > 0 && (
+                    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                      <ActivityIcon className="size-3" />
+                      {rt.total_calls} {t("calls")}
+                      {rt.error_count > 0 ? ` · ${rt.error_count} err` : ""}
+                      {rt.p50_ms > 0 ? ` · p50 ${rt.p50_ms}ms` : ""}
+                      {rt.p95_ms > 0 ? ` / p95 ${rt.p95_ms}ms` : ""}
+                    </span>
+                  )}
                 </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
+
+                {errText && (
+                  <div
+                    className="rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 font-mono text-[11px] text-destructive break-all line-clamp-2"
+                    title={errText}
+                  >
+                    {errText}
+                  </div>
+                )}
+
+                <div className="grid gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  <span className="text-muted-foreground text-xs">{t("Visibility (granted per agent)")}</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                    {agents.map((a) => (
+                      <label key={a.key} className="flex items-center gap-1.5 text-xs">
+                        <Checkbox
+                          checked={(visibility[s.id] ?? []).includes(a.id)}
+                          onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
+                        />
+                        {a.name}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          );
+        })}
       </div>
 
       <Sheet
@@ -534,18 +1058,17 @@ export default function MCPPage() {
             toolsReqSeqRef.current += 1;
             setToolsLoading(false);
             setRefreshing(false);
+            setActiveRunnerTool(null);
+            setRunnerResult(null);
           }
           setOpen(nextOpen);
         }}
       >
-        <SheetContent
-          side="right"
-          className="w-full data-[side=right]:sm:max-w-lg"
-        >
+        <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-2xl">
           <SheetHeader>
             <SheetTitle>{editing ? editing.name : t("Add MCP server")}</SheetTitle>
             <SheetDescription>
-              {t("stdio (local process) or http (remote Streamable HTTP)")}
+              {t("stdio (local process), http (Streamable HTTP), or sse (legacy)")}
             </SheetDescription>
           </SheetHeader>
 

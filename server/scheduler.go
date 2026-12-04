@@ -7,6 +7,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -20,10 +21,11 @@ import (
 // + finding watermark + fired-goal set) so a restart resumes without double-firing.
 // Triggers only attach to CUSTOM agents.
 type Scheduler struct {
-	s    *Server
-	pg   *db.DB
-	tick time.Duration
-	wake chan struct{} // buffered(1): event producers nudge an immediate step
+	s         *Server
+	pg        *db.DB
+	tick      time.Duration
+	wake      chan struct{} // buffered(1): event producers nudge an immediate step
+	timeoutMu sync.Mutex    // serializes schedKeyFiredTimeouts updates between fire and revive clear
 }
 
 // schedMinEventInterval is the coalescing floor for event-driven wakes: a burst
@@ -301,8 +303,10 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 		return
 	}
 	// Mark timeouts as consumed whether or not a trigger is active — see fireGoals.
+	sc.timeoutMu.Lock()
 	fired, err := sc.firedIDSet(schedKeyFiredTimeouts)
 	if err != nil {
+		sc.timeoutMu.Unlock()
 		log.Printf("[scheduler] read %s failed: %v", schedKeyFiredTimeouts, err)
 		return
 	}
@@ -324,6 +328,23 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	if changed {
 		sc.saveFiredIDSet(schedKeyFiredTimeouts, fired)
 	}
+	sc.timeoutMu.Unlock()
+}
+
+// ClearFiredTimeout removes taskID from the fired timeout set so a revived task
+// can fire on_task_timeout triggers if it later reaches a real timeout.
+func (sc *Scheduler) ClearFiredTimeout(taskID int64) {
+	if sc == nil || sc.pg == nil || taskID <= 0 {
+		return
+	}
+	sc.timeoutMu.Lock()
+	defer sc.timeoutMu.Unlock()
+	fired, err := sc.firedIDSet(schedKeyFiredTimeouts)
+	if err != nil || !fired[taskID] {
+		return
+	}
+	delete(fired, taskID)
+	sc.saveFiredIDSet(schedKeyFiredTimeouts, fired)
 }
 
 // fireTaskCreates fires on_task_create triggers for tasks newly created above the
@@ -406,10 +427,38 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
 			}
+			if strings.EqualFold(e.Tool, "report_finding") && strings.EqualFold(tr.AgentKey, "reporter") {
+				nodeID := parseReportedFindingNodeID(e.ToolOutput)
+				if nodeID <= 0 {
+					continue
+				}
+				fid, fErr := sc.pg.FindingIDByNodeID(nodeID)
+				if fErr != nil || fid <= 0 {
+					continue
+				}
+				f, fErr := sc.pg.GetFinding(fid)
+				if fErr != nil || f == nil || f.VerificationStatus != db.VerificationVerified {
+					continue
+				}
+			}
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+}
+
+// parseReportedFindingNodeID extracts "<id>" from "finding recorded: <id>\n...".
+func parseReportedFindingNodeID(output string) int64 {
+	first := strings.SplitN(strings.TrimSpace(output), "\n", 2)[0]
+	raw := strings.TrimSpace(strings.TrimPrefix(first, "finding recorded:"))
+	if raw == "" || raw == strings.TrimSpace(first) {
+		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
 }
 
 // containsFold reports whether name is in set (case-insensitive).

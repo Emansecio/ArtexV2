@@ -8,7 +8,7 @@ Runs repeated rounds of:
 
 Usage via `run_workflow`:
   run_workflow(
-      ScriptPath="/Users/thiagomacbookpro/ArtexV2/workflows/bug_hunt.py",
+      ScriptPath="workflows/bug_hunt.py",
       Description="Iterative bug-hunt & auto-fix loop until zero bugs remain",
       Args={
           "max_rounds": 5,
@@ -146,7 +146,7 @@ Return the JSON array matching the required schema via the `finish` tool."""
 def build_fix_prompt(round_num, bugs):
     return f"""Round {round_num} Auto-Fix — Fix all {len(bugs)} verified bugs
 
-Fix every valid bug listed below in `/Users/thiagomacbookpro/ArtexV2` surgically and without regressions.
+Fix every valid bug listed below in the repository workspace surgically and without regressions.
 If any item turns out to be a false positive after reading the exact code, do NOT apply a broken edit —
 record it in `false_positives` with a concise technical reason.
 
@@ -168,7 +168,7 @@ Return the JSON summary matching the required schema."""
 def build_final_verify_prompt(round_num):
     return f"""Final Verification after Round {round_num} (Zero Bugs Found)
 
-Run the full verification suite in `/Users/thiagomacbookpro/ArtexV2`:
+Run the full verification suite in the repository root:
 1. `export PATH="$HOME/.local/go/bin:/opt/homebrew/bin:$PATH"`
 2. `go test -race -count=1 -timeout 90s ./llmpool/... ./agent/... ./db/... ./intercept/... ./traffic/...`
 3. `go test -race -count=1 -timeout 120s ./server/...`

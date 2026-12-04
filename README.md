@@ -52,8 +52,12 @@ justify it, and every autonomous action passes through scope rules, approval gat
   runtime), and `Xenova/ms-marco-MiniLM-L-6-v2` cross-encoder reranking (~0.7s warm latency;
   configurable via `SECRAG_RERANK_MODEL`) over HackTricks,
   PayloadsAllTheThings, OWASP, GTFOBins/LOLBAS/WADComs, MITRE ATT&CK, Atomic Red Team, SigmaHQ,
-  Nuclei Templates, CISA KEV, Exploit-DB, PoC-in-GitHub, Bug Bounty writeups, and dual-tier
-  CVEListV5 (2020–2026).
+  Nuclei Templates, CISA KEV, FIRST EPSS (`cve_epss`), OSV native advisories (`osv-advisories`),
+  Exploit-DB, PoC-in-GitHub, Bug Bounty writeups, PortSwigger/Assetnote research, modern OAuth/API
+  references, deterministic SemVer package checks (`kb_check_package`), paginated section reads
+  (`kb_read_section` + `SECRAG_EXCERPT_CHARS`), opt-in sanitized playbooks (`artex-playbooks` via
+  review/preview UI, bulk export, and `secrag-ingest --add-playbook`), incremental feed refresh
+  (`secrag-ingest --incremental`), and dual-tier CVEListV5 (2020–2026).
 - **4-Locale i18n Parity**: Full localization across **English (`en`)**, **Português do Brasil
   (`pt-BR`)**, **Türkçe (`tr`)**, and **简体中文 (`zh-CN`)** with automated parity tests.
 - **Hardened Security & Performance**: Strict same-origin CORS/WebSocket enforcement, anti-CSRF
@@ -96,8 +100,9 @@ ARTEX_ALLOW_LOCAL_BYPASS=1 ./artex -addr 127.0.0.1:8797 -proxy 127.0.0.1:8798
 ```
 
 Open **http://127.0.0.1:8797**. On direct loopback with `ARTEX_ALLOW_LOCAL_BYPASS=1`, ArtexV2 opens
-directly without requiring a password prompt. Migrations (`db/migrations/0001` through `0016+`) are
-applied automatically on startup.
+directly without requiring a password prompt. `db/schema.sql`, numbered migrations (`db/migrations/0001`
+through `0027+`), default agents, and built-in MCP entries are applied automatically on first startup
+(no pre-populated database dump is shipped in Git).
 
 ---
 
@@ -111,7 +116,7 @@ open /Applications/Artex.app
 ```
 
 How `/Applications/Artex.app` works:
-- It is a thin native wrapper (~117 KB) that executes `/Users/thiagomacbookpro/ArtexV2/artex`
+- It is a thin native wrapper (~117 KB) that executes `./artex` from `$ARTEX_HOME` (default `$HOME/ArtexV2`)
   directly (it does **not** copy `./artex` inside `.app/Contents/`).
 - On launch, it starts `postgresql@17` if needed, checks `http://127.0.0.1:8797/api/health`, and
   spawns `./artex -addr 127.0.0.1:8797 -proxy 127.0.0.1:8798` with `ARTEX_ALLOW_LOCAL_BYPASS=1` and
@@ -172,8 +177,42 @@ Setup / reinstall Patchright MCP:
 cd tools/patchright-mcp
 npm install
 npx patchright install chromium-headless-shell
-ln -sf "$(pwd)/patchright-mcp" "$HOME/.local/bin/patchright-mcp"
+ln -sf "$(pwd)/bin/patchright-mcp.cjs" "$HOME/.local/bin/patchright-mcp"
 ```
+
+---
+
+## Local Cybersecurity Knowledge Base (SecRAG MCP)
+
+Runtime databases (`data/secrag/kb.sqlite`, `*.usearch`) are excluded from Git. Anyone deploying ArtexV2
+can build the full offline knowledge base locally from open public security sources (OWASP, HackTricks,
+PayloadsAllTheThings, CVEListV5, GHSA, OSV, CISA KEV, FIRST EPSS, Nuclei, Semgrep, and public writeups):
+
+```bash
+# 1. Create isolated Python 3.12 virtualenv and install dependencies
+cd tools/secrag-mcp
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python \
+  mcp pydantic usearch fastembed onnxruntime numpy httpx pyyaml
+
+# 2. Expose CLI shims on PATH (expected by the seeded `secrag` MCP entry)
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(pwd)/secrag-mcp" "$HOME/.local/bin/secrag-mcp"
+ln -sf "$(pwd)/secrag-ingest" "$HOME/.local/bin/secrag-ingest"
+
+# 3. Download and index open public sources into data/secrag/
+# Full hybrid index (BM25 + USearch vectors; add --prune-sources to save disk space):
+secrag-ingest --all --prune-sources
+
+# Or fast lightweight FTS5-only index (no vector embedding pass):
+# secrag-ingest --all --skip-embed --prune-sources
+
+# Incremental refresh of live advisory/research feeds later:
+# secrag-ingest --incremental
+```
+
+Verify the indexed database anytime with `secrag-ingest --stats`, or test connectivity and tools directly
+in **AI Engine → MCP** (`/system/mcp`). See [`docs/secrag.md`](docs/secrag.md) for architecture details.
 
 ---
 
@@ -217,13 +256,16 @@ flowchart LR
 
 ### Core Capabilities
 
-- **Recording MITM Proxy (`:8798` / `:8788`) & Browser Extension (`extension/`)**: Captures real
-  HTTP traffic and binds verbatim request/response evidence to findings, with replay and retest
-  loops (`retester` agent).
+- **Recording MITM Proxy (`:8798` / `:8788`), Passive Mining & Browser Extension (`extension/`)**: Captures real
+  HTTP traffic with per-task/replay attribution (`task_id`, `is_replay`), binds verbatim request/response evidence to findings, and runs a pure-Go non-blocking passive analyzer (`traffic/analyzer/`) over JS bundles, SourceMaps, Swagger/OpenAPI specs, GraphQL, JWT/OAuth/CORS, and redacted credentials, surfacing deduplicated `medium+` signals to the Planner inside `ARTEX_DATA`.
 - **Interception & Approval Gate**: Human-in-the-loop approvals with `string`, `regex`, and parsed
   `argv`-prefix rules.
 - **Budgets & Noise Governor**: Per-task and per-intent token/turn budgets (`ARTEX_TASK_BUDGET_*`,
-  `ARTEX_INTENT_BUDGET_*`), plus `ARTEX_NOISE_PROFILE=quiet|balanced|aggressive` rate limiting.
+  `ARTEX_INTENT_BUDGET_*`), hybrid result-based stop-loss (`ARTEX_STOP_LOSS_SECONDS`,
+  `ARTEX_STOP_LOSS_TOKENS`, `ARTEX_STOP_LOSS_MIN_FINDINGS`, `ARTEX_STOP_LOSS_MIN_SEVERITY`,
+  `ARTEX_STOP_LOSS_REQUIRE_VERIFIED`, `ARTEX_STOP_LOSS_ACTION`) with active-clock freeze, post-drain
+  rescue, zero extra planner spend on cutoff, and global/per-task UI controls, plus
+  `ARTEX_NOISE_PROFILE=quiet|balanced|aggressive` rate limiting.
 - **Unattended Overnight Resilience**: Cross-provider `tool_use.id` sanitization, context-overflow,
   mid-text pre-tool, `422`/provider-specific, and empty-refusal pool failover, automatic transient
   task-chain recovery (~10h self-healing horizon + immediate wake on provider recovery), proactive
@@ -235,6 +277,7 @@ flowchart LR
   watchdog in `Artex.app`.
 - **Untrusted-Output Boundary**: Tool results are wrapped in nonce-tagged `UNTRUSTED_OUTPUT` markers
   by default (`ARTEX_UNTRUSTED_BOUNDARY=1`).
+- **Native Proof-First Finding Verification (Always-On)**: `report_finding` requires concrete proof/evidence or `traffic_refs` and quarantines new findings as `candidate`, runs deterministic Go + Patchright class oracles (`Open Redirect`, `XSS DOM`, `SQLi`, `IDOR`) with replay safety and stale-auth detection, escalates inconclusive claims to a blind `auto_verify` session (or `needs_review` fallback), and triggers downstream reporting/notifications only after verification.
 - **ScopeSentry Sync & Reports**: Import target scope, track asset coverage, and export encrypted
   archives and verification reports.
 
@@ -257,7 +300,7 @@ flowchart TB
     LLM["norma/llm (Anthropic, OpenAI, Devin, Antigravity, Ollama) + llmpool"]
   end
   subgraph DB["PostgreSQL 17 (pgx)"]
-    SCHEMA["db/schema.sql + db/migrations/0001..0016+"]
+    SCHEMA["db/schema.sql + db/migrations/0001..0027+"]
   end
   subgraph SUB["Supporting Subsystems"]
     PROXY["traffic/ (MITM proxy + SQLite FTS5 index)"]
@@ -289,6 +332,7 @@ flowchart TB
 | `guard/` & `intercept/` | Target scope gate, SSRF/non-public IP checks, command approval rules |
 | `web/` | Next.js 16 + React 19 + Tailwind CSS 4 static frontend + 4-locale i18n |
 | `tools/patchright-mcp/` | Local Patchright MCP server (`patchright-mcp`) |
+| `tools/secrag-mcp/` | Local offline Cybersecurity RAG MCP server (`secrag-mcp`) and public feed indexer (`secrag-ingest`) |
 | `desktop/macos/` | Native macOS Swift `WKWebView` launcher (`/Applications/Artex.app`) |
 | `workflows/` | Automated multi-agent audit & bug-hunt workflow (`workflows/bug_hunt.py`) |
 

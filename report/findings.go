@@ -20,9 +20,9 @@ import (
 // sortFindingsForExport sorts by severity descending, then by time descending, consistent with the summary report's grouping.
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
+		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
 		if ri != rj {
-			return ri < rj // smaller sevRank means more severe
+			return ri < rj // smaller severityRank means more severe
 		}
 		return fs[i].CreatedAt.After(fs[j].CreatedAt)
 	})
@@ -46,8 +46,15 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 
 	// Summary: counts per severity.
 	counts := map[string]int{}
+	otherCount := 0
 	for _, f := range items {
-		counts[f.Severity]++
+		k := strings.ToLower(strings.TrimSpace(f.Severity))
+		switch k {
+		case "critical", "high", "medium", "low":
+			counts[k]++
+		default:
+			otherCount++
+		}
 	}
 	b.WriteString("## Summary\n\n")
 	b.WriteString("| Severity | Count |\n| --- | --- |\n")
@@ -56,6 +63,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	} {
 		fmt.Fprintf(&b, "| %s | %d |\n", s.label, counts[s.key])
 	}
+	if otherCount > 0 {
+		fmt.Fprintf(&b, "| Info / Other | %d |\n", otherCount)
+	}
 	b.WriteString("\n")
 
 	if len(items) == 0 {
@@ -63,32 +73,53 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		return b.String()
 	}
 
+	var verifiedItems, reviewItems []*db.DBFinding
+	for _, f := range items {
+		if f.VerificationStatus == db.VerificationVerified {
+			verifiedItems = append(verifiedItems, f)
+		} else {
+			reviewItems = append(reviewItems, f)
+		}
+	}
+	if len(verifiedItems) > 0 && len(reviewItems) > 0 {
+		b.WriteString("## Verified Vulnerability Details\n\n")
+		writeFindingMarkdownEntries(&b, verifiedItems)
+		b.WriteString("## Needs Manual Review (Unverified)\n\n")
+		writeFindingMarkdownEntries(&b, reviewItems)
+		return b.String()
+	}
+
 	b.WriteString("## Vulnerability Details\n\n")
+	writeFindingMarkdownEntries(&b, items)
+	return b.String()
+}
+
+func writeFindingMarkdownEntries(b *strings.Builder, items []*db.DBFinding) {
 	for i, f := range items {
-		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+		fmt.Fprintf(b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 		if f.VulnClass != "" {
-			fmt.Fprintf(&b, "- **Class**: %s\n", f.VulnClass)
+			fmt.Fprintf(b, "- **Class**: %s\n", f.VulnClass)
 		}
-		fmt.Fprintf(&b, "- **Status**: %s\n", nz(f.Status, "pending"))
-		fmt.Fprintf(&b, "- **Report stage**: %s\n", nz(f.ReportState, "none"))
+		fmt.Fprintf(b, "- **Status**: %s\n", nz(f.Status, "pending"))
+		fmt.Fprintf(b, "- **Report stage**: %s\n", nz(f.ReportState, "none"))
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-			fmt.Fprintf(&b, "- **Task**: %s\n", desc)
+			fmt.Fprintf(b, "- **Task**: %s\n", desc)
 		}
-		fmt.Fprintf(&b, "- **Found at**: %s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
+		fmt.Fprintf(b, "- **Found at**: %s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
 		q := qualityFromDBFinding(f)
 		b.WriteString(qualityBullets(q, false))
 		if s := strings.TrimSpace(f.Summary); s != "" {
-			fmt.Fprintf(&b, "%s\n\n", s)
+			fmt.Fprintf(b, "%s\n\n", s)
 		}
 		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**Evidence:**\n\n```\n%s\n```\n\n", e)
+			fence := markdownFence(e)
+			fmt.Fprintf(b, "**Evidence:**\n\n%s\n%s\n%s\n\n", fence, e, fence)
 		}
 		b.WriteString(qualityNarrative(q))
 		b.WriteString(detailedReportFull(f.Report, "**Detailed report:**"))
 		b.WriteString(findingTrafficMarkdown(f, false))
 		b.WriteString("---\n\n")
 	}
-	return b.String()
 }
 
 // SingleFindingMarkdown renders a single vulnerability as a standalone Markdown (used for "one file per vulnerability" packaging).
@@ -112,7 +143,8 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 		fmt.Fprintf(&b, "## Summary\n\n%s\n\n", s)
 	}
 	if e := strings.TrimSpace(f.Evidence); e != "" {
-		fmt.Fprintf(&b, "## Evidence\n\n```\n%s\n```\n\n", e)
+		fence := markdownFence(e)
+		fmt.Fprintf(&b, "## Evidence\n\n%s\n%s\n%s\n\n", fence, e, fence)
 	}
 	b.WriteString(qualityNarrative(q))
 	b.WriteString(detailedReportFull(f.Report, "## Detailed Report"))
@@ -125,19 +157,33 @@ var unsafeFilenameChars = regexp.MustCompile(`[^\p{Han}\p{L}\p{N}._-]+`)
 // FindingFilename generates a safe .md filename for "one file per vulnerability", e.g.
 // `critical_SQL_injection_#123.md`. Strips path separators and control characters to avoid illegal paths inside the zip.
 func FindingFilename(f *db.DBFinding) string {
-	sev := nz(f.Severity, "info")
-	title := findingTitle(f)
-	name := fmt.Sprintf("%s_%s_#%d", sev, title, f.ID)
-	name = unsafeFilenameChars.ReplaceAllString(name, "_")
+	sev := strings.Trim(unsafeFilenameChars.ReplaceAllString(nz(f.Severity, "info"), "_"), "._")
+	title := strings.Trim(unsafeFilenameChars.ReplaceAllString(findingTitle(f), "_"), "._")
+	suffix := fmt.Sprintf("_#%d", f.ID)
+	// Truncate the title prefix BEFORE appending the unique ID suffix so long
+	// titles sharing a prefix never lose their disambiguating #ID.
+	prefix := sev
+	if title != "" {
+		if prefix != "" {
+			prefix += "_" + title
+		} else {
+			prefix = title
+		}
+	}
+	maxPrefix := 120 - len(suffix)
+	if maxPrefix < 16 {
+		maxPrefix = 16
+	}
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(strings.ToValidUTF8(prefix[:maxPrefix], ""), "._")
+	}
+	name := prefix + suffix
 	name = strings.Trim(name, "._")
-	if name == "" {
+	if name == "" || name == strings.TrimLeft(suffix, "_") {
 		name = fmt.Sprintf("finding_%d", f.ID)
 	}
 	// Defensive: strip one more path layer to rule out zip slip.
 	name = path.Base(name)
-	if len(name) > 120 {
-		name = strings.ToValidUTF8(name[:120], "")
-	}
 	return name + ".md"
 }
 

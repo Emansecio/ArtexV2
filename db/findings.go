@@ -43,6 +43,11 @@ type DBFinding struct {
 
 	Counterevidence     string // what was tested and did not work; optional, "" = not given
 	ConfidenceRationale string // why the conclusion holds; optional, "" = not given
+
+	PlaybookDocID       *int64
+	PlaybookExportedAt  *time.Time
+	PlaybookContentHash string
+	OracleResult        json.RawMessage
 }
 
 // Finding triage states (findings.status).
@@ -137,7 +142,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       f.poe_level, COALESCE(f.verification_status, 'unverified'), COALESCE(f.verification_note, ''),
 	       f.counterevidence, f.confidence_rationale,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+	       f.playbook_doc_id, f.playbook_exported_at, COALESCE(f.playbook_content_hash, ''), COALESCE(f.oracle_result, '{}'::jsonb)`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -149,10 +155,12 @@ func scanFindings(rows interface {
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON string
+		var oracleRaw []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.PlaybookDocID, &f.PlaybookExportedAt, &f.PlaybookContentHash, &oracleRaw); err != nil {
 			return nil, err
 		}
+		f.OracleResult = json.RawMessage(oracleRaw)
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		out = append(out, f)
 	}
@@ -190,6 +198,7 @@ type FindingFilter struct {
 	TaskID             string // task id (in string form; empty/invalid = do not filter by task)
 	Query              string // fuzzy search keyword over name/class/summary/evidence/report body
 	Sort               string // "severity" | "time"
+	ExcludeQuarantined bool   // exclude 'candidate' and 'false_positive' when VerificationStatus is unfiltered
 	// AssetScope is a node key of the asset tree (a:<id> / c:<id> / r:<domain> /
 	// __none__); selecting a node means selecting its whole subtree.
 	// Empty = do not filter by asset.
@@ -224,6 +233,9 @@ func (f FindingFilter) where() (string, []any) {
 	add("status", f.Status)
 	add("report_state", f.ReportState)
 	add("verification_status", f.VerificationStatus)
+	if f.ExcludeQuarantined && f.VerificationStatus == "" {
+		conds = append(conds, "COALESCE(f.verification_status, 'unverified') NOT IN ('candidate', 'false_positive')")
+	}
 	add("vulnclass", f.VulnClass)
 	// task_id is a bigint column, compared as an integer (it cannot go through
 	// the text add above); empty/invalid values are ignored.
@@ -571,11 +583,13 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON string
+		var oracleRaw []byte
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.PlaybookDocID, &f.PlaybookExportedAt, &f.PlaybookContentHash, &oracleRaw, &f.Report); err != nil {
 			return nil, err
 		}
+		f.OracleResult = json.RawMessage(oracleRaw)
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		out = append(out, f)
 	}
@@ -586,16 +600,21 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 // cards and vuln-class filter — computed server-side so it stays exact
 // regardless of pagination.
 type FindingStats struct {
-	Total       int                 `json:"total"`
-	Pending     int                 `json:"pending"`
-	Submitted   int                 `json:"submitted"`
-	Accepted    int                 `json:"accepted"`
-	Critical    int                 `json:"critical"`
-	High        int                 `json:"high"`
-	Medium      int                 `json:"medium"`
-	Low         int                 `json:"low"`
-	VulnClasses []string            `json:"vulnclasses"`
-	Tasks       []FindingTaskOption `json:"tasks"` // tasks that have findings (for the "by task" dropdown)
+	Total         int                 `json:"total"`
+	Pending       int                 `json:"pending"`
+	Submitted     int                 `json:"submitted"`
+	Accepted      int                 `json:"accepted"`
+	Critical      int                 `json:"critical"`
+	High          int                 `json:"high"`
+	Medium        int                 `json:"medium"`
+	Low           int                 `json:"low"`
+	Verified      int                 `json:"verified"`
+	Candidate     int                 `json:"candidate"`
+	NeedsReview   int                 `json:"needs_review"`
+	Unverified    int                 `json:"unverified"`
+	FalsePositive int                 `json:"false_positive"`
+	VulnClasses   []string            `json:"vulnclasses"`
+	Tasks         []FindingTaskOption `json:"tasks"` // tasks that have findings (for the "by task" dropdown)
 }
 
 // FindingTaskOption is one entry in the findings page's task filter: a task that
@@ -621,8 +640,17 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 		COUNT(*) FILTER (WHERE severity = 'critical'),
 		COUNT(*) FILTER (WHERE severity = 'high'),
 		COUNT(*) FILTER (WHERE severity = 'medium'),
-		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Submitted, &st.Accepted, &st.Critical, &st.High, &st.Medium, &st.Low)
+		COUNT(*) FILTER (WHERE severity = 'low'),
+		COUNT(*) FILTER (WHERE verification_status = 'verified'),
+		COUNT(*) FILTER (WHERE verification_status = 'candidate'),
+		COUNT(*) FILTER (WHERE verification_status = 'needs_review'),
+		COUNT(*) FILTER (WHERE COALESCE(verification_status, 'unverified') IN ('unverified', 'not_assessed', 'blocked', '')),
+		COUNT(*) FILTER (WHERE verification_status = 'false_positive' OR status = 'false_positive')
+		FROM findings`).Scan(
+		&st.Total, &st.Pending, &st.Submitted, &st.Accepted,
+		&st.Critical, &st.High, &st.Medium, &st.Low,
+		&st.Verified, &st.Candidate, &st.NeedsReview, &st.Unverified, &st.FalsePositive,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -703,19 +731,21 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
+	var oracleRaw []byte
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.PlaybookDocID, &f.PlaybookExportedAt, &f.PlaybookContentHash, &oracleRaw, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	f.OracleResult = json.RawMessage(oracleRaw)
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	return f, nil
 }
@@ -786,6 +816,25 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 // a triage verdict. Returns rows affected.
 func (d *DB) SetFindingReportState(id int64, state string) (int64, error) {
 	return d.setFindingCol(id, "report_state", "report_state", state)
+}
+
+// SetFindingPlaybookState records that a sanitized playbook for finding id has
+// been indexed into secrag under docID.
+func (d *DB) SetFindingPlaybookState(id int64, docID int64, exportedAt time.Time, contentHash string) error {
+	_, err := d.Exec(
+		`UPDATE findings SET playbook_doc_id = $2, playbook_exported_at = $3, playbook_content_hash = $4 WHERE id = $1`,
+		id, docID, exportedAt, contentHash,
+	)
+	return err
+}
+
+// ClearFindingPlaybookState clears playbook export metadata when unexported.
+func (d *DB) ClearFindingPlaybookState(id int64) error {
+	_, err := d.Exec(
+		`UPDATE findings SET playbook_doc_id = NULL, playbook_exported_at = NULL, playbook_content_hash = '' WHERE id = $1`,
+		id,
+	)
+	return err
 }
 
 // FindingReportStateBatchResult is one id's outcome in a bulk report-stage update.

@@ -954,6 +954,11 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 
 // ---------- mcp ----------
 
+type mcpServerWithRuntime struct {
+	*db.MCPServer
+	Runtime *mcpServerRuntime `json:"runtime,omitempty"`
+}
+
 func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -964,13 +969,16 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if ms == nil {
-		ms = []*db.MCPServer{}
-	}
+	out := make([]mcpServerWithRuntime, 0, len(ms))
 	for _, m := range ms {
 		m.Env = maskMCPEnv(m.Env)
+		var rt *mcpServerRuntime
+		if s.mcpPool != nil {
+			rt = s.mcpPool.RuntimeSnapshot(m.ID)
+		}
+		out = append(out, mcpServerWithRuntime{MCPServer: m, Runtime: rt})
 	}
-	writeJSON(w, 200, map[string]any{"servers": ms})
+	writeJSON(w, 200, map[string]any{"servers": out})
 }
 
 // maskedSecret is what a response shows for a stored secret such as a proxy
@@ -1122,6 +1130,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mcpPool.Invalidate(id)
+	s.mcpPool.ResetCircuit(id)
 	invalidateMCPHealthCache(id)
 	// On initial add, config/name/env/insecure change, previous failed health, or
 	// when enabling/saving an existing server whose tool cache is still empty
@@ -1184,6 +1193,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mcpPool.Invalidate(id)
+	s.mcpPool.ResetCircuit(id)
 	invalidateMCPHealthCache(id)
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
@@ -1192,7 +1202,123 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
-	writeJSON(w, 200, map[string]any{"tools": tools})
+	writeJSON(w, 200, map[string]any{"tools": tools, "runtime": s.mcpPool.RuntimeSnapshot(id)})
+}
+
+func (s *Server) findMCPByID(pg *db.DB, id int64) (*db.MCPServer, error) {
+	all, err := pg.ListMCP()
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range all {
+		if m.ID == id {
+			return m, nil
+		}
+	}
+	return nil, nil
+}
+
+// pgTestMCP runs a live connectivity + ping + tools/list diagnostic against one
+// MCP server, bypassing any open circuit breaker, and persists fresh metadata.
+func (s *Server) pgTestMCP(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	target, err := s.findMCPByID(pg, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "MCP does not exist")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	res := s.mcpPool.TestServer(ctx, target, s.execPriv)
+	if res.OK {
+		updateMCPHealthImmediate(pg, target.ID, true, "")
+		if res.Instructions != "" {
+			_ = pg.UpdateMCPInstructions(target.ID, res.Instructions)
+		}
+		if len(res.Tools) > 0 {
+			_ = pg.SaveMCPTools(target.ID, res.Tools)
+		}
+	} else {
+		updateMCPHealthImmediate(pg, target.ID, false, res.Error)
+	}
+	writeJSON(w, 200, res)
+}
+
+// pgResetMCPCircuit clears the pool circuit breaker and evicts stale handles
+// for one MCP server so the next run or test reconnects immediately.
+func (s *Server) pgResetMCPCircuit(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	target, err := s.findMCPByID(pg, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "MCP does not exist")
+		return
+	}
+	s.mcpPool.Invalidate(id)
+	s.mcpPool.ResetCircuit(id)
+	invalidateMCPHealthCache(id)
+	writeJSON(w, 200, map[string]any{"ok": true, "runtime": s.mcpPool.RuntimeSnapshot(id)})
+}
+
+// pgCallMCPTool executes one tool on an MCP server with JSON arguments and
+// returns its text output and latency for interactive operator verification.
+func (s *Server) pgCallMCPTool(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	target, err := s.findMCPByID(pg, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if target == nil {
+		writeErr(w, 404, "MCP does not exist")
+		return
+	}
+	var req struct {
+		ToolName  string          `json:"tool_name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := decode(w, r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.ToolName) == "" {
+		writeErr(w, 400, "tool_name is required")
+		return
+	}
+	timeout := 60 * time.Second
+	if target.TimeoutSeconds > 0 {
+		t := time.Duration(target.TimeoutSeconds) * time.Second
+		if t < timeout {
+			timeout = t
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	res, err := s.mcpPool.CallTool(ctx, target, s.execPriv, req.ToolName, req.Arguments)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.
@@ -2225,9 +2351,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// The list returns the proxy masked: the placeholder sent back keeps the
-	// stored proxy (from the profile itself or its duplicate source) and is never
-	// stored literally.
+	// stored proxy (from the profile itself or its duplicate source) only when a
+	// stored proxy exists and the destination endpoint scope is unchanged.
 	if isMaskedSecret(p.Proxy) {
+		var ref *db.LLMProfile
 		switch {
 		case p.ID != 0:
 			var err error
@@ -2236,13 +2363,22 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
 				return
 			}
-			p.Proxy = stored.Proxy
+			ref = stored
 		case srcProfile != nil:
-			p.Proxy = srcProfile.Proxy
+			ref = srcProfile
 		default:
 			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
 			return
 		}
+		if strings.TrimSpace(ref.Proxy) == "" {
+			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
+			return
+		}
+		if !sameAPIKeyScope(p.Format, p.BaseURL, ref.Format, ref.BaseURL) {
+			writeErr(w, 400, "the stored proxy is only valid for its original endpoint; re-enter proxy when changing provider or base_url")
+			return
+		}
+		p.Proxy = ref.Proxy
 	}
 	targetCfg := agent.ConfigFrom(p.Format, "", p.BaseURL, "", "")
 	if targetCfg.OAuthProvider() != "" {
@@ -2252,22 +2388,24 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.APIKey = ""
 		p.APIKeyHint = ""
 		p.ClearAPIKey = true
-	} else if p.ID == 0 && p.APIKey == "" && srcProfile != nil && strings.TrimSpace(srcProfile.APIKey) != "" {
-		// Duplicating / batch-adding models from an existing profile may reuse
-		// the stored API key only when targeting the exact same provider endpoint
-		// and not routing through a new or different proxy.
-		if !sameLLMEndpoint(p.Format, p.BaseURL, srcProfile.Format, srcProfile.BaseURL) || !sameLLMProxy(p.Proxy, srcProfile.Proxy) {
-			writeErr(w, 400, "the source profile API key is only valid for its original endpoint and proxy; enter api_key when changing provider, base_url, or proxy")
-			return
+	} else if p.ID == 0 && p.APIKey == "" {
+		if srcProfile != nil && strings.TrimSpace(srcProfile.APIKey) != "" {
+			// Duplicating / batch-adding models from an existing profile may reuse
+			// the stored API key only within the same API key scope and proxy.
+			if !sameAPIKeyScope(p.Format, p.BaseURL, srcProfile.Format, srcProfile.BaseURL) || !sameLLMProxy(p.Proxy, srcProfile.Proxy) {
+				writeErr(w, 400, "the source profile API key is only valid for its original endpoint and proxy; enter api_key when changing provider, base_url, or proxy")
+				return
+			}
+			p.APIKey = srcProfile.APIKey
+		} else if targetCfg.NeedsAPIKey() {
+			if shared := s.findEndpointAPIKey(p.Format, p.BaseURL, p.Proxy); shared != "" {
+				p.APIKey = shared
+			}
 		}
-		p.APIKey = srcProfile.APIKey
 	}
 	// Updating an existing profile with a blank api_key preserves the stored
-	// write-only key in PostgreSQL. Only allow that when the endpoint and proxy
-	// match the ones the key was saved for, so changing provider/base_url/proxy
-	// cannot rebind the secret to a different host or proxy. When switching to a
-	// keyless/OAuth format (!NeedsAPIKey), allow the update without requiring a
-	// new key and clear the previous endpoint's stored key instead of retaining it.
+	// write-only key in PostgreSQL (or inherits a same-scope sibling key when
+	// the existing row has none). Changing endpoint/proxy cannot rebind a key.
 	if p.ID != 0 && p.APIKey == "" {
 		if stored == nil {
 			var err error
@@ -2277,15 +2415,24 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if stored != nil && strings.TrimSpace(stored.APIKey) != "" &&
-			(!sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) || !sameLLMProxy(p.Proxy, stored.Proxy)) {
-			if targetCfg.NeedsAPIKey() {
-				writeErr(w, 400, "the saved API key is only valid for its original endpoint and proxy; re-enter api_key when changing provider, base_url, or proxy")
-				return
+		if stored != nil && strings.TrimSpace(stored.APIKey) != "" {
+			if !sameAPIKeyScope(p.Format, p.BaseURL, stored.Format, stored.BaseURL) || !sameLLMProxy(p.Proxy, stored.Proxy) {
+				if targetCfg.NeedsAPIKey() {
+					writeErr(w, 400, "the saved API key is only valid for its original endpoint and proxy; re-enter api_key when changing provider, base_url, or proxy")
+					return
+				}
+				p.APIKeyHint = ""
+				p.ClearAPIKey = true
 			}
-			p.APIKeyHint = ""
-			p.ClearAPIKey = true
+		} else if targetCfg.NeedsAPIKey() {
+			if shared := s.findEndpointAPIKey(p.Format, p.BaseURL, p.Proxy); shared != "" {
+				p.APIKey = shared
+			}
 		}
+	}
+	if targetCfg.NeedsAPIKey() && p.APIKey == "" && (p.ID == 0 || stored == nil || strings.TrimSpace(stored.APIKey) == "") {
+		writeErr(w, 400, "api_key required")
+		return
 	}
 	if p.ContextWindowK < 0 {
 		p.ContextWindowK = 0
@@ -2347,6 +2494,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	p.ID = id
+	if p.APIKey != "" && !p.ClearAPIKey && targetCfg.NeedsAPIKey() {
+		s.backfillKeylessSiblingProfiles(&p)
 	}
 	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
 	// the active profile too: the global fallback and explicit task chains must
@@ -3290,10 +3441,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if apiKey == "" && storedProf != nil {
-		if sameLLMEndpoint(req.Provider, req.BaseURL, storedProf.Format, storedProf.BaseURL) && sameLLMProxy(req.Proxy, storedProf.Proxy) {
+		if sameAPIKeyScope(req.Provider, req.BaseURL, storedProf.Format, storedProf.BaseURL) && sameLLMProxy(req.Proxy, storedProf.Proxy) {
 			apiKey = storedProf.APIKey
 		} else {
 			withheld = storedProf.APIKey != ""
+		}
+	}
+	if apiKey == "" && !withheld {
+		if shared := s.findEndpointAPIKey(req.Provider, req.BaseURL, req.Proxy); shared != "" {
+			apiKey = shared
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)

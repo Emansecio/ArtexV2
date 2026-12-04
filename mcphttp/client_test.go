@@ -2,13 +2,16 @@ package mcphttp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // A Streamable HTTP server whose slow_call tool takes 3s, so the client's
@@ -541,5 +544,58 @@ func TestLegacySSERoundTripDrainsAndClosesPostBodyBeforeWaitingOnSSE(t *testing.
 	}
 	if postConns[len(postConns)-1] != postConns[len(postConns)-2] {
 		t.Fatalf("expected concurrent legacy SSE POSTs to reuse keep-alive connection, got remote addrs %v", postConns)
+	}
+}
+
+func TestHTTPClientInstructionsImageSpillAndUTF8Structured(t *testing.T) {
+	pngB64 := base64.StdEncoding.EncodeToString([]byte("png-image-payload"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-11-25","instructions":"Search   only\nin English."}}`, req.ID)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"snap","description":"shot","inputSchema":{"type":"object"}}]}}`, req.ID)
+		case "tools/call":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"caption"},{"type":"image","mimeType":"image/png","data":%q}],"structuredContent":{"status":"ok"}}}`, req.ID, pngB64)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(context.Background(), "s", srv.URL, nil, false, 60)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Close()
+	if c.Instructions() != "Search only in English." {
+		t.Fatalf("Instructions() = %q", c.Instructions())
+	}
+
+	raw, err := c.call(context.Background(), "tools/call", map[string]any{"name": "snap", "arguments": map[string]any{}})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	outDir := t.TempDir()
+	got, isErr, err := formatMCPToolResultWithDir(raw, outDir, 8192)
+	if err != nil || isErr {
+		t.Fatalf("formatMCPToolResultWithDir err=%v isErr=%v", err, isErr)
+	}
+	if !strings.Contains(got, "[image: image/png saved to "+outDir) || !strings.Contains(got, `[structuredContent]`+"\n"+`{"status":"ok"}`) {
+		t.Fatalf("unexpected formatted output:\n%s", got)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 spilled image file in %s, err=%v", outDir, err)
+	}
+
+	// Verify UTF-8-safe structuredContent truncation preserves valid UTF-8.
+	multi := []byte(`{"v":"` + strings.Repeat("é", 20) + `"}`)
+	cut := truncateUTF8Bytes(multi, 9)
+	if !utf8.Valid(cut) {
+		t.Fatalf("truncateUTF8Bytes split UTF-8 rune: %x", cut)
 	}
 }

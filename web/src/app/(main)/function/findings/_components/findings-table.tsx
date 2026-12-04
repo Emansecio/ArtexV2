@@ -6,12 +6,15 @@ import Link from "next/link";
 
 import {
   ArrowUpRightIcon,
+  CheckCircle2Icon,
   ChevronRightIcon,
   FileTextIcon,
   FlaskConicalIcon,
   RotateCcwIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   Trash2Icon,
+  XCircleIcon,
 } from "lucide-react";
 
 import { CopyButton } from "@/components/copy-button";
@@ -64,6 +67,8 @@ export const FINDING_STATUSES: FindingStatus[] = [
 
 export const VERIFICATION_STATUSES: VerificationStatus[] = [
   "verified",
+  "candidate",
+  "needs_review",
   "unverified",
   "blocked",
   "not_assessed",
@@ -78,17 +83,24 @@ export const FINDING_REPORT_STATES: FindingReportState[] = [
   "duplicate",
 ];
 
-export const REPORT_STATE_META: Record<FindingReportState, { label: string; tone: Tone }> = {
-  none: { label: t("Not submitted"), tone: "slate" },
-  submitted: { label: t("Submitted"), tone: "amber" },
-  accepted: { label: t("Accepted"), tone: "green" },
-  rejected: { label: t("Rejected"), tone: "red" },
-  duplicate: { label: t("Duplicate report"), tone: "neutral" },
-};
+// Render-time report stage metadata (avoids module-top-level t() evaluation).
+export function getReportStateMeta(state?: FindingReportState): { label: string; tone: Tone } {
+  switch (state) {
+    case "submitted":
+      return { label: t("Submitted"), tone: "amber" };
+    case "accepted":
+      return { label: t("Accepted"), tone: "green" };
+    case "rejected":
+      return { label: t("Rejected"), tone: "red" };
+    case "duplicate":
+      return { label: t("Duplicate report"), tone: "neutral" };
+    default:
+      return { label: t("Not submitted"), tone: "slate" };
+  }
+}
 
 export function ReportStateBadge({ state }: { state?: FindingReportState }) {
-  const value = state ?? "none";
-  const meta = REPORT_STATE_META[value] ?? REPORT_STATE_META.none;
+  const meta = getReportStateMeta(state);
   return (
     <span
       className={cn(
@@ -101,20 +113,33 @@ export function ReportStateBadge({ state }: { state?: FindingReportState }) {
   );
 }
 
-// Verification outcome → label/tone, on the same tone tokens StatusBadge uses.
-export const VERIFICATION_META: Record<VerificationStatus, { label: string; tone: Tone }> = {
-  verified: { label: t("Verified"), tone: "green" },
-  unverified: { label: t("Unverified"), tone: "slate" },
-  blocked: { label: t("Blocked"), tone: "amber" },
-  not_assessed: { label: t("Not assessed"), tone: "red" },
-  false_positive: { label: t("False positive"), tone: "neutral" },
-};
+// Render-time verification outcome metadata (avoids module-top-level t() evaluation).
+export function getVerificationMeta(status?: VerificationStatus): { label: string; tone: Tone } | undefined {
+  switch (status) {
+    case "verified":
+      return { label: t("Verified"), tone: "green" };
+    case "candidate":
+      return { label: t("Verifying"), tone: "blue" };
+    case "needs_review":
+      return { label: t("Needs review"), tone: "amber" };
+    case "unverified":
+      return { label: t("Unverified"), tone: "slate" };
+    case "blocked":
+      return { label: t("Blocked"), tone: "amber" };
+    case "not_assessed":
+      return { label: t("Not assessed"), tone: "red" };
+    case "false_positive":
+      return { label: t("False positive"), tone: "neutral" };
+    default:
+      return undefined;
+  }
+}
 
 // VerificationBadge shows the automated verification outcome ("Verified L3" when a
 // proof-of-exploitation level is declared). It renders nothing when the finding carries
 // no verification status (in-task nodes, payloads from before the column existed).
 export function VerificationBadge({ finding }: { finding: Pick<Finding, "verification_status" | "poe_level"> }) {
-  const meta = finding.verification_status ? VERIFICATION_META[finding.verification_status] : undefined;
+  const meta = getVerificationMeta(finding.verification_status);
   if (!meta) return null;
   const label =
     finding.verification_status === "verified" && finding.poe_level
@@ -183,6 +208,8 @@ interface FindingsTableProps {
   onStatusChange: (finding: Finding, next: FindingStatus) => void;
   onReportStateChange: (finding: Finding, next: FindingReportState) => void;
   onRetest: (finding: Finding) => void;
+  onVerify?: (finding: Finding) => void;
+  verifyingId?: string | null;
   activeRetests: Record<string, ActiveFindingRetest>;
   onDeepen: (finding: Finding) => void;
   onDelete: (finding: Finding) => void;
@@ -208,11 +235,14 @@ export function FindingsTable({
   onStatusChange,
   onReportStateChange,
   onRetest,
+  onVerify,
+  verifyingId,
   activeRetests,
   onDeepen,
   onDelete,
-  selectAllLabel = t("Select all on this page"),
+  selectAllLabel,
 }: FindingsTableProps) {
+  const effectiveSelectAllLabel = selectAllLabel ?? t("Select all on this page");
   const selectableIds = items.map((finding) => finding.finding_id).filter((id): id is string => Boolean(id));
   const selectedCount = selectableIds.filter((id) => selectedIds.has(id)).length;
   let headerChecked: boolean | "indeterminate" = false;
@@ -231,7 +261,7 @@ export function FindingsTable({
             <Checkbox
               checked={headerChecked}
               onCheckedChange={(checked) => onToggleSelectedPage(selectableIds, checked === true)}
-              aria-label={selectAllLabel}
+              aria-label={effectiveSelectAllLabel}
             />
           </TableHead>
           <TableHead className="w-8" />
@@ -299,6 +329,7 @@ export function FindingsTable({
                     <div className="flex flex-wrap items-center gap-1">
                       <Badge variant="outline">{t("Traffic evidence: {count}", { count: f.traffic_count ?? 0 })}</Badge>
                       <VerificationBadge finding={f} />
+                      {f.playbook_doc_id ? <Badge variant="secondary">{t("In KB")}</Badge> : null}
                     </div>
                   </div>
                 </TableCell>
@@ -352,7 +383,7 @@ export function FindingsTable({
                       <SelectContent position="popper" align="end">
                         {FINDING_REPORT_STATES.map((st) => (
                           <SelectItem key={st} value={st}>
-                            {REPORT_STATE_META[st].label}
+                            {getReportStateMeta(st).label}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -482,6 +513,74 @@ export function FindingsTable({
                           <Button size="sm" disabled={saving} onClick={() => onSave(f)}>
                             {saving ? t("Saving…") : t("Save")}
                           </Button>
+                        </div>
+                      )}
+                      {/* Verification & Oracle diagnostics + quick triage strip */}
+                      {f.finding_id && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                            <VerificationBadge finding={f} />
+                            {f.oracle_result?.oracle && f.oracle_result.oracle !== "none" ? (
+                              <Badge variant="outline" className="font-mono text-[11px]">
+                                {f.oracle_result.oracle}: {f.oracle_result.verdict}
+                                {f.oracle_result.controls_used ? ` (${f.oracle_result.controls_used})` : ""}
+                                {f.oracle_result.duration_ms ? ` · ${f.oracle_result.duration_ms}ms` : ""}
+                              </Badge>
+                            ) : null}
+                            {f.oracle_result?.auth_stale ? (
+                              <Badge variant="destructive" className="text-[11px]">
+                                {t("Auth stale")}
+                              </Badge>
+                            ) : null}
+                            {f.verification_note?.trim() ? (
+                              <span className="text-muted-foreground break-words">{f.verification_note}</span>
+                            ) : null}
+                          </div>
+                          {!f.inherited && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {onVerify && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  disabled={verifyingId === f.finding_id}
+                                  onClick={() => onVerify(f)}
+                                >
+                                  {verifyingId === f.finding_id ? (
+                                    <Spinner data-icon="inline-start" />
+                                  ) : (
+                                    <ShieldCheckIcon className="size-3.5" />
+                                  )}
+                                  {t("Run oracle")}
+                                </Button>
+                              )}
+                              {f.status !== "confirmed" && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  onClick={() => onStatusChange(f, "confirmed")}
+                                >
+                                  <CheckCircle2Icon className="size-3.5 text-emerald-600" />
+                                  {t("Confirm")}
+                                </Button>
+                              )}
+                              {f.status !== "false_positive" && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 text-xs text-muted-foreground hover:text-destructive"
+                                  onClick={() => onStatusChange(f, "false_positive")}
+                                >
+                                  <XCircleIcon className="size-3.5" />
+                                  {t("False positive")}
+                                </Button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">

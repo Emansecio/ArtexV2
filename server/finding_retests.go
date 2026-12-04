@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -155,6 +156,15 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 					return actool.Errorf("the current session is not associated with a retest record; start a retest from the finding details"), nil
 				}
 				var constraints []db.Constraint
+				type siblingSummary struct {
+					ID                 int64  `json:"id"`
+					VulnClass          string `json:"vulnclass"`
+					Name               string `json:"name"`
+					Severity           string `json:"severity"`
+					Status             string `json:"status"`
+					VerificationStatus string `json:"verification_status"`
+				}
+				var siblings []siblingSummary
 				f, err := s.m.pg.GetFinding(r.FindingID)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -166,24 +176,68 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 							return actool.Errorf(err.Error()), nil
 						}
 					}
+					if list, _, lErr := s.m.pg.ListFindingsPage(db.FindingFilter{TaskID: strconv.FormatInt(*f.TaskID, 10)}, 1, 30); lErr == nil {
+						for _, sf := range list {
+							if sf == nil || sf.ID == r.FindingID {
+								continue
+							}
+							siblings = append(siblings, siblingSummary{
+								ID:                 sf.ID,
+								VulnClass:          sf.VulnClass,
+								Name:               sf.Name,
+								Severity:           sf.Severity,
+								Status:             sf.Status,
+								VerificationStatus: sf.VerificationStatus,
+							})
+						}
+					}
 				}
-				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
+				var priorRetests []map[string]any
+				if history, hErr := s.m.pg.ListFindingRetests(r.FindingID); hErr == nil {
+					for _, pr := range history {
+						if pr.ID == r.ID {
+							continue
+						}
+						priorRetests = append(priorRetests, map[string]any{
+							"id":      pr.ID,
+							"mode":    pr.Mode,
+							"status":  pr.Status,
+							"verdict": pr.Verdict,
+							"summary": pr.Summary,
+						})
+						if len(priorRetests) >= 5 {
+							break
+						}
+					}
+				}
+				return jsonResult(map[string]any{
+					"retest":              r,
+					"current_constraints": constraints,
+					"sibling_findings":    siblings,
+					"prior_retests":       priorRetests,
+				})
 			}),
 		wrTool("record_finding_retest_result", "Save the single conclusion for the current retest session; the original vulnerability evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the vulnerability status to Fixed; other verdicts keep the original status. Evidence from this actual check is required; when it cannot be confirmed, state the blocking reason.",
 			objSchema(map[string]any{
-				"verdict":  map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
-				"summary":  strParam("summary of this retest conclusion"),
-				"evidence": strParam("Markdown: actual steps, observations, comparisons, and basis for the conclusion of this run; if unconfirmable, list what was checked and the blocking reason"),
+				"verdict":                 map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive", "false_positive", "duplicate", "needs_review"}},
+				"summary":                 strParam("summary of this retest conclusion"),
+				"evidence":                strParam("Markdown: actual steps, observations, comparisons, and basis for the conclusion of this run; if unconfirmable, list what was checked and the blocking reason"),
+				"duplicate_of_finding_id": map[string]any{"type": "integer", "description": "optional ID of the existing finding duplicated by this finding when verdict is duplicate"},
 			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				var a struct {
-					Verdict  string `json:"verdict"`
-					Summary  string `json:"summary"`
-					Evidence string `json:"evidence"`
+					Verdict     string `json:"verdict"`
+					Summary     string `json:"summary"`
+					Evidence    string `json:"evidence"`
+					DuplicateOf int64  `json:"duplicate_of_finding_id"`
 				}
 				if err := json.Unmarshal(in, &a); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence); err != nil {
+				summary := strings.TrimSpace(a.Summary)
+				if a.Verdict == "duplicate" && a.DuplicateOf > 0 && !strings.Contains(summary, fmt.Sprintf("#%d", a.DuplicateOf)) {
+					summary = fmt.Sprintf("Duplicate of #%d: %s", a.DuplicateOf, summary)
+				}
+				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, summary, a.Evidence); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
@@ -248,8 +302,16 @@ func (s *Server) seedFindingRetester() error {
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {
-	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
+	out, err := s.m.pg.FinishFindingRetestDetailed(id, status, reason)
+	if err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
+		return
+	}
+	if out.PromotedToVerified && out.FindingID > 0 {
+		s.triggerReporterForVerifiedFinding(out.FindingID)
+		if s.m != nil {
+			s.m.wakeNotifier()
+		}
 	}
 }

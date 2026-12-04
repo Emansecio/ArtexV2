@@ -36,7 +36,11 @@ const (
 // EndReasonBudget is the tasks.end_reason of a run settled by the run-budget
 // wrap-up (server/engine_timeout.go); completeness reads it back. The column is
 // per run: a revive to running clears it (ApplyTaskAdmission, SetStatus).
-const EndReasonBudget = "budget"
+const (
+	EndReasonBudget         = "budget"
+	EndReasonNoResult       = "no_result"
+	EndReasonNoResultPaused = "no_result_paused"
+)
 
 // Ledger field limits (characters, after normalisation). Over a limit the write
 // is refused, never truncated.

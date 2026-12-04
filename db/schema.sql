@@ -578,6 +578,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
     archived_at    TIMESTAMPTZ,
+    active_run_seconds BIGINT NOT NULL DEFAULT 0,
+    run_segment_started_at TIMESTAMPTZ,
+    stop_loss_seconds INTEGER NOT NULL DEFAULT 0,
+    stop_loss_tokens BIGINT NOT NULL DEFAULT 0,
+    stop_loss_min_findings INTEGER NOT NULL DEFAULT 1,
+    stop_loss_min_severity TEXT NOT NULL DEFAULT '',
+    stop_loss_require_verified BOOLEAN NOT NULL DEFAULT false,
+    stop_loss_action TEXT NOT NULL DEFAULT 'stop',
+    stop_loss_base_seconds BIGINT NOT NULL DEFAULT 0,
+    stop_loss_base_tokens BIGINT NOT NULL DEFAULT 0,
+    stop_loss_checked_at TIMESTAMPTZ,
+    stop_loss_trigger_metric TEXT NOT NULL DEFAULT '',
     deleted_at     TIMESTAMPTZ,
     completed_at   TIMESTAMPTZ,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -933,6 +945,7 @@ ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS timeout_seconds INT NOT NULL DE
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_connect_at TIMESTAMPTZ;
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_connect_ok BOOLEAN;
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_connect_err TEXT;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS instructions TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -950,9 +963,11 @@ CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     tool_name     TEXT NOT NULL,
     description   TEXT,
     schema        JSONB,
+    annotations   JSONB NOT NULL DEFAULT '{}'::jsonb,
     discovered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (server_id, tool_name)
 );
+ALTER TABLE mcp_tools_cache ADD COLUMN IF NOT EXISTS annotations JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- =====================================================================
 -- G. Visibility: agent × mcp / skill
@@ -1252,6 +1267,9 @@ CREATE TABLE IF NOT EXISTS findings (
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS playbook_doc_id BIGINT;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS playbook_exported_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS playbook_content_hash TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_task_sev ON findings(task_id, created_at DESC) INCLUDE (severity);
 CREATE INDEX IF NOT EXISTS idx_findings_node_id ON findings(node_id) WHERE node_id IS NOT NULL;
@@ -1266,7 +1284,9 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
     conversation_id BIGINT UNIQUE REFERENCES conversations(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','completed','failed','stopped')),
-    verdict TEXT NOT NULL DEFAULT '' CHECK (verdict IN ('','reproduced','fixed','inconclusive')),
+    verdict TEXT NOT NULL DEFAULT '' CHECK (verdict IN ('','reproduced','fixed','inconclusive','false_positive','duplicate','needs_review')),
+    mode TEXT NOT NULL DEFAULT 'manual',
+    oracle_result JSONB NOT NULL DEFAULT '{}'::jsonb,
     notes TEXT NOT NULL DEFAULT '',
     snapshot JSONB NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
@@ -1283,8 +1303,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(
 -- Deleting a conversation keeps the retest record while releasing any unfinished retest occupancy.
 CREATE OR REPLACE FUNCTION stop_deleted_conversation_retest() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE finding_retests SET status='stopped', error='retest session deleted', finished_at=now()
-    WHERE conversation_id=OLD.id AND status IN ('pending','running');
+    WITH stopped AS (
+        UPDATE finding_retests SET status='stopped', error='retest session deleted', finished_at=now()
+        WHERE conversation_id=OLD.id AND status IN ('pending','running')
+        RETURNING finding_id
+    )
+    UPDATE findings SET verification_status='needs_review', verification_note='retest session deleted'
+    WHERE id IN (SELECT finding_id FROM stopped) AND verification_status='candidate';
     RETURN OLD;
 END;
 $$;
@@ -1308,6 +1333,7 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL
 -- Separate from status so a finding can be confirmed and submitted at once; RSI
 -- lessons still read status. Server whitelist, no CHECK (same as status).
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS oracle_result JSONB NOT NULL DEFAULT '{}'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_findings_report_state ON findings (report_state, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
@@ -1661,3 +1687,39 @@ CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_h
 -- written with the guarded terminal status, cleared when the task moves back to a
 -- non-terminal state (revive), so an earlier run's reason never marks a later one.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_run_seconds BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_segment_started_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_min_findings INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_min_severity TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_require_verified BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_action TEXT NOT NULL DEFAULT 'stop';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_base_seconds BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_base_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_checked_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_loss_trigger_metric TEXT NOT NULL DEFAULT '';
+
+-- Native passive MITM intelligence (Phase B1).
+CREATE TABLE IF NOT EXISTS passive_signals (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    rule_id          TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    severity         TEXT NOT NULL CHECK (severity IN ('info','low','medium','high')),
+    host             TEXT NOT NULL,
+    method           TEXT NOT NULL DEFAULT '',
+    url_template     TEXT NOT NULL DEFAULT '',
+    title            TEXT NOT NULL,
+    detail           TEXT NOT NULL DEFAULT '',
+    evidence_preview TEXT NOT NULL DEFAULT '',
+    exchange_id      TEXT NOT NULL DEFAULT '',
+    metadata         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    hit_count        INTEGER NOT NULL DEFAULT 1,
+    first_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_passive_signals_dedup
+    ON passive_signals(task_id, rule_id, host, method, url_template);
+CREATE INDEX IF NOT EXISTS idx_passive_signals_task_sev
+    ON passive_signals(task_id, severity, last_seen_at DESC);

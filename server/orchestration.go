@@ -326,6 +326,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					}
 				}
 			}
+			slCfg := s.m.StopLossDefaults()
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 				SourceTaskIDs:        sourceIDs,
 				LLMProfileIDs:        llmIDs,
@@ -333,6 +334,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
 				InterceptRules:       blockRules,
 				TargetGate:           gate,
+				StopLoss:             &slCfg,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -493,9 +495,19 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if n == 0 {
 				return notFound, nil
 			}
+			existing, _ := s.m.pg.GetFinding(findingID)
 			// The report is saved above; verification only decides the status. A
 			// downgrade is recorded and reported, never used to drop the report.
 			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
+			if existing != nil && existing.VerificationStatus == db.VerificationVerified && status != db.VerificationVerified {
+				status = db.VerificationVerified
+				if existing.PoELevel > poe {
+					poe = existing.PoELevel
+				}
+				if strings.TrimSpace(existing.VerificationNote) != "" {
+					note = existing.VerificationNote
+				}
+			}
 			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
@@ -909,6 +921,55 @@ func (s *Server) reseedSystemPromptsAndToolsHygiene() {
 			break
 		}
 		_ = s.m.pg.SetSetting(modeFlag, "true")
+	}
+	const kbRefsFlag = "add_intent_kb_refs_schema_v1"
+	if v, _, _ := s.m.pg.GetSetting(kbRefsFlag); v != "true" {
+		for _, ts := range agent.BuiltinToolSeeds() {
+			if ts.Key != "add_intent" {
+				continue
+			}
+			schema, _ := json.Marshal(ts.Schema)
+			updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, ts.Desc, ts.Desc, schema)
+			if err != nil {
+				log.Printf("[tools] add_intent kb_refs schema refresh failed: %v", err)
+			} else if updated {
+				log.Printf("[tools] add_intent: refreshed unmodified schema with kb_refs field (one-time)")
+			}
+			break
+		}
+		_ = s.m.pg.SetSetting(kbRefsFlag, "true")
+	}
+	const kbAdoptionFlag = "kb_prompt_adoption_v1"
+	if v, _, _ := s.m.pg.GetSetting(kbAdoptionFlag); v != "true" {
+		seeds := agent.BuiltinPromptSeeds()
+		for _, tgt := range []struct {
+			key  string
+			tmpl string
+		}{
+			{"pentest", seeds["pentest"]},
+			{db.FindingRetestAgentKey, agent.RetesterDefaultPrompt},
+		} {
+			if tgt.tmpl == "" {
+				continue
+			}
+			a, err := s.m.pg.GetAgentByKey(tgt.key)
+			if err != nil || a == nil {
+				continue
+			}
+			by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
+			if err != nil || by != "system" {
+				continue
+			}
+			if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
+				continue
+			}
+			if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
+				log.Printf("[prompts] failed to refresh %s prompt (kb adoption v1): %v", tgt.key, err)
+				continue
+			}
+			log.Printf("[prompts] %s prompt: refreshed built-in default (kb adoption v1, one-time)", tgt.key)
+		}
+		_ = s.m.pg.SetSetting(kbAdoptionFlag, "true")
 	}
 }
 

@@ -280,6 +280,7 @@ func Query(ctx context.Context, in QueryInput, deps QueryDeps) iter.Seq2[Event, 
 	}
 	return func(yield func(Event, error) bool) {
 		l := &loop{ctx: ctx, in: in, deps: deps, yield: yield, sem: make(chan struct{}, conc)}
+		defer cancelSpeculative(l.in.Compactor)
 		l.messages = append([]llm.Message(nil), in.Messages...)
 		l.run()
 	}

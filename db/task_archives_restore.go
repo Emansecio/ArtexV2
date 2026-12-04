@@ -42,9 +42,13 @@ func (d *DB) CompleteTaskArchive(
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	// Acquire the table locks before FOR UPDATE on tasks so archive compaction
-	// follows the same assets -> tasks lock order as DeleteTaskCascadePrepared,
-	// AssetStore.Upsert*, RegisterTaskAssetScopes, and AttachAssetsToTask.
+	// Acquire lockCompanyScopeRead before locking assets/exploration_anchors so
+	// archive compaction follows the canonical companyScopeMutationLock (shared) ->
+	// assets/exploration_anchors -> tasks lock order (matching DeleteTaskCascadePrepared
+	// and restoreTaskArchive) and serializes cleanly against DeleteCompanyWithAssets.
+	if err := lockCompanyScopeRead(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 		return err
 	}
@@ -99,6 +103,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM pending_chat_turns WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM passive_signals WHERE task_id=$1`, []any{taskID}},
 	} {
 		if _, err := tx.Exec(statement.query, statement.args...); err != nil {
 			return err
@@ -131,6 +136,10 @@ AND NOT EXISTS (
  llm_rotate=false,max_workers=0,role_llm_profiles='{}'::jsonb,engagement_charter='{}'::jsonb,
  company_id=NULL,parent_ref=NULL,timeout_seconds=0,plan_quiet_mode=true,coverage_enabled=true,
  pinned_at=NULL,first_run_at=NULL,paused_at=NULL,deadline_at=NULL,
+ active_run_seconds=0,run_segment_started_at=NULL,
+ stop_loss_seconds=0,stop_loss_tokens=0,stop_loss_min_findings=1,stop_loss_min_severity='',
+ stop_loss_require_verified=false,stop_loss_action='stop',stop_loss_base_seconds=0,stop_loss_base_tokens=0,
+ stop_loss_checked_at=NULL,stop_loss_trigger_metric='',
  end_reason='',archived_at=now(),deleted_at=now()
 WHERE id=$1`, taskID); err != nil {
 		return err
@@ -315,7 +324,7 @@ WHERE archive.id=$1 FOR UPDATE OF task,archive`, archiveID).Scan(&taskID, &expID
 	} else if err := insertArchiveRows(tx, "llm_records", remappedTables["llm_records"]); err != nil {
 		return nil, fmt.Errorf("restore llm_records: %w", err)
 	}
-	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage"} {
+	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage", "passive_signals"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -374,6 +383,12 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
+ active_run_seconds=archived.active_run_seconds,run_segment_started_at=archived.run_segment_started_at,
+ stop_loss_seconds=archived.stop_loss_seconds,stop_loss_tokens=archived.stop_loss_tokens,
+ stop_loss_min_findings=archived.stop_loss_min_findings,stop_loss_min_severity=archived.stop_loss_min_severity,
+ stop_loss_require_verified=archived.stop_loss_require_verified,stop_loss_action=archived.stop_loss_action,
+ stop_loss_base_seconds=archived.stop_loss_base_seconds,stop_loss_base_tokens=archived.stop_loss_base_tokens,
+ stop_loss_checked_at=archived.stop_loss_checked_at,stop_loss_trigger_metric=archived.stop_loss_trigger_metric,
  end_reason=archived.end_reason,
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::tasks,$2::json) archived
@@ -464,9 +479,19 @@ var archiveDefaults = map[string]map[string]string{
 		"timeout_seconds":        `0`,
 		"plan_heartbeat_seconds": `300`,
 		"plan_quiet_mode":        `true`,
-		"coverage_enabled":       `true`,
-		"target_gate":            `false`,
-		"end_reason":             `""`,
+		"coverage_enabled":           `true`,
+		"target_gate":                `false`,
+		"active_run_seconds":         `0`,
+		"stop_loss_seconds":          `0`,
+		"stop_loss_tokens":           `0`,
+		"stop_loss_min_findings":     `1`,
+		"stop_loss_min_severity":     `""`,
+		"stop_loss_require_verified": `false`,
+		"stop_loss_action":           `"stop"`,
+		"stop_loss_base_seconds":     `0`,
+		"stop_loss_base_tokens":      `0`,
+		"stop_loss_trigger_metric":   `""`,
+		"end_reason":                 `""`,
 	},
 	"exploration_nodes": {
 		"content_version": `0`,
@@ -474,12 +499,18 @@ var archiveDefaults = map[string]map[string]string{
 	"side_question_sessions": {"memory": `{}`},
 	"side_question_requests": {"context_info": `{}`},
 	"findings": {
-		"report_state":         `"none"`,
-		"poe_level":            `0`,
-		"verification_status":  `"unverified"`,
-		"verification_note":    `""`,
-		"counterevidence":      `""`,
-		"confidence_rationale": `""`,
+		"report_state":          `"none"`,
+		"poe_level":             `0`,
+		"verification_status":   `"unverified"`,
+		"verification_note":     `""`,
+		"counterevidence":       `""`,
+		"confidence_rationale":  `""`,
+		"oracle_result":         `{}`,
+		"playbook_content_hash": `""`,
+	},
+	"finding_retests": {
+		"mode":          `"manual"`,
+		"oracle_result": `{}`,
 	},
 }
 
@@ -512,7 +543,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
-		"finding_retests": true,
+		"finding_retests": true, "passive_signals": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}
@@ -1257,11 +1288,12 @@ WHERE archive.id=$1 FOR UPDATE OF task,archive`, archiveID).Scan(&taskID, &expID
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// As in DeleteTaskCascadePrepared: pins stay as revoked history.
-	if err := revokeTaskPins(tx, taskID); err != nil {
+	// As in DeleteTaskCascadePrepared: settle pending requests before revoking
+	// pins to preserve canonical intercept_pending -> target_pins lock order.
+	if err := settleTaskTargetRequests(tx, taskID); err != nil {
 		return err
 	}
-	if err := settleTaskTargetRequests(tx, taskID); err != nil {
+	if err := revokeTaskPins(tx, taskID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM pending_chat_turns WHERE task_id=$1`, taskID); err != nil {

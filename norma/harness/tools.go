@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -45,7 +46,13 @@ func (l *loop) execOneWithCtx(toolCtx context.Context, use llm.ContentBlock, set
 		t, ok = l.in.Tools.Get(use.Name)
 	}
 	if !ok {
-		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
+		msg := fmt.Sprintf("Error: unknown tool %q", use.Name)
+		if l.in.Tools != nil {
+			if sug := tool.SuggestToolNames(use.Name, l.in.Tools.Names(), 3); len(sug) > 0 {
+				msg += ". Did you mean: " + strings.Join(sug, ", ") + "?"
+			}
+		}
+		return llm.ToolResultText(use.ID, msg, true), nil
 	}
 	if l.isDisabledDuringSettlement(settling, use.Name) {
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: tool %q is disabled during wrap-up; persist findings and summarize without calling it.", use.Name), true), nil
@@ -235,7 +242,13 @@ func (l *loop) resolveExtraTool(settling bool, input json.RawMessage) (tool.Core
 		innerTool, innerOK = l.in.Tools.Get(extraArgs.ToolName)
 	}
 	if !innerOK {
-		return nil, "", nil, fmt.Sprintf("Error: unknown tool %q", extraArgs.ToolName)
+		msg := fmt.Sprintf("Error: unknown tool %q", extraArgs.ToolName)
+		if l.in.Tools != nil {
+			if sug := tool.SuggestToolNames(extraArgs.ToolName, l.in.Tools.Names(), 3); len(sug) > 0 {
+				msg += ". Did you mean: " + strings.Join(sug, ", ") + "?"
+			}
+		}
+		return nil, "", nil, msg
 	}
 	if l.isDisabledDuringSettlement(settling, extraArgs.ToolName) {
 		return nil, "", nil, fmt.Sprintf("Error: tool %q is disabled during wrap-up; persist findings and summarize without calling it.", extraArgs.ToolName)
@@ -280,7 +293,7 @@ func capOutput(tc *tool.ToolContext, res tool.Result, boundary bool) tool.Result
 	}
 	for i, b := range res.Content {
 		if b.Type == llm.BlockText {
-			res.Content[i].Text = wrapUntrusted(nonce, b.Text)
+			res.Content[i].Text = wrapUntrusted(nonce, tool.NeutralizeForgedPersistedMarkers(b.Text))
 		}
 	}
 	return res

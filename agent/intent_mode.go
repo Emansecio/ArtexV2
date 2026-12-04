@@ -141,7 +141,7 @@ func containsWordPhrase(s, phrase string) bool {
 func workerModeGuidance(mode string) string {
 	switch NormalizeIntentMode(mode) {
 	case IntentModeStaticAnalysis:
-		return "\n\n[Intent profile: static_analysis] Focus on offline inspection of local files, source code, bundles, manifests, or already-captured traffic. Record concrete, evidence-backed observations with file paths/line numbers or traffic IDs."
+		return "\n\n[Intent profile: static_analysis] Focus on offline inspection of local files, source code, bundles, manifests, or already-captured traffic. When a library version or framework sink appears and the local KB is available, pair kb_check_package with kb_search(focus=\"whitebox\"). Record concrete, evidence-backed observations with file paths/line numbers or traffic IDs."
 	case IntentModeReporting:
 		return "\n\n[Intent profile: reporting] Focus on triaging, deduplicating, and consolidating verified evidence already recorded in the graph and traffic store without launching new active target scans."
 	default:

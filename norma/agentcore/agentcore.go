@@ -57,6 +57,9 @@ type Options struct {
 	// DeferredTools unlocked. Hosts doing skill-gated disclosure pass their own set
 	// (seeded with the globally-available subset) and Add() to it when a skill loads.
 	UnlockSet *tool.UnlockSet
+	// DeferredSkillHints maps skill-gated deferred tool names to the skill name
+	// that unlocks them, so SearchExtraTools / ExecuteExtraTool can instruct which Skill() to load.
+	DeferredSkillHints map[string]string
 
 	// Permission policy.
 	CanUseTool      permission.CanUseTool
@@ -321,6 +324,15 @@ func NewSession(opts Options) *Session {
 			sumMax = opts.Compaction.SummaryMaxTokens
 		}
 		ccfg := *opts.Compaction
+		if ccfg.CompactableMCPFunc == nil {
+			ccfg.CompactableMCPFunc = func(name string) bool {
+				if s.registry == nil {
+					return false
+				}
+				t, ok := s.registry.Get(name)
+				return ok && t.IsReadOnly(nil)
+			}
+		}
 		if ccfg.MicroSpillDir == "" && opts.ToolOutputDir != "" {
 			ccfg.MicroSpillDir = opts.ToolOutputDir
 		}
@@ -422,8 +434,8 @@ func NewSession(opts Options) *Session {
 		if s.unlock == nil {
 			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
-		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))
+		s.registry.Add(tool.NewSearchExtraToolsWithUnlock(s.registry, opts.DeferredTools, s.unlock, opts.DeferredSkillHints))
+		s.registry.Add(tool.NewExecuteExtraToolWithHints(s.registry, s.unlock, opts.DeferredSkillHints))
 	}
 	if opts.Transcript != nil {
 		s.store = opts.Transcript
@@ -435,7 +447,14 @@ func NewSession(opts Options) *Session {
 // Close releases session resources, killing any background tasks and removing
 // their temporary output directory. Safe to call multiple times. Hosts running a
 // long-lived Session should defer Close; Run does so automatically.
+func (s *Session) cancelSpeculative() {
+	if sc, ok := s.compactor.(interface{ CancelSpeculative() }); ok {
+		sc.CancelSpeculative()
+	}
+}
+
 func (s *Session) Close() error {
+	s.cancelSpeculative()
 	if s.tasks != nil {
 		s.tasks.Cleanup()
 		s.tasks = nil
@@ -450,7 +469,7 @@ func (s *Session) Messages() []llm.Message { return s.messages }
 func (s *Session) Usage() llm.Usage { return s.usage }
 
 // Reset clears the conversation.
-func (s *Session) Reset() { s.messages = nil; s.usage = llm.Usage{} }
+func (s *Session) Reset() { s.cancelSpeculative(); s.messages = nil; s.usage = llm.Usage{} }
 
 // ResetWithBoundary inserts a non-destructive compact boundary marker into the
 // session so the next Prompt sends only post-boundary messages to the model
@@ -460,6 +479,7 @@ func (s *Session) ResetWithBoundary(trigger string) bool {
 	if _, ok := s.compactor.(harness.ContextView); ok {
 		return false
 	}
+	s.cancelSpeculative()
 	active := llm.MessagesForAPI(s.messages)
 	meta := llm.BoundaryMeta{
 		Trigger:            trigger,
@@ -598,17 +618,19 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	}
 	userMsg := llm.UserText(input)
 	s.messages = append(s.messages, userMsg)
+	sessionID := s.sessionID
+	if sessionID == "" {
+		sessionID = s.opts.SessionID
+	}
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
-		ctx = transcript.WithSessionID(ctx, s.sessionID)
+	}
+	if sessionID != "" {
+		ctx = transcript.WithSessionID(ctx, sessionID)
 	}
 	var reminderExtra string
 	if s.opts.SystemReminderFunc != nil {
 		reminderExtra = s.opts.SystemReminderFunc()
-	}
-	sessionID := s.sessionID
-	if sessionID == "" {
-		sessionID = s.opts.SessionID
 	}
 	in := harness.QueryInput{
 		Provider:                s.opts.Provider,

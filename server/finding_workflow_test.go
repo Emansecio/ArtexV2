@@ -41,13 +41,27 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	s, initial, request := trafficEvidenceServer(t)
 	pg := s.m.pg
 	ctx := context.Background()
+	prevTraffic := s.m.TrafficEnabled()
+	if err := s.m.SetTrafficEnabled(false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false) })
+	t.Cleanup(func() {
+		_ = s.m.SetTrafficEnabled(prevTraffic)
+		pg.SetBool(settingAgentTrafficBinding, false)
+	})
 	if s.settingsPayload()[settingAgentTrafficBinding] != false {
-		t.Fatal("missing setting must default off")
+		t.Fatal("missing setting must default off when traffic capture is off")
 	}
+	if err := s.m.SetTrafficEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if s.settingsPayload()[settingAgentTrafficBinding] != true {
+		t.Fatal("missing setting must default on when traffic capture is enabled")
+	}
+	_ = s.m.SetTrafficEnabled(false)
 	seedServerEvidenceFlow(t, s, "handoff-proof", []byte("verified local proof"))
 	seedServerEvidenceFlow(t, s, "handoff-baseline", []byte("local baseline"))
 	seedServerEvidenceFlow(t, s, "handoff-verification", []byte{0, 1, 255})
@@ -166,7 +180,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	workflowCall(t, ctx, bind, input, true)
 	// Turning binding off must still save a confirmed finding from an already
 	// assembled tool, even if the model sends the old optional evidence fields.
-	offResult := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "off", "evidence_hint_id": hints.IDs[0]}, false)
+	offResult := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "off", "evidence": "confirmed local finding reproduced with verified payload", "evidence_hint_id": hints.IDs[0]}, false)
 	var offRecord struct {
 		db.RecordedFinding
 		EvidenceStatus string `json:"evidence_status"`
@@ -178,7 +192,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	if offRecord.FindingID <= 0 || len(offRecord.Traffic.Bindings) != 0 || offRecord.EvidenceStatus != "not_bound" || !strings.Contains(offRecord.EvidenceNote, "binding is off") {
 		t.Fatal("disabled binding discarded finding or bound evidence", offResult)
 	}
-	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TCP", "severity": "low", "summary": "no packet needed"}, false)
+	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TCP", "severity": "low", "summary": "no packet needed", "evidence": "confirmed TCP service issue from command output"}, false)
 	if notices != 3 {
 		t.Fatal("optional no-packet report failed")
 	}

@@ -17,17 +17,75 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
+import { toneClasses } from "@/lib/status";
 import type { FindingRetest } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { intlLocale, t } from "@/i18n";
 
-const statusLabels = {
-  pending: t("Waiting to start"),
-  running: t("Retesting"),
-  completed: t("Completed"),
-  failed: t("Retest failed"),
-  stopped: t("Stopped"),
-};
-const verdictLabels = { reproduced: t("Still reproducible"), fixed: t("Fixed"), inconclusive: t("Inconclusive") };
+function getRetestStatusLabel(status: FindingRetest["status"]): string {
+  switch (status) {
+    case "pending":
+      return t("Waiting to start");
+    case "running":
+      return t("Retesting");
+    case "completed":
+      return t("Completed");
+    case "failed":
+      return t("Retest failed");
+    case "stopped":
+      return t("Stopped");
+    default:
+      return status;
+  }
+}
+
+function getVerdictToneClass(verdict?: FindingRetest["verdict"]): string {
+  switch (verdict) {
+    case "reproduced":
+      return toneClasses.red;
+    case "fixed":
+      return toneClasses.green;
+    case "needs_review":
+      return toneClasses.amber;
+    case "false_positive":
+      return toneClasses.neutral;
+    case "duplicate":
+      return toneClasses.slate;
+    case "inconclusive":
+      return toneClasses.blue;
+    default:
+      return toneClasses.slate;
+  }
+}
+
+function formatRetestDuration(item: FindingRetest): string | null {
+  if (!item.started_at || !item.finished_at) return null;
+  const ms = new Date(item.finished_at).getTime() - new Date(item.started_at).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = Math.round(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  return `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
+function getVerdictLabel(verdict: FindingRetest["verdict"]): string {
+  switch (verdict) {
+    case "reproduced":
+      return t("Still reproducible");
+    case "fixed":
+      return t("Fixed");
+    case "inconclusive":
+      return t("Inconclusive");
+    case "false_positive":
+      return t("False positive");
+    case "duplicate":
+      return t("Duplicate");
+    case "needs_review":
+      return t("Needs review");
+    default:
+      return verdict;
+  }
+}
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
@@ -129,15 +187,29 @@ export function FindingRetestPanel({
           ? items.map((item) => (
               <div key={item.id} className="flex min-w-0 flex-col gap-2 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge
-                    variant={item.status === "completed" && item.verdict === "reproduced" ? "destructive" : "secondary"}
-                  >
-                    {item.status === "completed" && item.verdict
-                      ? verdictLabels[item.verdict]
-                      : statusLabels[item.status]}
-                  </Badge>
-                  <span className="text-muted-foreground text-xs">
+                  {item.status === "completed" && item.verdict ? (
+                    <span
+                      className={cn(
+                        "inline-flex w-fit items-center whitespace-nowrap rounded-md border px-2 py-0.5 font-medium text-xs",
+                        getVerdictToneClass(item.verdict),
+                      )}
+                    >
+                      {getVerdictLabel(item.verdict)}
+                    </span>
+                  ) : (
+                    <Badge variant={item.status === "failed" ? "destructive" : "secondary"}>
+                      {getRetestStatusLabel(item.status)}
+                    </Badge>
+                  )}
+                  {item.mode === "auto_verify" ? (
+                    <Badge variant="outline">{t("Auto-verify")}</Badge>
+                  ) : null}
+                  <span className="text-muted-foreground text-xs tabular-nums">
                     #{item.id} · {new Date(item.created_at).toLocaleString(intlLocale)}
+                    {(() => {
+                      const dur = formatRetestDuration(item);
+                      return dur ? ` · ${dur}` : "";
+                    })()}
                   </span>
                   {item.conversation_id != null ? (
                     <Button asChild variant="ghost" size="sm" className="ml-auto">

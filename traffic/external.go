@@ -3,6 +3,7 @@ package traffic
 import (
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ type ExternalExchange struct {
 	Method          string            `json:"method"`
 	URL             string            `json:"url"`
 	Status          int               `json:"status"`
+	TaskID          string            `json:"taskId,omitempty"`
 	RequestHeaders  map[string]string `json:"requestHeaders"`
 	RequestBody     string            `json:"requestBody"`
 	ResponseHeaders map[string]string `json:"responseHeaders"`
@@ -53,32 +55,67 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	}
 
 	host := u.Hostname()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders)))
-	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
-	respCT := e.ResponseHeaders["content-type"]
+	tmpl := db.TemplatePath(u.EscapedPath())
+	rawURL := u.String()
+	reqHdr := toHeaderMap(e.RequestHeaders)
+	respHdr := toHeaderMap(e.ResponseHeaders)
+	reqHead := fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(reqHdr))
+	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(respHdr))
+	respCT := http.Header(respHdr).Get("Content-Type")
+	reqCT := http.Header(reqHdr).Get("Content-Type")
+	taskID := sanitizeTaskIDAttr(e.TaskID)
 
+	id, ts, err := t.recordExternalTx(e, host, method, tmpl, rawURL, status, reqCT, respCT, reqHead, respHead, taskID)
+	if err != nil {
+		return err
+	}
+	if t.hasObserver() {
+		t.emitObserved(ObservedExchange{
+			ID:          id,
+			TS:          ts,
+			Host:        host,
+			Method:      method,
+			URLTemplate: tmpl,
+			URL:         rawURL,
+			Status:      status,
+			ContentType: respCT,
+			TaskID:      taskID,
+			ReqHeader:   reqHdr,
+			ReqBody:     boundedBodyCopy([]byte(e.RequestBody), maxObserverReqBody),
+			RespHeader:  respHdr,
+			RespBody:    boundedBodyCopy([]byte(e.ResponseBody), maxObserverRespBody),
+		})
+	}
+	return nil
+}
+
+func (t *Traffic) recordExternalTx(e ExternalExchange, host, method, tmpl, rawURL string, status int, reqCT, respCT, reqHead, respHead, taskID string) (string, int64, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
 	// Bodies are spilled before the transaction opens, matching record().
-	reqB := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
+	reqB := t.spill([]byte(e.RequestBody), reqCT)
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 
 	n := t.seq.Add(1)
 	now := time.Now()
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
-	if err := t.insertExchange(id, now.Unix(), host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), len(e.ResponseBody), reqHead, reqB, respHead, respB); err != nil {
-		log.Printf("[traffic] failed to ingest %s: %v", u.String(), err)
-		return err
+	if err := t.insertExchangeWithTask(id, now.Unix(), host, method, tmpl, rawURL, status, respCT, len(e.RequestBody), len(e.ResponseBody), taskID, reqHead, reqB, respHead, respB); err != nil {
+		log.Printf("[traffic] failed to ingest %s: %v", rawURL, err)
+		return "", 0, err
 	}
-	return nil
+	return id, now.Unix(), nil
 }
 
 // insertExchange writes the index row, the body row, blob references and the
 // FTS entry inside one transaction. record() and RecordExternal share it so
 // both capture paths stay byte-identical in storage layout.
 func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, reqHead string, reqB storedBody, respHead string, respB storedBody) error {
+	return t.insertExchangeWithTask(id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen, "", reqHead, reqB, respHead, respB)
+}
+
+func (t *Traffic) insertExchangeWithTask(id string, ts int64, host, method, urlTemplate, rawURL string, status int, contentType string, reqLen, respLen int, taskID, reqHead string, reqB storedBody, respHead string, respB storedBody) error {
 	tx, err := t.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
@@ -90,9 +127,15 @@ func (t *Traffic) insertExchange(id string, ts int64, host, method, urlTemplate,
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return fmt.Errorf("clearing rewrite trace: %w", err)
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen)
+	if t.fts {
+		var oldRowID int64
+		if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, id).Scan(&oldRowID); err == nil {
+			_, _ = tx.Exec(`DELETE FROM ex_fts WHERE rowid=?`, oldRowID)
+		}
+	}
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,is_replay)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,0)`,
+		id, ts, host, method, urlTemplate, rawURL, status, contentType, reqLen, respLen, taskID)
 	if err != nil {
 		return fmt.Errorf("writing index: %w", err)
 	}
@@ -143,9 +186,9 @@ func validateExternalHeaders(h map[string]string) error {
 }
 
 func toHeaderMap(flat map[string]string) map[string][]string {
-	m := make(map[string][]string, len(flat))
+	h := make(http.Header, len(flat))
 	for k, v := range flat {
-		m[k] = []string{v}
+		h.Add(k, v)
 	}
-	return m
+	return h
 }

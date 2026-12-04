@@ -66,7 +66,9 @@ func (e *Engine) budgetStop(ctx context.Context, t *Task) bool {
 	if l.BeginWrapup() {
 		log.Printf("[budget] task %s cannot afford another worker (estimate %d tokens / %d turns), forced wrap-up",
 			t.ID, st.Estimate.Tokens, st.Estimate.Turns)
-		e.settleTask(ctx, t, true)
+		if !e.settleTask(ctx, t, true) {
+			l.AbortWrapup()
+		}
 	}
 	return true
 }
@@ -76,10 +78,10 @@ func (e *Engine) budgetStop(ctx context.Context, t *Task) bool {
 func (e *Engine) budgetRoundCtx(ctx context.Context, t *Task, wrapup bool) context.Context {
 	l := e.budgetFor(t.ID)
 	if l == nil {
-		return ctx
+		return e.attachUsageSink(ctx, t, nil)
 	}
 	ctx = agent.WithBudgetRound(ctx, agent.BudgetRound{Line: l.State().Line(), WrapUp: wrapup})
-	return llmrec.WithUsageSink(ctx, l.Record)
+	return e.attachUsageSink(ctx, t, l.Record)
 }
 
 // budgetBlocksClaim reports whether a worker must not claim a new intent: the

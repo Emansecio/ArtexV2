@@ -24,7 +24,7 @@ Wrap your brief reasoning in <analysis>...</analysis>, then output <summary>...<
 4. Findings & Facts (Persisted vs. Pending):
    - What has already been written via record_fact / insert_assets / report_finding (with IDs if known), and what was observed but NOT yet persisted.
 5. Tested & Ruled-Out Hypotheses:
-   - Verification hypotheses, test inputs, and endpoints already checked and their exact outcome so they are not repeated.
+   - Verification hypotheses, test inputs, endpoints already checked (with exact outcomes), and concrete local KB intelligence consulted: exact CVE/GHSA/OSV IDs, CISA KEV / EPSS scores, affected/fixed package version ranges from kb_check_package, doc_id:section_id refs, and specific playbook techniques so nothing is lost or repeated.
 6. Local Artifacts & Spilled Output Files:
    - Scripts/files written in the run directory and any <persisted-output> spill file paths worth referencing.
 7. Exact Next Step:
@@ -65,4 +65,10 @@ var artexCompactableTools = []string{
 	"get_finding_traffic",
 	"get_finding_retest_context",
 	"list_tasks",
+	// Local offline knowledge base (secrag MCP): re-queryable reference outputs.
+	"mcp__secrag__kb_search",
+	"mcp__secrag__kb_read_section",
+	"mcp__secrag__kb_lookup_cve",
+	"mcp__secrag__kb_check_package",
+	"mcp__secrag__kb_stats",
 }

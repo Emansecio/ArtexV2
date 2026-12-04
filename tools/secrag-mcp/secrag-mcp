@@ -7,5 +7,13 @@ while [ -L "$SOURCE" ]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+PYTHON_BIN="$SCRIPT_DIR/.venv/bin/python"
+if [ ! -x "$PYTHON_BIN" ]; then
+  echo "secrag-mcp: missing virtualenv python at $PYTHON_BIN" >&2
+  exit 1
+fi
 export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
-exec "$SCRIPT_DIR/.venv/bin/python" -m secrag.server "$@"
+export TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS="${SECRAG_OMP_THREADS:-4}"
+export OPENBLAS_NUM_THREADS="${SECRAG_OMP_THREADS:-4}"
+exec "$PYTHON_BIN" -m secrag.server "$@"

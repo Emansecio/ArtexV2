@@ -83,3 +83,48 @@ func TestWait(t *testing.T) {
 		t.Fatalf("package Wait under off: err=%v snapshot=%v", err, Current().Snapshot())
 	}
 }
+
+func TestMarkProxyURLForTaskAndUpgrade(t *testing.T) {
+	if got := MarkProxyURLForTask("http://127.0.0.1:8798", "42", false); got != "http://artex-task:task-42@127.0.0.1:8798" {
+		t.Fatalf("MarkProxyURLForTask(false) = %q", got)
+	}
+	// MarkProxyURL must upgrade artex-task -> artex-pace while preserving task-42.
+	if got := MarkProxyURL("http://artex-task:task-42@127.0.0.1:8798"); got != "http://artex-pace:task-42@127.0.0.1:8798" {
+		t.Fatalf("MarkProxyURL upgrade = %q", got)
+	}
+	if got := MarkProxyURLForTask("http://127.0.0.1:8798", "99", true); got != "http://artex-pace:task-99@127.0.0.1:8798" {
+		t.Fatalf("MarkProxyURLForTask(true) = %q", got)
+	}
+	// Non-Artex credentials must never be overwritten.
+	if got := MarkProxyURLForTask("http://ext:secret@proxy.local:8080", "42", true); got != "http://ext:secret@proxy.local:8080" {
+		t.Fatalf("external creds clobbered: %q", got)
+	}
+	// Non-numeric taskID must not inject arbitrary passwords.
+	if got := MarkProxyURLForTask("http://127.0.0.1:8798", "bad:id", false); got != "http://127.0.0.1:8798" {
+		t.Fatalf("invalid taskID modified URL: %q", got)
+	}
+	if got := MarkProxyURLReplay("http://127.0.0.1:8798", "15"); got != "http://artex-replay:task-15@127.0.0.1:8798" {
+		t.Fatalf("MarkProxyURLReplay = %q", got)
+	}
+
+	enc := func(s string) string { return "Basic " + base64.StdEncoding.EncodeToString([]byte(s)) }
+	cases := []struct {
+		hdr      string
+		paced    bool
+		isReplay bool
+		taskID   string
+	}{
+		{enc("artex-pace:task-42"), true, false, "42"},
+		{enc("artex-task:task-7"), false, false, "7"},
+		{enc("artex-replay:task-15"), false, true, "15"},
+		{enc("artex-replay:artex-replay"), false, true, ""},
+		{enc("artex-task:task-../bad"), false, false, ""},
+		{enc("other:task-42"), false, false, ""},
+	}
+	for _, tc := range cases {
+		paced, replay, tid := ParseProxyAttribution(tc.hdr)
+		if paced != tc.paced || replay != tc.isReplay || tid != tc.taskID {
+			t.Errorf("ParseProxyAttribution(%q) = (%v,%v,%q), want (%v,%v,%q)", tc.hdr, paced, replay, tid, tc.paced, tc.isReplay, tc.taskID)
+		}
+	}
+}

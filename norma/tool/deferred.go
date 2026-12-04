@@ -72,10 +72,16 @@ func (s *UnlockSet) List() []string {
 }
 
 // RenderDeferredToolsBlock renders the <available-deferred-tools> block: the given
-// tool names (one per line, sorted) plus the fixed usage instruction. Returns "" if
+// tool names (one per line, sorted) plus the usage instruction. Returns "" if
 // names is empty. Hosts place this in the CACHED system-prompt prefix (a SystemPrompt
 // segment before DynamicBoundary) — see design doc §2.1 / C1.
 func RenderDeferredToolsBlock(names []string) string {
+	return RenderDeferredToolsBlockWithMeta(names, nil)
+}
+
+// RenderDeferredToolsBlockWithMeta extends RenderDeferredToolsBlock with compact
+// per-server notes (from MCP initialize.instructions) for servers represented in names.
+func RenderDeferredToolsBlockWithMeta(names []string, serverNotes map[string]string) string {
 	if len(names) == 0 {
 		return ""
 	}
@@ -83,6 +89,31 @@ func RenderDeferredToolsBlock(names []string) string {
 	sort.Strings(sorted)
 	var b strings.Builder
 	b.WriteString("<available-deferred-tools>\n")
+	if len(serverNotes) > 0 {
+		presentServers := make(map[string]bool)
+		for _, n := range sorted {
+			if strings.HasPrefix(n, "mcp__") {
+				rest := strings.TrimPrefix(n, "mcp__")
+				if srv, _, ok := strings.Cut(rest, "__"); ok && srv != "" {
+					presentServers[srv] = true
+				}
+			}
+		}
+		var srvKeys []string
+		for srv := range presentServers {
+			if note := sanitizeDeferredNote(serverNotes[srv], 450); note != "" {
+				srvKeys = append(srvKeys, srv)
+			}
+		}
+		sort.Strings(srvKeys)
+		for _, srv := range srvKeys {
+			b.WriteString("# ")
+			b.WriteString(srv)
+			b.WriteString(": ")
+			b.WriteString(sanitizeDeferredNote(serverNotes[srv], 450))
+			b.WriteByte('\n')
+		}
+	}
 	for _, n := range sorted {
 		b.WriteString(n)
 		b.WriteByte('\n')
@@ -91,15 +122,37 @@ func RenderDeferredToolsBlock(names []string) string {
 	b.WriteString("IMPORTANT: The tools listed above are deferred — they are NOT in your tool list. ")
 	b.WriteString("To use one you MUST first discover it via " + SearchExtraToolsName +
 		" (returns its schema), then invoke it via " + ExecuteExtraToolName + ".\n")
-	b.WriteString("Tool priority: use core tools for core tasks (e.g. bash/curl for HTTP); " +
-		"only use " + ExecuteExtraToolName + " for a deferred tool when the task truly needs it.")
+	b.WriteString("Use core tools for routine shell/HTTP work, and reach for a deferred tool whenever its capability fits the task (e.g. browser rendering, specialized MCP servers, or KB diagnostics).")
 	return b.String()
+}
+
+func sanitizeDeferredNote(raw string, maxChars int) string {
+	clean := strings.Join(strings.Fields(raw), " ")
+	clean = strings.NewReplacer("<", "(", ">", ")").Replace(clean)
+	if clean == "" || maxChars <= 0 {
+		return clean
+	}
+	n := 0
+	for i := range clean {
+		if n == maxChars {
+			return clean[:i] + "..."
+		}
+		n++
+	}
+	return clean
 }
 
 // NewSearchExtraTools builds the always-loaded discovery tool. deferred is the set
 // of tool names whose schemas are withheld; the tool searches those names in reg
 // and returns each match's name + description + params schema.
 func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
+	return NewSearchExtraToolsWithUnlock(reg, deferred, nil, nil)
+}
+
+// NewSearchExtraToolsWithUnlock extends NewSearchExtraTools with unlock awareness
+// (preventing locked skill-gated tools from surfacing as directly callable),
+// inputSchema parameter indexing, and token-coverage ranking with partial fallback.
+func NewSearchExtraToolsWithUnlock(reg *Registry, deferred []string, unlock *UnlockSet, lockHints map[string]string) CoreTool {
 	deferredSet := make(map[string]bool, len(deferred))
 	for _, n := range deferred {
 		deferredSet[n] = true
@@ -109,7 +162,7 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 	return Build(Spec{
 		Name: SearchExtraToolsName,
 		Description: "Discover deferred tools (not in your tool list) and get their schemas, then invoke via " +
-			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description.",
+			ExecuteExtraToolName + ". Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description/params.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -135,84 +188,252 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				return Errorf("Error: query is required"), nil
 			}
 			var matches []CoreTool
+			var lockedMatches []string
 			seen := map[string]bool{}
-			addByFullName := func(name string) {
-				if seen[name] || !deferredSet[name] {
+			seenLocked := map[string]bool{}
+			isUnlocked := func(name string) bool {
+				return unlock == nil || unlock.Has(name)
+			}
+			addByFullName := func(name string, allowLocked bool) {
+				if !deferredSet[name] {
 					return
 				}
-				if t, ok := reg.Get(name); ok {
-					seen[name] = true
-					matches = append(matches, t)
+				t, ok := reg.Get(name)
+				if !ok {
+					return
 				}
+				if !isUnlocked(name) {
+					if !allowLocked {
+						if !seenLocked[name] {
+							seenLocked[name] = true
+							lockedMatches = append(lockedMatches, name)
+						}
+						return
+					}
+				}
+				if seen[name] {
+					return
+				}
+				seen[name] = true
+				matches = append(matches, t)
 			}
-			// addByQuery resolves one query token: exact full-name first, then
-			// case-insensitive suffix match against each deferred tool name so that
-			// short MCP tool names like "list_projects" also find
-			// "mcp__scopesentry__list_projects".
 			addByQuery := func(token string) {
 				token = strings.TrimSpace(token)
 				if token == "" {
 					return
 				}
-				// 1. exact match
-				addByFullName(token)
+				addByFullName(token, true)
 				if seen[token] {
 					return
 				}
-				// 2. suffix / substring match (case-insensitive) for short names
 				lower := strings.ToLower(token)
 				for _, name := range ordered {
 					lname := strings.ToLower(name)
-					// match if full name equals, ends with __token, or contains token
 					if lname == lower ||
 						strings.HasSuffix(lname, "__"+lower) ||
 						strings.Contains(lname, lower) {
-						addByFullName(name)
+						addByFullName(name, true)
 					}
 				}
 			}
+			var overflowNames []string
 			if strings.HasPrefix(q, "select:") {
 				for _, part := range strings.Split(strings.TrimPrefix(q, "select:"), ",") {
 					addByQuery(part)
 				}
 			} else {
-				// Multi-token keyword search: every space-separated token must appear
-				// in the normalised haystack (__ replaced by space for MCP tool names).
-				tokens := strings.Fields(strings.ToLower(q))
+				const maxSearchResults = 8
+				rawParts := strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
+					return r == ' ' || r == '\t' || r == '\n' || r == '_' || r == '-' || r == '/' || r == ','
+				})
+				var tokens []string
+				for _, rawTok := range rawParts {
+					if len(rawTok) > 1 {
+						tokens = append(tokens, rawTok)
+					}
+				}
+				if len(tokens) == 0 {
+					tokens = strings.Fields(strings.ToLower(q))
+				}
+				type scoredTool struct {
+					name  string
+					hits  int
+					score int
+				}
+				var fullMatches, partialMatches []scoredTool
+				minPartial := (len(tokens) + 1) / 2
+				if minPartial < 1 {
+					minPartial = 1
+				}
 				for _, name := range ordered {
 					t, ok := reg.Get(name)
 					if !ok {
 						continue
 					}
-					// normalise __ → space so "scopesentry list_projects" finds
-					// "mcp__scopesentry__list_projects".
-					haystack := strings.ReplaceAll(
-						strings.ToLower(t.Name()+" "+t.Description()), "__", " ")
-					allMatch := true
+					nameHay, descHay, schemaHay := deferredSearchParts(t)
+					hits, score := 0, 0
 					for _, tok := range tokens {
-						if !strings.Contains(haystack, tok) {
-							allMatch = false
-							break
+						matched := false
+						if strings.Contains(nameHay, tok) {
+							score += 3
+							matched = true
+						}
+						if strings.Contains(descHay, tok) {
+							score += 2
+							matched = true
+						}
+						if strings.Contains(schemaHay, tok) {
+							score += 1
+							matched = true
+						}
+						if matched {
+							hits++
 						}
 					}
-					if allMatch {
-						addByFullName(name)
+					if hits == 0 {
+						continue
 					}
+					if !isUnlocked(name) {
+						if hits == len(tokens) && !seenLocked[name] {
+							seenLocked[name] = true
+							lockedMatches = append(lockedMatches, name)
+						}
+						continue
+					}
+					if hits == len(tokens) {
+						fullMatches = append(fullMatches, scoredTool{name: name, hits: hits, score: score})
+					} else if len(tokens) >= 2 && hits >= minPartial {
+						partialMatches = append(partialMatches, scoredTool{name: name, hits: hits, score: score})
+					}
+				}
+				sort.Slice(fullMatches, func(i, j int) bool {
+					if fullMatches[i].score != fullMatches[j].score {
+						return fullMatches[i].score > fullMatches[j].score
+					}
+					return fullMatches[i].name < fullMatches[j].name
+				})
+				chosen := fullMatches
+				if len(chosen) > maxSearchResults {
+					for _, extra := range chosen[maxSearchResults:] {
+						overflowNames = append(overflowNames, extra.name)
+					}
+					chosen = chosen[:maxSearchResults]
+				}
+				if len(chosen) == 0 && len(partialMatches) > 0 {
+					sort.Slice(partialMatches, func(i, j int) bool {
+						if partialMatches[i].hits != partialMatches[j].hits {
+							return partialMatches[i].hits > partialMatches[j].hits
+						}
+						if partialMatches[i].score != partialMatches[j].score {
+							return partialMatches[i].score > partialMatches[j].score
+						}
+						return partialMatches[i].name < partialMatches[j].name
+					})
+					if len(partialMatches) > maxSearchResults {
+						for _, extra := range partialMatches[maxSearchResults:] {
+							overflowNames = append(overflowNames, extra.name)
+						}
+						partialMatches = partialMatches[:maxSearchResults]
+					}
+					chosen = partialMatches
+				}
+				for _, c := range chosen {
+					addByFullName(c.name, false)
 				}
 			}
 			if len(matches) == 0 {
-				return Text("No matching deferred tools for query: " + q), nil
+				if len(lockedMatches) > 0 {
+					return Text("Matching deferred tools are locked in this session: " + formatLockedToolList(lockedMatches, lockHints)), nil
+				}
+				unlockedNames := make([]string, 0, len(ordered))
+				for _, n := range ordered {
+					if isUnlocked(n) {
+						unlockedNames = append(unlockedNames, n)
+					}
+				}
+				msg := "No matching deferred tools for query: " + q
+				if sug := SuggestToolNames(q, unlockedNames, 3); len(sug) > 0 {
+					msg += ". Did you mean: " + strings.Join(sug, ", ") + "?"
+				} else if prefixes := deferredServerPrefixes(unlockedNames); len(prefixes) > 0 {
+					msg += ". Available MCP server prefixes: " + strings.Join(prefixes, ", ")
+				}
+				return Text(msg), nil
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "Found %d deferred tool(s). Invoke with %s({\"tool_name\":\"<name>\",\"params\":{...}}):\n",
 				len(matches), ExecuteExtraToolName)
 			for _, t := range matches {
 				schemaJSON, _ := json.Marshal(t.InputSchema())
+				if !isUnlocked(t.Name()) {
+					lockMsg := "load the skill that provides it first"
+					if skill := lockHints[t.Name()]; skill != "" {
+						lockMsg = fmt.Sprintf("call Skill(%q) first to unlock", skill)
+					}
+					fmt.Fprintf(&b, "\n## %s [locked: %s]\n%s\nparams schema: %s\n", t.Name(), lockMsg, t.Description(), string(schemaJSON))
+					continue
+				}
 				fmt.Fprintf(&b, "\n## %s\n%s\nparams schema: %s\n", t.Name(), t.Description(), string(schemaJSON))
+			}
+			if len(overflowNames) > 0 {
+				fmt.Fprintf(&b, "\n... and %d more matching tool(s) omitted for brevity (%s). Use select:<name> to inspect a specific tool.\n",
+					len(overflowNames), strings.Join(overflowNames, ", "))
+			}
+			if len(lockedMatches) > 0 {
+				fmt.Fprintf(&b, "\nLocked matching tools: %s\n", formatLockedToolList(lockedMatches, lockHints))
 			}
 			return Text(b.String()), nil
 		},
 	})
+}
+
+func deferredServerPrefixes(names []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range names {
+		if strings.HasPrefix(n, "mcp__") {
+			rest := strings.TrimPrefix(n, "mcp__")
+			if srv, _, ok := strings.Cut(rest, "__"); ok && srv != "" && !seen[srv] {
+				seen[srv] = true
+				out = append(out, "mcp__"+srv+"__*")
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func deferredSearchParts(t CoreTool) (nameHay, descHay, schemaHay string) {
+	nameHay = strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(t.Name()), "__", " "), "_", " ")
+	descHay = strings.ToLower(t.Description())
+	schema := t.InputSchema()
+	props, _ := schema["properties"].(map[string]any)
+	if len(props) == 0 {
+		return nameHay, descHay, ""
+	}
+	var sb strings.Builder
+	for k, v := range props {
+		sb.WriteByte(' ')
+		sb.WriteString(strings.ReplaceAll(strings.ToLower(k), "_", " "))
+		if pm, ok := v.(map[string]any); ok {
+			if d, ok := pm["description"].(string); ok && d != "" {
+				sb.WriteByte(' ')
+				sb.WriteString(strings.ToLower(d))
+			}
+		}
+	}
+	return nameHay, descHay, sb.String()
+}
+
+func formatLockedToolList(names []string, lockHints map[string]string) string {
+	parts := make([]string, 0, len(names))
+	for _, n := range names {
+		if skill := lockHints[n]; skill != "" {
+			parts = append(parts, fmt.Sprintf("%s (unlock via Skill(%q))", n, skill))
+		} else {
+			parts = append(parts, n+" (unlock via Skill first)")
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // NewExecuteExtraTool builds the always-loaded invoker for deferred tools. It runs
@@ -220,6 +441,11 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 // validated before the call. unlock may be nil (then every registry tool is
 // callable — no gating).
 func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
+	return NewExecuteExtraToolWithHints(reg, unlock, nil)
+}
+
+// NewExecuteExtraToolWithHints extends NewExecuteExtraTool with skill unlock hints on locked-tool errors.
+func NewExecuteExtraToolWithHints(reg *Registry, unlock *UnlockSet, lockHints map[string]string) CoreTool {
 	return Build(Spec{
 		Name: ExecuteExtraToolName,
 		Description: "Invoke a deferred tool discovered via " + SearchExtraToolsName +
@@ -267,9 +493,16 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			}
 			t, ok := reg.Get(args.ToolName)
 			if !ok {
-				return Errorf("Error: unknown tool " + args.ToolName), nil
+				msg := "Error: unknown tool " + args.ToolName
+				if sug := SuggestToolNames(args.ToolName, reg.Names(), 3); len(sug) > 0 {
+					msg += ". Did you mean: " + strings.Join(sug, ", ") + "?"
+				}
+				return Errorf(msg), nil
 			}
 			if unlock != nil && !unlock.Has(args.ToolName) {
+				if skill := lockHints[args.ToolName]; skill != "" {
+					return Errorf(fmt.Sprintf("Error: tool %s is not unlocked in this session — call Skill(%q) first.", args.ToolName, skill)), nil
+				}
 				return Errorf("Error: tool " + args.ToolName +
 					" is not unlocked in this session — load the skill that provides it first."), nil
 			}

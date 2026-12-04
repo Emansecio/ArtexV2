@@ -16,6 +16,7 @@ import {
   InfoIcon,
   SearchIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
@@ -69,11 +70,11 @@ import {
   FindingsTable,
   findingRowKey,
   fmtTime,
+  getReportStateMeta,
+  getVerificationMeta,
   isSameFinding,
-  REPORT_STATE_META,
   SEVERITIES,
   UNASSIGNED_TASK,
-  VERIFICATION_META,
   VERIFICATION_STATUSES,
 } from "./_components/findings-table";
 import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
@@ -150,6 +151,8 @@ export default function FindingsPage() {
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
   const [reportState, setReportState] = React.useState<"all" | FindingReportState>("all");
   const [verificationStatus, setVerificationStatus] = React.useState<"all" | VerificationStatus>("all");
+  const [excludeQuarantined, setExcludeQuarantined] = React.useState(false);
+  const [verifyingId, setVerifyingId] = React.useState<string | null>(null);
   const [vulnclass, setVulnclass] = React.useState<string>("all");
   const [task, setTask] = React.useState<string>("all");
   const [sort, setSort] = React.useState<"severity" | "time">("severity");
@@ -185,6 +188,7 @@ export default function FindingsPage() {
     status,
     reportState,
     verificationStatus,
+    excludeQuarantined,
     vulnclass,
     task,
     sort,
@@ -229,6 +233,7 @@ export default function FindingsPage() {
           status?: unknown;
           reportState?: unknown;
           verificationStatus?: unknown;
+          excludeQuarantined?: unknown;
           vulnclass?: unknown;
           task?: unknown;
           sort?: unknown;
@@ -249,6 +254,7 @@ export default function FindingsPage() {
         ) {
           setVerificationStatus(parsed.verificationStatus as "all" | VerificationStatus);
         }
+        if (typeof parsed.excludeQuarantined === "boolean") setExcludeQuarantined(parsed.excludeQuarantined);
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
         if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
@@ -263,9 +269,30 @@ export default function FindingsPage() {
     if (!preferencesHydrated) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
-      JSON.stringify({ view, severity, status, reportState, verificationStatus, vulnclass, task, sort }),
+      JSON.stringify({
+        view,
+        severity,
+        status,
+        reportState,
+        verificationStatus,
+        excludeQuarantined,
+        vulnclass,
+        task,
+        sort,
+      }),
     );
-  }, [preferencesHydrated, reportState, severity, sort, status, task, verificationStatus, view, vulnclass]);
+  }, [
+    excludeQuarantined,
+    preferencesHydrated,
+    reportState,
+    severity,
+    sort,
+    status,
+    task,
+    verificationStatus,
+    view,
+    vulnclass,
+  ]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);
@@ -325,7 +352,18 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, reportState, verificationStatus, vulnclass, task, query, sort, assetScope: activeAssetScope ?? undefined },
+        filters: {
+          severity,
+          status,
+          reportState,
+          verificationStatus,
+          excludeQuarantined: excludeQuarantined || undefined,
+          vulnclass,
+          task,
+          query,
+          sort,
+          assetScope: activeAssetScope ?? undefined,
+        },
         ids: [...selectedIds],
       });
       setExportOpen(false);
@@ -366,6 +404,7 @@ export default function FindingsPage() {
         status,
         reportState,
         verificationStatus,
+        excludeQuarantined: excludeQuarantined || undefined,
         vulnclass,
         task,
         query,
@@ -383,6 +422,7 @@ export default function FindingsPage() {
     }
   }, [
     activeAssetScope,
+    excludeQuarantined,
     filterFingerprint,
     flatLoadGate,
     flatPage,
@@ -410,6 +450,7 @@ export default function FindingsPage() {
         status,
         reportState,
         verificationStatus,
+        excludeQuarantined: excludeQuarantined || undefined,
         vulnclass,
         task,
         query,
@@ -429,7 +470,7 @@ export default function FindingsPage() {
       setAssetTree((current) => ({ ...current, loading: false }));
       toast.error(t("Failed to load the asset tree: {error}", { error: (e as Error).message }));
     }
-  }, [filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
+  }, [excludeQuarantined, filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -443,6 +484,7 @@ export default function FindingsPage() {
         status,
         reportState,
         verificationStatus,
+        excludeQuarantined: excludeQuarantined || undefined,
         vulnclass,
         task,
         query,
@@ -455,7 +497,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [filterFingerprint, page, pageSize, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
+  }, [excludeQuarantined, filterFingerprint, page, pageSize, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -482,6 +524,7 @@ export default function FindingsPage() {
           status,
           reportState,
           verificationStatus,
+          excludeQuarantined: excludeQuarantined || undefined,
           vulnclass,
           task: key,
           query,
@@ -516,7 +559,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, query, sort],
+    [excludeQuarantined, filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -711,7 +754,7 @@ export default function FindingsPage() {
       setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, report_state: next } : x)));
       try {
         await api.setFindingReportState(f.finding_id, next);
-        toast.success(t('Report stage set to "{label}"', { label: REPORT_STATE_META[next].label }));
+        toast.success(t('Report stage set to "{label}"', { label: getReportStateMeta(next).label }));
         api
           .findingStats()
           .then(setStats)
@@ -780,7 +823,7 @@ export default function FindingsPage() {
       try {
         const r = await api.bulkSetFindingReportState([...selectedIds], next);
         setSelectedIds(new Set());
-        const label = REPORT_STATE_META[next].label;
+        const label = getReportStateMeta(next).label;
         toast.success(t('Set report stage of {count} findings to "{label}"', { count: r.updated, label }));
         refreshAfterBulkMutation();
         api
@@ -797,6 +840,117 @@ export default function FindingsPage() {
     },
     [bulkBusy, refreshAfterBulkMutation, selectedIds],
   );
+
+  const applyBulkVerify = React.useCallback(async () => {
+    if (selectedIds.size === 0 || bulkBusy) return;
+    const ids = [...selectedIds].slice(0, 25);
+    setBulkBusy(true);
+    try {
+      const r = await api.bulkVerifyFindings(ids, "oracle");
+      toast.success(
+        t("Verification complete: {verified} verified, {review} needs review, {fp} false positive", {
+          verified: r.verified,
+          review: r.needs_review,
+          fp: r.false_positive,
+        }),
+      );
+      setSelectedIds(new Set());
+      refreshAfterBulkMutation();
+      api
+        .findingStats()
+        .then(setStats)
+        .catch(() => {});
+    } catch (e) {
+      toast.error(t("Bulk verification failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [bulkBusy, refreshAfterBulkMutation, selectedIds]);
+
+  const verifySingleFinding = React.useCallback(
+    async (f: Finding) => {
+      if (!f.finding_id || verifyingId) return;
+      setVerifyingId(f.finding_id);
+      try {
+        const res = await api.verifyFinding(f.finding_id, "oracle");
+        if (res.finding) {
+          setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, ...res.finding } : x)));
+        }
+        toast.success(
+          t("Oracle completed: {verdict}", {
+            verdict: res.oracle?.verdict || res.finding?.verification_status || "done",
+          }),
+        );
+        api
+          .findingStats()
+          .then(setStats)
+          .catch(() => {});
+        refreshAfterMutation(f);
+      } catch (e) {
+        toast.error(t("Verification failed: {error}", { error: (e as Error).message }));
+      } finally {
+        setVerifyingId(null);
+      }
+    },
+    [refreshAfterMutation, setFindings, verifyingId],
+  );
+
+  const applyBulkExportPlaybooks = React.useCallback(async () => {
+    if (selectedIds.size === 0 || bulkBusy) return;
+    const ids = [...selectedIds];
+    setBulkBusy(true);
+    let exported = 0;
+    let unchanged = 0;
+    let skipped = 0;
+    let failed = 0;
+    const succeededIds: string[] = [];
+    try {
+      for (let i = 0; i < ids.length; i += 100) {
+        const chunk = ids.slice(i, i + 100);
+        const r = await api.bulkExportFindingPlaybooks(chunk);
+        exported += r.exported;
+        unchanged += r.unchanged;
+        skipped += r.skipped;
+        failed += r.failed;
+        for (const item of r.results ?? []) {
+          if (item.ok) succeededIds.push(String(item.id));
+        }
+      }
+      if (succeededIds.length > 0) {
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of succeededIds) next.delete(id);
+          return next;
+        });
+        refreshAfterBulkMutation();
+      }
+      const msg = t("KB export: {exported} saved, {unchanged} unchanged, {skipped} skipped, {failed} failed", {
+        exported,
+        unchanged,
+        skipped,
+        failed,
+      });
+      if (failed > 0 && exported === 0 && unchanged === 0) {
+        toast.error(msg);
+      } else if (failed > 0 || (exported === 0 && unchanged === 0)) {
+        toast.warning(msg);
+      } else {
+        toast.success(msg);
+      }
+    } catch (e) {
+      if (succeededIds.length > 0) {
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of succeededIds) next.delete(id);
+          return next;
+        });
+        refreshAfterBulkMutation();
+      }
+      toast.error(t("KB bulk export failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setBulkBusy(false);
+    }
+  }, [bulkBusy, refreshAfterBulkMutation, selectedIds]);
 
   // The inline expanded detailed-report cache is keyed by the globally stable row key. report is long-form
   // Markdown the list query doesn't include, so it is fetched once by finding_id on expand; done with empty text = no report yet.
@@ -998,6 +1152,7 @@ export default function FindingsPage() {
   const secondaryFilterCount =
     (reportState !== "all" ? 1 : 0) +
     (verificationStatus !== "all" ? 1 : 0) +
+    (excludeQuarantined ? 1 : 0) +
     (vulnclass !== "all" ? 1 : 0) +
     (task !== "all" ? 1 : 0);
   const hasAnyFilter =
@@ -1008,6 +1163,7 @@ export default function FindingsPage() {
     setStatus("all");
     setReportState("all");
     setVerificationStatus("all");
+    setExcludeQuarantined(false);
     setVulnclass("all");
     setTask("all");
   };
@@ -1035,6 +1191,8 @@ export default function FindingsPage() {
     onStatusChange: updateStatus,
     onReportStateChange: updateReportState,
     onRetest: setRetestFinding,
+    onVerify: verifySingleFinding,
+    verifyingId,
     activeRetests,
     onDeepen: openDeepen,
     onDelete: deleteFinding,
@@ -1106,6 +1264,44 @@ export default function FindingsPage() {
               </button>
             );
           })}
+        </div>
+
+        {/* Verification queue quick pills */}
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              ["all", t("All verification"), stats.total],
+              ["needs_review", t("Needs review"), stats.needs_review ?? 0],
+              ["verified", t("Verified"), stats.verified ?? 0],
+              ["candidate", t("Verifying"), stats.candidate ?? 0],
+              ["unverified", t("Unverified"), stats.unverified ?? 0],
+              ["false_positive", t("False positive"), stats.false_positive ?? 0],
+            ] as const
+          ).map(([val, label, count]) => {
+            const isActive = verificationStatus === val;
+            return (
+              <Button
+                key={val}
+                type="button"
+                size="sm"
+                variant={isActive ? "default" : "outline"}
+                className="h-7 gap-1.5 rounded-full px-3 text-xs"
+                onClick={() => setVerificationStatus(val)}
+              >
+                <span>{label}</span>
+                <span className="rounded-full bg-background/20 px-1.5 text-[11px] tabular-nums">{count}</span>
+              </Button>
+            );
+          })}
+          <Button
+            type="button"
+            size="sm"
+            variant={excludeQuarantined ? "secondary" : "ghost"}
+            className="ml-auto h-7 text-xs"
+            onClick={() => setExcludeQuarantined((v) => !v)}
+          >
+            {excludeQuarantined ? t("Hiding false positives") : t("Hide false positives")}
+          </Button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1182,7 +1378,7 @@ export default function FindingsPage() {
                     <SelectItem value="all">{t("All report stages")}</SelectItem>
                     {FINDING_REPORT_STATES.map((st) => (
                       <SelectItem key={st} value={st}>
-                        {REPORT_STATE_META[st].label}
+                        {getReportStateMeta(st).label}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1201,7 +1397,7 @@ export default function FindingsPage() {
                     <SelectItem value="all">{t("All verification states")}</SelectItem>
                     {VERIFICATION_STATUSES.map((st) => (
                       <SelectItem key={st} value={st}>
-                        {VERIFICATION_META[st].label}
+                        {getVerificationMeta(st)?.label ?? st}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1309,11 +1505,28 @@ export default function FindingsPage() {
                   <SelectContent>
                     {FINDING_REPORT_STATES.map((st) => (
                       <SelectItem key={st} value={st}>
-                        {REPORT_STATE_META[st].label}
+                        {getReportStateMeta(st).label}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkBusy}
+                  onClick={() => void applyBulkVerify()}
+                >
+                  <ShieldCheckIcon className="size-3.5" />
+                  {t("Run oracle")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkBusy}
+                  onClick={() => void applyBulkExportPlaybooks()}
+                >
+                  {t("Save to KB")}
+                </Button>
               </div>
             )}
             <Button size="sm" variant="outline" onClick={openExport}>

@@ -163,9 +163,15 @@ const (
 	FormatAntigravity    llm.Format = llm.FormatAntigravity
 	FormatClaudeCLI      llm.Format = llm.FormatClaudeCLI
 
-	DefaultOpenCodeZenBaseURL = "https://opencode.ai/zen/v1"
-	DefaultOpenCodeGoBaseURL  = "https://opencode.ai/zen/go/v1"
+	DefaultOpenCodeZenBaseURL    = "https://opencode.ai/zen/v1"
+	DefaultOpenCodeGoBaseURL     = "https://opencode.ai/zen/go/v1"
+	DefaultOpenCodeSessionHeader = "x-opencode-session"
 )
+
+func isOpenCodeEndpoint(format llm.Format, baseURL string) bool {
+	return format == FormatOpenCodeZen || format == FormatOpenCodeGo ||
+		strings.Contains(strings.ToLower(baseURL), "opencode.ai")
+}
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
@@ -671,10 +677,6 @@ func resolveMidStreamRetry(fn func() (int, time.Duration)) (retries int, backoff
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClientMode(c.Proxy, c.SessionHeaderKey, c.UserAgent, !c.Stream)
-	if err != nil {
-		return nil, err
-	}
 	wireFormat := c.Format
 	baseURL := c.BaseURL
 	apiKey := c.APIKey
@@ -733,6 +735,18 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(baseURL) == "" {
 			baseURL = llm.ClaudeCLIDefaultBaseURL
 		}
+	}
+	sessionHeaderKey := strings.TrimSpace(c.SessionHeaderKey)
+	fallbackSessionID := ""
+	if isOpenCodeEndpoint(c.Format, baseURL) {
+		if sessionHeaderKey == "" {
+			sessionHeaderKey = DefaultOpenCodeSessionHeader
+		}
+		fallbackSessionID = "artex-" + transcript.NewSessionID()
+	}
+	client, err := quotaAwareHTTPClientMode(c.Proxy, sessionHeaderKey, fallbackSessionID, c.UserAgent, !c.Stream)
+	if err != nil {
+		return nil, err
 	}
 	// OpenCode gateways authenticate Anthropic Messages routes with Bearer (Orb: takesBearerOnMessages).
 	if wireFormat == llm.FormatAnthropic && strings.Contains(strings.ToLower(baseURL), "opencode.ai") {
@@ -836,7 +850,8 @@ type quotaAwareTransport struct {
 	// sessionHeaderKey, when non-empty, is the HTTP header name each request
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
-	sessionHeaderKey string
+	sessionHeaderKey  string
+	fallbackSessionID string
 	// userAgent, when non-empty, is set as the User-Agent header on every request.
 	// Empty leaves the default UA untouched. See Config.UserAgent.
 	userAgent string
@@ -846,9 +861,14 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
-	// a session-keyed prompt cache wants. Skipped when no session id is present.
+	// a session-keyed prompt cache wants. Skipped when no session id is present
+	// unless the endpoint requires a fallback session id (e.g. OpenCode).
 	if t.sessionHeaderKey != "" {
-		if sid := transcript.SessionHeaderIDFrom(req.Context()); sid != "" {
+		sid := transcript.SessionHeaderIDFrom(req.Context())
+		if sid == "" {
+			sid = t.fallbackSessionID
+		}
+		if sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}
@@ -969,15 +989,20 @@ func sharedLLMTransportMode(proxy string, nonStreaming bool) (*http.Transport, e
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
-	return quotaAwareHTTPClientMode(proxy, sessionHeaderKey, userAgent, false)
+	return quotaAwareHTTPClientMode(proxy, sessionHeaderKey, "", userAgent, false)
 }
 
-func quotaAwareHTTPClientMode(proxy, sessionHeaderKey, userAgent string, nonStreaming bool) (*http.Client, error) {
+func quotaAwareHTTPClientMode(proxy, sessionHeaderKey, fallbackSessionID, userAgent string, nonStreaming bool) (*http.Client, error) {
 	transport, err := sharedLLMTransportMode(proxy, nonStreaming)
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{
+		base:              transport,
+		sessionHeaderKey:  strings.TrimSpace(sessionHeaderKey),
+		fallbackSessionID: strings.TrimSpace(fallbackSessionID),
+		userAgent:         strings.TrimSpace(userAgent),
+	}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings

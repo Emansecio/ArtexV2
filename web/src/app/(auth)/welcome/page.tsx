@@ -548,7 +548,7 @@ export default function WelcomePage() {
                   <Label htmlFor="w-operator">{t("Operator name")}</Label>
                   <Input
                     id="w-operator"
-                    placeholder={t("e.g. Thiago")}
+                    placeholder={t("e.g. Alex")}
                     value={prefs.operatorName}
                     onChange={(e) => updatePrefs({ operatorName: e.target.value })}
                   />

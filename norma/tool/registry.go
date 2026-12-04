@@ -34,6 +34,14 @@ func (r *Registry) Get(name string) (CoreTool, bool) {
 	return t, ok
 }
 
+// Names returns all registered tool names in registration order.
+func (r *Registry) Names() []string {
+	if r == nil {
+		return nil
+	}
+	return append([]string(nil), r.order...)
+}
+
 // List returns all tools in registration order.
 func (r *Registry) List() []CoreTool {
 	if r == nil {

@@ -195,9 +195,11 @@ type Engine struct {
 	stamped              sync.Map      // taskID -> bool, whether first_run_at has been stamped (once per process)
 	inflight             sync.Map      // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (for drain)
 	coordStarted         sync.Map      // taskID -> *byte, unique token for the active deadline coordinator (deduplicated across Run/reload)
-	budgets              sync.Map      // taskID -> *agent.BudgetLedger, run budget meter (nil = no budget configured; see engine_budget.go)
-	deadlinePollOverride      time.Duration // test seam: overrides deadlinePollInterval when > 0
-	settlePlannerWaitOverride time.Duration // test seam: overrides settlePlannerWaitGrace when > 0
+	budgets                    sync.Map      // taskID -> *agent.BudgetLedger, run budget meter (nil = no budget configured; see engine_budget.go)
+	stopLossTokens             sync.Map      // taskID -> *atomic.Int64, live token spend for result-based stop-loss
+	deadlinePollOverride       time.Duration // test seam: overrides deadlinePollInterval when > 0
+	settlePlannerWaitOverride  time.Duration // test seam: overrides settlePlannerWaitGrace when > 0
+	stopLossDrainGraceOverride time.Duration // test seam: overrides stopLossDrainGrace when > 0
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -873,10 +875,15 @@ func plannerDebounceDuration() time.Duration {
 }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: plannerDebounceDuration(), bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: plannerDebounceDuration(), bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}, bootstrapping: map[string]chan struct{}{}}
+	if m != nil {
+		fn := e.stopLossTokenSpend
+		m.liveTokenSpendFn.Store(&fn)
+	}
+	return e
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -1485,6 +1492,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
 		e.ReconcileTaskWorkers(t)
+		e.startDeadlineCoordinator(ctx, t)
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
@@ -2237,6 +2245,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// Run budget (off by default): meter this run's calls; its effective budget is
 	// min(intent budget, task remaining above the wrap-up reserve).
 	workCtx, meter := e.budgetIntent(workCtx, t.ID)
+	var extra func(llm.Usage)
+	if meter != nil {
+		extra = meter.Record
+	}
+	workCtx = e.attachUsageSink(workCtx, t, extra)
 	// nudges deliberately sits outside the model_error rerun loop: the idle-turn rerun
 	// cap is a per-intent total, and one rerun round must not reset it back to zero.
 	hooks := steerHooks{

@@ -60,10 +60,11 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+	kbRefs map[int64]*kbRefRegistry
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}, kbRefs: map[int64]*kbRefRegistry{}}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -196,6 +197,47 @@ func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 		p.todos[expID] = s
 	}
 	return s
+}
+
+const maxPlannerKBRefEntries = 64
+
+func (p *Planner) kbRefsFor(expID int64) (*kbRefRegistry, bool) {
+	p.todoMu.Lock()
+	defer p.todoMu.Unlock()
+	if p.kbRefs == nil {
+		p.kbRefs = map[int64]*kbRefRegistry{}
+	}
+	r := p.kbRefs[expID]
+	if r != nil {
+		return r, false
+	}
+	if len(p.kbRefs) >= maxPlannerKBRefEntries {
+		var oldest int64
+		first := true
+		for id := range p.kbRefs {
+			if first || id < oldest {
+				oldest = id
+				first = false
+			}
+		}
+		if !first {
+			delete(p.kbRefs, oldest)
+		}
+	}
+	r = newKBRefRegistry()
+	p.kbRefs[expID] = r
+	return r, true
+}
+
+// ForgetExploration releases per-exploration in-memory planner state once an exploration completes.
+func (p *Planner) ForgetExploration(expID int64) {
+	if p == nil {
+		return
+	}
+	p.todoMu.Lock()
+	delete(p.kbRefs, expID)
+	delete(p.todos, expID)
+	p.todoMu.Unlock()
 }
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's
@@ -512,7 +554,7 @@ Task goal: {{.Goal}}
 
 **Decision flow for each wake**:
 
-1. **The full situation is attached below this prompt** (it IS the graph_overview return — no need to call it again): task (original title + goal/root node), asset counts, goals+states, open/running/recent_done intents, sites_without_endpoints (sites with no endpoints — a hint of possibly unexplored directions), facts (exploration-fact count, a different kind from findings), recent_facts ({id,summary,origin?,source?,confidence?}: origin is the writer recorded by the server, source is what the writer declared as the content's source).
+1. **The full situation is attached below this prompt** (it IS the graph_overview return — no need to call it again): task (original title + goal/root node), asset counts, goals+states, open/running/recent_done intents, sites_without_endpoints (sites with no endpoints — a hint of possibly unexplored directions), tech_kb_hints (when present, stack-matched kb_check_package / kb_search leads), facts (exploration-fact count, a different kind from findings), recent_facts ({id,summary,origin?,source?,confidence?}: origin is the writer recorded by the server, source is what the writer declared as the content's source).
    - **Scope**: exploration nodes (goals/intents/facts/findings) belong only to this task; **the asset graph is global and shared** (one copy across tasks; asset counts are global-in-scope, not task-private) — ignore assets unrelated to this task when they appear.
    - **Lineage**: every intent carries parents (upstream: which facts/intents it derived from) and yields (downstream: which facts/findings it produced); each recent_fact carries from_intent; use these to understand "which direction produced which facts, and whether they synthesize into a new direction".
    - **Negative/doubtful observations** ("port closed" / "not injectable" etc. in recent_facts) are a worker's observations, not verdicts: before trusting one, check evidence via node_detail(id) — treat the direction as tentatively sealed only when the evidence is solid, confidence=observed, and the means are exhausted; if evidence is missing, it's just "looks like it / probed only once", or confidence=inferred, treat it as [not yet proven] — if it's in scope and no other intent covers it, by default dispatch ONE re-examination intent to confirm or refute it (**at most one re-examination per negative direction**; if it stays negative after that with reasonable evidence, respect the conclusion and don't dispatch again).
@@ -627,7 +669,30 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
-	plannerTools := withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert) // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+	kbDedup := newKBReadDedup()
+	kbBudget := newKBCallBudget(resolveKBBudget(defaultPlannerKBBudget))
+	kbRefs, isNewKBRefs := p.kbRefsFor(ts.ID())
+	if isNewKBRefs {
+		if intents, ierr := ts.ListByKind(db.KindIntent, 200); ierr == nil && len(intents) > 0 {
+			var persisted []string
+			for _, in := range intents {
+				var ip struct {
+					KBRefs []string `json:"kb_refs"`
+				}
+				if json.Unmarshal(in.Payload, &ip) == nil && len(ip.KBRefs) > 0 {
+					persisted = append(persisted, ip.KBRefs...)
+				}
+			}
+			kbRefs.Seed(persisted)
+		}
+	}
+	tsx.SetKBEnabled(def.KnowledgeBaseGuidance != "")
+	if def.KnowledgeBaseGuidance != "" {
+		tsx.SetKBRefValidator(kbRefs.Allows)
+	} else {
+		delete(overview, "tech_kb_hints")
+	}
+	plannerTools := wrapKBTools(withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), kbDedup, kbBudget, kbRefs) // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
 	def = deferBuiltinTools(plannerTools, def, plannerDeferredBuiltins)
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
 	// [this round's user input] (see input below); the system prompt keeps only the
@@ -654,7 +719,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
 	if def.KnowledgeBaseGuidance != "" && !tc.Final {
-		situational += "\n\n[Offline Security Reference Library available]: Call mcp__secrag__kb_search (focus=\"bounty\"|\"whitebox\"|\"cloud\"|\"ad\"|\"cve\") or mcp__secrag__kb_lookup_cve to turn discovered technologies/endpoints into concrete, scope-compliant, non-duplicate verification intents."
+		situational += "\n\n[KB handoff]: When kb_search / kb_check_package / kb_lookup_cve surfaces useful sections for a new intent, attach up to 3 via kb_refs: [\"doc_id:section_id\"] on add_intent and briefly note the topic in summary."
 	}
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
@@ -676,6 +741,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	midRetries, midBackoff, midFixed := resolveMidStreamRetry(p.midStreamFn)
 	toolOutDir := TaskToolOutputDir(p.workDir, taskID, taskDir)
+	compCfg := compactionConfigWithSpill(p.compactionWindow(), toolOutDir)
+	attachKBCompactionResetWithBudget(compCfg, kbDedup, kbBudget)
 	opts := agentcore.Options{
 		Provider:               p.prov,
 		SummaryProvider:        p.summaryProv,
@@ -687,6 +754,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Tools:                  plannerTools,
 		DeferredTools:          def.Deferred,
 		UnlockSet:              def.Unlock,
+		DeferredSkillHints:     def.SkillHints,
 		DisableBackgroundTasks: false, // keep tool schemas stable across rounds for prompt-cache hits; pruned via plannerPruneHook
 		PermissionMode:         permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
@@ -707,7 +775,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		MaxToolOutputChars:    maxToolOutputChars(),
 		MaxTurns:              plannerEffectiveMaxTurns(p.maxTurns), // positive = explicit; 0 = defensive safety cap
 		MaxDuration:           maxDur,                               // 0 = unlimited; tighter of runTimeout and task deadline
-		Compaction:            compactionConfigWithSpill(p.compactionWindow(), toolOutDir),
+		Compaction:            compCfg,
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),
 		// Hitting [this round's] turn budget → the SDK runs wrap-up: land what this round

@@ -36,6 +36,8 @@ type FindingRetest struct {
 	ConversationID *int64          `json:"conversation_id"`
 	Status         string          `json:"status"`
 	Verdict        string          `json:"verdict"`
+	Mode           string          `json:"mode"`
+	OracleResult   json.RawMessage `json:"oracle_result,omitempty"`
 	Notes          string          `json:"notes"`
 	Snapshot       json.RawMessage `json:"snapshot,omitempty"`
 	Summary        string          `json:"summary"`
@@ -46,7 +48,16 @@ type FindingRetest struct {
 	FinishedAt     *time.Time      `json:"finished_at"`
 }
 
-const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at`
+// RetestFinishOutcome describes what FinishFindingRetestDetailed committed.
+type RetestFinishOutcome struct {
+	FindingID          int64
+	Mode               string
+	FinalStatus        string
+	Verdict            string
+	PromotedToVerified bool
+}
+
+const retestCols = `id, finding_id, conversation_id, status, verdict, COALESCE(mode,'manual'), COALESCE(oracle_result,'{}'::jsonb), notes, summary, evidence, error, created_at, started_at, finished_at`
 
 // ActiveFindingRetest is the small status payload polled by the findings list.
 // Finding IDs use the same string representation as the findings API.
@@ -77,11 +88,13 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context) ([]ActiveFindingRetes
 
 func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 	r := &FindingRetest{}
-	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
+	var oracleRaw []byte
+	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Mode, &oracleRaw, &r.Notes,
 		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	r.OracleResult = json.RawMessage(oracleRaw)
 	return r, err
 }
 
@@ -147,11 +160,115 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 }
 
 func (r *FindingRetest) InitialMessage() string {
+	if r.Mode == "auto_verify" {
+		msg := fmt.Sprintf("Automated blind verification for candidate vulnerability #%d. Call get_finding_retest_context to inspect only the claim, reproducer/evidence, bound traffic, oracle result, and scope constraints. Independently test reproduction against the live target and call record_finding_retest_result with verdict reproduced, false_positive, duplicate, or needs_review.", r.FindingID)
+		if r.Notes != "" {
+			msg += "\n\nVerification context:\n" + r.Notes
+		}
+		return msg
+	}
 	msg := fmt.Sprintf("Please retest vulnerability #%d. First call get_finding_retest_context to read the original evidence and constraints associated with this conversation, then perform targeted verification, and finally call record_finding_retest_result to save the conclusion.", r.FindingID)
 	if r.Notes != "" {
 		msg += "\n\nAdditional notes for this retest:\n" + r.Notes
 	}
 	return msg
+}
+
+// CreateAutoVerificationRun atomically opens an automated blind verification
+// conversation (mode='auto_verify') for findingID without passing worker reasoning/CoT.
+func (d *DB) CreateAutoVerificationRun(ctx context.Context, findingID int64, oracleJSON json.RawMessage, notes string) (*FindingRetest, *Conversation, bool, error) {
+	if len(oracleJSON) == 0 {
+		oracleJSON = json.RawMessage(`{}`)
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer tx.Rollback()
+
+	var title string
+	var snapshot []byte
+	// Blind snapshot intentionally includes only claim, summary, concrete evidence/PoC,
+	// assets (sealed auth preserved), traffic bindings summary, oracle output, and task constraints.
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), 'Uncategorized'),
+	jsonb_build_object(
+	 'finding', jsonb_build_object(
+	   'id', f.id,
+	   'task_id', f.task_id,
+	   'vulnclass', f.vulnclass,
+	   'name', f.name,
+	   'severity', f.severity,
+	   'summary', f.summary,
+	   'evidence', f.evidence,
+	   'counterevidence', COALESCE(f.counterevidence, ''),
+	   'confidence_rationale', COALESCE(f.confidence_rationale, ''),
+	   'asset_ids', f.asset_ids
+	 ),
+	 'oracle_result', $2::jsonb,
+	 'sibling_findings', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+	   'id', sf.id,
+	   'vulnclass', sf.vulnclass,
+	   'name', sf.name,
+	   'severity', sf.severity,
+	   'status', sf.status,
+	   'verification_status', sf.verification_status
+	 ) ORDER BY sf.id DESC) FROM (
+	   SELECT id, vulnclass, name, severity, status, verification_status
+	   FROM findings
+	   WHERE task_id = f.task_id AND id <> f.id AND f.task_id IS NOT NULL
+	   ORDER BY id DESC LIMIT 30
+	 ) sf), '[]'::jsonb),
+	 'traffic_bindings', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+	   'role', b.role,
+	   'note', b.note,
+	   'snapshot_id', b.snapshot_id,
+	   'method', s.method,
+	   'url', s.url,
+	   'status', s.status,
+	   'content_type', s.content_type
+	 ) ORDER BY b.position, b.id) FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=f.id), '[]'::jsonb),
+	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE a.id IN (
+		SELECT elem::bigint
+		FROM jsonb_array_elements_text(
+			CASE WHEN jsonb_typeof(f.asset_ids)='array' THEN f.asset_ids ELSE '[]'::jsonb END
+		) AS elem
+		WHERE elem ~ '^[0-9]+$'
+	 )), '[]'::jsonb),
+	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
+	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID, string(oracleJSON)).Scan(&title, &snapshot)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	r, err := scanRetest(tx.QueryRowContext(ctx, `SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 AND status IN ('pending','running')`, findingID))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if r != nil {
+		return r, nil, false, nil
+	}
+	if runes := []rune(title); len(runes) > 100 {
+		title = string(runes[:100])
+	}
+	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title,target_gate) VALUES ($1,$2,
+	COALESCE((SELECT t.target_gate FROM findings f JOIN tasks t ON t.id=f.task_id WHERE f.id=$3), false)) RETURNING `+convCols,
+		FindingRetestAgentKey, fmt.Sprintf("Verify #%d · %s", findingID, title), findingID))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,mode,oracle_result,notes,snapshot) VALUES ($1,$2,'auto_verify',$3::jsonb,$4,$5) RETURNING `+retestCols,
+		findingID, c.ID, string(oracleJSON), strings.TrimSpace(notes), snapshot))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	msg := r.InitialMessage()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO conversation_activities(conversation_id,worker,kind,summary,detail) VALUES ($1,$2,'user',$3,$4)`,
+		c.ID, FindingRetestAgentKey, fmt.Sprintf("Verify candidate vulnerability #%d", findingID), msg); err != nil {
+		return nil, nil, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, nil, false, err
+	}
+	return r, &c, true, nil
 }
 
 func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
@@ -325,9 +442,27 @@ func sealRetestSnapshotAuth(raw json.RawMessage, box *secretBox) (json.RawMessag
 // and every later retest launch is deduped against a run that is not happening,
 // with only a process restart (RecoverFindingRetests) able to clear it.
 func (d *DB) FailPendingRetestForConversation(conversationID int64, reason string) error {
-	_, err := d.Exec(`UPDATE finding_retests SET status='failed', error=$2, finished_at=now()
-		WHERE conversation_id=$1 AND status IN ('pending','running')`, conversationID, reason)
-	return err
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	note := "automated verification failed to start; manual review required"
+	if strings.TrimSpace(reason) != "" {
+		note = truncateRunes(strings.TrimSpace(reason), retestNoteSummaryRunes)
+	}
+	_, err = tx.Exec(`
+WITH failed AS (
+	UPDATE finding_retests SET status='failed', error=$2, finished_at=now()
+	WHERE conversation_id=$1 AND status IN ('pending','running')
+	RETURNING finding_id
+)
+UPDATE findings SET verification_status='needs_review', verification_note=$3
+WHERE id IN (SELECT finding_id FROM failed) AND verification_status='candidate'`, conversationID, reason, note)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
@@ -342,8 +477,10 @@ func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
 // RecordFindingRetestResult never accepts a finding ID: ownership comes from the
 // runtime conversation. Identical retries are safe; a second verdict is refused.
 func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
-	if verdict != "reproduced" && verdict != "fixed" && verdict != "inconclusive" {
-		return errors.New("verdict must be reproduced / fixed / inconclusive")
+	switch verdict {
+	case "reproduced", "fixed", "inconclusive", "false_positive", "duplicate", "needs_review":
+	default:
+		return errors.New("verdict must be reproduced / fixed / inconclusive / false_positive / duplicate / needs_review")
 	}
 	summary, evidence = strings.TrimSpace(summary), strings.TrimSpace(evidence)
 	if summary == "" || evidence == "" {
@@ -367,76 +504,185 @@ func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64
 
 // FinishFindingRetest seals the result. Cancellation/failure takes precedence
 // over a staged verdict so an interrupted test cannot appear successfully fixed.
-// Only a newly completed fixed verdict updates triage, in the same transaction.
 func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
+	_, err := d.FinishFindingRetestDetailed(id, status, reason)
+	return err
+}
+
+// FinishFindingRetestDetailed seals the retest/verification run and returns the
+// transition outcome so callers can trigger reporter and notifications cleanly.
+func (d *DB) FinishFindingRetestDetailed(id int64, status, reason string) (RetestFinishOutcome, error) {
+	var out RetestFinishOutcome
 	if status != "completed" && status != "failed" && status != "stopped" {
-		return errors.New("invalid terminal retest status")
+		return out, errors.New("invalid terminal retest status")
 	}
 	tx, err := d.Begin()
 	if err != nil {
-		return err
+		return out, err
 	}
 	defer tx.Rollback()
 	// Lock the finding before the retest, matching creation and cascading deletion.
-	var findingID int64
-	err = tx.QueryRow(`SELECT f.id FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(&findingID)
+	var (
+		findingID                          int64
+		taskID                             sql.NullInt64
+		vulnclass, name, severity, summary string
+		assetIDs                           []byte
+		curStatus, curVerifStatus          string
+	)
+	err = tx.QueryRow(`SELECT f.id, f.task_id, f.vulnclass, f.name, f.severity, f.summary, f.asset_ids, COALESCE(f.status,'pending'), COALESCE(f.verification_status,'unverified')
+		FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(
+		&findingID, &taskID, &vulnclass, &name, &severity, &summary, &assetIDs, &curStatus, &curVerifStatus)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil // Finding/retest already deleted.
+		return out, nil // Finding/retest already deleted.
 	}
 	if err != nil {
-		return err
+		return out, err
 	}
-	var finalStatus, verdict, summary string
+	out.FindingID = findingID
+	var finalStatus, verdict, rtSummary, mode string
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
 	error=CASE WHEN $2='completed' AND verdict='' THEN 'Agent did not save the retest conclusion; please review the conversation and retest again' ELSE $3 END,
-	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict,summary`, id, status, reason).Scan(&finalStatus, &verdict, &summary)
+	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict,summary,COALESCE(mode,'manual')`, id, status, reason).Scan(&finalStatus, &verdict, &rtSummary, &mode)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil // A replay must not overwrite a later manual triage decision.
+		return RetestFinishOutcome{}, nil // A replay must not overwrite a later manual triage decision.
 	}
 	if err != nil {
-		return err
+		return out, err
 	}
-	// A completed reproduced/fixed retest is an independent proof: it upgrades the
-	// machine verification state, but only from unverified / not_assessed / blocked.
-	// A verified finding keeps its POE level and note. An inconclusive, failed or
-	// stopped retest never downgrades anything; its verdict stays in finding_retests.
-	// The human disposition (status) is not touched here.
-	if finalStatus == "completed" && (verdict == "reproduced" || verdict == "fixed") {
-		note := fmt.Sprintf("retest #%d: %s — %s", id, verdict, truncateRunes(summary, retestNoteSummaryRunes))
-		if _, err := tx.Exec(`UPDATE findings SET verification_status='verified', verification_note=$2
-			WHERE id=$1 AND verification_status IN ('unverified','not_assessed','blocked')`, findingID, note); err != nil {
-			return err
+	out.Mode = mode
+	out.FinalStatus = finalStatus
+	out.Verdict = verdict
+	bumpGraph := false
+
+	if finalStatus == "completed" {
+		switch verdict {
+		case "reproduced":
+			note := fmt.Sprintf("retest #%d: %s - %s", id, verdict, truncateRunes(rtSummary, retestNoteSummaryRunes))
+			q := `UPDATE findings SET verification_status='verified', verification_note=$2
+				WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`
+			if mode == "auto_verify" {
+				q = `UPDATE findings SET verification_status='verified', poe_level=GREATEST(poe_level, 3), verification_note=$2
+					WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`
+			}
+			res, uErr := tx.Exec(q, findingID, note)
+			if uErr != nil {
+				return out, uErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				if curVerifStatus == VerificationCandidate {
+					recordFindingCreatedNotificationTx(context.Background(), tx, findingID, taskID, vulnclass, name, severity, summary, assetIDs)
+				}
+				if mode == "auto_verify" || curVerifStatus == VerificationCandidate {
+					out.PromotedToVerified = true
+				}
+			}
+		case "fixed":
+			note := fmt.Sprintf("retest #%d: %s - %s", id, verdict, truncateRunes(rtSummary, retestNoteSummaryRunes))
+			if _, err := tx.Exec(`UPDATE findings SET verification_status='verified', verification_note=$2
+				WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`, findingID, note); err != nil {
+				return out, err
+			}
+			if _, _, changed, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
+				return out, err
+			} else if changed {
+				bumpGraph = true
+			}
+		case "false_positive":
+			note := fmt.Sprintf("verify #%d: false_positive - %s", id, truncateRunes(rtSummary, retestNoteSummaryRunes))
+			q := `UPDATE findings SET verification_status='false_positive', verification_note=$2 WHERE id=$1`
+			if mode == "auto_verify" {
+				q += ` AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`
+			}
+			res, uErr := tx.Exec(q, findingID, note)
+			if uErr != nil {
+				return out, uErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 && (curStatus == FindingPending || curStatus == FindingInProgress) {
+				if _, _, changed, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFalsePositive); err != nil {
+					return out, err
+				} else if changed {
+					bumpGraph = true
+				}
+			}
+		case "duplicate":
+			note := fmt.Sprintf("verify #%d: duplicate - %s", id, truncateRunes(rtSummary, retestNoteSummaryRunes))
+			q := `UPDATE findings SET verification_status='false_positive', verification_note=$2, report_state=CASE WHEN report_state='none' THEN 'duplicate' ELSE report_state END WHERE id=$1`
+			if mode == "auto_verify" {
+				q += ` AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`
+			}
+			res, uErr := tx.Exec(q, findingID, note)
+			if uErr != nil {
+				return out, uErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 && (curStatus == FindingPending || curStatus == FindingInProgress) {
+				if _, _, changed, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingDuplicate); err != nil {
+					return out, err
+				} else if changed {
+					bumpGraph = true
+				}
+			}
+		case "needs_review":
+			note := fmt.Sprintf("verify #%d: needs_review - %s", id, truncateRunes(rtSummary, retestNoteSummaryRunes))
+			if _, err := tx.Exec(`UPDATE findings SET verification_status='needs_review', verification_note=$2
+				WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, note); err != nil {
+				return out, err
+			}
+		case "inconclusive":
+			if mode == "auto_verify" || curVerifStatus == VerificationCandidate {
+				note := fmt.Sprintf("verify #%d: needs_review - %s", id, truncateRunes(rtSummary, retestNoteSummaryRunes))
+				if _, err := tx.Exec(`UPDATE findings SET verification_status='needs_review', verification_note=$2
+					WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, note); err != nil {
+					return out, err
+				}
+			}
 		}
-	}
-	if finalStatus == "completed" && verdict == "fixed" {
-		// Go through the notifying version, sharing the same semantics as a
-		// manual status change on the details page.
-		//
-		// This used to be a bare UPDATE: when a retest verdict was "Fixed" the
-		// status did change, but channels configured with on_status_change never
-		// got a push — the status changed silently in the UI and operators only
-		// found out by opening the platform. The status update and the push
-		// event must be persisted together; SetFindingStatusTx internally
-		// handles details like "do not register when the status is unchanged".
-		// context.Background() is used: this whole function is the old ctx-free
-		// style (d.Begin()/tx.QueryRow/tx.Exec) with no cancellation signal to
-		// pass; bolting on a ctx parameter would drag in server-side call sites
-		// and several tests, beyond the scope of this change.
-		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
-			return err
+	} else if mode == "auto_verify" || curVerifStatus == VerificationCandidate {
+		// Interrupted or failed verification must not leave a finding stuck in candidate.
+		note := "automated verification did not complete; manual review required"
+		if reason != "" {
+			note = truncateRunes(reason, retestNoteSummaryRunes)
 		}
+		_, _ = tx.Exec(`UPDATE findings SET verification_status='needs_review', verification_note=$2
+			WHERE id=$1 AND verification_status='candidate'`, findingID, note)
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return out, err
 	}
-	if finalStatus == "completed" && verdict == "fixed" {
+	if bumpGraph {
 		d.BumpGraphVersion()
 	}
-	return nil
+	return out, nil
 }
 
 func (d *DB) RecoverFindingRetests() error {
-	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='Server restarted; the retest was interrupted, please start it again', finished_at=now() WHERE status IN ('pending','running')`)
+	if _, err := d.Exec(`
+WITH stopped AS (
+	UPDATE finding_retests
+	   SET status='stopped',
+	       error='Server restarted; the retest was interrupted, please start it again',
+	       finished_at=now()
+	 WHERE status IN ('pending','running')
+	RETURNING finding_id, COALESCE(mode,'manual') AS mode
+)
+UPDATE findings f
+   SET verification_status='needs_review',
+       verification_note='server restarted during automated verification; manual review required'
+  FROM stopped s
+ WHERE f.id=s.finding_id AND s.mode='auto_verify' AND f.verification_status='candidate'`); err != nil {
+		return err
+	}
+	// Release any orphaned candidate findings whose in-memory oracle goroutine was
+	// interrupted by a server restart before creating a finding_retests row.
+	_, err := d.Exec(`
+UPDATE findings f
+   SET verification_status='needs_review',
+       verification_note='server restarted before automated verification completed; re-run verification or review manually'
+ WHERE f.verification_status='candidate'
+   AND f.created_at < now() - interval '60 seconds'
+   AND NOT EXISTS (
+       SELECT 1 FROM finding_retests r
+        WHERE r.finding_id = f.id AND r.status IN ('pending','running')
+   )`)
 	return err
 }

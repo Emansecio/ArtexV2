@@ -166,10 +166,12 @@ type ToolSet struct {
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
 	ownerNode int64
-	mu        sync.Mutex // protects GoalMet, Reason, and writes
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	mu         sync.Mutex // protects GoalMet, Reason, and writes
+	GoalMet    bool
+	Reason     string
+	writes     WriteCounts
+	kbRefAllow func(string) bool // optional validator restricting kb_refs to planner-observed KB IDs
+	kbDisabled bool              // true when secrag MCP is unavailable on this run
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -521,7 +523,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			// graph mutation counter (zero Postgres round-trips on cache hits).
 			if gv := t.ts.GraphVersion(); gv > 0 {
 				fp = fmt.Sprintf("gv:%d", gv)
-				cacheKey = fmt.Sprintf("%d:%d:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil)
+				cacheKey = fmt.Sprintf("%d:%d:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled)
 			}
 		}
 		if fp == "" {
@@ -530,7 +532,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				// The snapshot folds related-task overviews, so it must be keyed on
 				// the sources' fingerprints too — a source's writes have to bust it.
 				var kb strings.Builder
-				fmt.Fprintf(&kb, "%d:%d:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil)
+				fmt.Fprintf(&kb, "%d:%d:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled)
 				if serr == nil {
 					for _, src := range srcs {
 						sfp2, _ := src.Store.OverviewFingerprint()
@@ -596,6 +598,8 @@ func (t *ToolSet) computeGraphOverviewData(cacheKey, fp string) map[string]any {
 		hosts      []string
 		hasHosts   bool
 		creds      []map[string]any
+		passiveSig []db.PassiveSignal
+		techHints  []TechKBHint
 	)
 
 	sem := make(chan struct{}, 6)
@@ -692,7 +696,22 @@ func (t *ToolSet) computeGraphOverviewData(cacheKey, fp string) map[string]any {
 		})
 	}
 	run(func() { creds = t.taskCredentialOverview() })
+	if t.as != nil && t.taskID > 0 {
+		run(func() {
+			techHints = t.collectTaskTechKBHints()
+		})
+		if d := t.as.DB(); d != nil {
+			run(func() {
+				if sigs, err := d.ListTaskPassiveSignals(t.taskID, "medium", 15); err == nil {
+					passiveSig = sigs
+				}
+			})
+		}
+	}
 	wg.Wait()
+	if !t.kbDisabled && len(passiveSig) > 0 {
+		techHints = mergeTechKBHintsFromPassiveSignals(techHints, passiveSig)
+	}
 
 	out := map[string]any{}
 	gsum := make([]map[string]any, 0, len(goals))
@@ -837,6 +856,32 @@ func (t *ToolSet) computeGraphOverviewData(cacheKey, fp string) map[string]any {
 	if len(creds) > 0 {
 		out["task_credentials"] = creds
 		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	}
+	if len(passiveSig) > 0 {
+		ps := make([]map[string]any, 0, len(passiveSig))
+		for _, s := range passiveSig {
+			item := map[string]any{
+				"rule_id":      s.RuleID,
+				"severity":     s.Severity,
+				"category":     s.Category,
+				"host":         s.Host,
+				"method":       s.Method,
+				"url_template": s.URLTemplate,
+				"title":        s.Title,
+				"hit_count":    s.HitCount,
+			}
+			if s.EvidencePreview != "" {
+				item["evidence_preview"] = s.EvidencePreview
+			}
+			if s.ExchangeID != "" {
+				item["exchange_id"] = s.ExchangeID
+			}
+			ps = append(ps, item)
+		}
+		out["passive_signals"] = ps
+	}
+	if len(techHints) > 0 {
+		out["tech_kb_hints"] = techHints
 	}
 
 	if cacheKey != "" && len(related) == 0 {
@@ -1349,6 +1394,54 @@ type intentItem struct {
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
 	Mode      string            `json:"mode,omitempty"`
+	KBRefs    []string          `json:"kb_refs,omitempty"`
+}
+
+const maxIntentKBRefs = 3
+
+// normalizeKBRefs strictly validates optional planner KB references as
+// "<doc_id>:<section_id>" (doc_id > 0, section_id >= 0; bare "<doc_id>" normalizes
+// to "<doc_id>:0"), deduplicates in order, and caps to maxIntentKBRefs.
+func normalizeKBRefs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, maxIntentKBRefs)
+	out := make([]string, 0, min(len(raw), maxIntentKBRefs))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		docPart, secPart, hasColon := strings.Cut(s, ":")
+		if hasColon && strings.Contains(secPart, ":") {
+			continue
+		}
+		docID, err := strconv.ParseInt(docPart, 10, 64)
+		if err != nil || docID <= 0 {
+			continue
+		}
+		var secID int64
+		if hasColon {
+			secID, err = strconv.ParseInt(secPart, 10, 64)
+			if err != nil || secID < 0 {
+				continue
+			}
+		}
+		norm := fmt.Sprintf("%d:%d", docID, secID)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+		if len(out) >= maxIntentKBRefs {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // addOneIntent creates one intent node, links its upstream lineage, and returns the id.
@@ -1357,19 +1450,54 @@ type intentItem struct {
 // parent_ids empty for a top-level brand-new direction; it falls back to the origin
 // fact. This enforces at the creation path that "every intent links to a fact node and
 // is finding-driven rather than planned out of thin air".
+// SetKBRefValidator configures an optional allowlist predicate applied to
+// normalized kb_refs in add_intent so hallucinated doc/section IDs are dropped.
+func (t *ToolSet) SetKBRefValidator(fn func(string) bool) { t.kbRefAllow = fn }
+
+// SetKBEnabled controls whether graph_overview emits secrag tech KB hints.
+func (t *ToolSet) SetKBEnabled(enabled bool) { t.kbDisabled = !enabled }
+
+func filterKBRefs(refs []string, allow func(string) bool) []string {
+	kept, _ := filterKBRefsWithDropped(refs, allow)
+	return kept
+}
+
+func filterKBRefsWithDropped(refs []string, allow func(string) bool) (kept, dropped []string) {
+	if len(refs) == 0 || allow == nil {
+		return refs, nil
+	}
+	kept = make([]string, 0, len(refs))
+	for _, r := range refs {
+		if allow(r) {
+			kept = append(kept, r)
+		} else {
+			dropped = append(dropped, r)
+		}
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	return kept, dropped
+}
+
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
+	id, _, err := t.addOneIntentWithWarnings(it)
+	return id, err
+}
+
+func (t *ToolSet) addOneIntentWithWarnings(it intentItem) (int64, []string, error) {
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary must not be empty")
+		return 0, nil, fmt.Errorf("summary must not be empty")
 	}
 	// Validate anchors first (before creating the node, so a bad anchor leaves no orphan intent).
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
 		n, err := t.ts.GetNodeWithSources(pidv)
 		if err != nil || n == nil {
-			return 0, fmt.Errorf("parent_id %d does not exist in this task or directly related tasks: parent_ids must be ids of existing [fact/finding] nodes; leave parent_ids empty for a top-level brand-new direction", pidv)
+			return 0, nil, fmt.Errorf("parent_id %d does not exist in this task or directly related tasks: parent_ids must be ids of existing [fact/finding] nodes; leave parent_ids empty for a top-level brand-new direction", pidv)
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
-			return 0, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: intents can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; leave parent_ids empty for a top-level brand-new direction", pidv, n.Kind)
+			return 0, nil, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: intents can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; leave parent_ids empty for a top-level brand-new direction", pidv, n.Kind)
 		}
 	}
 	priority := it.Priority
@@ -1382,7 +1510,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
 		if err != nil {
-			return 0, fmt.Errorf("asset interception check failed: %w", err)
+			return 0, nil, fmt.Errorf("asset interception check failed: %w", err)
 		}
 		if len(hits) > 0 {
 			var b strings.Builder
@@ -1390,7 +1518,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			for _, h := range hits {
 				fmt.Fprintf(&b, "\n - %s", h.Describe())
 			}
-			return 0, fmt.Errorf("%s", b.String())
+			return 0, nil, fmt.Errorf("%s", b.String())
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
@@ -1400,9 +1528,13 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if mode := NormalizeIntentMode(it.Mode); mode != "" {
 		payload["mode"] = mode
 	}
+	kbRefs, droppedKBRefs := filterKBRefsWithDropped(normalizeKBRefs(it.KBRefs), t.kbRefAllow)
+	if len(kbRefs) > 0 {
+		payload["kb_refs"] = kbRefs
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
@@ -1417,19 +1549,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
 		}
 	}
-	return id, nil
+	return id, droppedKBRefs, nil
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore, verify, or assess.\n"+
 		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority/mode). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority/mode/kb_refs). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction evaluates (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global discovery with truly no concrete target assets."},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new discovery direction (it is automatically attached to the task's origin fact)."},
 			"priority":   intp("priority 0-10, default 5"),
 			"mode":       str("optional capability profile: static_analysis | passive_discovery | active_verification | reporting (omit for active_verification)"),
+			"kb_refs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional list of up to 3 secrag KB references (\"doc_id:section_id\") already discovered by the planner so the worker can read them directly via kb_read_section"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1445,15 +1578,19 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			kbWarnings := map[string]string{}
 			createdAny := false
 			for i, it := range items {
-				id, err := t.addOneIntent(it)
+				id, droppedKBRefs, err := t.addOneIntentWithWarnings(it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
 				createdAny = true
+				if len(droppedKBRefs) > 0 {
+					kbWarnings[strconv.Itoa(i)] = "ignored unobserved kb_refs: " + strings.Join(droppedKBRefs, ", ") + " (query secrag first so doc_id:section_id refs are observed)"
+				}
 			}
 
 			// A human drops an intent directly via the main agent → if the task is done
@@ -1474,11 +1611,17 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
+				if warn := kbWarnings["0"]; warn != "" {
+					return actool.Text(fmt.Sprintf("intent created: %d (warning: %s)", ids[0], warn)), nil
+				}
 				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			if len(kbWarnings) > 0 {
+				out["kb_ref_warnings"] = kbWarnings
 			}
 			return jsonResult(out)
 		})
@@ -1636,7 +1779,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		if len(refs) == 0 && len(strings.TrimSpace(a.Evidence)) < 20 {
+			return actool.Errorf("report_finding rejected: evidence must include concrete proof/reproducer (>= 20 chars) or non-empty traffic_refs"), nil
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale, InitialVerificationStatus: db.VerificationCandidate}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)

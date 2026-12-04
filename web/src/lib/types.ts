@@ -13,6 +13,20 @@ export interface EngagementCharter {
   objectives?: string[];
 }
 
+export interface TaskStopLoss {
+  enabled: boolean;
+  seconds: number;
+  tokens: number;
+  min_findings: number;
+  min_severity: "" | "low" | "medium" | "high" | "critical";
+  require_verified: boolean;
+  action: "stop" | "pause";
+  base_seconds: number;
+  base_tokens: number;
+  checked_at?: string;
+  trigger_metric?: string;
+}
+
 export interface Task {
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
@@ -23,6 +37,10 @@ export interface Task {
   description: string;
   goal: string;
   status: TaskStatus;
+  end_reason?: string;
+  timeout_seconds?: number;
+  active_run_seconds?: number;
+  stop_loss?: TaskStopLoss;
   created_at: string;
   created_unix?: number; // created_at as unix seconds (run-duration calc)
   completed_at?: string; // RFC3339 finish time (done/failed); "" if unfinished
@@ -497,7 +515,26 @@ export type FindingStatus =
 
 // Verification status (S1): the automated proof-of-exploitation outcome, distinct from the
 // human triage status above. "blocked" is produced by no path yet but is displayed when present.
-export type VerificationStatus = "verified" | "unverified" | "blocked" | "not_assessed" | "false_positive";
+export type VerificationStatus =
+  | "verified"
+  | "unverified"
+  | "blocked"
+  | "not_assessed"
+  | "false_positive"
+  | "candidate"
+  | "needs_review";
+
+export interface OracleResult {
+  class?: string;
+  oracle?: string;
+  verdict?: string;
+  poe_level?: number;
+  summary?: string;
+  details?: string;
+  controls_used?: number;
+  auth_stale?: boolean;
+  duration_ms?: number;
+}
 
 // Report stage after triage: a finding can be confirmed and submitted at the same time.
 export type FindingReportState = "none" | "submitted" | "accepted" | "rejected" | "duplicate";
@@ -517,6 +554,7 @@ export interface Finding {
   poe_level?: number; // proof-of-exploitation level (3 or 4 when verified); 0 = none declared
   verification_status?: VerificationStatus; // automated verification outcome (S1)
   verification_note?: string; // why the status was reached; empty when verified
+  oracle_result?: OracleResult | null; // deterministic class oracle evidence when executed
   counterevidence?: string; // what was tested and did not work; optional, omitted when empty
   confidence_rationale?: string; // why the conclusion holds; optional, omitted when empty
   id: string;
@@ -537,6 +575,9 @@ export interface Finding {
   inherited?: boolean;
   assets?: FindingAsset[];
   ts: string;
+  playbook_doc_id?: number;
+  playbook_exported_at?: string;
+  playbook_content_hash?: string;
 }
 
 // FindingsPage is the server-side paginated response of the findings list.
@@ -585,8 +626,34 @@ export interface FindingStats {
   high: number;
   medium: number;
   low: number;
+  verified?: number;
+  candidate?: number;
+  needs_review?: number;
+  unverified?: number;
+  false_positive?: number;
   vulnclasses: string[];
   tasks: FindingTaskOption[];
+}
+
+export interface FindingVerifyResult {
+  finding?: Finding;
+  oracle?: OracleResult | null;
+  retest_queued?: boolean;
+  mode?: string;
+}
+
+export interface BulkVerifyResult {
+  verified: number;
+  needs_review: number;
+  false_positive: number;
+  failed: number;
+  results: {
+    id: number;
+    ok: boolean;
+    verification_status?: VerificationStatus;
+    verdict?: string;
+    error?: string;
+  }[];
 }
 
 // FindingTaskOption is one entry of the findings page's "by task" filter dropdown: tasks
@@ -606,6 +673,7 @@ export interface FindingQuery {
   status?: "all" | FindingStatus;
   reportState?: "all" | FindingReportState;
   verificationStatus?: "all" | VerificationStatus;
+  excludeQuarantined?: boolean;
   vulnclass?: string;
   task?: string; // task id; "all"/empty = no task filter
   query?: string;
@@ -755,8 +823,10 @@ export interface FindingRetest {
   id: number;
   finding_id: number;
   conversation_id: number | null;
+  mode?: "manual" | "auto_verify" | string;
+  oracle_result?: OracleResult | null;
   status: "pending" | "running" | "completed" | "failed" | "stopped";
-  verdict: "" | "reproduced" | "fixed" | "inconclusive";
+  verdict: "" | "reproduced" | "fixed" | "inconclusive" | "false_positive" | "duplicate" | "needs_review";
   notes: string;
   summary: string;
   evidence: string;
@@ -815,6 +885,58 @@ export interface SessionTokenUsage {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+}
+
+export interface TaskKBTelemetry {
+  total_calls: number;
+  by_tool: { tool: string; calls: number }[];
+  by_worker: { worker: string; calls: number }[];
+  top_sources: { source: string; hits: number }[];
+  findings_with_kb: number;
+  total_findings: number;
+}
+
+export interface ExportFindingPlaybookOptions {
+  dry_run?: boolean;
+  title?: string;
+  category?: string;
+  tags?: string[];
+  markdown?: string;
+  force?: boolean;
+}
+
+export interface ExportFindingPlaybookResult {
+  ok: boolean;
+  dry_run?: boolean;
+  doc_id?: number;
+  title: string;
+  category: string;
+  chunks?: number;
+  unchanged?: boolean;
+  sanitized_preview?: string;
+  markdown?: string;
+  tags?: string[];
+  warnings?: string[];
+  already_exported?: boolean;
+  playbook_doc_id?: number | null;
+  playbook_exported_at?: string;
+  playbook_content_hash?: string;
+}
+
+export interface BulkExportPlaybooksResult {
+  ok: boolean;
+  exported: number;
+  unchanged: number;
+  skipped: number;
+  failed: number;
+  results: {
+    id: number;
+    ok: boolean;
+    status: string;
+    doc_id?: number;
+    unchanged?: boolean;
+    error?: string;
+  }[];
 }
 
 export interface BatchControlItem {
@@ -1072,6 +1194,13 @@ export interface Settings {
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
   // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
   noise_profile?: NoiseProfileName;
+  // Global defaults for result-based stop-loss.
+  stop_loss_seconds?: number;
+  stop_loss_tokens?: number;
+  stop_loss_min_findings?: number;
+  stop_loss_min_severity?: string;
+  stop_loss_require_verified?: boolean;
+  stop_loss_action?: string;
 }
 
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
@@ -1383,6 +1512,25 @@ export interface AgentDetail {
 }
 
 // ---- MCP ----
+export interface MCPRuntimeStatus {
+  state: "connected" | "idle" | "circuit_open" | "half_open" | "error";
+  circuit_state: "closed" | "open" | "half_open";
+  retry_after_ms: number;
+  consecutive_failures: number;
+  in_flight: number;
+  total_calls: number;
+  error_count: number;
+  timeout_count: number;
+  reconnects: number;
+  p50_ms: number;
+  p95_ms: number;
+  last_latency_ms: number;
+  last_error?: string;
+  last_error_at?: string;
+  protocol?: string;
+  instructions?: string;
+}
+
 export interface MCPServer {
   id: number;
   name: string;
@@ -1393,16 +1541,43 @@ export interface MCPServer {
   url?: string;
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
-  timeout_seconds?: number; // http/sse: per-request timeout in seconds (default 120)
+  timeout_seconds?: number; // per-request timeout in seconds (default 120)
   last_connect_at?: string | null; // last connect attempt (ISO time)
   last_connect_ok?: boolean | null; // outcome of the last connect attempt
   last_connect_err?: string | null; // failure reason when last_connect_ok is false
+  instructions?: string;
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  runtime?: MCPRuntimeStatus;
+}
+
+export interface MCPToolAnnotations {
+  readOnlyHint?: boolean;
+  idempotentHint?: boolean;
+  destructiveHint?: boolean;
 }
 
 export interface MCPTool {
   name: string;
   description: string;
+  input_schema?: Record<string, unknown>;
+  annotations?: MCPToolAnnotations;
+}
+
+export interface MCPTestResult {
+  ok: boolean;
+  latency_ms: number;
+  protocol?: string;
+  instructions?: string;
+  tool_count: number;
+  tools?: MCPTool[];
+  error?: string;
+  runtime?: MCPRuntimeStatus;
+}
+
+export interface MCPCallResult {
+  output: string;
+  is_error: boolean;
+  duration_ms: number;
 }
 
 // ---- Skills ----

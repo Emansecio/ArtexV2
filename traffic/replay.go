@@ -38,14 +38,23 @@ const (
 	replayNonceHeader = "X-ARTEX-Replay-Nonce"
 )
 
-// replayNonces holds live single-use nonces for in-flight Replay calls that
-// bypass capture rewrite rules (ApplyRules == false).
+// replayNonceEntry stores per-nonce metadata for an in-flight Replay call.
+type replayNonceEntry struct {
+	bypassRules bool
+	taskID      string
+}
+
+// replayNonces holds live single-use nonces for in-flight Replay calls.
 var replayNonces struct {
 	mu   sync.Mutex
-	live map[string]struct{}
+	live map[string]replayNonceEntry
 }
 
 func registerReplayNonce() (string, error) {
+	return registerReplayNonceWithMeta(true, "")
+}
+
+func registerReplayNonceWithMeta(bypassRules bool, taskID string) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("replay nonce: %w", err)
@@ -53,9 +62,12 @@ func registerReplayNonce() (string, error) {
 	nonce := hex.EncodeToString(raw[:])
 	replayNonces.mu.Lock()
 	if replayNonces.live == nil {
-		replayNonces.live = map[string]struct{}{}
+		replayNonces.live = map[string]replayNonceEntry{}
 	}
-	replayNonces.live[nonce] = struct{}{}
+	replayNonces.live[nonce] = replayNonceEntry{
+		bypassRules: bypassRules,
+		taskID:      sanitizeTaskIDAttr(taskID),
+	}
 	replayNonces.mu.Unlock()
 	return nonce, nil
 }
@@ -67,16 +79,21 @@ func deleteReplayNonce(nonce string) {
 }
 
 func consumeReplayNonce(nonce string) bool {
+	_, ok := consumeReplayNonceMeta(nonce)
+	return ok
+}
+
+func consumeReplayNonceMeta(nonce string) (replayNonceEntry, bool) {
 	if nonce == "" {
-		return false
+		return replayNonceEntry{}, false
 	}
 	replayNonces.mu.Lock()
-	_, ok := replayNonces.live[nonce]
+	entry, ok := replayNonces.live[nonce]
 	if ok {
 		delete(replayNonces.live, nonce)
 	}
 	replayNonces.mu.Unlock()
-	return ok
+	return entry, ok
 }
 
 func replayNonceCount() int {
@@ -101,11 +118,15 @@ type ReplayHeader struct {
 
 // ReplayRequest is the edited request to send.
 type ReplayRequest struct {
-	Method     string
-	URL        string
-	Headers    []ReplayHeader
-	Body       []byte
-	ApplyRules bool
+	Method        string
+	URL           string
+	Headers       []ReplayHeader
+	Body          []byte
+	ApplyRules    bool
+	EnforceSafety bool
+	TaskID        string
+	RefreshCSRF   bool
+	CSRFSourceURL string
 }
 
 // ReplayResult is the response as received by the client side of the proxy.
@@ -114,11 +135,13 @@ type ReplayResult struct {
 	// Headers are the response headers, keys sorted, every value kept.
 	Headers    []ReplayHeader
 	Raw        string // status line, headers and (possibly truncated) body
+	Body       []byte `json:"-"`
 	DurationMS int64
 	Truncated  bool // the body exceeded maxReplayResponse and was cut
 	// Recorded reports whether the proxy records this exchange: false for an
 	// https host the proxy tunnels without interception (passthrough).
-	Recorded bool
+	Recorded  bool
+	AuthStale bool
 }
 
 // replayDropped are the headers the client must not send as given: hop-by-hop
@@ -203,6 +226,15 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	if len(req.Headers) > maxReplayHeaders {
 		return ReplayResult{}, replayInvalid("%d headers, over the limit of %d", len(req.Headers), maxReplayHeaders)
 	}
+	if req.EnforceSafety {
+		safety := ClassifyReplaySafety(method, target.String(), req.Headers, req.Body, nil)
+		if !safety.Safe {
+			return ReplayResult{}, fmt.Errorf("%w: %s", ErrReplayUnsafe, safety.Reason)
+		}
+	}
+	if req.RefreshCSRF {
+		req = t.refreshReplayCSRF(ctx, req)
+	}
 
 	// Headers named in Connection are hop-by-hop too (RFC 9110 §7.6.1).
 	connectionNamed := map[string]bool{}
@@ -275,8 +307,8 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		httpReq.Host = host
 	}
 
-	if !req.ApplyRules && t.replayRecorded(target.Scheme, target.Host) {
-		nonce, err := registerReplayNonce()
+	if t.replayRecorded(target.Scheme, target.Host) {
+		nonce, err := registerReplayNonceWithMeta(!req.ApplyRules, req.TaskID)
 		if err != nil {
 			return ReplayResult{}, err
 		}
@@ -311,6 +343,8 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		data = data[:maxReplayResponse]
 		res.Truncated = true
 	}
+	res.Body = append([]byte(nil), data...)
+	res.AuthStale = IsAuthStale(res.Status, res.Headers, data)
 	res.DurationMS = time.Since(start).Milliseconds()
 	res.Raw = fmt.Sprintf("%s %s\n%s\n%s", resp.Proto, resp.Status, headerLines(resp.Header), data)
 	return res, nil

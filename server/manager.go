@@ -41,9 +41,17 @@ type Task struct {
 	PinnedAt     int64  `json:"pinned_at,omitempty"`
 	Description  string `json:"description"`
 	Goal         string `json:"goal"`
-	CreatedAt    int64  `json:"created_at"`
-	CompletedAt  int64  `json:"completed_at,omitempty"` // unix seconds when a terminal state was reached; 0 = not finished
-	Paused       bool   `json:"paused"`
+	CreatedAt             int64                  `json:"created_at"`
+	CompletedAt           int64                  `json:"completed_at,omitempty"` // unix seconds when a terminal state was reached; 0 = not finished
+	EndReason             string                 `json:"end_reason,omitempty"`
+	ActiveRunSeconds      int64                  `json:"active_run_seconds"`
+	RunSegmentStartedAt   int64                  `json:"run_segment_started_at,omitempty"`
+	StopLoss              pgdb.StopLossConfig    `json:"stop_loss"`
+	StopLossBaseSeconds   int64                  `json:"stop_loss_base_seconds"`
+	StopLossBaseTokens    int64                  `json:"stop_loss_base_tokens"`
+	StopLossCheckedAt     int64                  `json:"stop_loss_checked_at,omitempty"`
+	StopLossTriggerMetric string                 `json:"stop_loss_trigger_metric,omitempty"`
+	Paused                bool                   `json:"paused"`
 	Queued       bool   `json:"queued"` // parked by the concurrency cap, waiting for a free slot to auto-start; true = not started yet
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
@@ -78,6 +86,8 @@ type Task struct {
 	Guard                *guard.Guard           `json:"-"`
 	TargetGuard          *guard.Guard           `json:"-"` // planner and main-agent hooks: target gate only
 	notify               chan struct{}
+	stopLossWakeMu       sync.Mutex
+	stopLossWake         chan struct{}
 	wakeMu               sync.Mutex
 	wakeCh               chan struct{}
 	lifecycleMu          sync.RWMutex
@@ -135,22 +145,67 @@ func (t *Task) clearGoalsGate(ch <-chan struct{}) {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
-	Name          string
-	PinnedAt      int64
-	ParentRef     string
-	PlanQuietMode bool
-	Status        string
-	Paused        bool
-	Queued        bool
-	QueuedAt      int64
-	QueueMode     string
-	CompletedAt   int64
-	FirstRunAt    int64
-	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
+	Name                  string
+	PinnedAt              int64
+	ParentRef             string
+	PlanQuietMode         bool
+	Status                string
+	EndReason             string
+	ActiveRunSeconds      int64
+	RunSegmentStartedAt   int64
+	StopLoss              pgdb.StopLossConfig
+	StopLossBaseSeconds   int64
+	StopLossBaseTokens    int64
+	StopLossCheckedAt     int64
+	StopLossTriggerMetric string
+	Paused                bool
+	Queued                bool
+	QueuedAt              int64
+	QueueMode             string
+	CompletedAt           int64
+	FirstRunAt            int64
+	DeadlineAt            int64
+	SourceTaskIDs         []int64
+	CompanyIDs            []int64
+	CategoryID            *int64
+	CategoryName          string
+}
+
+func (s taskLifecycleState) activeRunSecondsAt(nowUnix int64) int64 {
+	total := s.ActiveRunSeconds
+	if !s.Paused && !s.Queued && s.RunSegmentStartedAt > 0 && nowUnix > s.RunSegmentStartedAt {
+		total += nowUnix - s.RunSegmentStartedAt
+	}
+	return total
+}
+
+func (t *Task) ensureStopLossWake() chan struct{} {
+	t.stopLossWakeMu.Lock()
+	defer t.stopLossWakeMu.Unlock()
+	if t.stopLossWake == nil {
+		t.stopLossWake = make(chan struct{}, 1)
+	}
+	return t.stopLossWake
+}
+
+func (t *Task) stopLossWakeChan() <-chan struct{} {
+	if t == nil {
+		return nil
+	}
+	return t.ensureStopLossWake()
+}
+
+// WakeStopLoss signals the deadline coordinator that the live token spend
+// or stop-loss configuration changed. Safe to call on hot paths.
+func (t *Task) WakeStopLoss() {
+	if t == nil {
+		return
+	}
+	ch := t.ensureStopLossWake()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -164,22 +219,30 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:          t.Name,
-		PinnedAt:      t.PinnedAt,
-		ParentRef:     t.ParentRef,
-		PlanQuietMode: t.PlanQuietMode,
-		Status:        t.Status,
-		Paused:        t.Paused,
-		Queued:        t.Queued,
-		QueuedAt:      t.QueuedAt,
-		QueueMode:     t.QueueMode,
-		CompletedAt:   t.CompletedAt,
-		FirstRunAt:    t.FirstRunAt,
-		DeadlineAt:    t.DeadlineAt,
-		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
+		Name:                  t.Name,
+		PinnedAt:              t.PinnedAt,
+		ParentRef:             t.ParentRef,
+		PlanQuietMode:         t.PlanQuietMode,
+		Status:                t.Status,
+		EndReason:             t.EndReason,
+		ActiveRunSeconds:      t.ActiveRunSeconds,
+		RunSegmentStartedAt:   t.RunSegmentStartedAt,
+		StopLoss:              t.StopLoss,
+		StopLossBaseSeconds:   t.StopLossBaseSeconds,
+		StopLossBaseTokens:    t.StopLossBaseTokens,
+		StopLossCheckedAt:     t.StopLossCheckedAt,
+		StopLossTriggerMetric: t.StopLossTriggerMetric,
+		Paused:                t.Paused,
+		Queued:                t.Queued,
+		QueuedAt:              t.QueuedAt,
+		QueueMode:             t.QueueMode,
+		CompletedAt:           t.CompletedAt,
+		FirstRunAt:            t.FirstRunAt,
+		DeadlineAt:            t.DeadlineAt,
+		SourceTaskIDs:         append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:            append([]int64(nil), t.CompanyIDs...),
+		CategoryID:            cloneInt64Ptr(t.CategoryID),
+		CategoryName:          t.CategoryName,
 	}
 }
 
@@ -195,6 +258,14 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.ParentRef = state.ParentRef
 	t.PlanQuietMode = state.PlanQuietMode
 	t.Status = state.Status
+	t.EndReason = state.EndReason
+	t.ActiveRunSeconds = state.ActiveRunSeconds
+	t.RunSegmentStartedAt = state.RunSegmentStartedAt
+	t.StopLoss = state.StopLoss
+	t.StopLossBaseSeconds = state.StopLossBaseSeconds
+	t.StopLossBaseTokens = state.StopLossBaseTokens
+	t.StopLossCheckedAt = state.StopLossCheckedAt
+	t.StopLossTriggerMetric = state.StopLossTriggerMetric
 	t.Paused = state.Paused
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
@@ -363,6 +434,7 @@ type Manager struct {
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	passiveIntel *passiveIntelBridge   // passive MITM analyzer -> PG/assets bridge (nil without proxy)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
@@ -395,6 +467,10 @@ type Manager struct {
 	tavilyKey        string
 	keenableKey      string
 	webSearchProxy   string
+	// liveTokenSpend optionally returns the engine's live in-memory token count
+	// (including usage not yet flushed by usageWriteQueue) so stop-loss window
+	// resets and resumes never under-measure base_tokens.
+	liveTokenSpendFn atomic.Pointer[func(string) int64]
 	// globalProxy is the egress proxy all target traffic routes through
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
@@ -615,6 +691,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			m.passiveIntel = newPassiveIntelBridge(m)
+			tr.SetObserver(m.passiveIntel.Observe)
 			m.reloadRewriteRules() // in place before the proxy accepts a connection
 			m.reloadTamperHooks()  // opt-in behind ARTEX_TAMPER_HOOKS_ENABLED=1
 			if scfg, ok := traffic.SOCKS5ConfigFromEnv(); ok {
@@ -1035,6 +1113,15 @@ func (m *Manager) ProxyAddr() string {
 	return m.globalProxy
 }
 
+// ProxyAddrForTask returns ProxyAddr annotated with task attribution when
+// traffic capture is active so MITM exchanges link directly to taskID.
+func (m *Manager) ProxyAddrForTask(taskID string) string {
+	if m.traffic != nil && m.TrafficEnabled() && taskID != "" {
+		return egress.MarkProxyURLForTask(m.traffic.ProxyAddr(), taskID, false)
+	}
+	return m.ProxyAddr()
+}
+
 // toolUsesProxy reports whether a custom tool's own configuration sends its
 // traffic through a proxy. That call cannot enforce an approved IP, so the
 // target gate treats its pins as name-only. A recording-proxy tool is also
@@ -1121,10 +1208,17 @@ func (m *Manager) Close() error {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
+	pi := m.passiveIntel
+	m.passiveIntel = nil
+	m.mu.Unlock()
+	if pi != nil {
+		pi.Close()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	closeUsageSink(m.pg)
 	if m.pg == nil {
 		return nil
@@ -1159,7 +1253,11 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
-		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
+		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, EndReason: pt.EndReason,
+		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
+		StopLoss: pt.StopLoss, StopLossBaseSeconds: pt.StopLossBaseSeconds, StopLossBaseTokens: pt.StopLossBaseTokens,
+		StopLossCheckedAt: unixOrZero(pt.StopLossCheckedAt), StopLossTriggerMetric: pt.StopLossTriggerMetric,
+		ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID, LLMRotate: pt.LLMRotate,
 		LLMChainRevision: pt.LLMChainRevision,
@@ -1172,7 +1270,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		PlanQuietMode:   pt.PlanQuietMode,
 		CoverageEnabled: pt.CoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1), stopLossWake: make(chan struct{}, 1),
 		interceptor: ic,
 	}
 	t.targetGate.Store(pt.TargetGate)
@@ -1596,8 +1694,16 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		mode = ""
 	}
 
-	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
-	var committedMode string
+	baseTokens, _, _ := m.pg.TaskLLMSpend(id)
+	if fn := m.liveTokenSpendFn.Load(); fn != nil && *fn != nil {
+		if live := (*fn)(id); live > baseTokens {
+			baseTokens = live
+		}
+	}
+
+	var queuedAt, completedAt, firstRunAt, deadlineAt, segStartedAt, checkedAt sql.NullTime
+	var committedMode, committedEndReason, triggerMetric string
+	var activeRunSeconds, stopLossBaseSeconds, stopLossBaseTokens int64
 	err = m.pg.QueryRow(`UPDATE tasks
 	SET status=$2,
 	    completed_at=CASE
@@ -1628,15 +1734,47 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END,
 	    paused_at=NULL,
+	    active_run_seconds=CASE
+	        WHEN $3 OR $2 IN ('done','failed','timeout')
+	            THEN active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0)
+	        ELSE active_run_seconds
+	    END,
+	    run_segment_started_at=CASE
+	        WHEN NOT $3 AND $2 = 'running' THEN COALESCE(run_segment_started_at, now())
+	        ELSE NULL
+	    END,
+	    stop_loss_base_seconds=CASE
+	        WHEN end_reason IN ('no_result', 'no_result_paused') AND $2 NOT IN ('done','failed','timeout')
+	            THEN active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0)
+	        ELSE stop_loss_base_seconds
+	    END,
+	    stop_loss_base_tokens=CASE
+	        WHEN end_reason IN ('no_result', 'no_result_paused') AND $2 NOT IN ('done','failed','timeout') THEN $7
+	        ELSE stop_loss_base_tokens
+	    END,
+	    stop_loss_checked_at=CASE
+	        WHEN end_reason IN ('no_result', 'no_result_paused') AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        ELSE stop_loss_checked_at
+	    END,
+	    stop_loss_trigger_metric=CASE
+	        WHEN end_reason IN ('no_result', 'no_result_paused') AND $2 NOT IN ('done','failed','timeout') THEN ''
+	        ELSE stop_loss_trigger_metric
+	    END,
 	    -- A revive (terminal -> non-terminal) starts a new run: drop the previous
-	    -- run's end reason (e.g. budget) so it never marks the new one.
+	    -- run's end reason (e.g. budget or stop-loss) so it never marks the new one.
 	    end_reason=CASE
 	        WHEN $2 NOT IN ('done','failed','timeout') THEN ''
 	        ELSE end_reason
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at,
+	          COALESCE(active_run_seconds,0), run_segment_started_at,
+	          COALESCE(stop_loss_base_seconds,0), COALESCE(stop_loss_base_tokens,0),
+	          stop_loss_checked_at, COALESCE(stop_loss_trigger_metric,''), COALESCE(end_reason,'')`, n, status, queued, mode, preservePosition, expectedStatus, baseTokens).
+		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt,
+			&activeRunSeconds, &segStartedAt,
+			&stopLossBaseSeconds, &stopLossBaseTokens,
+			&checkedAt, &triggerMetric, &committedEndReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
@@ -1648,9 +1786,22 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.EndReason = committedEndReason
 			state.Paused = false
 			state.Queued = queued
 			state.QueueMode = committedMode
+			state.ActiveRunSeconds = activeRunSeconds
+			state.RunSegmentStartedAt = 0
+			if segStartedAt.Valid {
+				state.RunSegmentStartedAt = segStartedAt.Time.Unix()
+			}
+			state.StopLossBaseSeconds = stopLossBaseSeconds
+			state.StopLossBaseTokens = stopLossBaseTokens
+			state.StopLossCheckedAt = 0
+			if checkedAt.Valid {
+				state.StopLossCheckedAt = checkedAt.Time.Unix()
+			}
+			state.StopLossTriggerMetric = triggerMetric
 			state.QueuedAt = 0
 			if queuedAt.Valid {
 				state.QueuedAt = queuedAt.Time.UnixNano()
@@ -1687,11 +1838,14 @@ func (m *Manager) ApplyTaskPause(id string) error {
 		return err
 	}
 	var mode string
+	var activeRunSeconds int64
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL, paused_at=now()
+		SET paused=true, queued=false, queued_at=NULL, paused_at=now(),
+		    active_run_seconds=active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0),
+		    run_segment_started_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
+		RETURNING COALESCE(queue_mode,''), COALESCE(active_run_seconds,0)`, n).Scan(&mode, &activeRunSeconds)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}
@@ -1705,6 +1859,8 @@ func (m *Manager) ApplyTaskPause(id string) error {
 			state.Queued = false
 			state.QueuedAt = 0
 			state.QueueMode = mode
+			state.ActiveRunSeconds = activeRunSeconds
+			state.RunSegmentStartedAt = 0
 		})
 	}
 	m.mu.Unlock()
@@ -1724,15 +1880,18 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	}
 	var queuedAt time.Time
 	var committedMode string
+	var activeRunSeconds int64
 	err = m.pg.QueryRow(`UPDATE tasks
 		SET queued=true,
 		    queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
 		    queue_mode=CASE
 		        WHEN queue_mode='bootstrap' OR $2='bootstrap' THEN 'bootstrap'
 		        ELSE 'resume'
-		    END
+		    END,
+		    active_run_seconds=active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0),
+		    run_segment_started_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL
-		RETURNING queued_at, queue_mode`, n, mode).Scan(&queuedAt, &committedMode)
+		RETURNING queued_at, queue_mode, COALESCE(active_run_seconds,0)`, n, mode).Scan(&queuedAt, &committedMode, &activeRunSeconds)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for enqueue", id)
 	}
@@ -1745,6 +1904,8 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 			state.QueuedAt = queuedAt.UnixNano()
 			state.Queued = true
 			state.QueueMode = committedMode
+			state.ActiveRunSeconds = activeRunSeconds
+			state.RunSegmentStartedAt = 0
 		})
 	}
 	m.mu.Unlock()
@@ -1812,9 +1973,13 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
+		nowUnix := time.Now().Unix()
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			if state.FirstRunAt == 0 {
-				state.FirstRunAt = time.Now().Unix()
+				state.FirstRunAt = nowUnix
+			}
+			if !state.Paused && !state.Queued && state.RunSegmentStartedAt == 0 {
+				state.RunSegmentStartedAt = nowUnix
 			}
 			state.DeadlineAt = dlUnix
 		})
@@ -1840,10 +2005,18 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
+		nowUnix := time.Now().Unix()
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
+			state.EndReason = endReason
 			if state.CompletedAt == 0 {
-				state.CompletedAt = time.Now().Unix()
+				state.CompletedAt = nowUnix
+			}
+			if state.RunSegmentStartedAt > 0 {
+				if nowUnix > state.RunSegmentStartedAt {
+					state.ActiveRunSeconds += nowUnix - state.RunSegmentStartedAt
+				}
+				state.RunSegmentStartedAt = 0
 			}
 		})
 	}

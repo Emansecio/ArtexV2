@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -89,5 +92,102 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+}
+
+type fakeInstructMCPClient struct {
+	fakeMCPClient
+	instructions string
+}
+
+func (f *fakeInstructMCPClient) Instructions() string { return f.instructions }
+
+func TestDirectVisibleOverridesSkillGatedAndPropagatesInstructions(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer pg.Close()
+
+	ag, _ := pg.GetAgentByKey("planner")
+	if ag == nil {
+		t.Fatal("planner agent missing")
+	}
+
+	stamp := time.Now().UnixNano()
+	directName := fmt.Sprintf("t-direct-%d", stamp)
+	gatedName := fmt.Sprintf("t-gated-%d", stamp)
+	directID, err := pg.SaveMCP(&db.MCPServer{Name: directName, Transport: "stdio", Command: "true", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteMCP(directID) })
+	gatedID, err := pg.SaveMCP(&db.MCPServer{Name: gatedName, Transport: "stdio", Command: "true", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteMCP(gatedID) })
+
+	origMCPVis, _ := pg.AgentVisible(ag.ID, "mcp")
+	if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", append(origMCPVis, directID)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetAgentVisibilityKind(ag.ID, "mcp", origMCPVis) })
+
+	skillDir := t.TempDir()
+	skillName := fmt.Sprintf("t-both-%d", stamp)
+	if err := os.MkdirAll(filepath.Join(skillDir, skillName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := fmt.Sprintf("---\nname: %s\ndescription: test mcps\nmcps: %s, %s\n---\nbody", skillName, directName, gatedName)
+	if err := os.WriteFile(filepath.Join(skillDir, skillName, "SKILL.md"), []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origSkills, _ := pg.AgentSkillNames(ag.ID)
+	if err := pg.ToggleSkillVisibility(ag.ID, skillName, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, origSkills) })
+
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := newMCPPool(poolCtx)
+	pool.connectFn = func(_ context.Context, m *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		return &fakeInstructMCPClient{
+			instructions: "Instructions for " + m.Name,
+			fakeMCPClient: fakeMCPClient{
+				onTools: func(_ context.Context) ([]actool.CoreTool, error) {
+					return []actool.CoreTool{actool.Build(actool.Spec{
+						Name:        fmt.Sprintf("mcp__%s__ping", m.Name),
+						Description: "ping",
+					})}, nil
+				},
+			},
+		}, nil
+	}
+
+	wireAgentAugmentWithPool(pool, pg, skillDir, nil, ExecPrivilege{}, nil)
+	t.Cleanup(func() { agent.SetToolAugment(nil) })
+
+	_, def, cleanup := agent.ToolAugment()(context.Background(), "planner")
+	defer cleanup()
+
+	directTool := fmt.Sprintf("mcp__%s__ping", directName)
+	gatedTool := fmt.Sprintf("mcp__%s__ping", gatedName)
+	if !slices.Contains(def.GlobalNames, directTool) || !def.Unlock.Has(directTool) {
+		t.Fatalf("expected directVisible tool %s to stay global & unlocked despite skill gating, got GlobalNames=%v", directTool, def.GlobalNames)
+	}
+	if slices.Contains(def.GlobalNames, gatedTool) || def.Unlock.Has(gatedTool) {
+		t.Fatalf("expected skill-only tool %s to remain gated until Skill loads", gatedTool)
+	}
+	if def.ServerInstructions[directName] != "Instructions for "+directName {
+		t.Fatalf("missing propagated instructions for %s: %+v", directName, def.ServerInstructions)
+	}
+	if def.SkillHints[gatedTool] != skillName {
+		t.Fatalf("expected SkillHints[%s]=%q, got %+v", gatedTool, skillName, def.SkillHints)
 	}
 }

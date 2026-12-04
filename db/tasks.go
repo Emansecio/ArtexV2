@@ -149,8 +149,16 @@ type Task struct {
 	SourceTaskIDs   []int64          `json:"source_task_ids,omitempty"`
 	CompanyIDs    []int64    `json:"company_ids,omitempty"`
 	ParentRef     string     `json:"parent_ref,omitempty"` // parent task id (recorded by orchestration spawn; empty=top level)
-	CreatedAt     time.Time  `json:"created_at"`
-	CompletedAt   *time.Time `json:"completed_at,omitempty"` // when it entered a terminal state (done/failed/timeout); nil for non-terminal
+	CreatedAt             time.Time      `json:"created_at"`
+	CompletedAt           *time.Time     `json:"completed_at,omitempty"` // when it entered a terminal state (done/failed/timeout); nil for non-terminal
+	EndReason             string         `json:"end_reason,omitempty"`
+	ActiveRunSeconds      int64          `json:"active_run_seconds"`
+	RunSegmentStartedAt   *time.Time     `json:"run_segment_started_at,omitempty"`
+	StopLoss              StopLossConfig `json:"stop_loss"`
+	StopLossBaseSeconds   int64          `json:"stop_loss_base_seconds"`
+	StopLossBaseTokens    int64          `json:"stop_loss_base_tokens"`
+	StopLossCheckedAt     *time.Time     `json:"stop_loss_checked_at,omitempty"`
+	StopLossTriggerMetric string         `json:"stop_loss_trigger_metric,omitempty"`
 	// Task-level timeout (see the task-level timeout and wrap-up design doc).
 	TimeoutSeconds int        `json:"timeout_seconds"`        // 0=no time limit
 	FirstRunAt     *time.Time `json:"first_run_at,omitempty"` // when it first actually started running (not created_at); nil=not yet run
@@ -292,6 +300,8 @@ type TaskCreateOptions struct {
 	MaxWorkers int
 	// RoleLLMProfiles maps task roles ("planner", "worker", "mainagent") to profile IDs.
 	RoleLLMProfiles map[string]int64
+	// StopLoss configures result-based stop-loss thresholds for the task; nil uses default disabled config.
+	StopLoss *StopLossConfig
 }
 
 // NormalizeRoleLLMProfiles keeps only supported task role keys with positive
@@ -414,6 +424,15 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if opts.PlanQuietMode != nil {
 		quietMode = *opts.PlanQuietMode
 	}
+	var stopLossCfg StopLossConfig
+	if opts.StopLoss != nil {
+		stopLossCfg, err = NormalizeStopLossConfig(*opts.StopLoss)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		stopLossCfg, _ = NormalizeStopLossConfig(StopLossConfig{})
+	}
 	t := &Task{
 		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
 		Description: description, Goal: goal, ExplorationID: expID,
@@ -424,6 +443,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		PlanQuietMode:   quietMode,
 		CoverageEnabled: coverageEnabled,
+		StopLoss:        stopLossCfg,
 	}
 	rotate := false
 	if opts.LLMRotate != nil {
@@ -439,9 +459,9 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	// canonical assets -> tasks -> llm_profiles lock order against DeleteProfile
 	// and DeleteTaskCascadePrepared.
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, max_workers, role_llm_profiles)
-VALUES ($1,$2,$3,$4,$5,NULL,NULL,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, t.MaxWorkers, marshalRoleLLMProfiles(roleProfiles)).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, max_workers, role_llm_profiles, stop_loss_seconds, stop_loss_tokens, stop_loss_min_findings, stop_loss_min_severity, stop_loss_require_verified, stop_loss_action)
+VALUES ($1,$2,$3,$4,$5,NULL,NULL,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, t.MaxWorkers, marshalRoleLLMProfiles(roleProfiles), stopLossCfg.Seconds, stopLossCfg.Tokens, stopLossCfg.MinFindings, stopLossCfg.MinSeverity, stopLossCfg.RequireVerified, stopLossCfg.Action).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	// Run insertTaskCompanies (which updates assets) before insertTaskRelations
@@ -473,7 +493,11 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	} else {
 		t.LLMFailoverState = "ready"
 	}
-	return t, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	d.BumpGraphVersion()
+	return t, nil
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {
@@ -606,13 +630,13 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(max_workers,0), COALESCE(role_llm_profiles,'{}'::jsonb), COALESCE(engagement_charter,'{}'::jsonb)`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(end_reason,''), COALESCE(active_run_seconds,0), run_segment_started_at, COALESCE(stop_loss_seconds,0), COALESCE(stop_loss_tokens,0), COALESCE(stop_loss_min_findings,1), COALESCE(stop_loss_min_severity,''), COALESCE(stop_loss_require_verified,false), COALESCE(NULLIF(stop_loss_action,''),'stop'), COALESCE(stop_loss_base_seconds,0), COALESCE(stop_loss_base_tokens,0), stop_loss_checked_at, COALESCE(stop_loss_trigger_metric,''), COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(max_workers,0), COALESCE(role_llm_profiles,'{}'::jsonb), COALESCE(engagement_charter,'{}'::jsonb)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var rawRoleProfiles []byte
 	var rawCharter []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.MaxWorkers, &rawRoleProfiles, &rawCharter); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.EndReason, &t.ActiveRunSeconds, &t.RunSegmentStartedAt, &t.StopLoss.Seconds, &t.StopLoss.Tokens, &t.StopLoss.MinFindings, &t.StopLoss.MinSeverity, &t.StopLoss.RequireVerified, &t.StopLoss.Action, &t.StopLossBaseSeconds, &t.StopLossBaseTokens, &t.StopLossCheckedAt, &t.StopLossTriggerMetric, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.MaxWorkers, &rawRoleProfiles, &rawCharter); err != nil {
 		return nil, err
 	}
 	t.RoleLLMProfiles = unmarshalRoleLLMProfiles(rawRoleProfiles)
@@ -888,7 +912,15 @@ func (d *DB) SetStatus(id int64, status string) error {
 UPDATE tasks
    SET status = $1,
        completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
-       end_reason = CASE WHEN $1 IN ('done','failed','timeout') THEN end_reason ELSE '' END
+       end_reason = CASE WHEN $1 IN ('done','failed','timeout') THEN end_reason ELSE '' END,
+       active_run_seconds = CASE
+           WHEN $1 IN ('done','failed','timeout')
+               THEN active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0)
+           ELSE active_run_seconds END,
+       run_segment_started_at = CASE
+           WHEN $1 IN ('done','failed','timeout') THEN NULL
+           WHEN $1 = 'running' AND NOT paused AND NOT queued THEN COALESCE(run_segment_started_at, now())
+           ELSE NULL END
  WHERE id = $2`, status, id)
 	return err
 }
@@ -904,7 +936,9 @@ func (d *DB) SetTerminalStatusGuarded(id int64, status, endReason string) (won b
 UPDATE tasks
    SET status = $1,
        completed_at = COALESCE(completed_at, now()),
-       end_reason = $3
+       end_reason = $3,
+       active_run_seconds = active_run_seconds + COALESCE(GREATEST(0, EXTRACT(EPOCH FROM (now() - run_segment_started_at))::bigint), 0),
+       run_segment_started_at = NULL
  WHERE id = $2 AND status NOT IN ('done','failed','timeout')`, status, id, endReason)
 	if err != nil {
 		return false, err
@@ -932,7 +966,10 @@ UPDATE tasks
        deadline_at  = CASE
            WHEN first_run_at IS NOT NULL THEN deadline_at            -- already stamped: leave it
            WHEN $2 > 0 THEN now() + make_interval(secs => $2)
-           ELSE NULL END
+           ELSE NULL END,
+       run_segment_started_at = CASE
+           WHEN paused OR queued THEN NULL
+           ELSE COALESCE(run_segment_started_at, now()) END
  WHERE id = $1
  RETURNING deadline_at`, id, timeoutSeconds).Scan(&deadline)
 	return deadline, err

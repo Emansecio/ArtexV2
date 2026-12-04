@@ -93,7 +93,7 @@ func TestKnowledgeBaseGuidance(t *testing.T) {
 	dummyNoKB := []actool.CoreTool{
 		actool.Build(actool.Spec{Name: "Bash", Description: "shell"}),
 	}
-	if got := knowledgeBaseGuidance(dummyNoKB, nil); got != "" {
+	if got := knowledgeBaseGuidance(dummyNoKB, nil, nil); got != "" {
 		t.Fatalf("expected empty guidance without secrag tool, got %q", got)
 	}
 
@@ -101,12 +101,30 @@ func TestKnowledgeBaseGuidance(t *testing.T) {
 		Name:        "mcp__secrag__kb_search",
 		Description: "search kb",
 	}))
-	if got := knowledgeBaseGuidance(dummyWithKB, []string{"mcp__secrag__kb_search"}); got != "" {
+	if got := knowledgeBaseGuidance(dummyWithKB, []string{"mcp__secrag__kb_search"}, nil); got != "" {
 		t.Fatalf("expected empty guidance when secrag is deferred/skill-gated, got %q", got)
 	}
-	got := knowledgeBaseGuidance(dummyWithKB, nil)
-	if !strings.Contains(got, "<knowledge-base-guidance>") || !strings.Contains(got, "mcp__secrag__kb_lookup_cve") {
-		t.Fatalf("expected knowledge-base guidance block, got:\n%s", got)
+	if got := knowledgeBaseGuidance(dummyWithKB, []string{"mcp__secrag__kb_search"}, []string{"mcp__secrag__kb_search"}); !strings.Contains(got, "SearchExtraTools") || !strings.Contains(got, "ExecuteExtraTool") {
+		t.Fatalf("expected compact deferred guidance for direct-visible deferred roles (e.g. auto), got %q", got)
+	}
+	got := knowledgeBaseGuidance(dummyWithKB, nil, nil)
+	if !strings.Contains(got, "<knowledge-base-guidance>") ||
+		!strings.Contains(got, "mcp__secrag__kb_lookup_cve") ||
+		!strings.Contains(got, "mcp__secrag__kb_check_package") ||
+		!strings.Contains(got, "GHSA") ||
+		!strings.Contains(got, `focus="mobile"`) ||
+		!strings.Contains(got, "artex-playbooks") ||
+		!strings.Contains(got, "Skip KB") {
+		t.Fatalf("expected knowledge-base guidance block with GHSA, kb_check_package, mobile focus, artex-playbooks, and anti-spam discipline, got:\n%s", got)
+	}
+	if len(got) >= 1800 {
+		t.Fatalf("knowledgeBaseGuidanceBlock grew too large: %d chars (want < 1800)", len(got))
+	}
+	if !toolRAGCore["mcp__secrag__kb_check_package"] {
+		t.Fatal("toolRAGCore must include mcp__secrag__kb_check_package")
+	}
+	if toolRAGCore["mcp__secrag__kb_stats"] {
+		t.Fatal("toolRAGCore must not pin deferred mcp__secrag__kb_stats")
 	}
 	for _, noisy := range []string{"Metasploit", "Exploit-DB", "PayloadsAllTheThings", "Stratus Red Team"} {
 		if strings.Contains(got, noisy) {
@@ -125,12 +143,8 @@ func TestKnowledgeBaseGuidance(t *testing.T) {
 	if boundary != 1 || !strings.Contains(wsys[0], "<knowledge-base-guidance>") || strings.Contains(wsys[1], "<knowledge-base-guidance>") {
 		t.Fatalf("assembleWorkerSystem should keep KB guidance in static cached segment: %v (boundary=%d)", wsys, boundary)
 	}
-	if !strings.Contains(workerKnowledgeBaseTip, "mcp__secrag__kb_search") {
-		t.Fatalf("workerKnowledgeBaseTip missing kb_search reference: %q", workerKnowledgeBaseTip)
-	}
-	for _, noisy := range []string{`"bypass"`, `"exploit"`} {
-		if strings.Contains(workerKnowledgeBaseTip, noisy) {
-			t.Fatalf("workerKnowledgeBaseTip should avoid noisy alias %s: %q", noisy, workerKnowledgeBaseTip)
-		}
+	staticMode := workerModeGuidance(IntentModeStaticAnalysis)
+	if !strings.Contains(staticMode, "kb_check_package") || !strings.Contains(staticMode, `focus="whitebox"`) {
+		t.Fatalf("static_analysis mode guidance should mention kb_check_package + whitebox focus: %q", staticMode)
 	}
 }

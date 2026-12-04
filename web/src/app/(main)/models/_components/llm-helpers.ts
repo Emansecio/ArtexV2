@@ -17,10 +17,13 @@ export {
   classifyConnectionError,
   computeReorderedPriorities,
   deriveSimpleReasoningLevel,
+  findReusableSiblingProfile,
   isMaskedSecretValue,
+  normalizeBaseUrlForScope,
   type ProviderGroupId,
   resolveDuplicateSourceReuse,
   type SimpleReasoningLevel,
+  sameApiKeyScope,
   supportedSimpleReasoningLevels,
 } from "./models-ux-helpers";
 

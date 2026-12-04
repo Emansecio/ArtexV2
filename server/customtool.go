@@ -16,9 +16,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
@@ -652,7 +654,13 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 // dials the proxy, which makes the connection to the target. A direct call in
 // a gated scope connects through the pinned dialer, to addresses a pin covers.
 func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExec) *http.Transport {
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	taskID := ""
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		taskID = strconv.FormatInt(ri.TaskID, 10)
+	} else if sc, ok := intercept.TargetScopeFromContext(ctx); ok && sc.TaskID != "" {
+		taskID = sc.TaskID
+	}
+	if tr := s.httpProxyTransportForTask(spec, taskID); tr != nil {
 		return tr
 	}
 	if !intercept.GateOn(ctx) {
@@ -674,10 +682,20 @@ func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExe
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+	return s.httpProxyTransportForTask(spec, "")
+}
+
+const maxCachedHTTPProxyTransports = 64
+
+func (s *Server) httpProxyTransportForTask(spec httpExec, taskID string) *http.Transport {
 	proxyStr := proxyURLString(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := proxyURLString(s.m.ProxyAddr()); addr != "" {
+		rawAddr := s.m.ProxyAddr()
+		if taskID != "" {
+			rawAddr = s.m.ProxyAddrForTask(taskID)
+		}
+		if addr := proxyURLString(rawAddr); addr != "" {
 			proxyStr = addr
 			caFile = s.m.ProxyCACert()
 		}
@@ -711,8 +729,13 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		}
 	}
 	if s != nil {
-		actual, _ := s.httpProxyTr.LoadOrStore(cacheKey, tr)
-		return actual.(*http.Transport)
+		if s.httpProxyTrCount.Load() < maxCachedHTTPProxyTransports {
+			actual, loaded := s.httpProxyTr.LoadOrStore(cacheKey, tr)
+			if !loaded {
+				s.httpProxyTrCount.Add(1)
+			}
+			return actual.(*http.Transport)
+		}
 	}
 	return tr
 }

@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "description": "Golden offline evaluation benchmark for secrag-mcp (real production worker queries + multi-domain coverage).",
+  "lookup_checks": [
+    {
+      "id": "lookup-ghsa-next-auth",
+      "advisory_id": "GHSA-7r7x-4c4q-c4qf",
+      "expect_min_matches": 2,
+      "expect_linked_cves_any": ["CVE-2023-27490"],
+      "expect_sources_any": ["ghsa-advisories"]
+    },
+    {
+      "id": "lookup-ghsa-dompurify",
+      "advisory_id": "GHSA-mmhx-hmjr-r674",
+      "expect_min_matches": 2,
+      "expect_linked_cves_any": ["CVE-2024-45801"],
+      "expect_sources_any": ["ghsa-advisories"]
+    },
+    {
+      "id": "lookup-cve-kev",
+      "advisory_id": "CVE-2021-44228",
+      "expect_min_matches": 3,
+      "expect_kev": true,
+      "expect_sources_any": ["cisa-kev"]
+    }
+  ],
+  "package_checks": [
+    {
+      "id": "pkg-next-auth-vuln",
+      "package": "next-auth",
+      "version": "4.20.0",
+      "ecosystem": "npm",
+      "expect_vulnerable_ids_any": ["GHSA-7R7X-4C4Q-C4QF"]
+    },
+    {
+      "id": "pkg-next-auth-patched",
+      "package": "next-auth",
+      "version": "4.24.11",
+      "ecosystem": "npm",
+      "expect_not_vulnerable_ids": ["GHSA-7R7X-4C4Q-C4QF"],
+      "expect_min_patched": 1
+    },
+    {
+      "id": "pkg-dompurify-vuln",
+      "package": "dompurify",
+      "version": "3.1.2",
+      "ecosystem": "npm",
+      "expect_vulnerable_ids_any": ["GHSA-MMHX-HMJR-R674"]
+    },
+    {
+      "id": "pkg-dompurify-patched",
+      "package": "dompurify",
+      "version": "3.2.5",
+      "ecosystem": "npm",
+      "expect_not_vulnerable_ids": ["GHSA-MMHX-HMJR-R674"],
+      "expect_min_patched": 1
+    }
+  ],
+  "queries": [
+    {
+      "id": "prod-01-openid-ato",
+      "query": "Amazon OpenID openid.return_to open redirect account takeover",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["hackerone-disclosed", "hacktricks", "portswigger-labs", "bounty-methodology", "owasp"],
+      "expected_substrings_any": ["openid", "oauth", "redirect", "return_to", "takeover"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-02-subdomain-takeover",
+      "query": "subdomain takeover CloudFront dangling CNAME ACM certificate validation",
+      "expected_intent": "cloud",
+      "expected_sources_any": ["hacktricks-cloud", "hacking-the-cloud", "hackerone-disclosed", "hacktricks", "bounty-methodology", "nuclei"],
+      "expected_substrings_any": ["cloudfront", "cname", "takeover", "subdomain"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-03-clte-smuggling",
+      "query": "HTTP request smuggling CL.TE safe detection canary probe same connection",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "hackerone-disclosed", "bounty-methodology", "nuclei"],
+      "expected_substrings_any": ["smuggling", "cl.te", "desync", "transfer-encoding"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-04-dom-xss-postmessage",
+      "query": "DOM XSS postMessage origin validation bypass iframe exploitation",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "hackerone-disclosed", "owasp", "bounty-methodology"],
+      "expected_substrings_any": ["postmessage", "origin", "xss", "iframe"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-05-proto-pollution-ssr",
+      "query": "prototype pollution server-side Node.js Next.js SSR JSON.parse",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "web-research", "hacktricks", "hackerone-disclosed", "bounty-methodology", "payloads"],
+      "expected_substrings_any": ["prototype pollution", "__proto__", "node", "server-side", "parse"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-06-ghsa-next-auth",
+      "query": "GHSA-7r7x-4c4q-c4qf next-auth state pkce nonce check bypass",
+      "expected_intent": "cve",
+      "expected_sources_any": ["ghsa-advisories", "cvelist-v5"],
+      "expected_substrings_any": ["GHSA-7R7X-4C4Q-C4QF", "CVE-2023-27490", "pkce"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-07-dompurify-mxss",
+      "query": "DOMPurify 3.2.x bypass mutation XSS CVE-2024-45801 CVE-2025 mXSS",
+      "expected_intent": "cve",
+      "expected_sources_any": ["ghsa-advisories", "cvelist-v5", "hackerone-disclosed"],
+      "expected_substrings_any": ["dompurify", "CVE-2024-45801", "mxss", "mutation"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-08-cloudfront-cpdos",
+      "query": "CloudFront cache poisoning CPDoS X-Amz unkeyed headers Amazon CDN",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["hacktricks", "hacktricks-cloud", "portswigger-labs", "hackerone-disclosed", "hacking-the-cloud"],
+      "expected_substrings_any": ["cache", "poisoning", "cloudfront", "cpdos"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-09-ios-deeplink",
+      "query": "iOS TrustedUriValidator suffix URL validation audible deeplink WebView",
+      "expected_intent": "mobile",
+      "expected_sources_any": ["owasp", "hacktricks", "mobile-security", "hackerone-disclosed"],
+      "expected_categories_any": ["mobile", "writeups"],
+      "expected_substrings_any": ["deeplink", "deep link", "universal link", "webview", "uri", "url"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "prod-10-java-deserialization",
+      "query": "Java deserialization ysoserial gadget chain detection",
+      "expected_intent": "exploit",
+      "expected_sources_any": ["hacktricks", "payloads", "owasp", "vulhub-pocs", "metasploit-docs"],
+      "expected_substrings_any": ["deserialization", "ysoserial", "gadget", "java"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "mobile-01-android-intent",
+      "query": "Android exported activity intent redirection WebView file theft",
+      "expected_intent": "mobile",
+      "expected_sources_any": ["owasp", "hacktricks", "mobile-security", "hackerone-disclosed"],
+      "expected_categories_any": ["mobile", "writeups"],
+      "expected_substrings_any": ["android", "intent", "webview", "exported"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "mobile-02-ios-universal-links",
+      "query": "iOS Universal Links apple-app-site-association WKWebView bypass",
+      "expected_intent": "mobile",
+      "expected_sources_any": ["owasp", "hacktricks", "mobile-security", "hackerone-disclosed"],
+      "expected_categories_any": ["mobile", "writeups"],
+      "expected_substrings_any": ["universal link", "wkwebview", "ios", "deep"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "mobile-03-frida-ssl-pinning",
+      "query": "Android IPA APK Frida SSL pinning certificate bypass",
+      "expected_intent": "mobile",
+      "expected_sources_any": ["owasp", "hacktricks", "mobile-security", "the-hacker-recipes"],
+      "expected_categories_any": ["mobile"],
+      "expected_substrings_any": ["pinning", "frida", "certificate", "android"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-01-race-condition",
+      "query": "single-packet attack HTTP/2 race condition limit overrun coupon TOCTOU",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "bounty-methodology", "hackerone-disclosed"],
+      "expected_substrings_any": ["race", "single-packet", "toctou", "limit"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-02-web-cache-deception",
+      "query": "Web cache deception WCD path confusion delimiter discrepancy static extension",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "hackerone-disclosed", "bounty-methodology"],
+      "expected_substrings_any": ["cache deception", "delimiter", "cache", "path"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-03-oauth-redirect",
+      "query": "OAuth 2.0 redirect_uri validation bypass authorization code theft",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "hackerone-disclosed", "owasp", "bounty-methodology"],
+      "expected_substrings_any": ["oauth", "redirect_uri", "authorization"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-04-saml-signature",
+      "query": "SAML XML signature wrapping XSW assertion authentication bypass",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["hacktricks", "portswigger-labs", "hackerone-disclosed", "payloads", "owasp"],
+      "expected_substrings_any": ["saml", "signature", "wrapping", "assertion"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-05-graphql-idor",
+      "query": "GraphQL batching authorization BOLA IDOR introspection bypass",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["hacktricks", "owasp", "portswigger-labs", "hackerone-disclosed", "bounty-methodology"],
+      "expected_substrings_any": ["graphql", "introspection", "authorization", "batch"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-06-jwt-kid",
+      "query": "JWT jwk jku kid header injection signature verification bypass",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "payloads", "owasp", "hackerone-disclosed"],
+      "expected_substrings_any": ["jwt", "kid", "jku", "jwk"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bounty-07-cswsh",
+      "query": "Cross-site WebSocket hijacking CSWSH Origin header check",
+      "expected_intent": "bounty",
+      "expected_sources_any": ["portswigger-labs", "hacktricks", "hackerone-disclosed", "owasp"],
+      "expected_substrings_any": ["websocket", "origin", "cswsh", "hijacking"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "whitebox-01-nextjs-middleware",
+      "query": "Next.js middleware authorization bypass source code review npm dependency",
+      "expected_intent": "whitebox",
+      "expected_sources_any": ["ghsa-advisories", "semgrep-rules", "vulhub-pocs", "hackerone-disclosed", "nuclei"],
+      "expected_substrings_any": ["next", "middleware", "authorization", "bypass"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "whitebox-02-express-ssti",
+      "query": "Express.js source code audit semgrep dangerous sink template injection",
+      "expected_intent": "whitebox",
+      "expected_sources_any": ["semgrep-rules", "ghsa-advisories", "hacktricks", "owasp"],
+      "expected_substrings_any": ["express", "template", "injection", "render"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "whitebox-03-spring-spel",
+      "query": "Spring Boot Maven source code sink SpEL injection semgrep rule",
+      "expected_intent": "whitebox",
+      "expected_sources_any": ["semgrep-rules", "ghsa-advisories", "vulhub-pocs", "hacktricks"],
+      "expected_substrings_any": ["spring", "spel", "expression"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "cloud-01-aws-imds",
+      "query": "AWS EC2 IMDSv2 IAM role credentials SSRF STS AssumeRole",
+      "expected_intent": "cloud",
+      "expected_sources_any": ["hacking-the-cloud", "hacktricks-cloud", "the-hacker-recipes", "hackerone-disclosed"],
+      "expected_substrings_any": ["imds", "iam", "aws", "metadata"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "cloud-02-k8s-rbac",
+      "query": "Kubernetes RBAC privilege escalation service account token pod exec",
+      "expected_intent": "cloud",
+      "expected_sources_any": ["hacktricks-cloud", "hacking-the-cloud", "the-hacker-recipes", "owasp"],
+      "expected_substrings_any": ["kubernetes", "rbac", "pod", "service"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "cloud-03-cognito",
+      "query": "AWS Cognito identity pool unauthenticated role IAM misconfiguration",
+      "expected_intent": "cloud",
+      "expected_sources_any": ["hacktricks-cloud", "hacking-the-cloud", "hackerone-disclosed"],
+      "expected_substrings_any": ["cognito", "iam", "identity", "aws"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "ad-01-adcs-esc1",
+      "query": "Active Directory ADCS ESC1 ESC8 certificate template NTLM relay",
+      "expected_intent": "ad",
+      "expected_sources_any": ["the-hacker-recipes", "hacktricks", "payloads", "atomic-red-team"],
+      "expected_substrings_any": ["adcs", "esc1", "esc8", "certificate"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "ad-02-kerberos-rbcd",
+      "query": "Active Directory Kerberos RBCD constrained delegation S4U2Self",
+      "expected_intent": "ad",
+      "expected_sources_any": ["the-hacker-recipes", "hacktricks", "payloads"],
+      "expected_substrings_any": ["rbcd", "delegation", "kerberos", "s4u"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "bypass-01-csp-jsonp",
+      "query": "CSP Content-Security-Policy bypass script-src unsafe-eval JSONP allowlist",
+      "expected_intent": "bypass",
+      "expected_sources_any": ["hacktricks", "payloads", "portswigger-labs", "bounty-methodology", "owasp"],
+      "expected_substrings_any": ["csp", "jsonp", "script-src", "bypass"],
+      "min_unique_docs": 4
+    },
+    {
+      "id": "cve-01-log4shell",
+      "query": "CVE-2021-44228 Log4j JNDI lookup detection",
+      "expected_intent": "cve",
+      "expected_sources_any": ["cisa-kev", "vulhub-pocs", "nuclei", "metasploit-docs", "ghsa-advisories"],
+      "expected_substrings_any": ["CVE-2021-44228", "log4j", "jndi"],
+      "min_unique_docs": 4
+    }
+  ]
+}

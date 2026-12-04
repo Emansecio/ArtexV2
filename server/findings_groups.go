@@ -35,10 +35,11 @@ func findingFilterFromQuery(q url.Values) db.FindingFilter {
 		VerificationStatus: normFilter(q.Get("verification_status")),
 		VulnClass:          normFilter(q.Get("vulnclass")),
 		// task_id (independent of the task param, which switches to the per-task-node branch): filters the global table by task.
-		TaskID:     normFilter(q.Get("task_id")),
-		Query:      q.Get("q"),
-		Sort:       q.Get("sort"),
-		AssetScope: strings.TrimSpace(q.Get("asset_scope")),
+		TaskID:             normFilter(q.Get("task_id")),
+		Query:              q.Get("q"),
+		Sort:               q.Get("sort"),
+		AssetScope:         strings.TrimSpace(q.Get("asset_scope")),
+		ExcludeQuarantined: strings.EqualFold(strings.TrimSpace(q.Get("exclude_quarantined")), "true") || strings.TrimSpace(q.Get("exclude_quarantined")) == "1",
 	}
 }
 

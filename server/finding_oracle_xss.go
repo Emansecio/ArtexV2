@@ -1,0 +1,287 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/traffic"
+)
+
+type xssOracleInput struct {
+	URL           string                 `json:"url"`
+	Headers       []traffic.ReplayHeader `json:"headers,omitempty"`
+	Proxy         string                 `json:"proxy,omitempty"`
+	TimeoutMS     int                    `json:"timeout_ms,omitempty"`
+	AllowLoopback bool                   `json:"allow_loopback,omitempty"`
+}
+
+type xssOracleOutput struct {
+	Executed    bool              `json:"executed"`
+	Trigger     string            `json:"trigger"`
+	Message     string            `json:"message"`
+	Status      int               `json:"status"`
+	ContentType string            `json:"content_type"`
+	FinalURL    string            `json:"final_url"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Error       string            `json:"error"`
+}
+
+func isNonExecutableXSSResponse(contentType, respHead string) bool {
+	lowHead := strings.ToLower(respHead)
+	if strings.Contains(lowHead, "content-disposition:") && strings.Contains(lowHead, "attachment") {
+		return true
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	if ct == "" {
+		return false
+	}
+	if strings.HasPrefix(ct, "image/") && ct != "image/svg+xml" {
+		return true
+	}
+	switch ct {
+	case "application/json", "application/problem+json", "application/octet-stream",
+		"text/plain", "application/javascript", "text/javascript", "application/pdf", "text/csv":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) resolveXSSOracleScript() string {
+	if s != nil && s.xssOracleScriptOverride != "" {
+		return s.xssOracleScriptOverride
+	}
+	candidates := []string{
+		filepath.Join("tools", "patchright-mcp", "xss-oracle.mjs"),
+		filepath.Join("..", "tools", "patchright-mcp", "xss-oracle.mjs"),
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "tools", "patchright-mcp", "xss-oracle.mjs"))
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func (s *Server) runXSSOracle(ctx context.Context, f *db.DBFinding, bindings []db.FindingTrafficBinding) OracleResult {
+	// Fast content-type rejection before spawning Chromium when a proof snapshot clearly cannot execute DOM JS.
+	if b := s.findBindingByRole(bindings, "proof", "verification"); b != nil {
+		if isNonExecutableXSSResponse(b.Snapshot.ContentType, b.Snapshot.RespHead) {
+			return OracleResult{
+				Oracle:       "xss_dom",
+				Verdict:      OracleDisproved,
+				ControlsUsed: 0,
+				Summary:      fmt.Sprintf("non-executable response Content-Type (%s) blocks DOM XSS", b.Snapshot.ContentType),
+			}
+		}
+	}
+
+	req, ok := s.buildProofRequest(f, bindings)
+	if !ok {
+		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, Summary: "no proof URL available for browser DOM execution"}
+	}
+	if err := s.validateOracleURL(ctx, req.URL); err != nil {
+		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, Summary: err.Error()}
+	}
+	scriptPath := s.resolveXSSOracleScript()
+	if scriptPath == "" {
+		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, Summary: "xss-oracle.mjs helper script unavailable"}
+	}
+	nodeBin := "node"
+	if s != nil && s.oracleNodeBinOverride != "" {
+		nodeBin = s.oracleNodeBinOverride
+	}
+
+	runOnce := func(targetURL string) (xssOracleOutput, string, error) {
+		inPayload := xssOracleInput{
+			URL:           targetURL,
+			Headers:       req.Headers,
+			TimeoutMS:     12000,
+			AllowLoopback: s != nil && s.oracleAllowLoopback,
+		}
+		if s != nil && s.m != nil && s.m.TrafficEnabled() && s.m.Traffic() != nil && !s.oracleAllowLoopback {
+			taskID := ""
+			if f.TaskID != nil && *f.TaskID > 0 {
+				taskID = fmt.Sprintf("%d", *f.TaskID)
+			}
+			inPayload.Proxy = egress.MarkProxyURLReplay(s.m.Traffic().ProxyAddr(), taskID)
+		}
+		rawIn, _ := json.Marshal(inPayload)
+		cmd := exec.CommandContext(ctx, nodeBin, scriptPath)
+		cmd.Stdin = bytes.NewReader(rawIn)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil && stdout.Len() == 0 {
+			return xssOracleOutput{}, stderr.String(), err
+		}
+		var out xssOracleOutput
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
+			return xssOracleOutput{}, stderr.String(), fmt.Errorf("invalid DOM oracle output")
+		}
+		return out, stderr.String(), nil
+	}
+
+	out, stderrStr, err := runOnce(req.URL)
+	if err != nil {
+		return OracleResult{
+			Oracle:       "xss_dom",
+			Verdict:      OracleInconclusive,
+			ControlsUsed: 1,
+			Summary:      fmt.Sprintf("Patchright DOM check unavailable: %v", err),
+			Details:      strings.TrimSpace(stderrStr),
+		}
+	}
+	if out.Error != "" {
+		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, ControlsUsed: 1, Summary: out.Error}
+	}
+	var respHeaders []traffic.ReplayHeader
+	for k, v := range out.Headers {
+		respHeaders = append(respHeaders, traffic.ReplayHeader{Name: k, Value: v})
+	}
+	if traffic.IsAuthStale(out.Status, respHeaders, nil) || xssRedirectedToLogin(req.URL, out.FinalURL) {
+		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, AuthStale: true, ControlsUsed: 1, Summary: "session expired in headless browser check"}
+	}
+	if out.Executed {
+		controls := 1
+		// Verify dialog execution actually came from the XSS payload rather than a
+		// native page alert/confirm on load. If the dialog message does not contain
+		// a distinctive token from the payload URL, verify a sanitized baseline does not fire.
+		if out.Trigger != "callback" && !xssDialogMatchesPayload(req.URL, out.Message) {
+			if baseURL, ok := sanitizeXSSQueryURL(req.URL); ok && baseURL != req.URL {
+				baseOut, _, bErr := runOnce(baseURL)
+				controls++
+				if bErr != nil || baseOut.Error != "" || baseOut.Executed {
+					return OracleResult{
+						Oracle:       "xss_dom",
+						Verdict:      OracleInconclusive,
+						ControlsUsed: controls,
+						Summary:      "page triggered a native dialog without the XSS payload; deferring to blind verifier",
+					}
+				}
+			}
+		}
+		return OracleResult{
+			Oracle:       "xss_dom",
+			Verdict:      OracleProven,
+			PoE:          3,
+			ControlsUsed: controls,
+			Summary:      fmt.Sprintf("DOM JavaScript execution confirmed (%s)", out.Trigger),
+			Details:      out.Message,
+		}
+	}
+	lowURL := strings.ToLower(req.URL)
+	if strings.EqualFold(req.Method, http.MethodGet) &&
+		out.Status >= 200 && out.Status < 300 &&
+		(strings.Contains(lowURL, "<") || strings.Contains(lowURL, "%3c")) &&
+		!hasInteractionXSSHandler(lowURL) &&
+		!hasNonDialogOrExternalXSSPayload(lowURL) {
+		return OracleResult{
+			Oracle:       "xss_dom",
+			Verdict:      OracleDisproved,
+			ControlsUsed: 1,
+			Summary:      fmt.Sprintf("reflected XSS URL rendered HTTP %d (%s) with zero DOM JS execution", out.Status, out.ContentType),
+		}
+	}
+	return OracleResult{
+		Oracle:       "xss_dom",
+		Verdict:      OracleInconclusive,
+		ControlsUsed: 1,
+		Summary:      "no JS trigger detected on direct navigation (may require POST, user interaction, or Stored XSS path)",
+	}
+}
+
+func xssRedirectedToLogin(origURL, finalURL string) bool {
+	if finalURL == "" {
+		return false
+	}
+	ou, err1 := url.Parse(origURL)
+	fu, err2 := url.Parse(finalURL)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	origPath := strings.ToLower(ou.Path)
+	finalPath := strings.ToLower(fu.Path)
+	if origPath == finalPath {
+		return false
+	}
+	for _, marker := range []string{"/login", "/signin", "/sign-in", "/auth/login", "/sso/login"} {
+		if strings.Contains(finalPath, marker) && !strings.Contains(origPath, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func xssDialogMatchesPayload(rawURL, msg string) bool {
+	m := strings.TrimSpace(msg)
+	if len(m) < 4 {
+		return false
+	}
+	if decoded, err := url.QueryUnescape(rawURL); err == nil && strings.Contains(decoded, m) {
+		return true
+	}
+	return strings.Contains(rawURL, m)
+}
+
+func sanitizeXSSQueryURL(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	q := u.Query()
+	changed := false
+	for k, vals := range q {
+		for i, v := range vals {
+			lv := strings.ToLower(v)
+			if strings.ContainsAny(lv, "<>\"'`()") || strings.Contains(lv, "javascript:") || strings.Contains(lv, "alert") {
+				vals[i] = "artexsafe"
+				changed = true
+			}
+		}
+		q[k] = vals
+	}
+	if !changed {
+		return "", false
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), true
+}
+
+func hasInteractionXSSHandler(lowURL string) bool {
+	for _, ev := range []string{"onclick", "onmouseover", "onmouseenter", "onfocus", "onblur", "onchange", "oninput", "onsubmit", "onkeydown", "onkeyup"} {
+		if strings.Contains(lowURL, ev+"=") || strings.Contains(lowURL, ev+"%3d") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNonDialogOrExternalXSSPayload prevents false OracleDisproved when a payload
+// uses an external script source (blocked by same-host routing) or non-dialog
+// sinks like fetch/document/eval/console that do not trigger alert/confirm/prompt.
+func hasNonDialogOrExternalXSSPayload(lowURL string) bool {
+	decoded := lowURL
+	if u, err := url.QueryUnescape(lowURL); err == nil {
+		decoded = strings.ToLower(u)
+	}
+	for _, marker := range []string{"src=", "fetch(", "document.", "window.location", "console.", "eval(", "xmlhttprequest"} {
+		if strings.Contains(decoded, marker) {
+			return true
+		}
+	}
+	return false
+}

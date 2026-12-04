@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -76,12 +77,44 @@ func writesFile(cmd string) bool {
 			continue
 		}
 		rest := strings.TrimLeft(strings.TrimPrefix(cmd[i+1:], ">"), " \t")
-		if strings.HasPrefix(rest, "&") || strings.HasPrefix(rest, "/dev/null") || rest == "" {
+		if rest == "" || isFDRef(rest) || isDevNullTarget(rest) {
 			continue
 		}
 		return true
 	}
 	return false
+}
+
+func isFDRef(rest string) bool {
+	if !strings.HasPrefix(rest, "&") || len(rest) < 2 {
+		return false
+	}
+	after := strings.TrimLeft(rest[1:], " \t")
+	if strings.HasPrefix(after, "/dev/tcp/") || strings.HasPrefix(after, "/dev/udp/") {
+		return true
+	}
+	if after == "" {
+		return true
+	}
+	if after[0] == '-' {
+		return len(after) == 1 || isShellDelim(after[1])
+	}
+	i := 0
+	for i < len(after) && after[i] >= '0' && after[i] <= '9' {
+		i++
+	}
+	return i > 0 && (i == len(after) || isShellDelim(after[i]))
+}
+
+func isDevNullTarget(rest string) bool {
+	if !strings.HasPrefix(rest, "/dev/null") {
+		return false
+	}
+	return len(rest) == len("/dev/null") || isShellDelim(rest[len("/dev/null")])
+}
+
+func isShellDelim(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == ')' || c == '>'
 }
 
 // fileBase is the score of a file write or edit; a sensitive path adds
@@ -91,7 +124,7 @@ const (
 	fileSensitive = 40
 )
 
-var sensitivePathRE = regexp.MustCompile(`(^|/)(\.ssh|\.aws|\.gnupg)/|^/etc/|^/root/|^/boot/|/\.git-credentials$|/\.(bashrc|bash_profile|profile|zshrc)$|/authorized_keys$|(^|/)\.env$`)
+var sensitivePathRE = regexp.MustCompile(`(^|/)(\.ssh|\.aws|\.gnupg)/|^/etc/|^/root/|^/boot/|(^|/)\.git-credentials$|(^|/)\.(bashrc|bash_profile|profile|zshrc)$|(^|/)authorized_keys$|(^|/)\.env$`)
 
 // webBase is the score of a web read; a mutating method adds webMutating.
 const (
@@ -146,7 +179,12 @@ func ScoreRisk(tool string, input json.RawMessage) RiskReport {
 	case "Write", "Edit", "MultiEdit", "NotebookEdit":
 		reasons := []string{"writes or edits a file"}
 		score := fileBase
-		if sensitivePathRE.MatchString(str("file_path", "path", "notebook_path")) {
+		rawPath := str("file_path", "path", "notebook_path")
+		cleanPath := rawPath
+		if rawPath != "" {
+			cleanPath = filepath.ToSlash(filepath.Clean(rawPath))
+		}
+		if sensitivePathRE.MatchString(cleanPath) {
 			score += fileSensitive
 			reasons = append(reasons, "sensitive path (system, credential or shell startup file)")
 		}
@@ -158,7 +196,7 @@ func ScoreRisk(tool string, input json.RawMessage) RiskReport {
 			return riskReport(webBase+webMutating, []string{"mutating HTTP method " + method})
 		}
 		return riskReport(webBase, []string{})
-	case "mcp__secrag__kb_search", "mcp__secrag__kb_read_section", "mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_stats":
+	case "mcp__secrag__kb_search", "mcp__secrag__kb_read_section", "mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_check_package", "mcp__secrag__kb_stats":
 		return riskReport(0, []string{})
 	}
 	if strings.HasPrefix(tool, "mcp__") {

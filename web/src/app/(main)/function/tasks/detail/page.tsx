@@ -19,6 +19,7 @@ import {
   KeyRoundIcon,
   LayoutDashboardIcon,
   NetworkIcon,
+  OctagonPauseIcon,
   PauseIcon,
   PlayIcon,
   RadarIcon,
@@ -55,9 +56,11 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { t } from "@/i18n";
@@ -281,7 +284,9 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
       setOpen(false);
       onUpdated();
     } catch (error) {
-      toast.error(t("Update failed: {error}", { error: (error as Error).message }));
+      toast.error(t("Update failed: {error}", { error: (error as Error).message }), {
+        id: `task-${task.id}-llm-error`,
+      });
     } finally {
       setSaving(false);
     }
@@ -488,6 +493,190 @@ function TaskWorkersControl({ task, onUpdated }: { task: Task; onUpdated: () => 
   );
 }
 
+function TaskStopLossControl({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const sl = task.stop_loss;
+  const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const [minutes, setMinutes] = React.useState("0");
+  const [tokensK, setTokensK] = React.useState("0");
+  const [minFindings, setMinFindings] = React.useState("1");
+  const [minSeverity, setMinSeverity] = React.useState("any");
+  const [requireVerified, setRequireVerified] = React.useState(false);
+  const [action, setAction] = React.useState<"stop" | "pause">("stop");
+  const [resetWindow, setResetWindow] = React.useState(false);
+
+  React.useEffect(() => {
+    if (terminal) setOpen(false);
+  }, [terminal]);
+
+  const handleOpenChange = (next: boolean) => {
+    const allow = next && !terminal;
+    setOpen(allow);
+    if (allow) {
+      setMinutes(String(Math.round((sl?.seconds ?? 0) / 60)));
+      setTokensK(String(Math.round((sl?.tokens ?? 0) / 1000)));
+      setMinFindings(String(Math.max(1, sl?.min_findings ?? 1)));
+      setMinSeverity(sl?.min_severity ? sl.min_severity : "any");
+      setRequireVerified(!!sl?.require_verified);
+      setAction(sl?.action === "pause" ? "pause" : "stop");
+      setResetWindow(!sl?.enabled || !!sl?.checked_at);
+    }
+  };
+
+  const applyStopLoss = async (disable = false) => {
+    if (terminal || saving) return;
+    setSaving(true);
+    try {
+      const m = Math.max(0, Math.floor(Number(minutes) || 0));
+      const tk = Math.max(0, Math.floor(Number(tokensK) || 0));
+      await api.updateTaskStopLoss(task.id, {
+        seconds: disable ? 0 : m > 0 ? Math.max(60, m * 60) : 0,
+        tokens: disable ? 0 : tk > 0 ? Math.max(50000, tk * 1000) : 0,
+        min_findings: Math.max(1, Math.floor(Number(minFindings) || 1)),
+        min_severity: minSeverity === "any" ? "" : minSeverity,
+        require_verified: requireVerified,
+        action,
+        reset_window: disable ? false : resetWindow,
+      });
+      toast.success(disable ? t("Stop-loss disabled for this task") : t("Stop-loss policy updated"));
+      setOpen(false);
+      onUpdated();
+    } catch (error) {
+      toast.error(t("Update failed: {error}", { error: (error as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const summary = !sl?.enabled
+    ? t("Off")
+    : [sl.seconds > 0 ? `${Math.round(sl.seconds / 60)}m` : "", sl.tokens > 0 ? `${Math.round(sl.tokens / 1000)}k` : ""]
+        .filter(Boolean)
+        .join("/");
+
+  return (
+    <Popover open={open && !terminal} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" disabled={terminal} title={t("Configure result-based stop-loss")}>
+          <OctagonPauseIcon data-icon="inline-start" />
+          <span className="tabular-nums">{summary}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80 gap-3 p-4">
+        <PopoverHeader>
+          <PopoverTitle>{t("Result-based stop-loss")}</PopoverTitle>
+          <PopoverDescription>
+            {t("Halts or pauses the task if no qualifying findings are recorded before either limit is reached.")}
+          </PopoverDescription>
+        </PopoverHeader>
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid gap-1">
+            <Label htmlFor="task-sl-min" className="text-xs">
+              {t("Active minutes (0 = off)")}
+            </Label>
+            <Input
+              id="task-sl-min"
+              type="number"
+              min={0}
+              value={minutes}
+              onChange={(e) => setMinutes(e.target.value)}
+              disabled={saving || terminal}
+            />
+          </div>
+          <div className="grid gap-1">
+            <Label htmlFor="task-sl-tok" className="text-xs">
+              {t("Token limit (k tokens)")}
+            </Label>
+            <Input
+              id="task-sl-tok"
+              type="number"
+              min={0}
+              step={50}
+              value={tokensK}
+              onChange={(e) => setTokensK(e.target.value)}
+              disabled={saving || terminal}
+            />
+          </div>
+          <div className="grid gap-1">
+            <Label htmlFor="task-sl-findings" className="text-xs">
+              {t("Minimum findings")}
+            </Label>
+            <Input
+              id="task-sl-findings"
+              type="number"
+              min={1}
+              value={minFindings}
+              onChange={(e) => setMinFindings(e.target.value)}
+              disabled={saving || terminal}
+            />
+          </div>
+          <div className="grid gap-1">
+            <Label htmlFor="task-sl-sev" className="text-xs">
+              {t("Minimum severity")}
+            </Label>
+            <Select value={minSeverity} onValueChange={setMinSeverity} disabled={saving || terminal}>
+              <SelectTrigger id="task-sl-sev">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="any">{t("Any severity")}</SelectItem>
+                <SelectItem value="low">{t("Low+")}</SelectItem>
+                <SelectItem value="medium">{t("Medium+")}</SelectItem>
+                <SelectItem value="high">{t("High+")}</SelectItem>
+                <SelectItem value="critical">{t("Critical only")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+        <div className="grid gap-2">
+          <div className="grid gap-1">
+            <Label htmlFor="task-sl-action" className="text-xs">
+              {t("Action on trigger")}
+            </Label>
+            <Select value={action} onValueChange={(v) => setAction(v === "pause" ? "pause" : "stop")} disabled={saving || terminal}>
+              <SelectTrigger id="task-sl-action">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="stop">{t("Stop task")}</SelectItem>
+                <SelectItem value="pause">{t("Pause task")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <label htmlFor="task-sl-verified" className="flex items-center gap-2 text-xs">
+            <Switch
+              id="task-sl-verified"
+              checked={requireVerified}
+              disabled={saving || terminal}
+              onCheckedChange={setRequireVerified}
+            />
+            {t("Verified/confirmed only")}
+          </label>
+          <label htmlFor="task-sl-reset" className="flex items-center gap-2 text-xs">
+            <Switch
+              id="task-sl-reset"
+              checked={resetWindow}
+              disabled={saving || terminal}
+              onCheckedChange={setResetWindow}
+            />
+            {t("Reset evaluation window from now")}
+          </label>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <Button type="button" variant="ghost" size="sm" onClick={() => void applyStopLoss(true)} disabled={saving || terminal || !sl?.enabled}>
+            {t("Disable")}
+          </Button>
+          <Button type="button" size="sm" onClick={() => void applyStopLoss(false)} disabled={saving || terminal}>
+            {saving && <Spinner data-icon="inline-start" />}
+            {t("Apply")}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function TaskDetailInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -503,6 +692,23 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [resumingStopLoss, setResumingStopLoss] = React.useState(false);
+
+  const handleStopLossResume = async (disable: boolean) => {
+    if (!task || resumingStopLoss) return;
+    setResumingStopLoss(true);
+    try {
+      await api.resumeStopLossTask(task.id, disable);
+      toast.success(
+        disable ? t("Stop-loss disabled and task resumed") : t("Task resumed with a fresh stop-loss window"),
+      );
+      refreshTask();
+    } catch (error) {
+      toast.error(t("Resume failed: {error}", { error: (error as Error).message }));
+    } finally {
+      setResumingStopLoss(false);
+    }
+  };
 
   React.useEffect(() => {
     const resolved = resolveTabParam(initialTab);
@@ -720,8 +926,14 @@ function TaskDetailInner() {
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskWorkersControl task={task} onUpdated={refreshTask} />
+          <TaskStopLossControl task={task} onUpdated={refreshTask} />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={refreshTask} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          <StatusBadge
+            domain={terminal ? "task" : "engine"}
+            value={terminal ? task.status : engineMode}
+            endReason={paused || terminal ? task.end_reason : undefined}
+            dot
+          />
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
@@ -826,11 +1038,57 @@ function TaskDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+        {(task.end_reason === "no_result" || task.end_reason === "no_result_paused") && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
+            <div className="flex items-start gap-2.5">
+              <OctagonPauseIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div>
+                <p className="font-medium text-foreground">
+                  {task.end_reason === "no_result"
+                    ? t("Stopped automatically by result-based stop-loss")
+                    : t("Paused automatically by result-based stop-loss")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "Threshold reached ({metric}) without enough qualifying findings. Resuming rebases the stop-loss window and keeps all existing findings.",
+                    {
+                      metric: task.stop_loss?.trigger_metric === "tokens" ? t("tokens") : t("active time"),
+                    },
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={resumingStopLoss}
+                onClick={() => void handleStopLossResume(false)}
+              >
+                <PlayIcon data-icon="inline-start" />
+                {t("Resume (reset window)")}
+              </Button>
+              <Button
+                size="sm"
+                disabled={resumingStopLoss}
+                onClick={() => void handleStopLossResume(true)}
+              >
+                {t("Disable stop-loss and resume")}
+              </Button>
+            </div>
+          </div>
+        )}
         <TabsContent value="agents" className="mt-0">
           {activeView === "broadcast" ? (
             <BroadcastTab key={id} taskId={id} />
           ) : (
-            <SessionsTab taskId={id} taskPaused={task?.status === "paused"} />
+            <SessionsTab
+              taskId={id}
+              taskPaused={task?.status === "paused"}
+              task={task}
+              profiles={profiles}
+              onTaskUpdated={refreshTask}
+            />
           )}
         </TabsContent>
         <TabsContent value="overview" className="mt-0">

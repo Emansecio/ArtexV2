@@ -28,7 +28,7 @@ var wsUpgrader = websocket.Upgrader{
 	WriteBufferSize:   16384,
 	EnableCompression: true,
 	CheckOrigin: func(r *http.Request) bool {
-		return isOriginAllowed(r.Header.Get("Origin"), r.Host)
+		return isOriginAllowedForRequest(r)
 	},
 }
 

@@ -179,6 +179,31 @@ class LocalEmbedder:
         return _finalize_vecs(raw, EMBED_DIM)[0]
 
 
+def _rerank_max_chars() -> int:
+    raw = os.environ.get("SECRAG_RERANK_CHARS", "").strip()
+    try:
+        v = int(raw) if raw else 1100
+    except ValueError:
+        v = 1100
+    return max(500, min(v, 1600))
+
+
+def _clip_rerank_passage(passage: str, limit: int) -> str:
+    """Keep breadcrumb header and technical body while dropping bare reference URL lists."""
+    if len(passage) <= limit:
+        return passage
+    lines = passage.splitlines()
+    if not lines:
+        return passage[:limit]
+    head = lines[0][:180]
+    body_lines = [
+        ln for ln in lines[1:]
+        if not (ln.lstrip().startswith("- http") and len(ln.strip()) < 220)
+    ]
+    assembled = head + "\n" + "\n".join(body_lines)
+    return assembled[:limit]
+
+
 class LocalReranker:
     """Lazy-loading multilingual ONNX cross-encoder reranker (PT-BR + EN)."""
 
@@ -227,7 +252,8 @@ class LocalReranker:
         model = self._ensure_loaded()
         if model is None:
             return None
-        clipped = [p[:700] for p in passages]
+        cap = _rerank_max_chars()
+        clipped = [_clip_rerank_passage(p, cap) for p in passages]
         try:
             with self._infer_lock:
                 return [float(s) for s in model.rerank(query[:600], clipped)]

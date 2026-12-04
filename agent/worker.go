@@ -211,8 +211,6 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // plain-text one-liner (which becomes this run's displayed result).
 const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. Please, in order: (1) write back everything you have identified above but not yet written back, item by item — new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed findings with report_finding; (2) **finally, in a single standalone sentence of plain text** summarize what you did and which key conclusions you reached (this sentence is shown as this run's result — be sure to output it)."
 
-const workerKnowledgeBaseTip = "\nTip: local offline security reference library (mcp__secrag__kb_search / kb_lookup_cve) is ready (<500ms, zero target traffic) — consult it whenever reviewing a framework/dependency, analyzing WAF/CSP behavior, or checking non-duplicate bug-bounty standards (focus=\"bounty\"|\"whitebox\"|\"cloud\"|\"ad\"|\"cve\")."
-
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
 }
@@ -496,10 +494,17 @@ func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, spli
 		return deferredSystem(staticPart+dynamicTail, def)
 	}
 	stat := staticPart + def.FindingGuidance + def.KnowledgeBaseGuidance
-	if block := actool.RenderDeferredToolsBlock(def.GlobalNames); block != "" {
+	if block := actool.RenderDeferredToolsBlockWithMeta(def.GlobalNames, def.ServerInstructions); block != "" {
 		stat += "\n\n" + block
 	}
 	dyn := strings.TrimPrefix(dynamicTail, "\n\n")
+	if deg := renderDegradedMCPBlock(def.DegradedMCPs); deg != "" {
+		if dyn != "" {
+			dyn += deg
+		} else {
+			dyn = strings.TrimPrefix(deg, "\n\n")
+		}
+	}
 	return []string{stat, dyn}, 1
 }
 
@@ -524,7 +529,27 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n[The intent you claimed (your only job this time: do just this one, produce only facts, stop when done)]:\n%s\nIntent id: %d (pass it when writing back record_fact / report_finding)", string(intent.Payload), intent.ID)
+	return renderIntentTaskWithKB(intent, true)
+}
+
+func renderIntentTaskWithKB(intent *db.Node, hasKB bool) string {
+	base := fmt.Sprintf("\n\n[The intent you claimed (your only job this time: do just this one, produce only facts, stop when done)]:\n%s\nIntent id: %d (pass it when writing back record_fact / report_finding)", string(intent.Payload), intent.ID)
+	if hasKB {
+		var p struct {
+			KBRefs []string `json:"kb_refs"`
+		}
+		if err := json.Unmarshal(intent.Payload, &p); err == nil {
+			if refs := normalizeKBRefs(p.KBRefs); len(refs) > 0 {
+				parts := make([]string, 0, len(refs))
+				for _, ref := range refs {
+					docStr, secStr, _ := strings.Cut(ref, ":")
+					parts = append(parts, fmt.Sprintf("doc_id=%s, section_id=%s", docStr, secStr))
+				}
+				base += "\nPlanner KB refs: " + strings.Join(parts, "; ") + " (call mcp__secrag__kb_read_section directly if relevant before broad kb_search)"
+			}
+		}
+	}
+	return base
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
@@ -561,7 +586,7 @@ func renderWorkerGraphOverviewForIntent(data map[string]any, env dataEnvelope, i
 		return "" // fall back silently: the worker just won't have the global context
 	}
 	return env.intro() + "\n\n[Global exploration overview (read-only, helps you place your assigned intent in the bigger picture)]:\n" +
-		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it.\n" +
+		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it. If tech_kb_hints is present, consult those stack-matched kb_check_package / kb_search leads when relevant.\n" +
 		"**Digressing is good**: while investigating this intent, think thoroughly and connect related observations. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the planner). But whenever you notice a valuable clue (cross-asset linkage, a suspected cross-component weakness, a global-level anomaly), **be sure to write it into a fact for the planner** — this is an important output of yours, not optional. Better to report one more for the planner to judge than to swallow it yourself." +
 		sections
 }
@@ -788,6 +813,12 @@ func sliceWorkerOverviewData(data map[string]any, intent *db.Node, ts *db.Explor
 		out["related_tasks"] = slim
 	}
 
+	if _, hasKBHints := data["tech_kb_hints"]; hasKBHints && len(intentAssets) > 0 {
+		if scopedHints := buildTechKBHintsForAssets(intentAssets); len(scopedHints) > 0 {
+			out["tech_kb_hints"] = scopedHints
+		}
+	}
+
 	if omittedOpen+omittedRunning+omittedDone+omittedFacts+omittedFindings+omittedDigests+omittedRelated > 0 {
 		out["other_task_context"] = map[string]any{
 			"omitted_facts":           omittedFacts,
@@ -971,6 +1002,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, IntentMode: intentMode})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	tsx.SetKBEnabled(def.KnowledgeBaseGuidance != "")
 	def = deferBuiltinTools(tools, def, workerDeferredBuiltins)
 
 	// The intent is the worker's [sole duty, an invariant across the whole run] → it
@@ -1012,12 +1044,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// intent block → intent-anchored assets block → launch instruction stay in the
 	// per-intent dynamic suffix after DynamicBoundary.
-	dynamicTail += renderIntentTask(intent)
+	dynamicTail += renderIntentTaskWithKB(intent, def.KnowledgeBaseGuidance != "")
 	var autoScopeWG sync.WaitGroup
 	defer autoScopeWG.Wait()
 	if len(intentAssets) > 0 {
 		if b, err := json.Marshal(intentAssets); err == nil {
-			dynamicTail += "\n\nThe target assets corresponding to this intent's asset_ids:\n" + string(b)
+			assetEnv := newDataEnvelope()
+			dynamicTail += "\n\nThe target assets corresponding to this intent's asset_ids:\n" +
+				assetEnv.intro() + "\n" + assetEnv.wrap("target_assets", string(b))
 		}
 		// The assets this intent explicitly targets → automatically join the task's
 		// test scope (same conservative granularity as insertAssets). upsertTaskScope's
@@ -1039,9 +1073,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	dynamicTail += workerModeGuidance(intentMode)
 	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
-	if def.KnowledgeBaseGuidance != "" {
-		dynamicTail += workerKnowledgeBaseTip
-	}
 	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
@@ -1054,6 +1085,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	midRetries, midBackoff, midFixed := resolveMidStreamRetry(w.midStreamRetryFn)
 	toolOutDir := TaskToolOutputDir(w.workDir, taskID, runDir)
+	kbDedup := newKBReadDedup()
+	kbBudget := newKBCallBudget(resolveKBBudget(defaultWorkerKBBudget))
+	compCfg := compactionConfigWithSpill(w.compactionWindow(), toolOutDir)
+	attachKBCompactionResetWithBudget(compCfg, kbDedup, kbBudget)
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SummaryProvider: w.summaryProv,
@@ -1061,9 +1096,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DynamicBoundary: boundary,
 		PromptCacheKey:  workerCacheKey(taskID, intentMode),
 		PromptCacheTTL:  "1h",
-		Tools:           wrapCachedWebFetch(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert), w.probeCache),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
+		Tools:           wrapKBTools(wrapCachedWebFetch(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert), w.probeCache), kbDedup, kbBudget, nil),
+		DeferredTools:      def.Deferred,
+		UnlockSet:          def.Unlock,
+		DeferredSkillHints: def.SkillHints,
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch (added to Tools above) goes through the recording proxy, so its
 		// HTTP is recorded just like curl; loading the proxy CA lets MITM-re-signed
@@ -1102,7 +1138,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// directory (spill.go). Cap configurable via ARTEX_MAX_TOOL_OUTPUT_CHARS (default 8000).
 		ToolOutputDir:      toolOutDir,
 		MaxToolOutputChars: maxToolOutputChars(),
-		Compaction:         compactionConfigWithSpill(w.compactionWindow(), toolOutDir), // long tool-heavy runs stay within the window
+		Compaction:         compCfg, // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
 		NonStreaming:          w.nonStreaming(), // when this profile selects non-streaming, use Provider.Complete
 		MaxTokens:             w.maxTokens(),    // 0 = send no cap; the server default decides
@@ -1198,6 +1234,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		len(llm.MessagesForAPI(s.Messages())) >= 4 {
 		if retryBudget, ok := cleanSlateRetryBudget(time.Now(), execStart, w.runTimeout, tc.DeadlineUnix, opts.MaxTurns, usedTurns); ok &&
 			s.ResetWithBoundary("clean_slate_checkpoint") {
+			kbDedup.Reset()
 			llm.ShutdownClaudeCLISession(opts.SessionID)
 			cleanInput := buildCleanSlateResumeInput(intent, ts, opts.Todos.List(), runDir)
 			emitWrap(db.Activity{

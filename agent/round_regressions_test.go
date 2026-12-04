@@ -71,6 +71,7 @@ func TestToolSetConcurrentGoalStatusAndWritesRace(t *testing.T) {
 			"vulnclass": "xss",
 			"severity":  "low",
 			"summary":   "concurrent finding",
+			"evidence":  "GET /?q=<script>alert(1)</script> reflected in body",
 		})
 		_, _ = findingTool.Call(context.Background(), in, nil)
 	}()

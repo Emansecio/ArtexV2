@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
   content_type TEXT,
   req_len      INTEGER,
   resp_len     INTEGER,
-  path         TEXT
+  path         TEXT,
+  task_id      TEXT NOT NULL DEFAULT '',
+  is_replay    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
@@ -304,6 +306,7 @@ type Traffic struct {
 	recPending    atomic.Int64
 	recWg         sync.WaitGroup
 	exchangeCount atomic.Int64
+	observer      atomic.Pointer[ExchangeObserver]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -447,6 +450,9 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
+	if err := ensureExchangeAttributionColumns(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
 		return err
 	}
@@ -477,6 +483,43 @@ func (t *Traffic) TamperHooks() *HookSet {
 		return nil
 	}
 	return t.tamperHooks.Load()
+}
+
+func ensureExchangeAttributionColumns(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"task_id", `ALTER TABLE exchanges ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
+		{"is_replay", `ALTER TABLE exchanges ADD COLUMN is_replay INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ex_task ON exchanges(task_id)`)
+	return err
 }
 
 func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) error {
@@ -646,10 +689,28 @@ func (t *Traffic) DB() *sql.DB {
 // the requests of client connections marked for pacing (see pace.go).
 type sink struct {
 	mproxy.BaseAddon
-	t       *Traffic
-	paced   sync.Map // ClientConn.Id of a marked connection -> struct{}
-	streams sync.Map // *mproxy.Flow of a live WebSocket/SSE stream -> *streamState (stream.go)
-	bypass  sync.Map // flowKey of a replay flow bypassing rewrite rules -> <-chan struct{} (f.Done())
+	t        *Traffic
+	paced    sync.Map // ClientConn.Id of a marked connection -> struct{}
+	connMeta sync.Map // ClientConn.Id -> connAttribution
+	flowMeta sync.Map // flowKey -> flowAttribution
+	streams  sync.Map // *mproxy.Flow of a live WebSocket/SSE stream -> *streamState (stream.go)
+	bypass   sync.Map // flowKey of a replay flow bypassing rewrite rules -> <-chan struct{} (f.Done())
+}
+
+type connAttribution struct {
+	taskID   string
+	isReplay bool
+}
+
+type flowAttribution struct {
+	taskID   string
+	isReplay bool
+	done     <-chan struct{}
+}
+
+type recordMeta struct {
+	taskID   string
+	isReplay bool
 }
 
 // maybePassthrough marks a host to be tunneled transparently on the next
@@ -709,7 +770,11 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
-	t.recordViews(flowRequestView(f.Request), flowResponseView(f.Response), nil)
+	t.recordWithMeta(f, recordMeta{})
+}
+
+func (t *Traffic) recordWithMeta(f *mproxy.Flow, meta recordMeta) {
+	t.recordViewsWithMeta(flowRequestView(f.Request), flowResponseView(f.Response), nil, meta)
 }
 
 // requestView is the request an exchange records: what the client sent, which
@@ -759,6 +824,7 @@ type pendingRecord struct {
 	rq    requestView
 	rs    responseView
 	lines []rewrite.TraceLine
+	meta  recordMeta
 	now   time.Time
 }
 
@@ -778,6 +844,8 @@ type preparedRecord struct {
 	ct        string
 	reqLen    int
 	respLen   int
+	taskID    string
+	isReplay  bool
 	reqHead   string
 	respHead  string
 	reqB      storedBody
@@ -805,11 +873,17 @@ func cloneResponseView(rs responseView) responseView {
 // recordViews enqueues one exchange to the background batch writer when the proxy
 // store is open, keeping SQLite transactions and blob writes off the MITM response path.
 func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.TraceLine) {
+	t.recordViewsWithMeta(rq, rs, lines, recordMeta{})
+}
+
+func (t *Traffic) recordViewsWithMeta(rq requestView, rs responseView, lines []rewrite.TraceLine, meta recordMeta) {
+	meta.taskID = sanitizeTaskIDAttr(meta.taskID)
 	if t.recCh == nil {
 		t.writeBatch([]pendingRecord{{
 			rq:    cloneRequestView(rq),
 			rs:    cloneResponseView(rs),
 			lines: slices.Clone(lines),
+			meta:  meta,
 			now:   time.Now(),
 		}})
 		return
@@ -821,6 +895,7 @@ func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.T
 		rq:    cloneRequestView(rq),
 		rs:    cloneResponseView(rs),
 		lines: slices.Clone(lines),
+		meta:  meta,
 		now:   time.Now(),
 	}
 	t.recMu.RLock()
@@ -919,6 +994,8 @@ func (t *Traffic) prepareRecord(rec pendingRecord) preparedRecord {
 		ct:        ct,
 		reqLen:    len(rec.rq.body),
 		respLen:   len(rec.rs.body),
+		taskID:    sanitizeTaskIDAttr(rec.meta.taskID),
+		isReplay:  rec.meta.isReplay,
 		reqHead:   requestHead(rec.rq, uri),
 		respHead:  fmt.Sprintf("HTTP %d\n%s", rec.rs.status, headerLines(rec.rs.header)),
 		reqB:      t.spill(rec.rq.body, rec.rq.header.Get("Content-Type")),
@@ -946,6 +1023,32 @@ func logBatchFail(items []preparedRecord, step string, err error) {
 // committed. If the batch transaction fails, falls back to item-by-item inserts
 // so 1 bad row never drops the rest of the batch.
 func (t *Traffic) writeBatch(batch []pendingRecord) {
+	observed := t.writeBatchLocked(batch)
+	for _, ex := range observed {
+		t.emitObserved(ex)
+	}
+}
+
+func buildObservedExchange(it preparedRecord, rec pendingRecord) ObservedExchange {
+	return ObservedExchange{
+		ID:          it.id,
+		TS:          it.ts,
+		Host:        it.host,
+		Method:      it.method,
+		URLTemplate: it.tmpl,
+		URL:         it.url,
+		Status:      it.status,
+		ContentType: it.ct,
+		TaskID:      it.taskID,
+		IsReplay:    it.isReplay,
+		ReqHeader:   rec.rq.header.Clone(),
+		ReqBody:     boundedBodyCopy(rec.rq.body, maxObserverReqBody),
+		RespHeader:  rec.rs.header.Clone(),
+		RespBody:    boundedBodyCopy(rec.rs.body, maxObserverRespBody),
+	}
+}
+
+func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
@@ -953,11 +1056,12 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 	for _, rec := range batch {
 		items = append(items, t.prepareRecord(rec))
 	}
+	wantObs := t.hasObserver()
 
 	tx, err := t.db.Begin()
 	if err != nil {
 		logBatchFail(items, "beginning transaction", err)
-		return
+		return nil
 	}
 	batchOK := true
 	for _, item := range items {
@@ -966,7 +1070,7 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 			batchOK = false
 			if len(items) == 1 {
 				logBatchFail([]preparedRecord{item}, step, err)
-				return
+				return nil
 			}
 			break
 		}
@@ -974,14 +1078,22 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 	if batchOK {
 		if err := tx.Commit(); err == nil {
 			t.exchangeCount.Add(int64(len(items)))
-			return
+			if !wantObs {
+				return nil
+			}
+			out := make([]ObservedExchange, len(items))
+			for i, item := range items {
+				out[i] = buildObservedExchange(item, batch[i])
+			}
+			return out
 		}
 		_ = tx.Rollback()
 	}
 
 	// Fallback: commit each valid item individually so one bad record never drops siblings.
 	var okCount int64
-	for _, item := range items {
+	var out []ObservedExchange
+	for i, item := range items {
 		itx, err := t.db.Begin()
 		if err != nil {
 			logBatchFail([]preparedRecord{item}, "beginning transaction", err)
@@ -998,10 +1110,14 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 			continue
 		}
 		okCount++
+		if wantObs {
+			out = append(out, buildObservedExchange(item, batch[i]))
+		}
 	}
 	if okCount > 0 {
 		t.exchangeCount.Add(okCount)
 	}
+	return out
 }
 
 func (t *Traffic) insertPreparedRecord(tx *sql.Tx, it preparedRecord) (string, error) {
@@ -1018,10 +1134,10 @@ func (t *Traffic) insertPreparedRecord(tx *sql.Tx, it preparedRecord) (string, e
 	}
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,is_replay)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 		it.id, it.ts, it.host, it.method, it.tmpl, it.url, it.status, it.ct,
-		it.reqLen, it.respLen)
+		it.reqLen, it.respLen, it.taskID, boolToSQLiteInt(it.isReplay))
 	if err != nil {
 		return "writing index", err
 	}
@@ -1436,6 +1552,8 @@ type ExchangeMeta struct {
 	RespLen     int    `json:"resp_len"`
 	Path        string `json:"path"`
 	Rewritten   bool   `json:"rewritten"`
+	TaskID      string `json:"task_id,omitempty"`
+	IsReplay    bool   `json:"is_replay,omitempty"`
 }
 
 const rewrittenExistsSQL = `EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=exchanges.id AND r.outcome='applied')`
@@ -1446,7 +1564,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + ` FROM exchanges`
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + `,task_id,is_replay!=0 FROM exchanges`
 	args := []any{}
 	if host != "" {
 		q += ` WHERE host=?`
@@ -1462,7 +1580,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten); err != nil {
+		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1640,7 +1758,7 @@ func (t *Traffic) PageFast(f PageQuery, page, size int) (rows []ExchangeMeta, to
 	}
 	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
 	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + ` FROM exchanges` +
+	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + `,task_id,is_replay!=0 FROM exchanges` +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
 	rs, err := t.db.Query(sel, qargs...)
@@ -1650,7 +1768,7 @@ func (t *Traffic) PageFast(f PageQuery, page, size int) (rows []ExchangeMeta, to
 	defer rs.Close()
 	for rs.Next() {
 		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten); err != nil {
+		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, m)

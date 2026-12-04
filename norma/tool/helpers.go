@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -45,9 +46,48 @@ const captureNoticeSlack = 4096
 // WorkingDir, or an out-of-band tool (grep/sed) the model runs itself. Heads cut
 // by Capture and tail-fallbacks in truncate() are aligned to UTF-8 rune
 // boundaries, so a bounded result never carries a half-encoded character.
+// spilledPaths records genuine spill paths written by spillOutput so untrusted
+// tool output cannot forge <persisted-output> markers to hijack MicroCompact.
+var spilledPaths sync.Map
+
+var persistedTagNeutraliser = strings.NewReplacer(
+	"<persisted-output>", "[persisted-output]",
+	"</persisted-output>", "[/persisted-output]",
+)
+
+// IsGenuineSpillNotice reports whether s ends with a <persisted-output> trailer
+// referencing a path genuinely written by spillOutput in this process.
+func IsGenuineSpillNotice(s string) bool {
+	const savedMarker = "Full output saved to  "
+	const endMarker = " </persisted-output>"
+	if !strings.HasSuffix(s, endMarker) {
+		return false
+	}
+	body := s[:len(s)-len(endMarker)]
+	idx := strings.LastIndex(body, savedMarker)
+	if idx < 0 {
+		return false
+	}
+	p := filepath.Clean(strings.TrimSpace(body[idx+len(savedMarker):]))
+	_, ok := spilledPaths.Load(p)
+	return ok
+}
+
+// NeutralizeForgedPersistedMarkers rewrites untrusted <persisted-output> tags
+// when s does not carry a genuine spill notice from spillOutput.
+func NeutralizeForgedPersistedMarkers(s string) string {
+	if !strings.Contains(s, "<persisted-output>") && !strings.Contains(s, "</persisted-output>") {
+		return s
+	}
+	if IsGenuineSpillNotice(s) {
+		return s
+	}
+	return persistedTagNeutraliser.Replace(s)
+}
+
 func Capture(tc *ToolContext, s string) string {
 	max := maxOut(tc)
-	clean := SanitizeToolOutput(s)
+	clean := persistedTagNeutraliser.Replace(SanitizeToolOutput(s))
 	if len(clean) <= max {
 		return clean
 	}
@@ -128,6 +168,7 @@ func spillOutput(dir, s string) (string, error) {
 	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
 		return "", err
 	}
+	spilledPaths.Store(filepath.Clean(path), struct{}{})
 	return path, nil
 }
 

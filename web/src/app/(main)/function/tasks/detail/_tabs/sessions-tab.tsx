@@ -50,15 +50,18 @@ import {
 import { subscribeWS } from "@/lib/ws";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { buildRoleOverrideMap, type TaskAgentRole, taskChainProfileIDs } from "@/lib/model-display";
 import { isBtwCommand } from "@/lib/side-questions";
 import type {
   Activity,
   ChatAttachment,
   IntentAsset,
   InterceptApprovalRow,
+  LLMProfile,
   Session,
   SessionStatus,
   SessionTokenUsage,
+  Task,
   TaskLLMResolution,
   TaskLLMResolutions,
   TaskNode,
@@ -296,7 +299,19 @@ const LiveRunDuration = React.memo(function LiveRunDuration({
   );
 });
 
-export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; taskPaused?: boolean }) {
+export function SessionsTab({
+  taskId,
+  taskPaused = false,
+  task = null,
+  profiles = [],
+  onTaskUpdated,
+}: {
+  taskId: string;
+  taskPaused?: boolean;
+  task?: Task | null;
+  profiles?: LLMProfile[];
+  onTaskUpdated?: () => void;
+}) {
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
   const focusSession = React.useMemo<Session | undefined>(() => {
@@ -488,6 +503,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
+  const [switchingModel, setSwitchingModel] = React.useState(false);
   // Pending intercept requests for this task — used to show warning icons on sessions.
   const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
   // Active main-agent conversation segment for fallback WS delta routing when a frame omits main_seg.
@@ -1557,6 +1573,48 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       .finally(() => setWorkerMessageSending(false));
   }
 
+  const handleSelectRoleModel = React.useCallback(
+    async (role: TaskAgentRole, profileId: number | null) => {
+      if (!task || switchingModel) return;
+      const chainIDs = taskChainProfileIDs(task);
+      const activeProfileID = task.active_llm_profile_id ?? (chainIDs.length > 0 ? chainIDs[0] : undefined);
+      const nextRoles = buildRoleOverrideMap(task.role_llm_profiles, role, profileId);
+      setSwitchingModel(true);
+      try {
+        const result = await api.updateTaskLLMProfiles(
+          taskId,
+          chainIDs,
+          activeProfileID,
+          task.llm_rotate ?? false,
+          nextRoles,
+        );
+        if (result.switch_event) {
+          toast.info(result.switch_event.summary, { id: `task-${taskId}-llm-${result.switch_event.seq}` });
+        } else {
+          toast.success(
+            result.reopened_intents > 0
+              ? t("LLM configs updated and {count} quota-blocked intents reopened", { count: result.reopened_intents })
+              : t("LLM configs updated"),
+          );
+        }
+        try {
+          const fresh = await api.taskLLMResolution(taskId);
+          setLLMResolutions(fresh);
+        } catch {
+          // Periodic resolver poll retries automatically.
+        }
+        onTaskUpdated?.();
+      } catch (error) {
+        toast.error(t("Update failed: {error}", { error: (error as Error).message }), {
+          id: `task-${taskId}-llm-error`,
+        });
+      } finally {
+        setSwitchingModel(false);
+      }
+    },
+    [task, taskId, switchingModel, onTaskUpdated],
+  );
+
   const mainLoaded = !!store[currentMainKey]?.loaded;
   // The send key is decided by system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
@@ -1638,6 +1696,11 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
               onExpandRail={() => setRailCollapsed(false)}
               side={side}
               activeResolution={activeResolution}
+              profiles={profiles}
+              hasTaskChain={taskChainProfileIDs(task).length > 0}
+              taskRotating={Boolean(task?.llm_rotate && taskChainProfileIDs(task).length > 0)}
+              switchingModel={switchingModel}
+              onSelectModel={task ? handleSelectRoleModel : undefined}
               activeAssets={activeAssets}
               hasMoreHistory={activeState?.hasMore}
               tokens={activeTokens}

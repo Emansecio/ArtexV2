@@ -80,7 +80,9 @@ func TestScoreRisk(t *testing.T) {
 		{"mcp tool", "mcp__srv__tool", json.RawMessage(`{}`), 30, "medium", []string{"MCP tool: no specific rules"}},
 		{"secrag kb_search is low risk", "mcp__secrag__kb_search", json.RawMessage(`{"query":"SSRF 169.254.169.254"}`), 0, "low", nil},
 		{"secrag kb_lookup_cve is low risk", "mcp__secrag__kb_lookup_cve", json.RawMessage(`{"cve_id":"CVE-2024-3094"}`), 0, "low", nil},
+		{"secrag kb_check_package is low risk", "mcp__secrag__kb_check_package", json.RawMessage(`{"package":"github.com/gin-gonic/gin","version":"1.9.0","ecosystem":"go"}`), 0, "low", nil},
 		{"deferred secrag kb_search unwraps to low risk", "ExecuteExtraTool", json.RawMessage(`{"tool_name":"mcp__secrag__kb_search","params":{"query":"SSRF 169.254.169.254"}}`), 0, "low", nil},
+		{"deferred secrag kb_check_package unwraps to low risk", "ExecuteExtraTool", json.RawMessage(`{"tool_name":"mcp__secrag__kb_check_package","params":{"package":"github.com/gin-gonic/gin","version":"1.9.0"}}`), 0, "low", nil},
 		{"deferred mcp tool unwraps to mcp medium risk", "ExecuteExtraTool", json.RawMessage(`{"tool_name":"mcp__srv__tool","params":{}}`), 30, "medium", []string{"MCP tool: no specific rules"}},
 		{"unknown tool", "SomethingNew", json.RawMessage(`{"a":1}`), 30, "medium", []string{"unrecognized tool: no specific rules"}},
 		{"invalid json", "Bash", json.RawMessage(`{not json`), 30, "medium", []string{"tool input is not a valid JSON object"}},
@@ -112,5 +114,20 @@ func TestRiskLevelThresholds(t *testing.T) {
 		if got := riskLevel(score); got != want {
 			t.Errorf("riskLevel(%d) = %s, want %s", score, got, want)
 		}
+	}
+}
+
+func TestScoreRiskInvariantCounterexamples(t *testing.T) {
+	if got := ScoreRisk("Write", []byte(`{"file_path":"/tmp/../etc/cron.d/backdoor"}`)); got.Level != "high" {
+		t.Fatalf("traversal into /etc scored %+v, want high", got)
+	}
+	if got := ScoreRisk("Write", []byte(`{"file_path":".bashrc"}`)); got.Level != "high" {
+		t.Fatalf("relative .bashrc scored %+v, want high", got)
+	}
+	if !writesFile("echo x >&/tmp/pwn") {
+		t.Fatal("expected >&/tmp/pwn to be classified as writesFile")
+	}
+	if !writesFile("echo x > /dev/nullify") {
+		t.Fatal("expected > /dev/nullify to be classified as writesFile")
 	}
 }

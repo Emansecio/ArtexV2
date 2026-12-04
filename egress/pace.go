@@ -17,32 +17,136 @@ import (
 // the proxy, or drops the marker, is not paced.
 
 // PaceUser is the user and password of the marker userinfo.
-const PaceUser = "artex-pace"
+const (
+	PaceUser   = "artex-pace"
+	TaskUser   = "artex-task"
+	ReplayUser = "artex-replay"
+)
+
+func isValidTaskAttr(taskID string) bool {
+	if len(taskID) == 0 || len(taskID) > 24 {
+		return false
+	}
+	for i := 0; i < len(taskID); i++ {
+		if taskID[i] < '0' || taskID[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isInternalProxyUser(user string) bool {
+	return user == PaceUser || user == TaskUser || user == ReplayUser
+}
+
+// MarkProxyURLForTask attaches task attribution (and optionally the pace marker)
+// to a proxy URL without clobbering non-Artex proxy credentials.
+func MarkProxyURLForTask(raw, taskID string, pace bool) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.User != nil && !isInternalProxyUser(u.User.Username()) {
+		return raw
+	}
+	pass := ""
+	if isValidTaskAttr(taskID) {
+		pass = "task-" + taskID
+	} else if u.User != nil {
+		if existingPass, _ := u.User.Password(); strings.HasPrefix(existingPass, "task-") {
+			if candidate := strings.TrimPrefix(existingPass, "task-"); isValidTaskAttr(candidate) {
+				pass = existingPass
+			}
+		}
+	}
+	if pace {
+		if pass == "" {
+			pass = PaceUser
+		}
+		u.User = url.UserPassword(PaceUser, pass)
+		return u.String()
+	}
+	if pass != "" {
+		u.User = url.UserPassword(TaskUser, pass)
+		return u.String()
+	}
+	return raw
+}
 
 // MarkProxyURL returns raw with the marker userinfo. raw is returned unchanged
-// when it does not parse or already carries a userinfo.
+// when it does not parse or carries non-Artex credentials. When raw already carries
+// TaskUser attribution (e.g. artex-task:task-42), it upgrades the username to
+// PaceUser while preserving the task-<id> password so both pacing and task attribution work.
 func MarkProxyURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.User != nil {
+		if u.User.Username() == TaskUser {
+			return MarkProxyURLForTask(raw, "", true)
+		}
 		return raw
 	}
 	u.User = url.UserPassword(PaceUser, PaceUser)
 	return u.String()
 }
 
-// IsPaceMarker reports whether a Proxy-Authorization value is Basic
-// credentials for PaceUser.
-func IsPaceMarker(proxyAuthorization string) bool {
+// MarkProxyURLReplay marks a proxy URL as synthetic replay traffic while preserving
+// optional task attribution.
+func MarkProxyURLReplay(raw, taskID string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.User != nil && !isInternalProxyUser(u.User.Username()) {
+		return raw
+	}
+	pass := ReplayUser
+	if isValidTaskAttr(taskID) {
+		pass = "task-" + taskID
+	} else if u.User != nil {
+		if existingPass, _ := u.User.Password(); strings.HasPrefix(existingPass, "task-") {
+			if candidate := strings.TrimPrefix(existingPass, "task-"); isValidTaskAttr(candidate) {
+				pass = existingPass
+			}
+		}
+	}
+	u.User = url.UserPassword(ReplayUser, pass)
+	return u.String()
+}
+
+// ParseProxyAttribution extracts Artex internal proxy markers (pacing, synthetic
+// replay, and optional numeric taskID) from a Proxy-Authorization header value.
+func ParseProxyAttribution(proxyAuthorization string) (paced, isReplay bool, taskID string) {
 	scheme, enc, ok := strings.Cut(strings.TrimSpace(proxyAuthorization), " ")
 	if !ok || !strings.EqualFold(scheme, "Basic") {
-		return false
+		return false, false, ""
 	}
 	dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
 	if err != nil {
-		return false
+		return false, false, ""
 	}
-	user, _, _ := strings.Cut(string(dec), ":")
-	return user == PaceUser
+	user, pass, _ := strings.Cut(string(dec), ":")
+	if !isInternalProxyUser(user) {
+		return false, false, ""
+	}
+	paced = user == PaceUser
+	isReplay = user == ReplayUser
+	if strings.HasPrefix(pass, "task-") {
+		candidate := strings.TrimPrefix(pass, "task-")
+		if isValidTaskAttr(candidate) {
+			taskID = candidate
+		}
+	}
+	return paced, isReplay, taskID
+}
+
+// IsPaceMarker reports whether a Proxy-Authorization value is Basic
+// credentials for PaceUser.
+func IsPaceMarker(proxyAuthorization string) bool {
+	paced, _, _ := ParseProxyAttribution(proxyAuthorization)
+	return paced
 }
 
 // Wait paces one request to hostKey under the current profile. See

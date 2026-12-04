@@ -2095,3 +2095,2208 @@ def test_secrag_stage1c_respects_category_filter(tmp_path):
     assert any(r["category"] == "cve" for r in res_all["results"])
 
     store.close()
+
+
+def test_classify_query_intent_word_boundaries_and_mobile():
+    """Phase 1: short keywords use word boundaries and mobile queries route to mobile."""
+    from secrag.retriever import classify_query_intent
+
+    # Substring false matches must not trigger wrong intents:
+    # "TrustedUriValidator" contains "ato", "source" contains "rce", "requests" contains "sts".
+    assert (
+        classify_query_intent("iOS TrustedUriValidator suffix URL validation audible deeplink WebView")
+        == "mobile"
+    )
+    assert classify_query_intent("Android exported activity intent redirection WebView file theft") == "mobile"
+    assert classify_query_intent("source code review of custom serializer") == "whitebox"
+    assert classify_query_intent("HTTP requests parsing edge cases") == "tactical"
+    assert (
+        classify_query_intent("subdomain takeover CloudFront dangling CNAME ACM certificate validation")
+        == "cloud"
+    )
+    assert classify_query_intent("GHSA-7r7x-4c4q-c4qf next-auth state pkce") == "cve"
+    assert classify_query_intent("generic query", focus="mobile") == "mobile"
+
+
+def test_lookup_cve_accepts_ghsa_and_cross_resolves_linked_cve(tmp_path):
+    """Phase 1: lookup_cve accepts GHSA-* via FTS5 (existing DBs) and cve_index, cross-resolving linked CVEs."""
+    store = KnowledgeStore(data_dir=tmp_path)
+    doc_ghsa, _, _ = store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-7r7x-4c4q-c4qf.json",
+        title="GHSA-7R7X-4C4Q-C4QF (CVE-2023-27490): Missing state and PKCE checks",
+        url="https://github.com/advisories/GHSA-7r7x-4c4q-c4qf",
+        tags=["ghsa", "npm", "next-auth"],
+        cves=["CVE-2023-27490"],
+        full_text="GHSA-7R7X-4C4Q-C4QF affects next-auth with missing state, nonce and PKCE validation.",
+        sections_with_chunks=[
+            (
+                "Summary",
+                "GHSA > GHSA-7R7X-4C4Q-C4QF",
+                "GHSA-7R7X-4C4Q-C4QF affects next-auth with missing state, nonce and PKCE validation.",
+                ["GHSA-7R7X-4C4Q-C4QF affects next-auth with missing state, nonce and PKCE validation."],
+            )
+        ],
+        cve_entries=[("CVE-2023-27490", "high", False, "next-auth OAuth state/PKCE bypass")],
+    )
+    store.upsert_document(
+        source="cisa-kev",
+        category="cve",
+        rel_path="kev/CVE-2023-27490.md",
+        title="CISA KEV: CVE-2023-27490",
+        url="",
+        tags=["kev"],
+        cves=["CVE-2023-27490"],
+        full_text="CVE-2023-27490 actively exploited.",
+        sections_with_chunks=[
+            ("KEV", "KEV > CVE-2023-27490", "CVE-2023-27490 actively exploited.", ["CVE-2023-27490 actively exploited."])
+        ],
+        cve_entries=[("CVE-2023-27490", "CRITICAL", True, "Actively exploited OAuth bypass")],
+    )
+    store.upsert_document(
+        source="vulhub-pocs",
+        category="exploits",
+        rel_path="vulhub/CVE-2023-27490.md",
+        title="Vulhub PoC for CVE-2023-27490",
+        url="",
+        tags=["poc"],
+        cves=["CVE-2023-27490"],
+        full_text="Reproduction steps for CVE-2023-27490.",
+        sections_with_chunks=[
+            ("PoC", "Vulhub > CVE-2023-27490", "Reproduction steps for CVE-2023-27490.", ["Reproduction steps for CVE-2023-27490."])
+        ],
+        cve_entries=[("CVE-2023-27490", "high", False, "Vulhub PoC")],
+    )
+    store.conn.commit()
+
+    # 1. Freshly indexed GHSA row is present in cve_index and cross-resolves KEV + Vulhub.
+    res = store.lookup_cve("ghsa-7r7x-4c4q-c4qf")
+    assert res["cve_id"] == "GHSA-7R7X-4C4Q-C4QF"
+    assert res["is_kev"] is True
+    assert "CVE-2023-27490" in res["linked_cves"]
+    sources = {m["source"] for m in res["matches"]}
+    assert {"ghsa-advisories", "cisa-kev", "vulhub-pocs"} <= sources
+
+    # 2. Simulate pre-Phase-1 DB where GHSA is absent from cve_index (only in FTS5):
+    store.conn.execute("DELETE FROM cve_index WHERE cve_id = 'GHSA-7R7X-4C4Q-C4QF'")
+    store.conn.commit()
+    res_legacy = store.lookup_cve("GHSA-7r7x-4c4q-c4qf")
+    assert res_legacy["is_kev"] is True
+    assert "CVE-2023-27490" in res_legacy["linked_cves"]
+    assert any(m["doc_id"] == doc_ghsa for m in res_legacy["matches"])
+    assert any(m["source"] == "cisa-kev" for m in res_legacy["matches"])
+
+    # 3. Category filter applies cleanly to both direct GHSA match and cross-resolved CVE rows.
+    res_cve_only = store.lookup_cve("GHSA-7r7x-4c4q-c4qf", category="cve")
+    assert all(m["category"] == "cve" for m in res_cve_only["matches"])
+    assert not any(m["source"] == "vulhub-pocs" for m in res_cve_only["matches"])
+
+    store.close()
+
+
+def test_stage1c_injects_ghsa_and_doc_first_diversity(tmp_path):
+    """Phase 1: Stage 1c injects GHSA-* advisories, ranks GHSA above trickest stub, and prefers distinct docs."""
+    from secrag.retriever import HybridRetriever
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    # Multi-section doc that previously occupied 2 slots in Top-5
+    store.upsert_document(
+        source="hacktricks",
+        category="web",
+        rel_path="cache-poisoning.md",
+        title="Cache Poisoning Guide",
+        url="",
+        tags=["web"],
+        cves=[],
+        full_text="CloudFront cache poisoning unkeyed header CPDoS.",
+        sections_with_chunks=[
+            ("Intro", "HackTricks > Cache Poisoning > Intro", "CloudFront cache poisoning unkeyed header CPDoS intro.", ["CloudFront cache poisoning unkeyed header CPDoS intro."]),
+            ("Bypass", "HackTricks > Cache Poisoning > Bypass", "CloudFront cache poisoning unkeyed header CPDoS bypass.", ["CloudFront cache poisoning unkeyed header CPDoS bypass."]),
+        ],
+    )
+    for i in range(4):
+        store.upsert_document(
+            source="hackerone-disclosed" if i < 2 else "portswigger-labs",
+            category="writeups" if i < 2 else "web",
+            rel_path=f"doc-{i}.md",
+            title=f"Distinct Cache Poisoning Writeup {i}",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text=f"CloudFront cache poisoning unkeyed header CPDoS variant {i}.",
+            sections_with_chunks=[
+                (f"S{i}", f"Writeup {i}", f"CloudFront cache poisoning unkeyed header CPDoS variant {i}.", [f"CloudFront cache poisoning unkeyed header CPDoS variant {i}."]),
+            ],
+        )
+    # GHSA + Trickest stub for CVE ranking check
+    store.upsert_document(
+        source="trickest-cve",
+        category="cve",
+        rel_path="CVE-2024-45801.md",
+        title="Trickest PoC: CVE-2024-45801",
+        url="",
+        tags=["cve"],
+        cves=["CVE-2024-45801"],
+        full_text="CVE-2024-45801 DOMPurify mutation XSS links.",
+        sections_with_chunks=[
+            ("PoC", "Trickest > CVE-2024-45801", "CVE-2024-45801 DOMPurify mutation XSS links.", ["CVE-2024-45801 DOMPurify mutation XSS links."]),
+        ],
+        cve_entries=[("CVE-2024-45801", "medium", False, "Trickest stub")],
+    )
+    store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="GHSA-mmhx-hmjr-r674.json",
+        title="GHSA-MMHX-HMJR-R674 (CVE-2024-45801): DOMPurify mutation XSS",
+        url="",
+        tags=["ghsa", "npm", "dompurify"],
+        cves=["CVE-2024-45801"],
+        full_text="GHSA-MMHX-HMJR-R674 CVE-2024-45801 DOMPurify mutation XSS technical advisory.",
+        sections_with_chunks=[
+            ("Advisory", "GHSA > GHSA-MMHX-HMJR-R674", "GHSA-MMHX-HMJR-R674 CVE-2024-45801 DOMPurify mutation XSS technical advisory.", ["GHSA-MMHX-HMJR-R674 CVE-2024-45801 DOMPurify mutation XSS technical advisory."]),
+        ],
+        cve_entries=[("CVE-2024-45801", "medium", False, "DOMPurify advisory")],
+    )
+    store.conn.commit()
+
+    retr = HybridRetriever(store=store, embedder=_DummyEmbedder(), reranker=None)
+    retr.reranker.enabled = False
+
+    # 1. Distinct-doc-first fills all 5 slots with 5 unique documents.
+    res_div = retr.search("CloudFront cache poisoning unkeyed header CPDoS", top_k=5)
+    assert len(res_div["results"]) == 5
+    assert len({r["doc_id"] for r in res_div["results"]}) == 5
+
+    # 2. GHSA query surfaces ghsa-advisories ahead of trickest-cve stub.
+    res_ghsa = retr.search("GHSA-mmhx-hmjr-r674 DOMPurify mutation XSS", top_k=5)
+    assert res_ghsa["intent"] == "cve"
+    assert res_ghsa["results"][0]["source"] == "ghsa-advisories"
+    store.close()
+
+
+def test_recency_boost_prefers_newer_cve_on_close_scores():
+    """Phase 1: _cve_recency_boost favors 2024+ CVEs without overwhelming semantic scores."""
+    from secrag.retriever import _cve_recency_boost
+
+    assert _cve_recency_boost("CVE-2026-41238", "") == 0.03
+    assert _cve_recency_boost("CVE-2025-12345", "") == 0.03
+    assert _cve_recency_boost("CVE-2024-45801", "") == 0.02
+    assert _cve_recency_boost("CVE-2019-10001", "CVE-2020-11111") == 0.0
+    assert _cve_recency_boost("", "Advisory for CVE-2025-99999") == 0.03
+
+
+def test_fts5_synonyms_cover_cpdos_mxss_deeplink_oidc():
+    """Phase 1: SECURITY_SYNONYMS expands modern bug-bounty and mobile shorthand terms."""
+    from secrag.storage import expand_fts5_synonyms
+
+    assert "poisoning" in expand_fts5_synonyms(["cpdos"])
+    assert "mutation" in expand_fts5_synonyms(["mxss"])
+    assert "webview" in expand_fts5_synonyms(["deeplink"])
+    assert "openid" in expand_fts5_synonyms(["oidc"])
+    assert "smuggling" in expand_fts5_synonyms(["cl.te"])
+
+
+def test_versions_semver_prerelease_and_multi_range():
+    """Phase 2: versions.py handles SemVer, pre-releases, multi-branch ranges, and GHSA markdown parsing."""
+    from secrag.versions import (
+        compare_versions,
+        normalize_ecosystem,
+        parse_ghsa_affected_markdown,
+        version_in_range,
+    )
+
+    assert normalize_ecosystem("NodeJS") == "npm"
+    assert normalize_ecosystem("golang") == "go"
+    assert normalize_ecosystem("https://registry.npmjs.org") == "npm"
+
+    assert compare_versions("v4.20.0", "4.20.1") == -1
+    assert compare_versions("3.1.3-rc.1", "3.1.3") == -1
+    assert compare_versions("3.1.3.Final", "3.1.3") == 0
+    assert compare_versions("1.2.0", "1.2") == 0
+    assert compare_versions("1.2.3.post1", "1.2.3") == 1
+    assert compare_versions("unspecified", "1.0.0") is None
+
+    assert version_in_range("4.20.0", "0", "4.20.1", "") is True
+    assert version_in_range("4.20.1", "0", "4.20.1", "") is False
+    assert version_in_range("3.1.3-rc.1", "3.0.0", "3.1.3", "") is True
+    assert version_in_range("2.5.5", "3.0.0", "3.1.3", "") is False
+    assert version_in_range("1.5.0", "1.0.0", "", "1.5.0") is True
+    assert version_in_range("1.5.1", "1.0.0", "", "1.5.0") is False
+    assert version_in_range("not-a-version", "0", "1.0.0", "") is None
+
+    md = (
+        "# GHSA-MMHX-HMJR-R674 (CVE-2024-45801): DOMPurify prototype pollution\n"
+        "Severity: moderate | CWE: CWE-1321\n\n"
+        "### Affected Packages\n"
+        "- `npm:dompurify` (>=0, fixed:2.5.4, >=3.0.0, fixed:3.1.3)\n"
+        "\n### Details\nDetails text."
+    )
+    rows = parse_ghsa_affected_markdown(
+        md, "GHSA-MMHX-HMJR-R674 (CVE-2024-45801): DOMPurify prototype pollution", "CVE-2024-45801"
+    )
+    assert len(rows) == 2
+    assert rows[0][0] == "GHSA-MMHX-HMJR-R674"
+    assert rows[0][1] == "CVE-2024-45801"
+    assert rows[0][2] == "npm"
+    assert rows[0][3] == "dompurify"
+    assert (rows[0][4], rows[0][5]) == ("0", "2.5.4")
+    assert (rows[1][4], rows[1][5]) == ("3.0.0", "3.1.3")
+    assert rows[0][7] == "medium"
+
+
+def test_advisory_packages_upsert_backfill_cascade_and_check_package(tmp_path):
+    """Phase 2: advisory_packages supports upsert, offline backfill idempotency, cascade, index plan, and multi-branch check."""
+    store = KnowledgeStore(data_dir=tmp_path)
+    ghsa_md = (
+        "# GHSA-MMHX-HMJR-R674 (CVE-2024-45801): DOMPurify mXSS\n"
+        "Severity: high | CWE: CWE-79\n\n"
+        "### Affected Packages\n"
+        "- `npm:dompurify` (>=0, fixed:2.5.4, >=3.0.0, fixed:3.1.3)\n"
+    )
+    # 1. Insert GHSA doc WITHOUT package_entries to simulate pre-Phase-2 DB, plus a KEV row for CVE-2024-45801.
+    store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-mmhx-hmjr-r674.json",
+        title="GHSA-MMHX-HMJR-R674 (CVE-2024-45801): DOMPurify mXSS",
+        url="https://github.com/advisories/GHSA-mmhx-hmjr-r674",
+        tags=["ghsa", "high", "npm", "dompurify"],
+        cves=["CVE-2024-45801"],
+        full_text=ghsa_md,
+        sections_with_chunks=[("Summary", "GHSA > npm > dompurify", ghsa_md, [ghsa_md])],
+        cve_entries=[("CVE-2024-45801", "high", False, "DOMPurify mXSS")],
+    )
+    store.upsert_document(
+        source="cisa-kev",
+        category="cve",
+        rel_path="kev/CVE-2024-45801.md",
+        title="CISA KEV: CVE-2024-45801",
+        url="",
+        tags=["kev"],
+        cves=["CVE-2024-45801"],
+        full_text="CVE-2024-45801 KEV entry.",
+        sections_with_chunks=[("KEV", "KEV > CVE-2024-45801", "CVE-2024-45801 KEV entry.", ["CVE-2024-45801 KEV entry."])],
+        cve_entries=[("CVE-2024-45801", "high", True, "Actively exploited")],
+    )
+    # Namespaced Maven package inserted directly with package_entries
+    store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-jfh8-c2jp-5v3q.json",
+        title="GHSA-JFH8-C2JP-5V3Q (CVE-2021-44228): Log4Shell",
+        url="",
+        tags=["ghsa", "critical", "maven"],
+        cves=["CVE-2021-44228"],
+        full_text="Log4Shell advisory.",
+        sections_with_chunks=[("Summary", "GHSA > maven > log4j-core", "Log4Shell advisory.", ["Log4Shell advisory."])],
+        cve_entries=[("CVE-2021-44228", "critical", True, "Log4Shell")],
+        package_entries=[
+            ("GHSA-JFH8-C2JP-5V3Q", "CVE-2021-44228", "Maven", "org.apache.logging.log4j:log4j-core", "2.0", "2.15.0", "", "critical", "Log4Shell"),
+        ],
+    )
+    store.conn.commit()
+
+    # Backfill offline and confirm idempotency
+    added1 = store.backfill_advisory_packages()
+    assert added1 == 2
+    added2 = store.backfill_advisory_packages()
+    assert added2 == 0
+
+    # Multi-branch range verification:
+    # 3.1.2 is vulnerable (second branch); 2.5.5 is patched (between branches); 3.1.3 is patched.
+    v_vuln = store.check_package("dompurify", "3.1.2", ecosystem="npm")
+    assert v_vuln["vulnerable_count"] == 1
+    assert v_vuln["patched_count"] == 0
+    assert v_vuln["vulnerable"][0]["advisory_id"] == "GHSA-MMHX-HMJR-R674"
+    assert v_vuln["vulnerable"][0]["fixed"] == "3.1.3"
+    assert v_vuln["vulnerable"][0]["is_kev"] is True
+
+    v_gap = store.check_package("dompurify", "2.5.5", ecosystem="npm")
+    assert v_gap["vulnerable_count"] == 0
+    assert v_gap["patched_count"] == 1
+
+    v_fixed = store.check_package("dompurify", "3.1.3", ecosystem="npm")
+    assert v_fixed["vulnerable_count"] == 0
+    assert v_fixed["patched_count"] == 1
+
+    # Ecosystem filter excludes wrong ecosystem
+    v_wrong_eco = store.check_package("dompurify", "3.1.2", ecosystem="pypi")
+    assert v_wrong_eco["vulnerable_count"] == 0
+
+    # Short-name suffix lookup finds Maven group:artifact
+    v_log4j = store.check_package("log4j-core", "2.14.1", ecosystem="maven")
+    assert v_log4j["vulnerable_count"] == 1
+    assert v_log4j["vulnerable"][0]["cve_id"] == "CVE-2021-44228"
+
+    # EXPLAIN QUERY PLAN must use idx_adv_pkg_norm
+    plan = " ".join(
+        str(r["detail"])
+        for r in store.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT doc_id FROM advisory_packages WHERE package_norm = 'dompurify' AND ecosystem = 'npm'"
+        ).fetchall()
+    )
+    assert "idx_adv_pkg_norm" in plan, plan
+
+    # Re-upserting with updated content cascades old advisory_packages rows cleanly without duplicates
+    store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-jfh8-c2jp-5v3q.json",
+        title="GHSA-JFH8-C2JP-5V3Q (CVE-2021-44228): Log4Shell updated",
+        url="",
+        tags=["ghsa", "critical", "maven"],
+        cves=["CVE-2021-44228"],
+        full_text="Log4Shell updated advisory.",
+        sections_with_chunks=[("Summary", "GHSA > maven > log4j-core", "Log4Shell updated advisory.", ["Log4Shell updated advisory."])],
+        cve_entries=[("CVE-2021-44228", "critical", True, "Log4Shell")],
+        package_entries=[
+            ("GHSA-JFH8-C2JP-5V3Q", "CVE-2021-44228", "Maven", "org.apache.logging.log4j:log4j-core", "2.0", "2.17.1", "", "critical", "Log4Shell"),
+        ],
+    )
+    store.conn.commit()
+    cnt = store.conn.execute(
+        "SELECT COUNT(*) FROM advisory_packages WHERE advisory_id = 'GHSA-JFH8-C2JP-5V3Q'"
+    ).fetchone()[0]
+    assert cnt == 1
+    assert store.stats()["advisory_packages"] == 3
+
+    # Legacy read-only DB without advisory_packages table degrades cleanly without crashing
+    store.conn.execute("DROP TABLE advisory_packages")
+    store.conn.commit()
+    store.close()
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    res_legacy = ro.check_package("dompurify", "3.1.2")
+    assert res_legacy["vulnerable_count"] == 0
+    assert ro.stats()["advisory_packages"] == 0
+    ro.close()
+
+
+def test_parse_ghsa_and_cve5_emit_structured_package_entries():
+    """Phase 2: parse_ghsa_json and parse_cve_v5_json both emit structured package_entries."""
+    from secrag.chunker import parse_cve_v5_json, parse_ghsa_json
+
+    ghsa_parsed = parse_ghsa_json(
+        {
+            "id": "GHSA-7r7x-4c4q-c4qf",
+            "aliases": ["CVE-2023-27490"],
+            "summary": "Missing state and PKCE checks",
+            "details": "OAuth state/PKCE bypass in next-auth before 4.20.1.",
+            "database_specific": {"severity": "HIGH", "cwe_ids": ["CWE-352"]},
+            "affected": [
+                {
+                    "package": {"ecosystem": "npm", "name": "next-auth"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "4.20.1"}]}],
+                }
+            ],
+        },
+        "advisories/GHSA-7r7x-4c4q-c4qf.json",
+    )
+    assert ghsa_parsed is not None
+    assert ghsa_parsed["package_entries"] == [
+        ("GHSA-7R7X-4C4Q-C4QF", "CVE-2023-27490", "npm", "next-auth", "0", "4.20.1", "", "high", "Missing state and PKCE checks")
+    ]
+
+    cve5_parsed = parse_cve_v5_json(
+        {
+            "cveMetadata": {"state": "PUBLISHED", "cveId": "CVE-2025-29927"},
+            "containers": {
+                "cna": {
+                    "title": "Next.js Middleware Authorization Bypass",
+                    "descriptions": [{"lang": "en", "value": "Next.js allows bypassing middleware authorization checks via x-middleware-subrequest header."}],
+                    "affected": [
+                        {
+                            "vendor": "vercel",
+                            "product": "next.js",
+                            "packageName": "next",
+                            "collectionURL": "https://registry.npmjs.org",
+                            "versions": [
+                                {"version": "15.0.0", "lessThan": "15.2.3", "status": "affected"},
+                            ],
+                        }
+                    ],
+                    "metrics": [{"cvssV3_1": {"baseScore": 9.1, "baseSeverity": "CRITICAL"}}],
+                }
+            },
+        },
+        "cves/2025/29xxx/CVE-2025-29927.json",
+    )
+    assert cve5_parsed is not None
+    assert cve5_parsed["package_entries"] == [
+        ("CVE-2025-29927", "CVE-2025-29927", "npm", "next", "15.0.0", "15.2.3", "", "critical", "Next.js Middleware Authorization Bypass")
+    ]
+
+
+def test_mcp_kb_check_package_tool_and_readonly_annotation(tmp_path, monkeypatch):
+    """Phase 2: kb_check_package MCP tool is registered read-only and formats vulnerable/patched results."""
+    import secrag.server as srv
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    store.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-7r7x-4c4q-c4qf.json",
+        title="GHSA-7R7X-4C4Q-C4QF (CVE-2023-27490): Missing state/PKCE checks",
+        url="",
+        tags=["ghsa", "npm", "next-auth"],
+        cves=["CVE-2023-27490"],
+        full_text="Missing state/PKCE checks in next-auth.",
+        sections_with_chunks=[("Summary", "GHSA > npm > next-auth", "Missing state/PKCE checks.", ["Missing state/PKCE checks."])],
+        cve_entries=[("CVE-2023-27490", "high", False, "OAuth bypass")],
+        package_entries=[
+            ("GHSA-7R7X-4C4Q-C4QF", "CVE-2023-27490", "npm", "next-auth", "0", "4.20.1", "", "high", "Missing state/PKCE checks"),
+        ],
+    )
+    store.conn.commit()
+    store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    monkeypatch.setattr(srv, "_store", ro)
+    try:
+        out_vuln = srv.kb_check_package("next-auth", "4.20.0", "npm")
+        assert "Vulnerable advisories: **1**" in out_vuln
+        assert "GHSA-7R7X-4C4Q-C4QF" in out_vuln
+        assert "source: `ghsa-advisories`" in out_vuln
+        assert "fixed:4.20.1" in out_vuln
+
+        out_safe = srv.kb_check_package("next-auth", "4.24.11", "npm")
+        assert "Vulnerable advisories: **0**" in out_safe
+        assert "Patched / not affected: **1**" in out_safe
+
+        # Verify READONLY_ANNOTATIONS registered on kb_check_package
+        tools = srv.mcp._tool_manager.list_tools() if hasattr(srv.mcp, "_tool_manager") else []
+        pkg_tools = [t for t in tools if t.name == "kb_check_package"]
+        if pkg_tools:
+            ann = pkg_tools[0].annotations
+            assert getattr(ann, "read_only_hint", getattr(ann, "readOnlyHint", False)) is True
+            assert getattr(ann, "destructive_hint", getattr(ann, "destructiveHint", True)) is False
+    finally:
+        ro.close()
+
+
+def test_ingest_incremental_source_selection_and_backfill_flag(tmp_path, monkeypatch):
+    """Phase 2: new sources registered consistently and --backfill-packages runs offline."""
+    import sys
+    import secrag.ingest as ing
+    import secrag.server as srv
+
+    src_names = {name for name, _, _ in ing.SOURCES}
+    assert {"web-research", "mobile-security"} <= src_names
+    assert {"web-research", "mobile-security"} <= srv.VALID_SOURCES
+    assert set(ing.INCREMENTAL_SOURCES) <= src_names
+
+    # Seed one GHSA doc without package_entries, then invoke main(["--data-dir", ..., "--backfill-packages"])
+    ks = KnowledgeStore(data_dir=tmp_path)
+    md = (
+        "# GHSA-7R7X-4C4Q-C4QF (CVE-2023-27490): Missing state/PKCE checks\n"
+        "Severity: high\n\n### Affected Packages\n- `npm:next-auth` (>=0, fixed:4.20.1)\n"
+    )
+    ks.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-7r7x-4c4q-c4qf.json",
+        title="GHSA-7R7X-4C4Q-C4QF (CVE-2023-27490): Missing state/PKCE checks",
+        url="",
+        tags=["ghsa"],
+        cves=["CVE-2023-27490"],
+        full_text=md,
+        sections_with_chunks=[("Summary", "GHSA > npm > next-auth", md, [md])],
+    )
+    ks.conn.commit()
+    ks.close()
+
+    monkeypatch.setattr(sys, "argv", ["secrag-ingest", "--data-dir", str(tmp_path), "--backfill-packages"])
+    ing.main()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    res = ro.check_package("next-auth", "4.20.0", "npm")
+    assert res["vulnerable_count"] == 1
+    ro.close()
+
+
+def test_read_section_pagination_and_compact_excerpts(tmp_path, monkeypatch):
+    """Phase 3 A1: kb_search uses 750-char compact excerpts (tunable via SECRAG_EXCERPT_CHARS)
+    and kb_read_section supports offset/max_chars pagination with next_offset and EOF."""
+    import secrag.server as srv
+
+    long_body = ("A" * 1200) + "\n" + ("B" * 1200) + "\n" + ("C" * 1200)
+    store = KnowledgeStore(data_dir=tmp_path)
+    doc_id, _, _ = store.upsert_document(
+        source="web-research",
+        category="web",
+        rel_path="pagination.md",
+        title="HTTP Desync Pagination Reference",
+        url="",
+        tags=["smuggling"],
+        cves=[],
+        full_text=long_body,
+        sections_with_chunks=[("CL.TE Desync", "Research > CL.TE Desync", long_body, [long_body])],
+    )
+    store.conn.commit()
+    sec_row = store.conn.execute("SELECT id FROM sections WHERE doc_id = ?", (doc_id,)).fetchone()
+    sec_id = int(sec_row["id"])
+    store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        # Compact default excerpt (750 chars) and SECRAG_EXCERPT_CHARS override.
+        monkeypatch.delenv("SECRAG_EXCERPT_CHARS", raising=False)
+        retr = HybridRetriever(store=ro, embedder=_DummyEmbedder(), reranker=None)
+        retr.reranker.enabled = False
+        r_default = retr.search("HTTP Desync Pagination", top_k=3)
+        assert len(r_default["results"]) == 1
+        assert len(r_default["results"][0]["excerpt"]) < 840
+        assert "[truncated; call kb_read_section" in r_default["results"][0]["excerpt"]
+
+        monkeypatch.setenv("SECRAG_EXCERPT_CHARS", "400")
+        r_small = retr.search("HTTP Desync Pagination", top_k=3)
+        assert len(r_small["results"][0]["excerpt"]) < 490
+
+        # Paginated read_section: page 1 -> page 2 -> EOF.
+        p1 = ro.read_section(doc_id, section_id=sec_id, max_chars=1000, offset=0)
+        assert p1 is not None
+        assert p1["total_chars"] == len(long_body)
+        assert p1["offset"] == 0
+        assert p1["next_offset"] == 1000
+        assert p1["truncated"] is True
+        assert p1["eof"] is False
+        assert len(p1["content"]) == 1000
+
+        p2 = ro.read_section(doc_id, section_id=sec_id, max_chars=1000, offset=1000)
+        assert p2["offset"] == 1000
+        assert p2["next_offset"] == 2000
+        assert p2["content"] == long_body[1000:2000]
+
+        eof = ro.read_section(doc_id, section_id=sec_id, max_chars=1000, offset=99999)
+        assert eof["eof"] is True
+        assert eof["content"] == ""
+        assert eof["next_offset"] is None
+
+        monkeypatch.setattr(srv, "_store", ro)
+        out1 = srv.kb_read_section(doc_id=doc_id, section_id=sec_id, offset=0, max_chars=1000)
+        assert "showing chars 0-1000" in out1
+        assert f"offset=1000" in out1
+        out_eof = srv.kb_read_section(doc_id=doc_id, section_id=sec_id, offset=99999, max_chars=1000)
+        assert "past end of content" in out_eof
+    finally:
+        ro.close()
+
+
+def test_add_playbook_cli_sanitizes_and_indexes_artex_playbooks(tmp_path, monkeypatch, capsys):
+    """Phase 3 A4: --add-playbook rejects unsanitized secrets/IPs fail-closed and
+    indexes clean playbooks into source='artex-playbooks' searchable via HybridRetriever."""
+    import json
+    import sys
+    import pytest
+    import secrag.ingest as ing
+    import secrag.server as srv
+    from secrag.retriever import INTENT_SOURCE_BOOSTS, TACTICAL_SOURCES
+
+    assert "artex-playbooks" in srv.VALID_SOURCES
+    assert "artex-playbooks" in TACTICAL_SOURCES
+    assert INTENT_SOURCE_BOOSTS["bounty"]["artex-playbooks"] >= 0.10
+
+    # 1. Unsanitized IP/secret/IPv6 must fail closed with exit code 2.
+    bad_md = tmp_path / "bad.md"
+    bad_md.write_text(
+        "# Raw Finding\n\nLeaked host 10.20.30.40 with Authorization: Bearer supersecretvalue123456\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["secrag-ingest", "--data-dir", str(tmp_path), "--add-playbook", str(bad_md), "--skip-embed"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        ing.main()
+    assert exc.value.code == 2
+
+    bad_v6 = tmp_path / "bad_v6.md"
+    bad_v6.write_text(
+        "# Raw IPv6 Finding\n\nInternal SSRF pivot directly reached 2001:db8::42 over link-local metadata endpoint.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["secrag-ingest", "--data-dir", str(tmp_path), "--add-playbook", str(bad_v6), "--skip-embed"],
+    )
+    with pytest.raises(SystemExit) as exc_v6:
+        ing.main()
+    assert exc_v6.value.code == 2
+
+    # 2. Clean sanitized playbook (including HH:MM:SS timestamps and C++/CSS :: tokens) must index cleanly.
+    good_md = tmp_path / "good.md"
+    good_md.write_text(
+        "# OAuth OpenID return_to Suffix Validation Bypass\n\n"
+        "## Vulnerability Pattern\n"
+        "- Class: open-redirect-ato\n\n"
+        "## Verification Methodology\n"
+        "Observed at 12:34:56 during token check (note CSS ::cafe pseudo selector is benign). "
+        "Test suffix validation on https://<target-host>/oauth/callback using lookalike suffix domains "
+        "and confirm token redirection without sending credentials.\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "secrag-ingest",
+            "--data-dir",
+            str(tmp_path),
+            "--add-playbook",
+            str(good_md),
+            "--playbook-title",
+            "OAuth OpenID return_to Suffix Bypass",
+            "--playbook-category",
+            "writeups",
+            "--playbook-rel-path",
+            "finding-77.md",
+            "--playbook-tags",
+            "oauth,openid,ato",
+            "--skip-embed",
+        ],
+    )
+    ing.main()
+    out = capsys.readouterr().out.strip()
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert payload["doc_id"] > 0
+    assert payload["chunks"] >= 1
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        st = ro.stats()
+        src_names = {s["source"] for s in st["sources"]}
+        assert "artex-playbooks" in src_names
+        retr = HybridRetriever(store=ro, embedder=_DummyEmbedder(), reranker=None)
+        retr.reranker.enabled = False
+        res = retr.search("OAuth OpenID return_to suffix validation bypass", focus="bounty", top_k=3)
+        assert len(res["results"]) >= 1
+        assert res["results"][0]["source"] == "artex-playbooks"
+    finally:
+        ro.close()
+
+
+def test_versions_sp_ordering_and_like_wildcard_escape(tmp_path):
+    """Round 1 regressions: Service Pack qualifiers sort after final release, and
+    check_package LIKE fallback escapes '_' wildcards."""
+    from secrag.versions import compare_versions
+
+    assert compare_versions("1.2.3-sp1", "1.2.3") == 1
+    assert compare_versions("1.2.3-sp2", "1.2.3-sp1") == 1
+
+    ks = KnowledgeStore(data_dir=tmp_path)
+    ks.upsert_document(
+        source="ghsa-advisories",
+        category="cve",
+        rel_path="advisories/GHSA-aaaa-bbbb-cccc.json",
+        title="GHSA-AAAA-BBBB-CCCC: Scoped pkg test",
+        url="",
+        tags=["ghsa"],
+        cves=[],
+        full_text="Scoped pkg test",
+        sections_with_chunks=[("Summary", "GHSA > npm > @org/next-auth", "Scoped pkg test", ["Scoped pkg test"])],
+        package_entries=[
+            ("GHSA-AAAA-BBBB-CCCC", "", "npm", "@org/next-auth", "0", "2.0.0", "", "high", "Scoped pkg test"),
+        ],
+    )
+    ks.conn.commit()
+    ks.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        # '_' must NOT match '-' in '@org/next-auth'.
+        assert ro.check_package("next_auth", "1.0.0", "npm")["vulnerable_count"] == 0
+        # Exact suffix 'next-auth' still matches '@org/next-auth'.
+        assert ro.check_package("next-auth", "1.0.0", "npm")["vulnerable_count"] == 1
+    finally:
+        ro.close()
+
+
+def test_kb_read_section_conditional_outline_and_caps(tmp_path, monkeypatch):
+    """Phase 1 bugfix: outline is emitted only on section_id=0 or section_not_found,
+    and max_chars caps keep formatted responses strictly below 8000 chars."""
+    import secrag.server as srv
+
+    body_a = "X" * 10000
+    body_b = "Y" * 300
+    store = KnowledgeStore(data_dir=tmp_path)
+    doc_id, _, _ = store.upsert_document(
+        source="hacktricks",
+        category="web",
+        rel_path="multi.md",
+        title="Multi-Section Reference",
+        url="",
+        tags=["web"],
+        cves=[],
+        full_text=body_a + "\n" + body_b,
+        sections_with_chunks=[
+            ("Section A", "Doc > Section A", body_a, [body_a[:1200]]),
+            ("Section B", "Doc > Section B", body_b, [body_b]),
+        ],
+    )
+    store.conn.commit()
+    sec_rows = store.conn.execute("SELECT id FROM sections WHERE doc_id = ? ORDER BY section_idx ASC", (doc_id,)).fetchall()
+    sec_a = int(sec_rows[0]["id"])
+    store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        monkeypatch.setattr(srv, "_store", ro)
+        direct = srv.kb_read_section(doc_id=doc_id, section_id=sec_a, offset=0, max_chars=12000)
+        assert "## Document Sections Outline" not in direct
+        assert len(direct) < 8000
+
+        overview = srv.kb_read_section(doc_id=doc_id, section_id=0)
+        assert "## Document Sections Outline" in overview
+        assert len(overview) < 8000
+
+        missing = srv.kb_read_section(doc_id=doc_id, section_id=999999)
+        assert "## Document Sections Outline" in missing
+        assert "was not found in `doc_id=" in missing
+    finally:
+        ro.close()
+
+
+def test_kb_lookup_cve_compact_cap_and_source_tag(tmp_path, monkeypatch):
+    """Phase 1 bugfix: kb_lookup_cve emits source tag for KBTelemetry and stays under 8000 chars."""
+    import secrag.server as srv
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    for i in range(10):
+        long_text = f"CVE-2025-99999 advisory detail #{i} " + ("Z" * 1500)
+        store.upsert_document(
+            source="cisa-kev" if i == 0 else "ghsa-advisories",
+            category="cve",
+            rel_path=f"cve-{i}.md",
+            title=f"CVE-2025-99999 record {i}",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2025-99999"],
+            full_text=long_text,
+            sections_with_chunks=[("Details", f"CVE > {i}", long_text, [long_text[:1000]])],
+            cve_entries=[("CVE-2025-99999", "high", i == 0, "summary")],
+        )
+    store.conn.commit()
+    store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        monkeypatch.setattr(srv, "_store", ro)
+        out = srv.kb_lookup_cve("CVE-2025-99999")
+        assert "| source: `cisa-kev`" in out
+        assert "(6 record(s))" in out
+        assert len(out) < 8000
+    finally:
+        ro.close()
+
+
+def test_search_rejects_punctuation_only_and_low_rerank_noise(tmp_path):
+    """Phase 1 bugfix: punctuation-only queries return empty without vector fallback,
+    and pure-vector low-confidence noise below raw sigmoid 0.10 is filtered even on boosted sources."""
+    class _LowReranker:
+        enabled = True
+        _failed = False
+
+        def score(self, query, passages):
+            # sigmoid(-5.0) ~= 0.0067 < 0.10
+            return [-5.0 for _ in passages]
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    store.upsert_document(
+        source="artex-playbooks",
+        category="web",
+        rel_path="ssrf.md",
+        title="SSRF Guide",
+        url="",
+        tags=["ssrf"],
+        cves=[],
+        full_text="SSRF metadata probe guide",
+        sections_with_chunks=[("SSRF", "Web > SSRF", "SSRF metadata probe guide", ["SSRF metadata probe guide"])],
+    )
+    store.upsert_document(
+        source="portswigger-labs",
+        category="web",
+        rel_path="xss.md",
+        title="XSS Guide",
+        url="",
+        tags=["xss"],
+        cves=[],
+        full_text="Cross-site scripting defense guide",
+        sections_with_chunks=[("XSS", "Web > XSS", "Cross-site scripting defense guide", ["Cross-site scripting defense guide"])],
+    )
+    store.conn.commit()
+    emb = _DummyEmbedder()
+    vec_idx = store.open_writable_vector_index()
+    for batch in store.iter_unembedded_chunks(batch_size=32):
+        ids = [cid for cid, _ in batch]
+        vecs = emb.embed_documents([t for _, t in batch])
+        vec_idx.add(np.asarray(ids, dtype=np.uint64), vecs.astype(np.float16))
+        store.mark_chunks_embedded(ids)
+    store.save_vector_index_atomic(vec_idx)
+    store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        retr = HybridRetriever(store=ro, embedder=emb, reranker=_LowReranker())
+        empty_punct = retr.search("!!! ??? --- ...")
+        assert empty_punct["mode"] == "empty"
+        assert empty_punct["results"] == []
+
+        # Even with focus="bounty" (+0.11 artex-playbooks boost), raw sigmoid 0.0067 < 0.10 is filtered.
+        noise = retr.search("zzzzzznonexistenttokenqqq", focus="bounty")
+        assert noise["results"] == []
+    finally:
+        ro.close()
+
+
+def test_version_in_range_and_split_open_ended_zero():
+    """Phase 1 bugfix: explicit unfixed >=0 / >=0.0.0 ranges evaluate as vulnerable,
+    while completely empty ranges remain indeterminate (None)."""
+    from secrag.versions import _split_ver_tokens_to_intervals, version_in_range
+
+    assert version_in_range("1.2.3", "0", "", "") is True
+    assert version_in_range("1.2.3", "0.0.0", "", "") is True
+    assert version_in_range("1.2.3", "*", "", "") is True
+    assert version_in_range("1.2.3", "", "", "") is None
+    assert _split_ver_tokens_to_intervals(">=0") == [("0", "", "")]
+    assert _split_ver_tokens_to_intervals(">=0.0.0") == [("0.0.0", "", "")]
+    assert _split_ver_tokens_to_intervals(">=0, fixed:1.2.0, >=2.0.0") == [
+        ("0", "1.2.0", ""),
+        ("2.0.0", "", ""),
+    ]
+
+
+def test_mcp_tool_docstrings_expose_top_sources_and_routing():
+    """Phase 2: kb_search surfaces top tactical sources directly without kb_stats,
+    and kb_lookup_cve guides library@version callers toward kb_check_package."""
+    import secrag.server as srv
+
+    search_doc = srv.kb_search.__doc__ or ""
+    for required in ("artex-playbooks", "hackerone-disclosed", "portswigger-labs"):
+        assert required in search_doc
+    assert "see kb_stats" not in search_doc
+    assert "kb_check_package" in (srv.kb_lookup_cve.__doc__ or "")
+    assert "500-6800, default 5500" in (srv.kb_read_section.__doc__ or "")
+
+
+def test_split_section_rebalances_oversized_code_fences_and_long_lines():
+    """Phase 3A: oversized fenced code blocks close/reopen fences across chunks and long lines wrap."""
+    from secrag.chunker import MAX_CHUNK_CHARS, _parse_fence_line, _split_section_to_chunks
+
+    code_lines = [f"payload_step_{i} = 'value_{i}_" + ("x" * 70) + "'" for i in range(45)]
+    fenced_md = "```python\n" + "\n".join(code_lines) + "\n```"
+    chunks = _split_section_to_chunks(fenced_md)
+    assert len(chunks) >= 2
+    for ch in chunks:
+        assert len(ch) <= MAX_CHUNK_CHARS
+        assert ch.startswith("```python\n")
+        assert ch.endswith("\n```")
+        fence_count = sum(1 for ln in ch.splitlines() if _parse_fence_line(ln) is not None)
+        assert fence_count == 2
+        assert ch.strip() != "```"
+
+    long_line = "A" * 5000
+    line_chunks = _split_section_to_chunks(long_line)
+    assert len(line_chunks) == 3
+    assert all(len(c) <= MAX_CHUNK_CHARS for c in line_chunks)
+    assert "".join(line_chunks) == long_line
+
+
+def test_chunk_markdown_strips_boilerplate_heading_only_and_aligns_section_cap():
+    """Phase 3A: boilerplate, empty heading stubs, and out-of-section chunks are prevented."""
+    from secrag.chunker import MAX_SECTION_CHARS
+
+    md = (
+        "# Empty Heading\n\n"
+        "## Real Section\n"
+        "{{#include ../banners/hacktricks-training.md}}\n"
+        "*No vulnerability information available.*\n"
+        "Actual exploit mechanics and verification details.\n"
+        + ("B" * (MAX_SECTION_CHARS + 2000))
+    )
+    secs = chunk_markdown(md, doc_title="Doc", root_breadcrumb="Doc", min_body_chars=20)
+    assert len(secs) == 1
+    heading, _, sec_content, chunks = secs[0]
+    assert heading == "Real Section"
+    assert "hacktricks-training" not in sec_content
+    assert "No vulnerability information available" not in sec_content
+    assert len(sec_content) <= MAX_SECTION_CHARS
+    assert chunks and all("B" * 100 in c or "Actual exploit" in c for c in chunks)
+    # Chunk total must never exceed MAX_SECTION_CHARS content.
+    assert sum(len(c) for c in chunks) <= MAX_SECTION_CHARS + 400
+
+
+def test_language_and_link_farm_filters():
+    """Phase 3A: non-English translations and pure link lists are flagged while English + code pass."""
+    from secrag.chunker import is_link_farm, is_non_english_text
+
+    zh_doc = "# 提示注入\n\n" + ("这是一个用于测试大型语言模型安全性的中文翻译文档内容。" * 5)
+    en_unicode_doc = "# Bypass Techniques -> Unicode\n\nTest normalization forms and arrow glyphs in payloads like café and naïve inputs across proxies."
+    assert is_non_english_text(zh_doc) is True
+    assert is_non_english_text(en_unicode_doc) is False
+
+    farm = "# Awesome Links\n" + "\n".join(f"- [Report {i}](https://example.com/r/{i})" for i in range(6))
+    writeup_with_code = (
+        "# Real SSRF Writeup\n\nExploit details:\n```http\nGET /proxy?url=http://169.254.169.254 HTTP/1.1\n```\n"
+        + "\n".join(f"- [Ref {i}](https://example.com/{i})" for i in range(4))
+    )
+    assert is_link_farm(farm) is True
+    assert is_link_farm(writeup_with_code) is False
+
+
+def test_hackerone_and_trickest_signal_hygiene():
+    """Phase 3A: low/none H1 reports without bounty stay lexical-only, and feed-only Trickest CVEs drop."""
+    from secrag.chunker import parse_hackerone_report_md, parse_trickest_cve_md
+
+    low_long = (
+        "# Logout CSRF or minor note\n"
+        "| Field | Value |\n|---|---|\n"
+        "| **Report ID** | 18503 |\n| **Program** | Example |\n| **Severity** | Low |\n| **Bounty** | $0 |\n\n"
+        + ("Minor non-actionable behavior description in legacy UI. " * 30)
+    )
+    high_report = (
+        "# Account Takeover via OAuth\n"
+        "| Field | Value |\n|---|---|\n"
+        "| **Report ID** | 991234 |\n| **Program** | Example |\n| **Severity** | High |\n| **Bounty** | $2,500 |\n\n"
+        + ("Missing state and redirect_uri prefix validation allows token theft. " * 20)
+    )
+    p_low = parse_hackerone_report_md(low_long, "18503.md")
+    p_high = parse_hackerone_report_md(high_report, "991234.md")
+    assert p_low is not None and p_low["is_high_signal"] is False
+    assert p_high is not None and p_high["is_high_signal"] is True
+
+    feed_only = (
+        "# CVE-2026-1111\n### Description\nExample vulnerability description text with enough characters to exceed eighty.\n"
+        "#### Github\n- https://github.com/fkie-cad/nvd-json-data-feeds\n- https://github.com/w4zu/Debian_security\n"
+    )
+    real_poc = (
+        "# CVE-2026-2222\n### Description\nExample vulnerability description text with enough characters to exceed eighty.\n"
+        "#### Github\n- https://github.com/fkie-cad/nvd-json-data-feeds\n- https://github.com/researcher/cve-2026-2222-poc\n"
+    )
+    assert parse_trickest_cve_md(feed_only, "2026/CVE-2026-1111.md") is None
+    parsed_poc = parse_trickest_cve_md(real_poc, "2026/CVE-2026-2222.md")
+    assert parsed_poc is not None and "cve-2026-2222-poc" in parsed_poc["full_text"]
+
+
+def test_clip_rerank_passage_preserves_header_and_skips_url_list():
+    """Phase 3A: reranker clipping keeps breadcrumb + payload while stripping short URL bullet noise."""
+    from secrag.embeddings import _clip_rerank_passage
+
+    passage = (
+        "HackTricks > Web > SSRF\n"
+        + "\n".join(f"- https://ref.example.com/link/{i}" for i in range(25))
+        + "\nPayload: http://169.254.169.254/latest/meta-data/"
+    )
+    clipped = _clip_rerank_passage(passage, 300)
+    assert clipped.startswith("HackTricks > Web > SSRF\n")
+    assert "Payload: http://169.254.169.254/latest/meta-data/" in clipped
+    assert len(clipped) <= 300
+
+
+def test_prune_missing_source_docs_queues_deleted_vectors_and_guards_empty(tmp_path):
+    """Phase 3A: prune_missing_source_docs drops stale docs, queues deleted_vectors, and ignores empty keep sets."""
+    store = KnowledgeStore(data_dir=tmp_path)
+    _, ids_keep, _ = store.upsert_document(
+        source="web-research",
+        category="web",
+        rel_path="keep.md",
+        title="Keep",
+        url="",
+        tags=["web"],
+        cves=[],
+        full_text="Keep body text",
+        sections_with_chunks=[("Keep", "Keep", "Keep body text", ["Keep body text"])],
+    )
+    _, ids_drop, _ = store.upsert_document(
+        source="web-research",
+        category="web",
+        rel_path="drop.md",
+        title="Drop",
+        url="",
+        tags=["web"],
+        cves=[],
+        full_text="Drop body text",
+        sections_with_chunks=[("Drop", "Drop", "Drop body text", ["Drop body text"])],
+    )
+    store.mark_chunks_embedded([*ids_keep, *ids_drop])
+    store.conn.commit()
+
+    # Empty keep set must be a safe no-op.
+    assert store.prune_missing_source_docs("web-research", set()) == 0
+    assert store.conn.execute("SELECT COUNT(*) FROM documents WHERE source = 'web-research'").fetchone()[0] == 2
+
+    pruned = store.prune_missing_source_docs("web-research", {"keep.md"})
+    assert pruned == 1
+    remaining = store.conn.execute("SELECT rel_path FROM documents WHERE source = 'web-research'").fetchall()
+    assert [r["rel_path"] for r in remaining] == ["keep.md"]
+    assert set(store.get_deleted_vector_ids()) == set(ids_drop)
+    store.close()
+
+
+def test_versioned_hash_triggers_reparse_and_skips_translation_dirs(tmp_path):
+    """Phase 3A: versioned_hash differs from legacy raw sha256 and _iter_files skips translation dirs."""
+    import secrag.ingest as ing
+    from secrag.storage import sha256_text
+
+    raw = "# Security Guide\nBody content"
+    assert ing.versioned_hash(raw) != sha256_text(raw)
+
+    (tmp_path / "en").mkdir()
+    (tmp_path / "translations" / "zh-cn").mkdir(parents=True)
+    en_file = tmp_path / "en" / "guide.md"
+    tr_file = tmp_path / "translations" / "zh-cn" / "guide.md"
+    en_file.write_text("English guide body " * 5, encoding="utf-8")
+    tr_file.write_text("Translated guide body " * 5, encoding="utf-8")
+
+    found = [p for p in ing._iter_files(tmp_path, {".md"})]
+    assert en_file in found
+    assert tr_file not in found
+
+
+def test_epss_upsert_and_inline_lookup_and_check_package(tmp_path, monkeypatch):
+    import secrag.server as srv
+
+    store = KnowledgeStore(tmp_path)
+    try:
+        store.upsert_document(
+            source="cvelist-v5",
+            category="cve",
+            rel_path="2024/CVE-2024-9001.json",
+            title="CVE-2024-9001: RCE in demo-pkg",
+            url="https://cve.org/CVERecord?id=CVE-2024-9001",
+            tags=["cve"],
+            cves=["CVE-2024-9001"],
+            full_text="CVE-2024-9001 affects demo-pkg < 2.0.0",
+            sections_with_chunks=[("Summary", "CVE-2024-9001", "Affects demo-pkg before 2.0.0", ["Affects demo-pkg before 2.0.0"])],
+            cve_entries=[("CVE-2024-9001", "high", False, "RCE in demo-pkg")],
+            package_entries=[("CVE-2024-9001", "CVE-2024-9001", "pypi", "demo-pkg", "1.0.0", "2.0.0", "", "high", "Older high vuln")],
+        )
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="2024/GHSA-1111-2222-3333.json",
+            title="GHSA-1111-2222-3333 (CVE-2024-9002): SQLi in demo-pkg",
+            url="https://github.com/advisories/GHSA-1111-2222-3333",
+            tags=["ghsa"],
+            cves=["CVE-2024-9002"],
+            full_text="GHSA-1111-2222-3333 affects demo-pkg < 2.0.0",
+            sections_with_chunks=[("Summary", "GHSA-1111-2222-3333", "Affects demo-pkg before 2.0.0", ["Affects demo-pkg before 2.0.0"])],
+            cve_entries=[("CVE-2024-9002", "high", False, "SQLi in demo-pkg")],
+            package_entries=[("GHSA-1111-2222-3333", "CVE-2024-9002", "pypi", "demo-pkg", "1.0.0", "2.0.0", "", "high", "Higher EPSS vuln")],
+        )
+        inserted = store.upsert_epss_rows(
+            [
+                ("CVE-2024-9001", 0.012, 0.420, "v2026.06.15", "2026-12-01"),
+                ("CVE-2024-9002", 0.785, 0.991, "v2026.06.15", "2026-12-01"),
+            ]
+        )
+        assert inserted == 2
+        store.conn.commit()
+
+        monkeypatch.setattr(srv, "_get_store", lambda: store)
+        cve_out = srv.kb_lookup_cve("CVE-2024-9002")
+        assert "EPSS: **78.5% (99.1th pct, 2026-12-01)**" in cve_out
+        assert len(cve_out) < 8000
+
+        pkg_out = srv.kb_check_package("demo-pkg", "1.5.0", "pypi")
+        assert "EPSS: 78.5% (p99)" in pkg_out
+        assert pkg_out.index("CVE-2024-9002") < pkg_out.index("CVE-2024-9001")
+        assert len(pkg_out) < 8000
+
+        # Simulate legacy DB lacking cve_epss table -> must degrade cleanly without errors.
+        store.conn.execute("DROP TABLE cve_epss")
+        store.conn.commit()
+        store._has_epss_table_cached = False
+        assert store.get_epss("CVE-2024-9002") is None
+        legacy_pkg = store.check_package("demo-pkg", "1.5.0", ecosystem="pypi")
+        assert legacy_pkg["vulnerable_count"] == 2
+    finally:
+        store.close()
+
+
+def test_osv_check_package_dedup_and_native_id_lookup(tmp_path, monkeypatch):
+    import io
+    import json
+    import zipfile
+    import secrag.ingest as ing
+
+    store = KnowledgeStore(tmp_path)
+    try:
+        # Build synthetic PyPI/all.zip containing MAL-* (skip), GHSA-* (skip), and PYSEC-* (keep)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("MAL-2026-0001.json", json.dumps({"id": "MAL-2026-0001", "summary": "Typosquat malware"}))
+            zf.writestr("GHSA-aaaa-bbbb-cccc.json", json.dumps({"id": "GHSA-aaaa-bbbb-cccc", "summary": "Mirrored GHSA"}))
+            zf.writestr(
+                "PYSEC-2024-435.json",
+                json.dumps(
+                    {
+                        "id": "PYSEC-2024-435",
+                        "aliases": ["CVE-2024-5555"],
+                        "summary": "Deserialization bug in foo-lib",
+                        "details": "Detailed exploitation note for PYSEC-2024-435 affecting foo-lib before 1.2.0.",
+                        "database_specific": {"severity": "CRITICAL"},
+                        "affected": [
+                            {
+                                "package": {"ecosystem": "PyPI", "name": "foo-lib"},
+                                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.2.0"}]}],
+                            }
+                        ],
+                    }
+                ),
+            )
+        zip_bytes = buf.getvalue()
+
+        class _Resp:
+            def __init__(self, content: bytes):
+                self.content = content
+            def raise_for_status(self):
+                return None
+
+        class _Client:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def get(self, url, **kw):
+                if "/PyPI/all.zip" in url:
+                    return _Resp(zip_bytes)
+                empty = io.BytesIO()
+                with zipfile.ZipFile(empty, "w"):
+                    pass
+                return _Resp(empty.getvalue())
+
+        monkeypatch.setattr(ing.httpx, "Client", _Client)
+        ing.ingest_osv_advisories(store, tmp_path / "_src")
+
+        # Direct native OSV ID lookup works for PYSEC-*
+        lk = store.lookup_cve("PYSEC-2024-435")
+        assert lk["cve_id"] == "PYSEC-2024-435"
+        assert lk["match_count"] == 1
+        assert "CVE-2024-5555" in lk["linked_cves"]
+
+        # Add duplicate GHSA and cvelist-v5 advisories for the same CVE + package -> check_package must dedup to GHSA
+        store.upsert_document(
+            source="cvelist-v5",
+            category="cve",
+            rel_path="cve/CVE-2024-5555.json",
+            title="CVE-2024-5555",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2024-5555"],
+            full_text="CVE-2024-5555 foo-lib",
+            sections_with_chunks=[("Summary", "CVE-2024-5555", "CVE-2024-5555 foo-lib", ["CVE-2024-5555 foo-lib"])],
+            cve_entries=[("CVE-2024-5555", "critical", False, "foo-lib cve")],
+            package_entries=[("CVE-2024-5555", "CVE-2024-5555", "pypi", "foo-lib", "0", "1.2.0", "", "critical", "cvelist entry")],
+        )
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="ghsa/GHSA-zzzz-1111-2222.json",
+            title="GHSA-zzzz-1111-2222 (CVE-2024-5555)",
+            url="",
+            tags=["ghsa"],
+            cves=["CVE-2024-5555"],
+            full_text="GHSA foo-lib",
+            sections_with_chunks=[("Summary", "GHSA-zzzz-1111-2222", "GHSA foo-lib", ["GHSA foo-lib"])],
+            cve_entries=[("CVE-2024-5555", "critical", False, "foo-lib ghsa")],
+            package_entries=[("GHSA-zzzz-1111-2222", "CVE-2024-5555", "pypi", "foo-lib", "0", "1.2.0", "", "critical", "ghsa entry")],
+        )
+        store.conn.commit()
+
+        pkg = store.check_package("foo-lib", "1.0.0", ecosystem="pypi")
+        assert pkg["vulnerable_count"] == 1
+        assert pkg["vulnerable"][0]["source"] == "ghsa-advisories"
+        assert pkg["vulnerable"][0]["advisory_id"] == "GHSA-ZZZZ-1111-2222"
+    finally:
+        store.close()
+
+
+def test_html_to_markdown_and_rfc_xml_parser():
+    import secrag.ingest as ing
+
+    sample_html = """
+    <html><head><title>PDO SQLi</title></head><body>
+      <nav>Marketing nav links should disappear</nav>
+      <h1>Novel SQL Injection in PDO</h1>
+      <p>Prepared statements with <code>PDO::ATTR_EMULATE_PREPARES</code> allow injection.</p>
+      <pre><code>$stmt = $pdo-&gt;prepare($sql);</code></pre>
+      <footer>Privacy Policy Terms</footer>
+    </body></html>
+    """
+    title, md = ing.html_to_markdown(sample_html)
+    assert title == "Novel SQL Injection in PDO"
+    assert "Marketing nav links" not in md
+    assert "Privacy Policy" not in md
+    assert "`PDO::ATTR_EMULATE_PREPARES`" in md
+    assert "```" in md and md.count("```") % 2 == 0
+
+    sample_rfc_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rfc number="9700">
+      <front><title>Best Current Practice for OAuth 2.0 Security</title></front>
+      <middle>
+        <section pn="section-4.1">
+          <name>Redirect URI Validation</name>
+          <t>Clients MUST use exact string matching on redirect URIs to stop open redirector chains.</t>
+          <sourcecode>GET /authorize?redirect_uri=https://client.example/cb HTTP/1.1</sourcecode>
+        </section>
+      </middle>
+    </rfc>"""
+    r_title, r_md = ing.parse_rfc_xml_to_markdown(sample_rfc_xml, "9700")
+    assert "RFC 9700: Best Current Practice for OAuth 2.0 Security" in r_title
+    assert "## 4.1 Redirect URI Validation" in r_md
+    assert "exact string matching" in r_md
+
+
+def test_portswigger_research_is_opt_in_only():
+    import secrag.ingest as ing
+    import secrag.server as srv
+
+    by_name = {name: (phase, fn) for name, phase, fn in ing.SOURCES}
+    assert "portswigger-research" in by_name
+    assert by_name["portswigger-research"][0] == 5
+    assert "portswigger-research" not in ing.INCREMENTAL_SOURCES
+    assert "portswigger-research" in srv.VALID_SOURCES
+    # --all selects phase in (1, 2, 3), keeping phase 5 opt-in via --source portswigger-research
+    all_selected = [name for name, phase, _ in ing.SOURCES if phase in (1, 2, 3)]
+    assert "portswigger-research" not in all_selected
+    for expected in ("epss", "assetnote-research", "oauth-auth", "api-security", "osv-advisories"):
+        assert expected in by_name
+
+
+def test_playbooks_delete_list_batch_and_opsec_hardening(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from secrag.playbooks import PlaybookValidationError, delete_playbook, ingest_playbook_file, list_playbooks, validate_sanitized_playbook
+
+    # New OpSec checks: inline curl -H auth header and JSON/YAML secret KV pairs
+    with pytest.raises(PlaybookValidationError, match="inline_auth_header"):
+        validate_sanitized_playbook(
+            "# IDOR Check\n\n```bash\ncurl -H 'Cookie: session_id=supersecret987654' https://example/api\n```"
+        )
+    with pytest.raises(PlaybookValidationError, match="kv_secret"):
+        validate_sanitized_playbook(
+            '# OAuth Token Leak\n\nConfig leaked `"client_secret": "super_secret_value_123"` inside JS bundle.'
+        )
+
+    store = KnowledgeStore(tmp_path)
+    try:
+        # Unrelated pending chunk in another source to ensure doc_ids scoping skips it
+        store.upsert_document(
+            source="web-research",
+            category="web",
+            rel_path="other.md",
+            title="Unrelated doc",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text="Unrelated body " * 6,
+            sections_with_chunks=[("Body", "Other", "Unrelated body " * 6, ["Unrelated body " * 6])],
+            embed_chunks=True,
+        )
+
+        pb1 = tmp_path / "pb1.md"
+        pb1.write_text("# BOLA on User Export\n\nSwap numeric object IDs after authentication.", encoding="utf-8")
+        res1 = ingest_playbook_file(store, pb1, title="BOLA on User Export", category="api", rel_path="finding-1.md")
+        assert res1["chunks"] >= 1
+
+        scoped = list(store.iter_unembedded_chunks(doc_ids=[res1["doc_id"]]))
+        flat_ids = {cid for batch in scoped for cid, _ in batch}
+        other_cids = {int(r[0]) for r in store.conn.execute("SELECT id FROM chunks WHERE source = 'web-research'").fetchall()}
+        assert flat_ids and flat_ids.isdisjoint(other_cids)
+
+        listed = list_playbooks(store)
+        assert len(listed) == 1 and listed[0]["rel_path"] == "finding-1.md"
+
+        # Mark chunk embedded=1 so delete_playbook queues it in deleted_vectors
+        store.mark_chunks_embedded(list(flat_ids))
+        dres = delete_playbook(store, "finding-1.md")
+        assert dres["deleted"] is True and dres["removed_vectors"] == len(flat_ids)
+        assert list_playbooks(store) == []
+        assert set(store.get_deleted_vector_ids()) == flat_ids
+    finally:
+        store.close()
+
+    # Batch CLI smoke test with --skip-embed (verifies JSON protocol and per-item error isolation)
+    good_md = tmp_path / "good.md"
+    bad_md = tmp_path / "bad.md"
+    good_md.write_text("# Safe SSRF Pattern\n\nCheck internal metadata parser behavior without hostnames.", encoding="utf-8")
+    bad_md.write_text("# Bad Leak\n\nOperator forgot user@victim.internal in report body text.", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {"path": str(good_md), "title": "Safe SSRF Pattern", "category": "web", "rel_path": "finding-10.md", "tags": ["ssrf"]},
+                {"path": str(bad_md), "title": "Bad Leak", "category": "web", "rel_path": "finding-11.md", "tags": ["ssrf"]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "secrag.ingest", "--data-dir", str(tmp_path), "--skip-embed", "--add-playbooks-batch", str(manifest)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert len(payload["results"]) == 2
+    assert payload["results"][0]["ok"] is True and payload["results"][0]["rel_path"] == "finding-10.md"
+    assert payload["results"][1]["ok"] is False and "email" in payload["results"][1]["error"]
+
+
+def test_round1_regressions_lookup_osv_versions_playbooks_ingest_retriever(tmp_path):
+    from unittest.mock import patch
+    from secrag.chunker import parse_osv_json
+    from secrag.embeddings import LocalEmbedder, LocalReranker
+    from secrag.ingest import _ingest_sitemap_research, ingest_osv_advisories, parse_rfc_xml_to_markdown
+    from secrag.playbooks import PlaybookValidationError, ingest_playbook_file, validate_sanitized_playbook
+    from secrag.retriever import HybridRetriever
+    from secrag.versions import parse_version
+
+    # 1. GIT OSV ranges & commit SHAs must not cause false vulnerable matches; open >=0 ecosystems preserved
+    assert parse_version("47a1b2c3d4e5f6789012345678901234567890ab") is None
+    assert parse_version("a" * 64) is None
+    osv_with_git = {
+        "id": "PYSEC-2024-1234",
+        "aliases": ["CVE-2024-1234"],
+        "summary": "Mixed GIT and ECOSYSTEM ranges",
+        "details": "Detailed advisory explaining patched version 2.3.4 and open range.",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "demolib"},
+                "ranges": [
+                    {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "47a1b2c3d4e5f6789012345678901234567890ab"}]},
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.3.4"}]},
+                ],
+            },
+            {
+                "package": {"ecosystem": "PyPI", "name": "unfixedlib"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}],
+            },
+            {
+                "package": {"ecosystem": "PyPI", "name": "emptylib"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": ""}]}],
+            },
+        ],
+    }
+    parsed_osv = parse_osv_json(osv_with_git, "PyPI/PYSEC-2024-1234.json")
+    assert parsed_osv is not None
+    assert "(>=)" not in parsed_osv["full_text"]
+    entries = parsed_osv["package_entries"]
+    assert all("47a1b2c3" not in e[5] for e in entries)
+    assert ("PYSEC-2024-1234", "CVE-2024-1234", "pypi", "unfixedlib", "0", "", "", "", "Mixed GIT and ECOSYSTEM ranges") in entries
+
+    store = KnowledgeStore(tmp_path)
+    try:
+        # 2. lookup_cve must NOT hijack GO-/RUSTSEC-/PYSEC-4-digit IDs into CVE-*
+        for adv_id in ("GO-2020-0001", "RUSTSEC-2023-0045", "PYSEC-2024-1234"):
+            cve_num = adv_id.split("-", 1)[1]
+            store.upsert_document(
+                source="osv-advisories",
+                category="cve",
+                rel_path=f"{adv_id}.json",
+                title=f"{adv_id}: Native advisory record",
+                url="",
+                tags=["osv"],
+                cves=[],
+                full_text=f"{adv_id} real native advisory body " * 5,
+                sections_with_chunks=[("Summary", adv_id, f"{adv_id} native body " * 4, [f"{adv_id} native body " * 4])],
+                cve_entries=[(adv_id, "low", False, f"{adv_id} native")],
+                embed_chunks=False,
+            )
+            store.upsert_document(
+                source="cvelist-v5",
+                category="cve",
+                rel_path=f"CVE-{cve_num}.json",
+                title=f"CVE-{cve_num}: Unrelated CVE",
+                url="",
+                tags=["cve"],
+                cves=[f"CVE-{cve_num}"],
+                full_text=f"CVE-{cve_num} unrelated body " * 5,
+                sections_with_chunks=[("Summary", f"CVE-{cve_num}", f"CVE-{cve_num} unrelated " * 4, [f"CVE-{cve_num} unrelated " * 4])],
+                cve_entries=[(f"CVE-{cve_num}", "high", False, f"CVE-{cve_num} unrelated")],
+                embed_chunks=False,
+            )
+            res = store.lookup_cve(adv_id)
+            assert res["cve_id"] == adv_id
+            assert any(adv_id in m["title"] for m in res["matches"])
+
+        # 3. lookup_cve must resolve linked_cves (e.g., CISA KEV) BEFORE FTS5 mention fallback
+        ghsa = "GHSA-aaaa-bbbb-cccc"
+        linked_cve = "CVE-2024-9999"
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path=f"{ghsa}.md",
+            title=f"{ghsa}: Widget RCE",
+            url="",
+            tags=["ghsa"],
+            cves=[linked_cve],
+            full_text=f"{ghsa} widget rce affecting {linked_cve} " * 4,
+            sections_with_chunks=[("Body", ghsa, f"{ghsa} linked to {linked_cve}", [f"{ghsa} linked to {linked_cve}"])],
+            cve_entries=[(ghsa, "critical", False, f"{ghsa} widget")],
+            embed_chunks=False,
+        )
+        store.upsert_document(
+            source="cisa-kev",
+            category="cve",
+            rel_path=f"{linked_cve}.json",
+            title=f"{linked_cve} KEV",
+            url="",
+            tags=["kev"],
+            cves=[linked_cve],
+            full_text=f"Intro\n\n{linked_cve} actively exploited in KEV " * 4,
+            sections_with_chunks=[
+                ("Intro", "Intro", "Generic overview header without identifier.", ["Generic overview header without identifier."]),
+                ("Advisory", linked_cve, f"{linked_cve} KEV subsection entry", [f"{linked_cve} KEV subsection entry"]),
+            ],
+            cve_entries=[(linked_cve, "critical", True, f"{linked_cve} KEV")],
+            embed_chunks=False,
+        )
+        for i in range(6):
+            store.upsert_document(
+                source="web-research",
+                category="web",
+                rel_path=f"mention-{i}.md",
+                title=f"Blog post #{i}",
+                url="",
+                tags=["web"],
+                cves=[],
+                full_text=f"Blog #{i} casually references {ghsa} in passing " * 3,
+                sections_with_chunks=[("Body", f"Blog {i}", f"Ref {ghsa}", [f"Ref {ghsa}"])],
+                embed_chunks=False,
+            )
+        ghsa_res = store.lookup_cve(ghsa, limit=6)
+        assert ghsa_res["is_kev"] is True
+        kev_match = next(m for m in ghsa_res["matches"] if m["is_kev"])
+        assert linked_cve in kev_match["title"] and "KEV subsection entry" in kev_match["excerpt"]
+
+        # 4. check_package cross-bucket OSV/GHSA dedup & multi-package isolation
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="GHSA-dedup-0001.md",
+            title="GHSA-dedup-0001: Bug in demolib and sibling",
+            url="",
+            tags=["ghsa"],
+            cves=["CVE-2024-5555"],
+            full_text="Advisory covering demolib < 2.0.0 and sibling < 1.0.0",
+            sections_with_chunks=[("Body", "GHSA-dedup-0001", "demolib and sibling advisory", ["demolib and sibling advisory"])],
+            cve_entries=[],
+            package_entries=[
+                ("GHSA-dedup-0001", "CVE-2024-5555", "pypi", "demolib", "0", "2.0.0", "", "high", "demolib bug"),
+                ("GHSA-dedup-0001", "CVE-2024-5555", "pypi", "demolib-extra", "0", "", "", "high", "demolib-extra unparsed"),
+            ],
+            embed_chunks=False,
+        )
+        store.upsert_document(
+            source="osv-advisories",
+            category="cve",
+            rel_path="PyPI/PYSEC-2024-5555.json",
+            title="PYSEC-2024-5555: Bug in demolib",
+            url="",
+            tags=["osv"],
+            cves=["CVE-2024-5555"],
+            full_text="Unparsed OSV duplicate for CVE-2024-5555",
+            sections_with_chunks=[("Body", "PYSEC-2024-5555", "demolib osv stub", ["demolib osv stub"])],
+            cve_entries=[],
+            package_entries=[
+                ("PYSEC-2024-5555", "CVE-2024-5555", "pypi", "demolib", "", "", "", "high", "unparsed dup"),
+                ("PYSEC-2024-5555", "CVE-2024-5555", "pypi", "demolib", "0", "2.0.0", "", "high", "patched dup"),
+            ],
+            embed_chunks=False,
+        )
+        chk_vuln = store.check_package("demolib", "1.5.0", ecosystem="pypi")
+        assert chk_vuln["vulnerable_count"] == 1 and chk_vuln["unparsed_count"] == 0
+        chk_pat = store.check_package("demolib", "2.1.0", ecosystem="pypi")
+        assert chk_pat["patched_count"] == 1 and chk_pat["unparsed_count"] == 0
+
+        # 5. Playbooks: metadata-only edits update DB + OpSec rejects indented/quoted auth & secret tags/title
+        pb_file = tmp_path / "pb_meta.md"
+        pb_file.write_text("# Initial Pattern\n\nDetailed target-free verification instructions without secrets.", encoding="utf-8")
+        r1 = ingest_playbook_file(store, pb_file, title="Initial Title", category="web", tags=["ssrf"], rel_path="meta.md")
+        r2 = ingest_playbook_file(store, pb_file, title="Updated Title", category="api", tags=["idor"], rel_path="meta.md")
+        assert r1["unchanged"] is False and r2["unchanged"] is False
+        row_pb = store.conn.execute("SELECT title, category, tags FROM documents WHERE id = ?", (r2["doc_id"],)).fetchone()
+        assert row_pb["title"] == "Updated Title" and row_pb["category"] == "api" and "idor" in row_pb["tags"]
+
+        with pytest.raises(PlaybookValidationError):
+            validate_sanitized_playbook("# Indented\n\n    Authorization: Basic dXNlcjpwYXNz\nBody padding text.")
+        with pytest.raises(PlaybookValidationError):
+            validate_sanitized_playbook("# Prefix Bypass\n\n> Cookie: <redacted>; sid=secret123456\nBody padding text.")
+        with pytest.raises(PlaybookValidationError):
+            validate_sanitized_playbook("# KV Prefix Bypass\n\nLeak password=<redacted>leaked123 in debug output text.")
+        with pytest.raises(PlaybookValidationError):
+            validate_sanitized_playbook("# KV Comma Bypass\n\nLeak password=<redacted>,part2 in debug output text.")
+        with pytest.raises(PlaybookValidationError):
+            validate_sanitized_playbook("# KV Backtick Leak\n\nInline snippet `api_key`: `secret123` or password=`hunter2` leaked.")
+        validate_sanitized_playbook(
+            "# Safe Prose\n\nMissing check on `password`:\nvalidate `password=<redacted>`, `api_key`: `<redacted>`, \"api_key=<redacted>\", (api_key=<redacted>), and password=<redacted>."
+        )
+        with pytest.raises(PlaybookValidationError):
+            ingest_playbook_file(store, pb_file, title="Title AKIAIOSFODNN7EXAMPLE", tags=["user@victim.example"], rel_path="meta2.md")
+        with pytest.raises(PlaybookValidationError):
+            ingest_playbook_file(store, pb_file, title="Safe Title Only", tags=["AKIAIOSFODNN7EXAMPLE"], rel_path="meta3.md")
+    finally:
+        store.close()
+
+    # 6. Playbook --skip-embed followed by unchanged --add-playbook embeds pending chunks
+    import io
+    import json
+    import subprocess
+    import sys
+    import zipfile
+    import numpy as np
+
+    pb_embed = tmp_path / "embed_recover.md"
+    pb_embed.write_text("# SSRF Recovery Playbook\n\nDetailed verification steps with sufficient markdown length.", encoding="utf-8")
+    data_dir = tmp_path / "embed_db"
+    subprocess.run(
+        [sys.executable, "-m", "secrag.ingest", "--data-dir", str(data_dir), "--skip-embed", "--add-playbook", str(pb_embed), "--playbook-rel-path", "recover.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    st_rec = KnowledgeStore(data_dir)
+    try:
+        assert st_rec.conn.execute("SELECT COUNT(*) FROM chunks WHERE embedded = 0").fetchone()[0] >= 1
+    finally:
+        st_rec.close()
+
+    class _RecEmbedder(_DummyEmbedder):
+        def _ensure_mps(self):
+            return False
+
+    with patch("secrag.ingest.LocalEmbedder", lambda *a, **k: _RecEmbedder()):
+        import secrag.ingest as ingest_mod
+        with patch.object(sys, "argv", ["secrag-ingest", "--data-dir", str(data_dir), "--add-playbook", str(pb_embed), "--playbook-rel-path", "recover.md"]):
+            ingest_mod.main()
+    st_rec2 = KnowledgeStore(data_dir)
+    try:
+        assert st_rec2.conn.execute("SELECT COUNT(*) FROM chunks WHERE embedded = 0").fetchone()[0] == 0
+    finally:
+        st_rec2.close()
+
+    # 7. RFCXML v3 (<figure>, <dl>) & v2 (<section title=...>) + OSV withdrawn prune + sitemap slugs
+    rfc_xml = """<rfc><front><title>OAuth DPoP</title></front><middle>
+    <section pn="section-4"><name>Proofs</name>
+      <dl><dt>htm</dt><dd>HTTP request method</dd></dl>
+      <figure><name>DPoP Example</name><sourcecode>POST /token HTTP/1.1</sourcecode></figure>
+    </section>
+    <section title="Legacy PKCE Section"><t>Legacy v2 paragraph.</t></section>
+    </middle></rfc>"""
+    _, rfc_md = parse_rfc_xml_to_markdown(rfc_xml, "9449")
+    assert "POST /token HTTP/1.1" in rfc_md and "**htm**: HTTP request method" in rfc_md and "Legacy PKCE Section" in rfc_md
+
+    # Withdrawn OSV prune test
+    def _make_zip(entries_dict):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for k, v in entries_dict.items():
+                zf.writestr(k, json.dumps(v))
+        return buf.getvalue()
+
+    active_rec = {"id": "PYSEC-2024-7777", "summary": "Active bug", "details": "Detailed issue text " * 4, "affected": [{"package": {"ecosystem": "PyPI", "name": "wlib"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}]}]}
+    other_active = {"id": "PYSEC-2024-8888", "summary": "Remaining active bug", "details": "Detailed issue text " * 4, "affected": [{"package": {"ecosystem": "PyPI", "name": "klib"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.2"}]}]}]}
+    withdrawn_rec = {**active_rec, "withdrawn": "2024-06-01T00:00:00Z"}
+
+    class _MockResp:
+        def __init__(self, content=b"", text="", status_code=200):
+            self.content = content
+            self.text = text
+            self.status_code = status_code
+        def raise_for_status(self):
+            pass
+
+    osv_dir = tmp_path / "osv_prune"
+    st_osv = KnowledgeStore(osv_dir)
+    try:
+        for step_zip in (
+            _make_zip({"PYSEC-2024-7777.json": active_rec, "PYSEC-2024-8888.json": other_active}),
+            _make_zip({"PYSEC-2024-7777.json": withdrawn_rec, "PYSEC-2024-8888.json": other_active}),
+        ):
+            class _OSVClient:
+                def __init__(self, *a, **k): pass
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def get(self, url, **k):
+                    return _MockResp(content=step_zip if "PyPI" in url else _make_zip({}))
+            with patch("httpx.Client", _OSVClient):
+                ingest_osv_advisories(st_osv, osv_dir)
+        kept_rels = [r[0] for r in st_osv.conn.execute("SELECT rel_path FROM documents WHERE source = 'osv-advisories'").fetchall()]
+        assert kept_rels == ["PyPI/PYSEC-2024-8888.json"]
+    finally:
+        st_osv.close()
+
+    # Sitemap non-slashed /rss /articles skip
+    sm_urls_fetched = []
+    class _SMClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def get(self, url, **k):
+            if url.endswith("sitemap.xml"):
+                return _MockResp(
+                    text="<urlset><loc>https://example.org/research/</loc><loc>https://example.org/research/rss</loc><loc>https://example.org/research/articles</loc><loc>https://example.org/research/author/alice</loc><loc>https://example.org/research/rss-smuggling</loc></urlset>"
+                )
+            sm_urls_fetched.append(url)
+            return _MockResp(text="<html><body><article><p>Valid article body.</p></article></body></html>")
+
+    sm_store = KnowledgeStore(tmp_path / "sm")
+    try:
+        with patch("httpx.Client", _SMClient):
+            _ingest_sitemap_research(
+                sm_store,
+                source="test-sm",
+                sitemap_url="https://example.org/sitemap.xml",
+                url_prefix="https://example.org/research/",
+                root_label="Test Research",
+                tags=["test"],
+                delay_sec=0.0,
+            )
+        assert sm_urls_fetched == ["https://example.org/research/rss-smuggling"]
+    finally:
+        sm_store.close()
+
+    # 8. Single-candidate pure-vector search still runs cross-encoder and enforces 0.10 noise floor
+    st_single = KnowledgeStore(tmp_path / "single_vec")
+    try:
+        emb = _DummyEmbedder()
+        _, cids, _ = st_single.upsert_document(
+            source="artex-playbooks",
+            category="api",
+            rel_path="only.md",
+            title="Only Playbook",
+            url="",
+            tags=["playbook"],
+            cves=[],
+            full_text="Sole playbook content about IDOR checking on invoice endpoints.",
+            sections_with_chunks=[("Body", "Only Playbook", "Sole playbook content about IDOR checking.", ["Sole playbook content about IDOR checking."])],
+            embed_chunks=True,
+        )
+        vecs = emb.embed_documents(["Sole playbook content about IDOR checking."])
+        idx = st_single.open_writable_vector_index()
+        idx.add(np.array(cids, dtype=np.int64), vecs)
+        st_single.save_vector_index_atomic(idx)
+        st_single.mark_chunks_embedded(cids)
+        st_single.conn.commit()
+
+        class _SingleLowReranker(LocalReranker):
+            def __init__(self):
+                self.enabled = True
+                self._failed = False
+            def score(self, query, passages):
+                return [-5.0 for _ in passages]
+
+        retr = HybridRetriever(st_single, embedder=emb, reranker=_SingleLowReranker())
+        out = retr.search("unrelated gibberish xyzqqq", source="artex-playbooks")
+        assert out["results"] == []
+    finally:
+        st_single.close()
+
+    # 9. FTS5-discovered alias linked_cves must still resolve and outrank FTS5 filler at limit
+    st_fts = KnowledgeStore(tmp_path / "fts_linked")
+    try:
+        adv_fts = "PYSEC-2024-4321"
+        cve_fts = "CVE-2024-4321"
+        st_fts.upsert_document(
+            source="osv-advisories",
+            category="cve",
+            rel_path="pysec-fts.json",
+            title=f"{adv_fts} ({cve_fts}) Alias Advisory",
+            url="",
+            tags=["osv"],
+            cves=[cve_fts],
+            full_text=f"{adv_fts} alias body without cve_index for adv_fts",
+            sections_with_chunks=[("Summary", adv_fts, f"{adv_fts} details on {cve_fts}", [f"{adv_fts} details on {cve_fts}"])],
+            cve_entries=[(cve_fts, "high", False, f"{cve_fts} alias")],
+            embed_chunks=False,
+        )
+        st_fts.upsert_document(
+            source="cisa-kev",
+            category="cve",
+            rel_path="kev-fts.json",
+            title=f"{cve_fts} Active Exploitation",
+            url="",
+            tags=["kev"],
+            cves=[cve_fts],
+            full_text=f"{cve_fts} CISA KEV entry",
+            sections_with_chunks=[("Summary", cve_fts, f"{cve_fts} KEV confirmation", [f"{cve_fts} KEV confirmation"])],
+            cve_entries=[(cve_fts, "critical", True, f"{cve_fts} KEV")],
+            embed_chunks=False,
+        )
+        for j in range(3):
+            st_fts.upsert_document(
+                source="web-research",
+                category="web",
+                rel_path=f"fts-filler-{j}.md",
+                title=f"Notes {j}",
+                url="",
+                tags=["web"],
+                cves=[],
+                full_text=f"Casual note mentioning {adv_fts} #" + str(j),
+                sections_with_chunks=[("Body", "Notes", f"Mentions {adv_fts}", [f"Mentions {adv_fts}"])],
+                embed_chunks=False,
+            )
+        res_fts = st_fts.lookup_cve(adv_fts, limit=3)
+        assert res_fts["is_kev"] is True and any(m["source"] == "cisa-kev" for m in res_fts["matches"])
+    finally:
+        st_fts.close()
+
+
+def test_p0_p1_p2_audit_regressions(tmp_path):
+    import fcntl
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    from secrag.versions import _split_ver_tokens_to_intervals, compare_versions, version_in_range
+
+    # 1. SemVer numeric vs pre-release, OpenSSL, distro, epoch, and GHSA < / > / = intervals.
+    assert compare_versions("1.0.0-2", "1.0.0-alpha") == -1
+    assert compare_versions("1.0.0-10", "1.0.0-rc1") == -1
+    assert compare_versions("1.1.1k", "1.1.1") == 1
+    assert compare_versions("1.1.1a", "1.1.1k") == -1
+    assert compare_versions("1.2.3-r1", "1.2.3") == 1
+    assert compare_versions("1:1.0.0", "2.0.0") == 1
+    assert _split_ver_tokens_to_intervals(">=1.0.0, <2.0.0") == [("1.0.0", "2.0.0", "")]
+    assert _split_ver_tokens_to_intervals(">1.0.0, <=2.0.0") == [(">1.0.0", "", "2.0.0")]
+    assert _split_ver_tokens_to_intervals("=1.5.0") == [("1.5.0", "", "1.5.0")]
+    assert version_in_range("2.5.0", "1.0.0", "2.0.0", "") is False
+    assert version_in_range("1.0.0", ">1.0.0", "", "2.0.0") is False
+    assert version_in_range("1.0.1", ">1.0.0", "", "2.0.0") is True
+
+    # 2. Higher-precedence patched (ghsa-advisories) overrides lower-precedence vulnerable (cvelist-v5).
+    store = KnowledgeStore(data_dir=tmp_path / "pkgdb")
+    try:
+        store.upsert_document(
+            source="cvelist-v5",
+            category="cve",
+            rel_path="cve/CVE-2025-9999.json",
+            title="CVE-2025-9999",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2025-9999"],
+            full_text="CVE-2025-9999 demo",
+            sections_with_chunks=[("Body", "CVE", "CVE-2025-9999 demo", ["CVE-2025-9999 demo"])],
+            package_entries=[("CVE-2025-9999", "CVE-2025-9999", "npm", "demo-lib", "1.0.0", "2.0.0", "", "high", "broad")],
+            embed_chunks=False,
+        )
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="ghsa/GHSA-1111-2222-3333.md",
+            title="GHSA-1111-2222-3333",
+            url="",
+            tags=["ghsa"],
+            cves=["CVE-2025-9999"],
+            full_text="GHSA patched at 1.5.0",
+            sections_with_chunks=[("Body", "GHSA", "GHSA patched at 1.5.0", ["GHSA patched at 1.5.0"])],
+            package_entries=[("GHSA-1111-2222-3333", "CVE-2025-9999", "npm", "demo-lib", "1.0.0", "1.5.0", "", "high", "exact")],
+            embed_chunks=False,
+        )
+        store.conn.commit()
+        res_pkg = store.check_package("demo-lib", "1.6.0", ecosystem="npm")
+        assert res_pkg["vulnerable"] == []
+        assert res_pkg["patched_count"] == 1
+
+        # 3. vector_search filters deleted/unembedded tombstones (cat_arr == 0) in both filtered & unfiltered paths.
+        embedder = _DummyEmbedder()
+        doc_id, cids_keep, _ = store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="keep.md",
+            title="Keep Doc",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text="Keep body text",
+            sections_with_chunks=[("S1", "Keep > S1", "Keep body text", ["Keep body text"])],
+        )
+        _, cids_del, _ = store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="del.md",
+            title="Del Doc",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text="Keep body text",
+            sections_with_chunks=[("S1", "Del > S1", "Keep body text", ["Keep body text"])],
+        )
+        store.conn.commit()
+        vec_idx = store.open_writable_vector_index()
+        vecs = embedder.embed_documents(["Keep body text", "Keep body text"])
+        vec_idx.add(np.asarray([cids_keep[0], cids_del[0]], dtype=np.uint64), vecs.astype(np.float16))
+        store.mark_chunks_embedded([cids_keep[0]])  # leave cids_del[0] unembedded (tombstone)
+        store.save_vector_index_atomic(vec_idx)
+
+        q_vec = embedder.embed_query("Keep body text")
+        assert [k for k, _ in store.vector_search(q_vec, exclude_categories=("cve",), limit=5)] == [cids_keep[0]]
+        assert [k for k, _ in store.vector_search(q_vec, limit=5)] == [cids_keep[0]]
+
+        # 4. compact_redundant_full_text clears full_text and read_section reconstructs from sections.
+        cleared = store.compact_redundant_full_text()
+        assert cleared >= 1
+        assert store.conn.execute("SELECT full_text FROM documents WHERE id = ?", (doc_id,)).fetchone()[0] == ""
+        doc_read = store.read_section(doc_id)
+        assert doc_read is not None and "Keep body text" in doc_read["content"]
+    finally:
+        store.close()
+
+    # 5. --lock-timeout fast-fails with exit code 3 and busy JSON when .ingest.lock is held.
+    lock_dir = tmp_path / "lockdb"
+    lock_dir.mkdir()
+    fd = os.open(str(lock_dir / ".ingest.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = subprocess.run(
+            [sys.executable, "-m", "secrag.ingest", "--data-dir", str(lock_dir), "--lock-timeout", "0.2", "--ensure-schema"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        )
+        assert proc.returncode == 3
+        payload = json.loads(proc.stderr.strip().splitlines()[-1])
+        assert payload["code"] == "busy"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_mcp_return_improvements_m1_m2_m3_m5(tmp_path, monkeypatch):
+    """Verify M1 (OSV/diversification/affected_pkgs), M2 (compound ranges/eco/actionable_refs), M3 (tags/KEV/nav), and M5a (Pydantic schema metadata)."""
+    import asyncio
+    import secrag.server as srv
+    from secrag.versions import version_in_range
+
+    assert version_in_range("2.2.1", introduced=">= 2.2.0, < 2.2.3") is True
+    assert version_in_range("2.2.3", introduced=">= 2.2.0, < 2.2.3") is False
+    assert version_in_range("1.0", introduced="'0'", fixed="1.5") is True
+    assert version_in_range("1.0", introduced="unsupported_range_token") is None
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    try:
+        # 1. Seed OSV-2021-1809 alongside unrelated CVE-2021-1809 to verify no prefix coercion.
+        store.upsert_document(
+            source="cvelist-v5",
+            category="cve",
+            rel_path="cve-2021-1809.md",
+            title="CVE-2021-1809 Apple iOS",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2021-1809"],
+            full_text="# CVE-2021-1809 Apple iOS",
+            sections_with_chunks=[("Summary", "CVE-2021-1809", "Apple iOS bug", ["CVE-2021-1809 Apple iOS bug"])],
+            cve_entries=[("CVE-2021-1809", "high", False, "Apple iOS bug")],
+        )
+        osv_doc, _, _ = store.upsert_document(
+            source="osv-advisories",
+            category="cve",
+            rel_path="osv-2021-1809.md",
+            title="OSV-2021-1809 ujson heap overflow",
+            url="https://osv.dev/vulnerability/OSV-2021-1809",
+            tags=["osv", "CWE-122"],
+            cves=["OSV-2021-1809"],
+            full_text="# OSV-2021-1809 ujson heap buffer overflow",
+            sections_with_chunks=[("Details", "OSV-2021-1809", "ujson PyPI overflow", ["OSV-2021-1809 ujson PyPI overflow"])],
+            cve_entries=[("OSV-2021-1809", "high", False, "ujson PyPI overflow")],
+            package_entries=[
+                ("CVE-2026-10001", "CVE-2021-44228", "https://wordpress.org/plugins", "elementor", ">= 3.0.0, < 3.12.0", "", "", "high", "Elementor compound range"),
+            ],
+        )
+
+        # 2. Seed CVE-2021-44228 across 6 nuclei records + 1 metasploit + 1 advisory_packages.
+        for i in range(6):
+            store.upsert_document(
+                source="nuclei",
+                category="cve",
+                rel_path=f"nuc-{i}.md",
+                title=f"CVE-2021-44228 Nuclei {i}",
+                url="",
+                tags=["nuclei"],
+                cves=["CVE-2021-44228"],
+                full_text=f"CVE-2021-44228 template {i}",
+                sections_with_chunks=[("Template", f"Nuc {i}", f"CVE-2021-44228 template {i}", [f"CVE-2021-44228 template {i}"])],
+                cve_entries=[("CVE-2021-44228", "critical", False, f"nuclei {i}")],
+            )
+        msf_doc, _, _ = store.upsert_document(
+            source="metasploit-docs",
+            category="exploits",
+            rel_path="msf-log4j.md",
+            title="CVE-2021-44228 Metasploit",
+            url="",
+            tags=["exploit", "T1190"],
+            cves=["CVE-2021-44228"],
+            full_text="CVE-2021-44228 metasploit exploit module",
+            sections_with_chunks=[("Module", "MSF", "CVE-2021-44228 metasploit", ["CVE-2021-44228 metasploit"])],
+            cve_entries=[("CVE-2021-44228", "critical", True, "Log4Shell MSF"), ("GHSA-jfh8-c2jp-5v3q", "critical", False, "alias")],
+            package_entries=[
+                ("GHSA-jfh8-c2jp-5v3q", "CVE-2021-44228", "maven", "org.apache.logging.log4j:log4j-core", "2.0-beta9", "2.15.0", "", "critical", "Log4j RCE"),
+            ],
+        )
+        store.upsert_epss_rows([("CVE-2021-44228", 0.97, 0.99, "v4", "2026-12-01")])
+
+        # 3. Seed multi-section doc with tags for kb_read_section sibling navigation & tags.
+        multi_doc, _, _ = store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="multi.md",
+            title="Multi Section Guide",
+            url="",
+            tags=["web", "CWE-79"],
+            cves=["CVE-2021-44228"],
+            full_text="# A\nFirst\n# B\nSecond\n# C\nThird",
+            sections_with_chunks=[
+                ("Intro", "Guide > Intro", "First section", ["First section"]),
+                ("Bypass", "Guide > Bypass", "Second section payload", ["Second section payload"]),
+                ("Ref", "Guide > Ref", "Third section", ["Third section"]),
+            ],
+        )
+        store.conn.commit()
+    finally:
+        store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    monkeypatch.setenv("SECRAG_DISABLE_RERANKER", "1")
+    retr = HybridRetriever(store=ro, embedder=_DummyEmbedder())
+    try:
+        osv_res = ro.lookup_cve("OSV-2021-1809")
+        assert osv_res["cve_id"] == "OSV-2021-1809"
+        assert osv_res["match_count"] == 1
+        assert osv_res["matches"][0]["source"] == "osv-advisories"
+        assert ro.lookup_cve("DSA-2021-1809")["match_count"] == 0
+
+        # M1: diversification keeps metasploit-docs even with 6 nuclei rows, plus 1 hacktricks doc -> 8 total.
+        lk = ro.lookup_cve("CVE-2021-44228", limit=4)
+        assert any(m["source"] == "metasploit-docs" for m in lk["matches"])
+        assert lk["total_indexed"] == 8
+        assert "GHSA-JFH8-C2JP-5V3Q" in lk["linked_advisories"]
+        assert any(p["package_name"] == "org.apache.logging.log4j:log4j-core" for p in lk["affected_packages"])
+
+        # M2: ecosystem="wordpress" resolves https://wordpress.org/plugins and compound range in introduced + actionable_refs.
+        pkg_res = ro.check_package("elementor", "3.10.0", ecosystem="wordpress")
+        assert pkg_res["vulnerable_count"] == 1
+        assert "nuclei" in pkg_res["vulnerable"][0]["actionable_refs"]
+        assert "metasploit-docs" in pkg_res["vulnerable"][0]["actionable_refs"]
+
+        # M1/M3: OSV Stage 1c + intent classification + server rendering + sibling navigation.
+        sres = retr.search("OSV-2021-1809", use_reranker=False)
+        assert sres["intent"] == "cve" and sres["results"] and sres["results"][0]["source"] == "osv-advisories"
+
+        monkeypatch.setattr(srv, "_store", ro)
+        monkeypatch.setattr(srv, "_retriever", retr)
+
+        search_txt = srv.kb_search("Multi Section Guide", top_k=2)
+        assert "| tags: web" in search_txt or "| tags: CWE-79" in search_txt
+        cve_search_txt = srv.kb_search("metasploit", top_k=2)
+        assert "KEV" in cve_search_txt and "EPSS 97%" in cve_search_txt
+
+        multi_sec_ids = [
+            int(r[0])
+            for r in ro.conn.execute(
+                "SELECT id FROM sections WHERE doc_id = ? ORDER BY section_idx ASC",
+                (multi_doc,),
+            ).fetchall()
+        ]
+        sec_txt = srv.kb_read_section(multi_doc, section_id=multi_sec_ids[1])
+        assert "- tags: web CWE-79" in sec_txt
+        assert f"section 2/3 | prev: `section_id={multi_sec_ids[0]}`" in sec_txt
+        assert f"next: `section_id={multi_sec_ids[2]}`" in sec_txt
+
+        lk_txt = srv.kb_lookup_cve("CVE-2021-44228", limit=4)
+        assert "Indexed records: **8** total" in lk_txt
+        assert "Linked advisories:" in lk_txt and "Affected packages:" in lk_txt
+
+        pkg_txt = srv.kb_check_package("elementor", "3.10.0", ecosystem="wordpress")
+        assert "| refs: nuclei, metasploit-docs" in pkg_txt
+
+        # M5a: MCP tool schemas carry parameter descriptions, enum, and bounds.
+        tools = asyncio.run(srv.mcp.list_tools())
+        by_name = {t.name: t.input_schema for t in tools}
+        assert "description" in by_name["kb_search"]["properties"]["query"]
+        assert by_name["kb_search"]["properties"]["top_k"].get("maximum") == 8
+        assert "enum" in by_name["kb_search"]["properties"]["focus"] or "anyOf" in by_name["kb_search"]["properties"]["focus"]
+    finally:
+        ro.close()
+
+
+def test_review_round1_reverse_aliases_and_unparsed_priority(tmp_path):
+    store = KnowledgeStore(data_dir=tmp_path)
+    try:
+        earlier_cves = [f"CVE-2020-{i:04d}" for i in range(1, 16)]
+        all_cves = earlier_cves + ["CVE-2024-9999"]
+        store.upsert_document(
+            source="hackerone-disclosed",
+            category="writeups",
+            rel_path="reverse_alias.md",
+            title="GHSA-zzzz-zzzz-zzzz Multi-CVE Writeup",
+            url="",
+            tags=["writeup"],
+            cves=all_cves,
+            full_text="# GHSA-zzzz-zzzz-zzzz\nAffects CVE-2024-9999 alongside historical CVEs.",
+            sections_with_chunks=[("Overview", "Overview", "References CVE-2024-9999 and GHSA-zzzz-zzzz-zzzz.", ["References CVE-2024-9999 and GHSA-zzzz-zzzz-zzzz."])],
+            cve_entries=[(c, "high", False, f"ref {c}") for c in all_cves] + [("GHSA-ZZZZ-ZZZZ-ZZZZ", "high", False, "alias")],
+        )
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="mixed_unparsed.md",
+            title="GHSA-1111-2222-3333 mixed range advisory",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2024-8801"],
+            full_text="# GHSA-1111-2222-3333\nMixed parsed and unparsed branches.",
+            sections_with_chunks=[("Summary", "Summary", "Low unparsed branch.", ["Low unparsed branch."])],
+            cve_entries=[("CVE-2024-8801", "low", False, "mixed"), ("GHSA-1111-2222-3333", "low", False, "mixed")],
+            package_entries=[
+                ("GHSA-1111-2222-3333", "CVE-2024-8801", "npm", "mixpkg", "1.0.0", "1.2.0", "", "low", "patched branch"),
+                ("GHSA-1111-2222-3333", "CVE-2024-8801", "npm", "mixpkg", "custom-branch", "", "", "low", "unparsed branch"),
+            ],
+        )
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="unparsed_priority.md",
+            title="CVE-2024-8802 critical KEV unparsed advisory",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2024-8802"],
+            full_text="# GHSA-4444-5555-6666\nCritical unparsed advisory.",
+            sections_with_chunks=[("Summary", "Summary", "Critical KEV unparsed branch.", ["Critical KEV unparsed branch."])],
+            cve_entries=[("CVE-2024-8802", "critical", True, "critical kev"), ("GHSA-4444-5555-6666", "critical", True, "critical kev")],
+            package_entries=[
+                ("GHSA-4444-5555-6666", "CVE-2024-8802", "npm", "mixpkg", "edge-tag", "", "", "critical", "critical kev unparsed"),
+            ],
+        )
+        for j in range(5):
+            adv = f"GHSA-000{j}-0000-0000"
+            store.upsert_document(
+                source="ghsa-advisories",
+                category="cve",
+                rel_path=f"unparsed_low_{j}.md",
+                title=f"{adv} low unparsed",
+                url="",
+                tags=["cve"],
+                cves=[],
+                full_text=f"# {adv}\nLow unparsed.",
+                sections_with_chunks=[("Summary", "Summary", "Low unparsed.", ["Low unparsed."])],
+                cve_entries=[(adv, "low", False, f"low unparsed {j}")],
+                package_entries=[
+                    (adv, "", "npm", "mixpkg", f"branch-{j}", "", "", "low", f"low unparsed {j}"),
+                ],
+            )
+        store.conn.commit()
+    finally:
+        store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        lk = ro.lookup_cve("CVE-2024-9999")
+        assert "GHSA-ZZZZ-ZZZZ-ZZZZ" in lk["linked_advisories"]
+
+        pkg = ro.check_package("mixpkg", "2.0.0", ecosystem="npm")
+        assert pkg["unparsed_count"] == 7
+        assert len(pkg["unparsed"]) == 5
+        assert pkg["unparsed"][0]["advisory_id"] == "GHSA-4444-5555-6666"
+        mix_entry = next(u for u in pkg["unparsed"] if u["advisory_id"] == "GHSA-1111-2222-3333")
+        assert mix_entry["introduced"] == "custom-branch"
+    finally:
+        ro.close()
+
+
+def test_invariant_counterexamples_versions_chunker_cve_v5():
+    from secrag.chunker import _split_section_to_chunks, parse_cve_v5_json
+    from secrag.versions import version_in_range
+
+    # 1. Single-version CVE v5 record must NOT become unbounded [2.4.50, +inf).
+    raw = {
+        "cveMetadata": {"cveId": "CVE-2025-99999", "state": "PUBLISHED"},
+        "containers": {
+            "cna": {
+                "descriptions": [{
+                    "lang": "en",
+                    "value": "Path traversal flaw in Apache HTTP Server 2.4.50 allows remote attackers to read arbitrary files.",
+                }],
+                "affected": [{
+                    "vendor": "apache",
+                    "product": "httpd",
+                    "versions": [{"version": "2.4.50", "status": "affected"}],
+                }],
+            }
+        },
+    }
+    parsed = parse_cve_v5_json(raw, "cves/2025/CVE-2025-99999.json")
+    assert parsed is not None
+    _, _, _, _, intro, fix, last_aff, _, _ = parsed["package_entries"][0]
+    assert intro == "2.4.50" and fix == "" and last_aff == "2.4.50"
+    assert version_in_range("2.4.50", intro, fix, last_aff) is True
+    assert version_in_range("2.4.99", intro, fix, last_aff) is False
+
+    # 2. >= prefix with explicit fixed upper bound must evaluate deterministically.
+    assert version_in_range("1.5.0", introduced=">=1.0.0", fixed="2.0.0") is True
+    assert version_in_range("2.0.0", introduced=">=1.0.0", fixed="2.0.0") is False
+
+    # 3. _split_section_to_chunks must honor hard_max and not overlap tilde code fences.
+    chunks = _split_section_to_chunks("a" * 200 + "\n\n" + "b" * 1850, target=1400, hard_max=1900)
+    assert all(len(c) <= 1900 for c in chunks)
+    tilde_chunks = _split_section_to_chunks("x" * 900 + "\n\n~~~sh\nid\n~~~\n\n" + "z" * 1000, target=1400, hard_max=1900)
+    assert len(tilde_chunks) == 2 and "~~~sh" not in tilde_chunks[1]
+
+
+def test_secrag_focus_aliases_fuzzy_suggestions_and_stats_readiness(tmp_path, monkeypatch):
+    import secrag.server as srv
+    from secrag.embeddings import LocalEmbedder, LocalReranker
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    try:
+        store.upsert_document(
+            source="artex-playbooks",
+            category="writeups",
+            rel_path="oauth_pkce.md",
+            title="OAuth PKCE Redirect Playbook",
+            url="",
+            tags=["oauth", "bounty"],
+            cves=[],
+            full_text="# OAuth PKCE\nValidate redirect_uri exact matching and PKCE S256 enforcement.",
+            sections_with_chunks=[("Checks", "Checks", "Validate redirect_uri exact matching and PKCE S256 enforcement.", ["Validate redirect_uri exact matching and PKCE S256 enforcement."])],
+        )
+        store.conn.commit()
+    finally:
+        store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    monkeypatch.setattr(srv, "_store", ro)
+    monkeypatch.setattr(srv, "_retriever", HybridRetriever(store=ro, embedder=LocalEmbedder(), reranker=LocalReranker()))
+    try:
+        # Focus aliases ("bugbounty" -> "bounty", "all" -> "") must be accepted cleanly.
+        res_alias = srv.kb_search("OAuth PKCE redirect_uri", focus="bugbounty")
+        assert "Found 1 match" in res_alias
+        res_all = srv.kb_search("OAuth PKCE redirect_uri", focus="all")
+        assert "Found 1 match" in res_all
+
+        # Unknown source/focus gives fuzzy "Did you mean" hint.
+        bad_src = srv.kb_search("OAuth", source="artex-playbook")
+        assert "Did you mean:" in bad_src and "artex-playbooks" in bad_src
+        bad_foc = srv.kb_search("OAuth", focus="bounti")
+        assert "Did you mean:" in bad_foc and "bounty" in bad_foc
+
+        # kb_stats reports retrieval mode and model readiness.
+        st_txt = srv.kb_stats()
+        assert "Retrieval mode:" in st_txt and "Embedder warm:" in st_txt and "Reranker warm:" in st_txt
+    finally:
+        ro.close()
+
+
+
+
+
+

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
 )
@@ -116,10 +119,29 @@ func TestDecodeEvidenceBodyIdentityAndNoHeaderUnchanged(t *testing.T) {
 	}
 }
 
+func TestDecodeEvidenceBodyBrotliAndZstd(t *testing.T) {
+	brRaw := compressBody(t, func(w io.Writer) io.WriteCloser { return brotli.NewWriter(w) }, []byte(decodeHTML))
+	out, truncated, err := decodeEvidenceBody("HTTP 200\nContent-Encoding: br\n", brRaw, verificationReadCap)
+	if err != nil || truncated || string(out) != decodeHTML {
+		t.Fatalf("br decode: out=%q truncated=%v err=%v", out, truncated, err)
+	}
+	zstdRaw := compressBody(t, func(w io.Writer) io.WriteCloser {
+		zw, zErr := zstd.NewWriter(w)
+		if zErr != nil {
+			t.Fatal(zErr)
+		}
+		return zw
+	}, []byte(decodeHTML))
+	out, truncated, err = decodeEvidenceBody("HTTP 200\nContent-Encoding: zstd\n", zstdRaw, verificationReadCap)
+	if err != nil || truncated || string(out) != decodeHTML {
+		t.Fatalf("zstd decode: out=%q truncated=%v err=%v", out, truncated, err)
+	}
+}
+
 func TestDecodeEvidenceBodyUnknownEncodingFails(t *testing.T) {
 	raw := gzipBody(t, []byte(decodeHTML))
 	for _, head := range []string{
-		"HTTP 200\nContent-Encoding: br\n",
+		"HTTP 200\nContent-Encoding: lz4\n",
 		"HTTP 200\nContent-Encoding: gzip, br\n",
 		"HTTP 200\nContent-Encoding: gzip\nContent-Encoding: zstd\n",
 	} {

@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +22,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -94,6 +98,20 @@ type Client struct {
 	pending      map[int]chan *rpcResponse
 	streamErr    error
 	protocol     string
+	instructions string
+}
+
+var httpImageSeq atomic.Int64
+
+// Instructions returns the server-provided MCP initialize.instructions text, if any.
+func (c *Client) Instructions() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	ins := c.instructions
+	c.mu.Unlock()
+	return ins
 }
 
 func normalizeHeaders(headers map[string]string) (map[string]string, error) {
@@ -486,10 +504,16 @@ func (c *Client) initialize(ctx context.Context) error {
 		}
 		var negotiated struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			Instructions    string `json:"instructions"`
 		}
 		c.mu.Lock()
-		if json.Unmarshal(result, &negotiated) == nil && negotiated.ProtocolVersion != "" {
-			c.protocol = negotiated.ProtocolVersion
+		if json.Unmarshal(result, &negotiated) == nil {
+			if negotiated.ProtocolVersion != "" {
+				c.protocol = negotiated.ProtocolVersion
+			}
+			if negotiated.Instructions != "" {
+				c.instructions = normalizeMCPInstructions(negotiated.Instructions, 500)
+			}
 		}
 		c.initialized = true
 		c.sessionExpired = false
@@ -544,12 +568,34 @@ func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 	return out, nil
 }
 
+// ProtocolVersion returns the negotiated MCP protocol version.
+func (c *Client) ProtocolVersion() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	v := c.protocol
+	c.mu.Unlock()
+	return v
+}
+
+// Ping sends an MCP JSON-RPC ping to verify the remote server is responsive.
+func (c *Client) Ping(ctx context.Context) error {
+	if c == nil {
+		return fmt.Errorf("mcp: client closed")
+	}
+	_, err := c.call(ctx, "ping", map[string]any{})
+	return err
+}
+
 type remoteTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations *struct {
-		ReadOnlyHint bool `json:"readOnlyHint"`
+		ReadOnlyHint    bool `json:"readOnlyHint"`
+		IdempotentHint  bool `json:"idempotentHint"`
+		DestructiveHint bool `json:"destructiveHint"`
 	} `json:"annotations,omitempty"`
 }
 
@@ -560,6 +606,8 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 	}
 	full := ToolName(c.server, rt.Name)
 	readOnly := rt.Annotations != nil && rt.Annotations.ReadOnlyHint
+	idempotent := rt.Annotations != nil && rt.Annotations.IdempotentHint
+	destructive := rt.Annotations != nil && rt.Annotations.DestructiveHint
 	concurrent := readOnly || os.Getenv("ARTEX_MCP_CONCURRENT") == "1"
 	spec := actool.Spec{
 		Name:        full,
@@ -580,15 +628,16 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			text, isErr, err := formatMCPToolResult(raw, mcpMaxRPCBytes)
+			outDir := ""
+			if tc != nil {
+				outDir = tc.OutputDir
+			}
+			text, isErr, err := formatMCPToolResultWithDir(raw, outDir, mcpMaxRPCBytes)
 			if err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			// Consistent with built-in/custom tools: oversized output goes through Capture —
-			// truncated at the session's MaxOutputChars (default 30000), and when
-			// ToolOutputDir is configured the full output spills to disk leaving only the
-			// head + pointer, so a large MCP result does not flood the context whole.
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: isErr}, nil
+			// Harness capOutput applies CaptureOnce + untrusted framing downstream after wrappers inspect full output.
+			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(text)}, IsError: isErr}, nil
 		},
 	}
 	if readOnly {
@@ -597,14 +646,32 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 	if concurrent {
 		spec.Concurrent = func(json.RawMessage) bool { return true }
 	}
-	return actool.Build(spec)
+	built := actool.Build(spec)
+	if idempotent || destructive {
+		return annotatedHTTPMCPTool{CoreTool: built, idempotent: idempotent, destructive: destructive}
+	}
+	return built
 }
 
+type annotatedHTTPMCPTool struct {
+	actool.CoreTool
+	idempotent  bool
+	destructive bool
+}
+
+func (t annotatedHTTPMCPTool) IsIdempotent() bool  { return t.idempotent }
+func (t annotatedHTTPMCPTool) IsDestructive() bool { return t.destructive }
+
 func formatMCPToolResult(raw json.RawMessage, maxBytes int) (string, bool, error) {
+	return formatMCPToolResultWithDir(raw, "", maxBytes)
+}
+
+func formatMCPToolResultWithDir(raw json.RawMessage, outputDir string, maxBytes int) (string, bool, error) {
 	var res struct {
 		Content []struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
+			Data        string `json:"data"`
 			MimeType    string `json:"mimeType"`
 			URI         string `json:"uri"`
 			Name        string `json:"name"`
@@ -629,7 +696,13 @@ func formatMCPToolResult(raw json.RawMessage, maxBytes int) (string, bool, error
 		case "", "text":
 			part = blk.Text
 		case "image":
-			if blk.MimeType != "" {
+			if saved := saveHTTPMCPImage(outputDir, blk.MimeType, blk.Data); saved != "" {
+				if blk.MimeType != "" {
+					part = fmt.Sprintf("[image: %s saved to %s]", blk.MimeType, saved)
+				} else {
+					part = fmt.Sprintf("[image saved to %s]", saved)
+				}
+			} else if blk.MimeType != "" {
 				part = fmt.Sprintf("[image: %s]", blk.MimeType)
 			} else {
 				part = "[image]"
@@ -683,16 +756,92 @@ func formatMCPToolResult(raw json.RawMessage, maxBytes int) (string, bool, error
 			break
 		}
 	}
-	if b.Len() == 0 {
-		trimmed := bytes.TrimSpace(res.StructuredContent)
-		if len(trimmed) > 0 && string(trimmed) != "null" {
-			if maxBytes > 0 && len(trimmed) > maxBytes {
-				trimmed = trimmed[:maxBytes]
+	trimmed := bytes.TrimSpace(res.StructuredContent)
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		remaining := maxBytes - b.Len()
+		if maxBytes <= 0 || remaining > 0 {
+			if b.Len() == 0 {
+				if maxBytes > 0 && len(trimmed) > maxBytes {
+					trimmed = truncateUTF8Bytes(trimmed, maxBytes)
+				}
+				b.Write(trimmed)
+			} else if string(trimmed) != strings.TrimSpace(b.String()) {
+				const header = "\n\n[structuredContent]\n"
+				if maxBytes <= 0 || remaining > len(header) {
+					b.WriteString(header)
+					if maxBytes > 0 && len(trimmed) > remaining-len(header) {
+						trimmed = truncateUTF8Bytes(trimmed, remaining-len(header))
+					}
+					b.Write(trimmed)
+				}
 			}
-			b.Write(trimmed)
 		}
 	}
 	return b.String(), res.IsError, nil
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) []byte {
+	if maxBytes <= 0 || len(b) <= maxBytes {
+		return b
+	}
+	n := maxBytes
+	for n > 0 && !utf8.Valid(b[:n]) {
+		// Trim at most 3 trailing continuation bytes of an incomplete rune.
+		if maxBytes-n >= 4 {
+			break
+		}
+		n--
+	}
+	return b[:n]
+}
+
+func normalizeMCPInstructions(raw string, maxChars int) string {
+	clean := strings.Join(strings.Fields(raw), " ")
+	if clean == "" || maxChars <= 0 {
+		return clean
+	}
+	n := 0
+	for i := range clean {
+		if n == maxChars {
+			return clean[:i] + "..."
+		}
+		n++
+	}
+	return clean
+}
+
+func saveHTTPMCPImage(outputDir, mimeType, b64 string) string {
+	if outputDir == "" || b64 == "" || len(b64) > 12<<20 {
+		return ""
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	abs, err := filepath.Abs(outputDir)
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return ""
+	}
+	ext := "bin"
+	lowMime := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.Contains(lowMime, "png"):
+		ext = "png"
+	case strings.Contains(lowMime, "jpeg"), strings.Contains(lowMime, "jpg"):
+		ext = "jpg"
+	case strings.Contains(lowMime, "webp"):
+		ext = "webp"
+	case strings.Contains(lowMime, "gif"):
+		ext = "gif"
+	}
+	path := filepath.Join(abs, fmt.Sprintf("mcp-img-%d-%d.%s", time.Now().Unix(), httpImageSeq.Add(1), ext))
+	if os.WriteFile(path, data, 0o600) != nil {
+		return ""
+	}
+	return path
 }
 
 // Call invokes one tool and returns the concatenated text of its content blocks
@@ -701,6 +850,13 @@ func formatMCPToolResult(raw json.RawMessage, maxBytes int) (string, bool, error
 // for backend batch jobs (e.g. asset sync) that call MCP tools programmatically.
 func (c *Client) Call(ctx context.Context, tool string, args any) (string, error) {
 	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
+	if err != nil && !c.legacySSE && strings.Contains(strings.ToLower(err.Error()), "session expired") {
+		// Transparently re-initialize once on HTTP 404 session expiry for direct
+		// backend callers (matching pooledMCPTool's session recovery).
+		if initErr := c.initialize(ctx); initErr == nil {
+			raw, err = c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -772,10 +928,10 @@ func (c *Client) Close() error {
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("Mcp-Session-Id", sid)
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
+	req.Header.Set("Mcp-Session-Id", sid)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
 	}
@@ -848,16 +1004,6 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 	defer resp.Body.Close()
 
-	// Capture the session id the server assigns on initialize.
-	if sid == "" {
-		if got := resp.Header.Get("Mcp-Session-Id"); got != "" {
-			c.mu.Lock()
-			c.sessionID = got
-			c.sessionExpired = false
-			c.mu.Unlock()
-		}
-	}
-
 	if resp.StatusCode == http.StatusNotFound && sid != "" {
 		c.mu.Lock()
 		if c.sessionID == sid {
@@ -870,6 +1016,16 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
+	}
+	// Capture the session id only after confirming a 2xx response so a failed
+	// initialize attempt cannot poison a fallback protocol retry.
+	if sid == "" {
+		if got := resp.Header.Get("Mcp-Session-Id"); got != "" {
+			c.mu.Lock()
+			c.sessionID = got
+			c.sessionExpired = false
+			c.mu.Unlock()
+		}
 	}
 	if !expectResp {
 		// Drain the 202 ack so the connection keeps keep-alive reuse.

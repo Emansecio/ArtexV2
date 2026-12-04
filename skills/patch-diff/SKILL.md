@@ -1,6 +1,7 @@
 ---
 name: patch-diff
 description: "Invoke this skill when the task is recovering a vulnerability from a vendor fix: a CVE with a patch but no public PoC, Patch Tuesday triage, a distribution backport gap, or a closed-source security patch that needs root-cause analysis. Diff the patched and unpatched builds, infer the bug class from the added guards, and verify with a PoC that crashes only the unpatched build."
+mcps: rea
 ---
 
 # Patch Diff (N-day recovery from vendor fixes)
@@ -99,9 +100,9 @@ Run the same harness against the patched build and confirm the clean result; an 
 
 ## Environment notes for this platform
 
-- The rea MCP server (`mcp__rea__*`) opens files read-only on the host and never executes targets. Use it for structure, strings, and symbol questions on either build; files must live under the shared data mount and rea takes host-side paths.
-- `ghidriff` needs Java plus a Ghidra install. Verify availability before promising a diff; if no diff toolchain exists, say so and stop.
-- PoC execution belongs in an authorized lab VM, never in the task container.
+- The rea MCP server (`mcp__rea__*`) opens files read-only on the local host and never executes targets. Use it for structure, strings, and symbol questions on either build; save target binaries inside the task run directory (`rea/`) and pass their local absolute paths.
+- `ghidriff` needs Java plus a Ghidra install on the local host. Verify availability before promising a diff; if no diff toolchain exists, say so and stop.
+- PoC execution belongs in an authorized lab VM, never on the ArtexV2 host.
 
 ## Completion self-check
 

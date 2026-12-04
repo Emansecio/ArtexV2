@@ -18,9 +18,11 @@ import type {
   AssetInterceptRuleInput,
   TaskCredential,
   TaskCredentialInput,
+  TaskKBTelemetry,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
+  BulkExportPlaybooksResult,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -35,12 +37,15 @@ import type {
   DeleteTaskResult,
   Edge,
   EvidenceBodyPreview,
+  ExportFindingPlaybookOptions,
+  ExportFindingPlaybookResult,
   ExplorationNodePage,
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
   FindingDeepenResponse,
   FindingGroupsPage,
+  BulkVerifyResult,
   FindingQuery,
   FindingRetest,
   FindingReportState,
@@ -49,6 +54,8 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  FindingVerifyResult,
+  VerificationStatus,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -64,7 +71,10 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  MCPCallResult,
+  MCPRuntimeStatus,
   MCPServer,
+  MCPTestResult,
   MCPTool,
   MissingSkill,
   ModelTokenStat,
@@ -331,6 +341,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.status && q.status !== "all") p.set("status", q.status);
   if (q.reportState && q.reportState !== "all") p.set("report_state", q.reportState);
   if (q.verificationStatus && q.verificationStatus !== "all") p.set("verification_status", q.verificationStatus);
+  if (q.excludeQuarantined) p.set("exclude_quarantined", "true");
   if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
   if (q.task && q.task !== "all") p.set("task_id", q.task);
   if (q.query?.trim()) p.set("q", q.query.trim());
@@ -383,6 +394,12 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    stopLossSeconds?: number;
+    stopLossTokens?: number;
+    stopLossMinFindings?: number;
+    stopLossMinSeverity?: string;
+    stopLossRequireVerified?: boolean;
+    stopLossAction?: string;
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
   }) =>
@@ -401,6 +418,12 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
+      ...(input.stopLossSeconds !== undefined ? { stop_loss_seconds: input.stopLossSeconds } : {}),
+      ...(input.stopLossTokens !== undefined ? { stop_loss_tokens: input.stopLossTokens } : {}),
+      ...(input.stopLossMinFindings !== undefined ? { stop_loss_min_findings: input.stopLossMinFindings } : {}),
+      ...(input.stopLossMinSeverity !== undefined ? { stop_loss_min_severity: input.stopLossMinSeverity } : {}),
+      ...(input.stopLossRequireVerified !== undefined ? { stop_loss_require_verified: input.stopLossRequireVerified } : {}),
+      ...(input.stopLossAction !== undefined ? { stop_loss_action: input.stopLossAction } : {}),
       intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
     }),
@@ -458,6 +481,20 @@ export const api = {
     put<{ id: string; max_workers: number; effective_workers: number }>(`/tasks/${id}/workers`, {
       max_workers: maxWorkers,
     }),
+  updateTaskStopLoss: (
+    id: string,
+    input: {
+      seconds?: number;
+      tokens?: number;
+      min_findings?: number;
+      min_severity?: string;
+      require_verified?: boolean;
+      action?: "stop" | "pause";
+      reset_window?: boolean;
+    },
+  ) => put<Task>(`/tasks/${id}/stop-loss`, input),
+  resumeStopLossTask: (id: string, disable = false) =>
+    post<{ id: string; status: string; queued: boolean; task: Task }>(`/tasks/${id}/stop-loss/resume`, { disable }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
@@ -528,6 +565,8 @@ export const api = {
     }>(`/tasks/${id}/coverage`),
   // Asset coverage graph: every in-scope asset + root-domain/company nodes used for connection, with tested/in_scope.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  // Read-only secrag Knowledge Base telemetry aggregated from existing activity rows.
+  taskKBTelemetry: (id: string) => get<TaskKBTelemetry>(`/tasks/${id}/kb-telemetry`),
   // Global llm_usage aggregate (the dashboard's new token view): totals per profile + daily buckets.
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- Goal management (overview) ----
@@ -794,6 +833,12 @@ export const api = {
   // Vulnerability lineage: the subgraph (nodes + edges) from the vulnerability node back to the task's initial node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
+  exportFindingPlaybook: (id: string, body: ExportFindingPlaybookOptions = {}) =>
+    post<ExportFindingPlaybookResult>(`/exploration/findings/${id}/export-playbook`, body),
+  deleteFindingPlaybook: (id: string) =>
+    del<{ ok: boolean; deleted: boolean; doc_id?: number }>(`/exploration/findings/${id}/export-playbook`),
+  bulkExportFindingPlaybooks: (ids: string[], force = false) =>
+    post<BulkExportPlaybooksResult>("/exploration/findings/bulk-export-playbooks", { ids: ids.map(Number), force }),
   setFindingReportState: (id: string, report_state: FindingReportState) =>
     patch<Finding>(`/exploration/findings/${id}`, { report_state }),
   // Bulk triage: one transaction server-side, with a per-id result. Unknown ids
@@ -812,8 +857,21 @@ export const api = {
   // Save a vulnerability's name/class/severity in one call (inline edit in the findings list); only present fields are sent.
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus; report_state?: FindingReportState },
+    fields: {
+      name?: string;
+      vulnclass?: string;
+      severity?: Severity;
+      status?: FindingStatus;
+      report_state?: FindingReportState;
+      verification_status?: VerificationStatus;
+      poe_level?: number;
+      verification_note?: string;
+    },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  verifyFinding: (id: string, mode: "oracle" | "full" = "oracle") =>
+    post<FindingVerifyResult>(`/exploration/findings/${encodeURIComponent(id)}/verify`, { mode }),
+  bulkVerifyFindings: (ids: string[], mode: "oracle" | "full" = "oracle") =>
+    post<BulkVerifyResult>("/exploration/findings/bulk-verify", { ids: ids.map(Number), mode }),
   // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   findingRetests: (id: string) =>
@@ -1421,7 +1479,11 @@ export const api = {
   saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
-  refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  refreshMcpServer: (id: number) => post<{ tools: MCPTool[]; runtime?: MCPRuntimeStatus }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  testMcpServer: (id: number) => post<MCPTestResult>(`/mcp/${id}/test`, {}),
+  resetMcpCircuit: (id: number) => post<{ ok: boolean; runtime?: MCPRuntimeStatus }>(`/mcp/${id}/reset-circuit`, {}),
+  callMcpTool: (id: number, tool_name: string, args: unknown) =>
+    post<MCPCallResult>(`/mcp/${id}/call`, { tool_name, arguments: args }),
 
   // ---- asset sync (ScopeSentry data source) ----
   ssStatus: () =>

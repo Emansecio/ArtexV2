@@ -1,13 +1,11 @@
 ---
 name: bbot-recon
-description: "Invoke this skill when a hunt task needs breadth-first recon on an authorized target: subdomain enumeration, subdomain-takeover surface, archived URLs, parameter mining, IP/ASN enrichment, or when one-shot tools (subfinder, httpx, nuclei) would need manual piping between steps. Runs bbot (recursive event-graph scanner, installed in the image) under hard program-policy gates: passive zero-touch mode when scanners are banned, active modules only when the program allows them."
+description: "Invoke this skill when a hunt task needs breadth-first recon on an authorized target: subdomain enumeration, subdomain-takeover surface, archived URLs, parameter mining, IP/ASN enrichment, or when one-shot tools (subfinder, httpx, nuclei) would need manual piping between steps. Runs bbot (recursive event-graph scanner on the local host) under hard program-policy gates: passive zero-touch mode when scanners are banned, active modules only when the program allows them."
 ---
 
 # bbot-recon: recursive recon under program-policy gates
 
-bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.0.2 at
-`/usr/local/bin/bbot`, venv `/opt/bbot`, module dependencies preinstalled in
-the image) chains every discovery into an event graph and emits structured
+bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, native host installation) chains every discovery into an event graph and emits structured
 JSON. Use it for breadth. Keep the single-purpose tools (subfinder, httpx,
 katana, ffuf, nuclei) when you need exact control over individual requests or
 a single host.
@@ -32,9 +30,9 @@ a single host.
    provides a key for a permitted source, pass it via
    `-c modules.<name>.api_key=...` and never echo it.
 5. **Never** run the `kitchen-sink` preset on a live bounty target.
-6. Module deps are preinstalled in the image, so every run passes `--no-deps`.
-   If a module still complains about a dependency, record it as unavailable
-   and continue without it: runtime pip does not work under egress allowlists.
+6. Pass `--no-deps` on every run so bbot does not invoke runtime `pip` under
+   restricted egress or pollute the local venv. If a module reports a missing
+   dependency, record it as unavailable and continue without it.
 
 ## Modes and module sets (v3.0.2, all keyless)
 
@@ -65,9 +63,8 @@ Common tail for every run: `-om json,txt -o bbot-output -n <intent-name> -y --no
 Run bbot from your working directory (this intent's work directory, the
 default CWD) and keep `-o` relative: the output must land inside that
 directory, because `ingest_bbot` refuses any path outside it.
-`--no-deps` is mandatory: module dependencies are baked into the image, and a
-scan-time dependency check would run pip, which fails (or hangs) under a
-program's egress allowlist. One scan per intent, named after it
+`--no-deps` prevents scan-time `pip` checks from hanging or mutating the host
+venv under an egress allowlist. One scan per intent, named after it
 (`passive-subdoms`, `takeover`, `params`).
 
 0. Sanity first: `bbot --version && bbot -l | head -40` (the table lists each

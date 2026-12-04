@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"os"
@@ -299,6 +300,82 @@ func TestFormatMCPToolResultBlocksAndStructured(t *testing.T) {
 	got, _, err = formatMCPToolResult(rawStruct)
 	if err != nil || got != `{"ok":true,"count":3}` {
 		t.Fatalf("structured fallback got %q err=%v", got, err)
+	}
+
+	// Non-empty text content still appends distinct structuredContent, and valid
+	// image blocks spill to disk when outputDir is provided.
+	outDir := t.TempDir()
+	pngB64 := base64.StdEncoding.EncodeToString([]byte("fakepngbytes"))
+	rawBoth := json.RawMessage(`{
+		"content":[{"type":"text","text":"summary"},{"type":"image","mimeType":"image/png","data":"` + pngB64 + `"}],
+		"structuredContent":{"items":[1,2]}
+	}`)
+	got, isErr, err = formatMCPToolResultWithDir(rawBoth, outDir)
+	if err != nil || isErr {
+		t.Fatalf("formatMCPToolResultWithDir err=%v isErr=%v", err, isErr)
+	}
+	if !strings.Contains(got, "[image: image/png saved to "+outDir) || !strings.Contains(got, "[structuredContent]\n{\"items\":[1,2]}") {
+		t.Fatalf("expected saved image path and structuredContent, got:\n%s", got)
+	}
+}
+
+func TestClientInitializeInstructionsAndConcurrentEnv(t *testing.T) {
+	cReader, sWriter := io.Pipe()
+	sReader, cWriter := io.Pipe()
+	defer cWriter.Close()
+	go func() {
+		defer sWriter.Close()
+		sc := bufio.NewScanner(sReader)
+		enc := json.NewEncoder(sWriter)
+		for sc.Scan() {
+			var req struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &req)
+			switch req.Method {
+			case "initialize":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"protocolVersion": "2024-11-05",
+						"instructions":    "Use concise   English\nkeywords only.",
+					},
+				})
+			case "tools/list":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{{
+							"name":        "probe",
+							"description": "unannotated tool",
+							"inputSchema": map[string]any{"type": "object"},
+						}},
+					},
+				})
+			}
+		}
+	}()
+
+	cl, err := newClientWithConn(context.Background(), "srv", cReader, cWriter, nil)
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if cl.Instructions() != "Use concise English keywords only." {
+		t.Fatalf("Instructions() = %q", cl.Instructions())
+	}
+	t.Setenv("ARTEX_MCP_CONCURRENT", "1")
+	ts, err := cl.Tools(context.Background())
+	if err != nil || len(ts) != 1 {
+		t.Fatalf("Tools() len=%d err=%v", len(ts), err)
+	}
+	if ts[0].IsReadOnly(nil) {
+		t.Fatal("unannotated tool must not be marked IsReadOnly")
+	}
+	if !ts[0].IsConcurrencySafe(nil) {
+		t.Fatal("ARTEX_MCP_CONCURRENT=1 should enable IsConcurrencySafe on stdio tools")
 	}
 }
 

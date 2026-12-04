@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2634,4 +2635,173 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 // exploration node is deleted). taskID and nodeID may be 0 (stored as NULL).
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
+}
+
+// KBToolCount aggregates secrag calls per tool name (prefix stripped).
+type KBToolCount struct {
+	Tool  string `json:"tool"`
+	Calls int    `json:"calls"`
+}
+
+// KBWorkerCount aggregates secrag calls per worker/role name.
+type KBWorkerCount struct {
+	Worker string `json:"worker"`
+	Calls  int    `json:"calls"`
+}
+
+// KBSourceCount aggregates secrag source hits extracted from tool_result details.
+type KBSourceCount struct {
+	Source string `json:"source"`
+	Hits   int    `json:"hits"`
+}
+
+// KBTelemetry is a read-only summary of secrag knowledge-base usage in one exploration.
+type KBTelemetry struct {
+	TotalCalls     int             `json:"total_calls"`
+	ByTool         []KBToolCount   `json:"by_tool"`
+	ByWorker       []KBWorkerCount `json:"by_worker"`
+	TopSources     []KBSourceCount `json:"top_sources"`
+	FindingsWithKB int             `json:"findings_with_kb"`
+	TotalFindings  int             `json:"total_findings"`
+}
+
+var (
+	kbSourceTagRE        = regexp.MustCompile("source: `([a-z0-9-]+)`")
+	kbLookupHeadingSrcRE = regexp.MustCompile(`(?m)^### \[\d+\] \[([a-z0-9-]+)\] `)
+)
+
+// KBTelemetry aggregates mcp__secrag__* usage for this exploration directly from
+// the existing indexed activity table without requiring any schema migration.
+func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
+	out := &KBTelemetry{
+		ByTool:     []KBToolCount{},
+		ByWorker:   []KBWorkerCount{},
+		TopSources: []KBSourceCount{},
+	}
+	rows, err := s.db.Query(`
+		SELECT COALESCE(kind, ''),
+		       COALESCE(tool, ''),
+		       COALESCE(worker, ''),
+		       COALESCE(node_id, 0),
+		       CASE WHEN kind = 'tool_result' THEN COALESCE(detail, '') ELSE '' END
+		FROM activity
+		WHERE exploration_id = $1
+		  AND kind IN ('tool_use', 'tool_result')
+		  AND tool LIKE 'mcp__secrag__%'`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	byTool := make(map[string]int)
+	byWorker := make(map[string]int)
+	sourceHits := make(map[string]int)
+	kbNodeSet := make(map[int64]struct{})
+	for rows.Next() {
+		var kind, tool, worker, detail string
+		var nodeID int64
+		if err := rows.Scan(&kind, &tool, &worker, &nodeID, &detail); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if kind == "tool_use" {
+			out.TotalCalls++
+			shortTool := strings.TrimPrefix(tool, "mcp__secrag__")
+			if shortTool == "" {
+				shortTool = tool
+			}
+			byTool[shortTool]++
+			w := strings.TrimSpace(worker)
+			if w == "" {
+				w = "unknown"
+			}
+			byWorker[w]++
+			if nodeID > 0 {
+				kbNodeSet[nodeID] = struct{}{}
+			}
+		} else if kind == "tool_result" && detail != "" {
+			matches := kbSourceTagRE.FindAllStringSubmatch(detail, -1)
+			if len(matches) == 0 && tool == "mcp__secrag__kb_lookup_cve" {
+				matches = kbLookupHeadingSrcRE.FindAllStringSubmatch(detail, -1)
+			}
+			for _, m := range matches {
+				if len(m) >= 2 && m[1] != "" {
+					sourceHits[m[1]]++
+				}
+			}
+		}
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+
+	for tool, count := range byTool {
+		out.ByTool = append(out.ByTool, KBToolCount{Tool: tool, Calls: count})
+	}
+	sort.Slice(out.ByTool, func(i, j int) bool {
+		if out.ByTool[i].Calls != out.ByTool[j].Calls {
+			return out.ByTool[i].Calls > out.ByTool[j].Calls
+		}
+		return out.ByTool[i].Tool < out.ByTool[j].Tool
+	})
+
+	for worker, count := range byWorker {
+		out.ByWorker = append(out.ByWorker, KBWorkerCount{Worker: worker, Calls: count})
+	}
+	sort.Slice(out.ByWorker, func(i, j int) bool {
+		if out.ByWorker[i].Calls != out.ByWorker[j].Calls {
+			return out.ByWorker[i].Calls > out.ByWorker[j].Calls
+		}
+		return out.ByWorker[i].Worker < out.ByWorker[j].Worker
+	})
+
+	for src, hits := range sourceHits {
+		out.TopSources = append(out.TopSources, KBSourceCount{Source: src, Hits: hits})
+	}
+	sort.Slice(out.TopSources, func(i, j int) bool {
+		if out.TopSources[i].Hits != out.TopSources[j].Hits {
+			return out.TopSources[i].Hits > out.TopSources[j].Hits
+		}
+		return out.TopSources[i].Source < out.TopSources[j].Source
+	})
+	if len(out.TopSources) > 6 {
+		out.TopSources = out.TopSources[:6]
+	}
+
+	if out.TotalCalls == 0 {
+		return out, nil
+	}
+
+	if err := s.db.QueryRow(`
+		SELECT COUNT(*)
+		FROM exploration_nodes
+		WHERE exploration_id = $1
+		  AND kind = 'finding'
+		  AND state != 'dismissed'`, s.expID).Scan(&out.TotalFindings); err != nil {
+		return nil, err
+	}
+	if out.TotalFindings > 0 && len(kbNodeSet) > 0 {
+		ph := make([]string, 0, len(kbNodeSet))
+		args := make([]any, 0, len(kbNodeSet)+1)
+		args = append(args, s.expID)
+		idx := 2
+		for nid := range kbNodeSet {
+			ph = append(ph, fmt.Sprintf("$%d", idx))
+			args = append(args, nid)
+			idx++
+		}
+		q := `
+			SELECT COUNT(DISTINCT e.dst_id)
+			FROM exploration_edges e
+			JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
+			WHERE e.exploration_id = $1
+			  AND e.rel = 'yields'
+			  AND n.kind = 'finding'
+			  AND n.state != 'dismissed'
+			  AND e.src_id IN (` + strings.Join(ph, ",") + `)`
+		if err := s.db.QueryRow(q, args...).Scan(&out.FindingsWithKB); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

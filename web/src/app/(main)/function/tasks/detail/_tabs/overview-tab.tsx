@@ -5,6 +5,7 @@ import * as React from "react";
 import {
   ActivityIcon,
   AlertTriangleIcon,
+  BookOpenIcon,
   BugIcon,
   CheckIcon,
   ClockIcon,
@@ -39,6 +40,7 @@ import type {
   Task,
   TaskConstraint,
   TaskGoal,
+  TaskKBTelemetry,
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
@@ -450,6 +452,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
   // Token usage per model (from the always-on llm_usage metering ledger, exact per call).
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
+  const [kbTelemetry, setKBTelemetry] = React.useState<TaskKBTelemetry | null>(null);
   // Goal management: goal list + add form + inline edit state.
   const [goals, setGoals] = React.useState<TaskGoal[]>([]);
   const [goalText, setGoalText] = React.useState("");
@@ -460,6 +463,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
   const tokensReqSeqRef = React.useRef(0);
+  const kbReqSeqRef = React.useRef(0);
   const goalsReqSeqRef = React.useRef(0);
 
   const loadTokens = React.useCallback(async () => {
@@ -470,6 +474,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setModelTokens(resp.models);
     } catch {
       // Ignore: without PG the endpoint errors and the card stays empty
+    }
+  }, [taskId]);
+
+  const loadKBTelemetry = React.useCallback(async () => {
+    const seq = ++kbReqSeqRef.current;
+    try {
+      const resp = await api.taskKBTelemetry(taskId);
+      if (seq !== kbReqSeqRef.current) return;
+      setKBTelemetry(resp);
+    } catch {
+      // Ignore: transient error, next poll retries
     }
   }, [taskId]);
 
@@ -611,6 +626,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           .catch(() => {
             // A transient coverage failure is retried by the next poll.
           });
+        void loadKBTelemetry();
       } catch {
         // transient errors are ignored; the next poll will retry
       } finally {
@@ -618,6 +634,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       }
     };
 
+    setKBTelemetry(null);
     void load();
     void loadTokens();
     void loadGoals();
@@ -625,10 +642,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     return () => {
       cancelled = true;
       tokensReqSeqRef.current += 1;
+      kbReqSeqRef.current += 1;
       goalsReqSeqRef.current += 1;
       stopPolling();
     };
-  }, [taskId, loadTokens, loadGoals]);
+  }, [taskId, loadTokens, loadKBTelemetry, loadGoals]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -1144,6 +1162,79 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
+
+      {kbTelemetry && kbTelemetry.total_calls > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <BookOpenIcon className="size-4 text-sky-500" /> {t("Knowledge Base usage")}
+              <span className="text-muted-foreground text-xs font-normal tabular-nums">
+                {t("({count} calls in total)", { count: kbTelemetry.total_calls })}
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            {kbTelemetry.total_findings > 0 && (
+              <div className="text-sm tabular-nums">
+                <span className="font-medium text-sky-600 dark:text-sky-400">
+                  {t("{withKB}/{total} findings backed by KB", {
+                    withKB: kbTelemetry.findings_with_kb,
+                    total: kbTelemetry.total_findings,
+                  })}
+                </span>
+              </div>
+            )}
+            {kbTelemetry.by_tool.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-muted-foreground text-xs font-medium">{t("By tool")}</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {kbTelemetry.by_tool.map((item) => (
+                    <span
+                      key={item.tool}
+                      className="bg-muted/60 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs tabular-nums"
+                    >
+                      <span>{item.tool}</span>
+                      <span className="text-muted-foreground">{item.calls}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {kbTelemetry.by_worker.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-muted-foreground text-xs font-medium">{t("By worker")}</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {kbTelemetry.by_worker.map((item) => (
+                    <span
+                      key={item.worker}
+                      className="bg-muted/40 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs tabular-nums"
+                    >
+                      <span>{item.worker}</span>
+                      <span className="text-muted-foreground">{item.calls}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {kbTelemetry.top_sources.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-muted-foreground text-xs font-medium">{t("Top sources")}</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {kbTelemetry.top_sources.map((item) => (
+                    <span
+                      key={item.source}
+                      className="bg-sky-500/10 text-sky-700 dark:text-sky-300 inline-flex items-center gap-1.5 rounded-md border border-sky-500/20 px-2 py-0.5 font-mono text-xs tabular-nums"
+                    >
+                      <span>{item.source}</span>
+                      <span className="opacity-75">{item.hits}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

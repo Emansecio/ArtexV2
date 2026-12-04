@@ -168,6 +168,85 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	return &p, err
 }
 
+func formatPlaceholders(formats []string) (string, []any) {
+	ph := make([]string, len(formats))
+	args := make([]any, len(formats))
+	for i, f := range formats {
+		ph[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = f
+	}
+	return strings.Join(ph, ","), args
+}
+
+// ProfilesWithKeysByFormats returns profiles matching any of the given formats
+// that carry a non-empty stored API key (decrypted via scanProfile), preferring
+// the default profile and then the newest profile.
+func (d *DB) ProfilesWithKeysByFormats(formats ...string) ([]*LLMProfile, error) {
+	if len(formats) == 0 {
+		return nil, nil
+	}
+	inList, args := formatPlaceholders(formats)
+	rows, err := d.Query(`SELECT `+profileColsKey+` FROM llm_profiles WHERE format IN (`+inList+`) AND COALESCE(api_key,'') <> '' ORDER BY is_default DESC, id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*LLMProfile
+	for rows.Next() {
+		var p LLMProfile
+		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+// KeylessProfilesByFormats returns profiles matching any of the given formats
+// whose stored api_key is empty or NULL (with decrypted Proxy for scope checks).
+func (d *DB) KeylessProfilesByFormats(formats ...string) ([]*LLMProfile, error) {
+	if len(formats) == 0 {
+		return nil, nil
+	}
+	inList, args := formatPlaceholders(formats)
+	rows, err := d.Query(`SELECT `+profileColsKey+` FROM llm_profiles WHERE format IN (`+inList+`) AND COALESCE(api_key,'') = '' ORDER BY id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*LLMProfile
+	for rows.Next() {
+		var p LLMProfile
+		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+// SetProfileAPIKeyIfEmpty seals apiKey and writes api_key + api_key_hint only
+// when the target row currently has no stored api_key.
+func (d *DB) SetProfileAPIKeyIfEmpty(id int64, apiKey string) error {
+	apiKey = strings.TrimSpace(apiKey)
+	if id <= 0 || apiKey == "" {
+		return nil
+	}
+	hint := ""
+	if len(apiKey) >= 4 {
+		hint = "…" + apiKey[len(apiKey)-4:]
+	}
+	sealed, err := sealSecret(colLLMKey, apiKey)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(
+		`UPDATE llm_profiles SET api_key=NULLIF($1,''), api_key_hint=NULLIF($2,'') WHERE id=$3 AND COALESCE(api_key,'') = ''`,
+		sealed, hint, id,
+	)
+	return err
+}
+
 // PoolProfiles returns the failover chain in run order, api keys included: the
 // active profile first, then every other usable profile that isn't excluded, by
 // priority DESC (id ASC to stay stable). Profiles without an api key can't serve
@@ -960,6 +1039,7 @@ type MCPServer struct {
 	LastConnectAt  *time.Time      `json:"last_connect_at,omitempty"`
 	LastConnectOK  *bool           `json:"last_connect_ok,omitempty"`
 	LastConnectErr *string         `json:"last_connect_err,omitempty"`
+	Instructions   string          `json:"instructions,omitempty"`
 	Tools          []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 
@@ -979,7 +1059,7 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 		}
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(timeout_seconds,120),last_connect_at,last_connect_ok,last_connect_err FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(timeout_seconds,120),last_connect_at,last_connect_ok,last_connect_err,COALESCE(instructions,'') FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -987,7 +1067,7 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	for rows.Next() {
 		var m MCPServer
 		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.TimeoutSeconds, &m.LastConnectAt, &m.LastConnectOK, &m.LastConnectErr); err != nil {
+		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.TimeoutSeconds, &m.LastConnectAt, &m.LastConnectOK, &m.LastConnectErr, &m.Instructions); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1060,15 +1140,17 @@ func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// MCPTool is one cached tool of an MCP server (name + description).
+// MCPTool is one cached tool of an MCP server (name, description, schema, annotations).
 type MCPTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
-// MCPToolsDetailed returns the cached tools (name + description) for a server.
+// MCPToolsDetailed returns the cached tools (name, description, schema, annotations) for a server.
 func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.Query(`SELECT tool_name, COALESCE(description,''), COALESCE(schema, '{}'::jsonb), COALESCE(annotations, '{}'::jsonb) FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -1076,8 +1158,15 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	var out []MCPTool
 	for rows.Next() {
 		var t MCPTool
-		if err := rows.Scan(&t.Name, &t.Description); err != nil {
+		var schema, annotations []byte
+		if err := rows.Scan(&t.Name, &t.Description, &schema, &annotations); err != nil {
 			return nil, err
+		}
+		if len(schema) > 0 && string(schema) != "null" {
+			t.InputSchema = json.RawMessage(schema)
+		}
+		if len(annotations) > 0 && string(annotations) != "null" {
+			t.Annotations = json.RawMessage(annotations)
 		}
 		out = append(out, t)
 	}
@@ -1095,8 +1184,16 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
+		schema := string(t.InputSchema)
+		if schema == "" || !json.Valid([]byte(schema)) {
+			schema = "{}"
+		}
+		annotations := string(t.Annotations)
+		if annotations == "" || !json.Valid([]byte(annotations)) {
+			annotations = "{}"
+		}
+		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description, schema, annotations) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb)
+ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description, schema=EXCLUDED.schema, annotations=EXCLUDED.annotations`, serverID, t.Name, t.Description, schema, annotations); err != nil {
 			return err
 		}
 	}
@@ -1104,6 +1201,18 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 		return err
 	}
 	d.cfgRef().drop("mcp:list")
+	return nil
+}
+
+// UpdateMCPInstructions persists the server's initialize instructions when changed.
+func (d *DB) UpdateMCPInstructions(id int64, instructions string) error {
+	res, err := d.Exec(`UPDATE mcp_servers SET instructions = $2 WHERE id = $1 AND instructions IS DISTINCT FROM $2`, id, instructions)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		d.cfgRef().drop("mcp:list")
+	}
 	return nil
 }
 

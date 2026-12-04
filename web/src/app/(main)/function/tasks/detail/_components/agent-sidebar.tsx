@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  ArrowUpDownIcon,
   BrainIcon,
   ChevronDownIcon,
   CircleCheckIcon,
@@ -38,10 +39,16 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { intlLocale, t } from "@/i18n";
 import { MOCK } from "@/lib/mock/enabled";
+import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { IntentAsset, Session, SessionStatus, TokenTotal } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { sortWorkerSessions, toggleWorkerSortDirection } from "@/lib/worker-sort";
 
 export type WorkerFilter = "all" | "active" | "done" | "failed";
+
+type WorkerSortField = "number";
+const WORKER_SORT_FIELDS: readonly WorkerSortField[] = ["number"];
+const WORKER_SORT_PREFERENCE_KEY = "artex_task_workers_sort";
 
 export function fmtCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -196,6 +203,12 @@ export function AgentSidebar({
 }: AgentSidebarProps) {
   const [workerFilter, setWorkerFilter] = React.useState<WorkerFilter>("all");
   const [workerSearch, setWorkerSearch] = React.useState("");
+  const [workerSort, setWorkerSort] = useStoredSortPreference(
+    WORKER_SORT_PREFERENCE_KEY,
+    WORKER_SORT_FIELDS,
+    "number",
+    "desc",
+  );
 
   // Active main session card: show currently selected main segment, or newest (index 0).
   const displayedMain = React.useMemo(
@@ -221,7 +234,7 @@ export function AgentSidebar({
 
   const filteredWorkers = React.useMemo(() => {
     const q = workerSearch.trim().toLowerCase();
-    return workerSessions.filter((s) => {
+    const filtered = workerSessions.filter((s) => {
       if (workerFilter === "active" && !(s.status === "running" || s.status === "pending" || s.status === "paused")) {
         return false;
       }
@@ -235,7 +248,13 @@ export function AgentSidebar({
       const asset = primaryAssetLabel(s.intent_id ? intentAssetsByID.get(s.intent_id) : undefined).toLowerCase();
       return title.includes(q) || (s.intent_id ?? "").toLowerCase().includes(q) || asset.includes(q);
     });
-  }, [workerSessions, workerFilter, workerSearch, sessionMeta, intentAssetsByID]);
+    return sortWorkerSessions(filtered, workerSort.direction);
+  }, [workerSessions, workerFilter, workerSearch, workerSort.direction, sessionMeta, intentAssetsByID]);
+
+  const sortToggleLabel =
+    workerSort.direction === "desc"
+      ? t("Sort workers ascending (lowest number first)")
+      : t("Sort workers descending (highest number first)");
 
   return (
     <div
@@ -432,12 +451,42 @@ export function AgentSidebar({
                 {workerCounts.all}
               </span>
             </span>
-            {workerCounts.active > 0 && (
-              <span className="inline-flex items-center gap-1 text-[10px] font-medium tabular-nums text-blue-600 dark:text-blue-400">
-                <span className="size-1.5 motion-safe:animate-pulse rounded-full bg-blue-500" />
-                {workerCounts.active} {t("Active")}
-              </span>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {workerCounts.active > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium tabular-nums text-blue-600 dark:text-blue-400">
+                  <span className="size-1.5 motion-safe:animate-pulse rounded-full bg-blue-500" />
+                  {workerCounts.active} {t("Active")}
+                </span>
+              )}
+              {workerSessions.length > 1 && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() =>
+                        setWorkerSort((prev) => ({
+                          ...prev,
+                          direction: toggleWorkerSortDirection(prev.direction),
+                        }))
+                      }
+                      aria-label={sortToggleLabel}
+                      aria-pressed={workerSort.direction === "asc"}
+                      className={cn(
+                        "shrink-0 transition-colors",
+                        workerSort.direction === "asc"
+                          ? "bg-accent text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <ArrowUpDownIcon className="size-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{sortToggleLabel}</TooltipContent>
+                </Tooltip>
+              )}
+            </div>
           </div>
           {workerSessions.length > 0 && (
             <div className="grid grid-cols-4 gap-0.5 rounded-md bg-muted/60 p-0.5 text-[10px]">

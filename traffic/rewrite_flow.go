@@ -373,7 +373,8 @@ func (t *Traffic) sweepSnapshots() {
 			t.snaps.tick()
 			t.sink.sweepFinishedStreams()
 			t.sink.sweepFinishedBypass()
-			if entries, tombs := t.snaps.counts(); entries > 0 || tombs > 0 || t.sink.hasStreams() || t.sink.hasBypass() {
+			t.sink.sweepFinishedFlowMeta()
+			if entries, tombs := t.snaps.counts(); entries > 0 || tombs > 0 || t.sink.hasStreams() || t.sink.hasBypass() || t.sink.hasFlowMeta() {
 				arm()
 			}
 		}
@@ -500,6 +501,69 @@ func (s *sink) markBypass(f *mproxy.Flow) {
 	}
 }
 
+func (s *sink) markFlowMeta(f *mproxy.Flow, taskID string, isReplay bool) {
+	s.flowMeta.Store(keyOf(f), flowAttribution{
+		taskID:   sanitizeTaskIDAttr(taskID),
+		isReplay: isReplay,
+		done:     f.Done(),
+	})
+	if s.t != nil && s.t.snaps != nil {
+		s.t.snaps.wakeSweeper()
+	}
+}
+
+func (s *sink) takeAttribution(f *mproxy.Flow) recordMeta {
+	var meta recordMeta
+	if f == nil {
+		return meta
+	}
+	if v, ok := s.flowMeta.LoadAndDelete(keyOf(f)); ok {
+		if fa, ok := v.(flowAttribution); ok {
+			meta.taskID = fa.taskID
+			meta.isReplay = fa.isReplay
+		}
+	}
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+		if v, ok := s.connMeta.Load(f.ConnContext.ClientConn.Id); ok {
+			if ca, ok := v.(connAttribution); ok {
+				if meta.taskID == "" {
+					meta.taskID = ca.taskID
+				}
+				meta.isReplay = meta.isReplay || ca.isReplay
+			}
+		}
+	}
+	return meta
+}
+
+func (s *sink) sweepFinishedFlowMeta() {
+	if s == nil {
+		return
+	}
+	s.flowMeta.Range(func(k, v any) bool {
+		fa, ok := v.(flowAttribution)
+		if !ok || doneClosed(fa.done) {
+			s.flowMeta.Delete(k)
+		}
+		return true
+	})
+}
+
+func (s *sink) hasFlowMeta() bool {
+	if s == nil {
+		return false
+	}
+	found := false
+	s.flowMeta.Range(func(_, v any) bool {
+		if fa, ok := v.(flowAttribution); ok && fa.done != nil {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func (s *sink) sweepFinishedBypass() {
 	if s == nil {
 		return
@@ -538,9 +602,14 @@ func (s *sink) Request(f *mproxy.Flow) {
 	// Strip the internal replay bypass header unconditionally even when Request
 	// is invoked directly without Requestheaders (e.g. unit tests); honour it
 	// only when its value matches a live registered nonce.
-	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.URL != nil && consumeReplayNonce(nonce) {
-		s.markBypass(f)
-		return
+	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.URL != nil {
+		if entry, ok := consumeReplayNonceMeta(nonce); ok {
+			s.markFlowMeta(f, entry.taskID, true)
+			if entry.bypassRules {
+				s.markBypass(f)
+				return
+			}
+		}
 	}
 	if s.t == nil || f.Request.URL == nil {
 		return
@@ -591,9 +660,10 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
+	meta := s.takeAttribution(f)
 	if _, bypassed := s.bypass.LoadAndDelete(keyOf(f)); bypassed {
 		if s.t != nil {
-			s.t.record(f)
+			s.t.recordWithMeta(f, meta)
 		}
 		return
 	}
@@ -605,7 +675,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		hooks = snap.hooks
 	}
 	if snap == nil && set.Len(rewrite.PhaseResponse) == 0 && hooks.Len(rewrite.PhaseResponse) == 0 {
-		s.t.record(f)
+		s.t.recordWithMeta(f, meta)
 		return
 	}
 	rq, lines := originalRequest(f, snap)
@@ -615,7 +685,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		Response: rewrite.Response{Status: rs.status, Header: rs.header, Body: rs.body},
 		IsBinary: rulesIsBinary,
 	})
-	s.t.recordViews(rq, rs, append(lines, res.Lines...))
+	s.t.recordViewsWithMeta(rq, rs, append(lines, res.Lines...), meta)
 	if res.Changed {
 		f.Response.StatusCode, f.Response.Header, f.Response.Body = res.Response.Status, res.Response.Header, res.Response.Body
 	}
@@ -733,6 +803,7 @@ func (s *sink) applyStreamResponse(f *mproxy.Flow, res rewrite.Result) {
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	if f != nil {
 		s.bypass.Delete(keyOf(f))
+		s.flowMeta.Delete(keyOf(f))
 		if s.t != nil {
 			if snap := s.t.snaps.take(keyOf(f)); snap != nil && snap.requestRewritten() {
 				ids := snap.appliedRuleIDs()
@@ -763,6 +834,7 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 		return in
 	}
 	s.bypass.Delete(keyOf(f))
+	s.flowMeta.Delete(keyOf(f))
 	if s.t == nil {
 		return in
 	}

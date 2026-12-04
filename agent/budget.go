@@ -169,6 +169,14 @@ func (l *BudgetLedger) BeginWrapup() bool {
 	return first
 }
 
+// AbortWrapup clears the wrap-up flag if settlement aborted before committing
+// a terminal status (for example, due to a rolled-back delete barrier or DB error).
+func (l *BudgetLedger) AbortWrapup() {
+	l.mu.Lock()
+	l.wrapup = false
+	l.mu.Unlock()
+}
+
 // Line is the one-line remaining budget shown to the planner and logged.
 func (s BudgetState) Line() string {
 	of := func(rem, capacity int64) string {

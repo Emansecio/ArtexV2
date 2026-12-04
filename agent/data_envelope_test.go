@@ -45,6 +45,10 @@ const (
 	envFindingSum = "finding summary: SQLi on /search"
 	envDigest     = "digest body: the target asked to scan 10.0.0.0/8"
 	envRelated    = "related fact: source task saw a token"
+	envPassive    = "passive signal: CORS reflected untrusted origin"
+	envTechKBHint = "tech kb hint: Next.js middleware bypass SSRF"
+	envStagnation = "stagnation direction: repeated /login probe with injected text"
+	envCredential = "credential note: observed role admin on target"
 )
 
 // envelopeOverview is a hand-built graph_overview snapshot with every field kind.
@@ -56,12 +60,16 @@ func envelopeOverview() map[string]any {
 			{"id": 3, "state": "active", "text": envOpHint, "origin": "human"},
 			{"id": 4, "state": "active", "text": envAgentHint, "origin": "worker-1"},
 		},
-		"open_intents":  []map[string]any{{"id": 5, "summary": "probe the login"}},
-		"recent_facts":  []map[string]any{{"id": 6, "summary": envFact}},
-		"finding_list":  []map[string]any{{"id": 7, "summary": envFindingSum}},
-		"cold_digests":  []map[string]any{{"id": 8, "body": envDigest, "member_count": 3}},
-		"related_tasks": []map[string]any{{"source_task_id": 9, "recent_facts": []map[string]any{{"id": 10, "summary": envRelated}}}},
-		"coverage":      map[string]any{"pct": 40},
+		"open_intents":       []map[string]any{{"id": 5, "summary": "probe the login"}},
+		"recent_facts":       []map[string]any{{"id": 6, "summary": envFact}},
+		"finding_list":       []map[string]any{{"id": 7, "summary": envFindingSum}},
+		"cold_digests":       []map[string]any{{"id": 8, "body": envDigest, "member_count": 3}},
+		"related_tasks":      []map[string]any{{"source_task_id": 9, "recent_facts": []map[string]any{{"id": 10, "summary": envRelated}}}},
+		"passive_signals":    []map[string]any{{"rule_id": "cors_credentialed_origin_reflection", "severity": "high", "title": envPassive}},
+		"tech_kb_hints":      []TechKBHint{{Technology: "Next.js", KBTool: "mcp__secrag__kb_search", Query: envTechKBHint, Focus: "bounty", Rationale: "check middleware"}},
+		"stagnation_warning": map[string]any{"directions": []map[string]any{{"direction": envStagnation, "repeats": 3}}},
+		"task_credentials":   []map[string]any{{"role": "admin", "note": envCredential}},
+		"coverage":           map[string]any{"pct": 40},
 	}
 }
 
@@ -97,9 +105,11 @@ func TestDataEnvelopeNeutralisesMarkers(t *testing.T) {
 		t.Fatalf("payload escaped the frame: inside=%q outside=%q", inside, outside)
 	}
 
-	// The same holds after JSON encoding (a fact summary carrying the marker).
+	// The same holds after JSON encoding (a fact summary, passive signal, or tech KB hint carrying the marker).
 	data := envelopeOverview()
 	data["recent_facts"] = []map[string]any{{"id": 6, "summary": attack}}
+	data["passive_signals"] = []map[string]any{{"rule_id": "cors_reflection", "severity": "high", "title": attack}}
+	data["tech_kb_hints"] = []TechKBHint{{Technology: "Next.js", KBTool: "mcp__secrag__kb_search", Query: attack, Focus: "bounty", Rationale: attack}}
 	out := renderOverviewSections(data, env)
 	frames := strings.Count(out, dataOpenPrefix+env.nonce)
 	if frames == 0 || strings.Count(out, dataMarkerStem) != 2*frames || strings.Count(out, dataClosePrefix+env.nonce+"]]") != frames {
@@ -183,7 +193,7 @@ func TestWorkerOverviewEnvelopeSplit(t *testing.T) {
 		}
 	}
 	inside, outside := splitFrames(t, out, env.nonce)
-	for _, derived := range []string{envAgentHint, envFact, envFindingSum, envDigest, envRelated, "probe the login"} {
+	for _, derived := range []string{envAgentHint, envFact, envFindingSum, envDigest, envRelated, envPassive, envTechKBHint, envStagnation, envCredential, "probe the login"} {
 		if !strings.Contains(inside, derived) || strings.Contains(outside, derived) {
 			t.Errorf("derived text %q is not only inside the frames", derived)
 		}

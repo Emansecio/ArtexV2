@@ -270,3 +270,42 @@ func TestReactiveNoShrinkWhenSummaryHuge(t *testing.T) {
 		t.Fatalf("autoCompact still inserts a boundary, got %d", boundaryCount(out))
 	}
 }
+
+func TestOnCompactCallbackFiresOnMicroAndAutoCompact(t *testing.T) {
+	var kinds []string
+	rs := &recSummarizer{}
+	c := New(Config{
+		ContextWindow:   100000,
+		MaxOutputTokens: 4000,
+		KeepRecent:      2,
+		OnCompact: func(kind string) {
+			kinds = append(kinds, kind)
+		},
+	}, rs.fn)
+
+	// MicroCompact without spill dir (no file written) still triggers OnCompact("micro").
+	msgs := manyReadPairs(microKeepRecent + 1)
+	out := c.Pre(context.Background(), msgs, 60000)
+	if countCleared(out) != 1 {
+		t.Fatalf("expected 1 cleared result, got %d", countCleared(out))
+	}
+	if len(kinds) != 1 || kinds[0] != "micro" {
+		t.Fatalf("OnCompact kinds after micro=%v, want [micro]", kinds)
+	}
+
+	// AutoCompact triggers OnCompact("auto").
+	var plain []llm.Message
+	for range 10 {
+		plain = append(plain, llm.UserText("small"))
+	}
+	c.Pre(context.Background(), plain, 100000)
+	if len(kinds) != 2 || kinds[1] != "auto" {
+		t.Fatalf("OnCompact kinds after auto=%v, want [micro auto]", kinds)
+	}
+
+	// Reactive compact triggers OnCompact("reactive").
+	c.Reactive(context.Background(), plain)
+	if len(kinds) != 3 || kinds[2] != "reactive" {
+		t.Fatalf("OnCompact kinds after reactive=%v, want [micro auto reactive]", kinds)
+	}
+}

@@ -5,8 +5,11 @@ import {
   classifyConnectionError,
   computeReorderedPriorities,
   deriveSimpleReasoningLevel,
+  findReusableSiblingProfile,
   isMaskedSecretValue,
+  normalizeBaseUrlForScope,
   resolveDuplicateSourceReuse,
+  sameApiKeyScope,
   supportedSimpleReasoningLevels,
 } from "../src/app/(main)/models/_components/models-ux-helpers.ts";
 import assert from "node:assert/strict";
@@ -351,4 +354,67 @@ test("applySimpleReasoningLevel returns none/none for authoritative non-thinking
     effort: "high",
     thinkingBudget: "",
   });
+});
+
+test("sameApiKeyScope and findReusableSiblingProfile share canonical OpenCode keys and normalize URLs", () => {
+  assert.equal(normalizeBaseUrlForScope("opencode-go", ""), "https://opencode.ai/zen/go/v1");
+  assert.equal(
+    normalizeBaseUrlForScope("opencode-go", "https://opencode.ai/zen/go/v1/chat/completions/"),
+    "https://opencode.ai/zen/go/v1",
+  );
+  assert.equal(sameApiKeyScope("opencode-zen", "", "opencode-go", "https://opencode.ai/zen/go/v1/"), true);
+  assert.equal(sameApiKeyScope("opencode-go", "https://custom.example/v1", "opencode-zen", ""), false);
+  assert.equal(sameApiKeyScope("openai", "https://gw.example/v1/", "openai", "https://gw.example/v1"), true);
+
+  const profiles = [
+    { id: "12", name: "OC Old", format: "opencode-go", api_key_hint: "…iBgk", is_default: false },
+    { id: "13", name: "OC Active", format: "opencode-go", api_key_hint: "…iBgk", is_default: true },
+    { id: "14", name: "OC Keyless", format: "opencode-go", api_key_hint: "", is_default: false },
+  ];
+  assert.equal(
+    findReusableSiblingProfile(profiles, {
+      format: "opencode-zen",
+      effectiveBaseUrl: "",
+      proxy: "",
+      isOAuth: false,
+    })?.id,
+    "13",
+  );
+  assert.equal(
+    findReusableSiblingProfile(profiles, {
+      format: "opencode-go",
+      effectiveBaseUrl: "https://custom.example/v1",
+      proxy: "",
+      isOAuth: false,
+    }),
+    null,
+  );
+  assert.equal(
+    findReusableSiblingProfile(profiles, {
+      format: "opencode-go",
+      effectiveBaseUrl: "",
+      proxy: "http://127.0.0.1:8080",
+      isOAuth: false,
+    }),
+    null,
+  );
+
+  // Duplicate from opencode-go to opencode-zen (canonical) reuses key, not masked proxy
+  assert.deepEqual(
+    resolveDuplicateSourceReuse({
+      duplicateFrom: { id: "13", format: "opencode-go", base_url: "" },
+      format: "opencode-zen",
+      effectiveBaseUrl: "https://opencode.ai/zen/v1/",
+      effectiveApiKey: "",
+      proxy: "",
+      keyHint: "…iBgk",
+      isOAuth: false,
+    }),
+    {
+      canReuseSourceKey: true,
+      reusingSourceProxy: false,
+      effectiveProfileId: 13,
+      sourceProfileId: 13,
+    },
+  );
 });

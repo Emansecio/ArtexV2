@@ -629,3 +629,300 @@ func TestSetLLMOAuthValidationAndHydration(t *testing.T) {
 		t.Fatalf("setLLM OAuth bypassed cached profile provider: healthID=%d want %d", oauthHealthID, defaultID)
 	}
 }
+
+func TestSiblingEndpointAPIKeyReuseAndRoleSwitchWhilePaused(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	keyedID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "opencode-keyed", Format: "opencode-go", Model: "hungerg-free", APIKey: "oc-secret-key-9999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "opencode-sibling-nokey", Format: "opencode-go", Model: "hy4-flash-free",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHostID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "opencode-other-host", Format: "opencode-go", Model: "hy4-flash-free", BaseURL: "https://other.example/v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProxyID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "opencode-other-proxy", Format: "opencode-go", Model: "hy4-flash-free", Proxy: "http://127.0.0.1:9999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, id := range []int64{keyedID, siblingID, otherHostID, otherProxyID} {
+			_, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", id)
+		}
+	})
+
+	// 1. Same endpoint + same proxy inherits the sibling key; different host or proxy does not.
+	if cfg, ok := s.loadProfileConfig(siblingID); !ok || cfg.APIKey != "oc-secret-key-9999" {
+		t.Fatalf("loadProfileConfig(siblingID) = (%q, %v), want inherited key", cfg.APIKey, ok)
+	}
+	if _, ok := s.loadProfileConfig(otherHostID); ok {
+		t.Fatal("otherHostID unexpectedly inherited key from different base_url")
+	}
+	if _, ok := s.loadProfileConfig(otherProxyID); ok {
+		t.Fatal("otherProxyID unexpectedly inherited key from different proxy")
+	}
+
+	// 2. Switching planner role to siblingID while the task is paused succeeds; otherHostID fails with 400.
+	task, err := m.CreateTaskWithOptions("paused-switch", "test planner switch while paused", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	if err := m.SetTaskPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	putRole := func(pid int64) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]any{"role_llm_profiles": map[string]int64{"planner": pid}})
+		req := httptest.NewRequest(http.MethodPut, "/api/tasks/"+task.ID+"/llm", bytes.NewReader(b))
+		req.SetPathValue("id", task.ID)
+		rec := httptest.NewRecorder()
+		s.updateTaskLLMProfiles(rec, req)
+		return rec
+	}
+	if rec := putRole(siblingID); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /llm planner=siblingID while paused: status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if snap := task.llmStateSnapshot(); snap.RoleProfiles["planner"] != siblingID {
+		t.Fatalf("planner role override = %d, want %d", snap.RoleProfiles["planner"], siblingID)
+	}
+	if rec := putRole(otherHostID); rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /llm planner=otherHostID: status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// 3. Creating a new profile on the same endpoint + proxy without api_key persists the sibling key.
+	b, _ := json.Marshal(map[string]any{
+		"name":   "opencode-new-nokey",
+		"format": "opencode-go",
+		"model":  "deepseek-v4.1-flash",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.pgSaveProfile(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pgSaveProfile new same-endpoint profile: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var saved struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil || saved.ID == 0 {
+		t.Fatalf("invalid save response: %s", rec.Body.String())
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", saved.ID) })
+	got, err := m.pg.ProfileByID(saved.ID)
+	if err != nil || got == nil || got.APIKey != "oc-secret-key-9999" {
+		t.Fatalf("new same-endpoint profile did not persist sibling key: got=%+v err=%v", got, err)
+	}
+}
+
+func TestSameAPIKeyScope(t *testing.T) {
+	for _, tc := range []struct {
+		provA, baseA, provB, baseB string
+		want                       bool
+	}{
+		{"opencode-zen", "", "opencode-go", "", true},
+		{"opencode-zen", agent.DefaultOpenCodeZenBaseURL, "opencode-go", agent.DefaultOpenCodeGoBaseURL + "/", true},
+		{"opencode-go", "https://custom.example/v1", "opencode-zen", "", false},
+		{"opencode-zen", "https://custom.example/v1", "opencode-go", "https://custom.example/v1", false},
+		{"openai", "", "anthropic", "", false},
+	} {
+		if got := sameAPIKeyScope(tc.provA, tc.baseA, tc.provB, tc.baseB); got != tc.want {
+			t.Errorf("sameAPIKeyScope(%q,%q,%q,%q)=%v want %v", tc.provA, tc.baseA, tc.provB, tc.baseB, got, tc.want)
+		}
+	}
+	if got := apiKeyScopeFormats(""); len(got) != 1 || got[0] != "anthropic" {
+		t.Errorf("apiKeyScopeFormats(\"\")=%v want [anthropic]", got)
+	}
+	if got := apiKeyScopeFormats("opencode-zen"); len(got) != 2 {
+		t.Errorf("apiKeyScopeFormats(\"opencode-zen\")=%v want 2 formats", got)
+	}
+}
+
+func TestAPIKeyPersistenceAndOpenCodeSharing(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	saveJSON := func(payload map[string]any) (*httptest.ResponseRecorder, int64) {
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.pgSaveProfile(rec, req)
+		var resp struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return rec, resp.ID
+	}
+
+	// 1. Creating a key-requiring profile with no key and no sibling must return 400.
+	recNoKey, _ := saveJSON(map[string]any{
+		"name":     "no-key-custom",
+		"format":   "openai",
+		"model":    "gpt-5",
+		"base_url": "https://no-sibling-endpoint.example/v1",
+		"api_key":  "",
+	})
+	if recNoKey.Code != http.StatusBadRequest {
+		t.Fatalf("create without key or sibling: status=%d want 400 body=%s", recNoKey.Code, recNoKey.Body.String())
+	}
+
+	// Seed a keyed opencode-go profile and a keyless opencode-go sibling.
+	goKeyedID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-go-keyed", Format: "opencode-go", Model: "hungerg-free", APIKey: "oc-shared-9999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goKeylessID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-go-keyless", Format: "opencode-go", Model: "hy4-flash-free",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdIDs := []int64{goKeyedID, goKeylessID}
+	t.Cleanup(func() {
+		for _, id := range createdIDs {
+			_, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", id)
+		}
+	})
+
+	// 2. Creating opencode-zen without api_key persists the canonical opencode-go sibling key.
+	recZen, zenID := saveJSON(map[string]any{
+		"name": "oc-zen-new", "format": "opencode-zen", "model": "claude-sonnet-4-6", "api_key": "",
+	})
+	if recZen.Code != http.StatusOK || zenID == 0 {
+		t.Fatalf("create opencode-zen inheriting opencode-go key: status=%d body=%s", recZen.Code, recZen.Body.String())
+	}
+	createdIDs = append(createdIDs, zenID)
+	if got, _ := m.pg.ProfileByID(zenID); got == nil || got.APIKey != "oc-shared-9999" {
+		t.Fatalf("opencode-zen profile did not persist opencode-go key: got=%+v", got)
+	}
+
+	// 3. Switching existing opencode-zen profile to opencode-go with blank api_key succeeds and keeps key.
+	recSwitch, _ := saveJSON(map[string]any{
+		"id": zenID, "name": "oc-zen-switched", "format": "opencode-go", "model": "deepseek-v4.1-flash", "api_key": "",
+	})
+	if recSwitch.Code != http.StatusOK {
+		t.Fatalf("switch opencode-zen -> opencode-go with blank key: status=%d body=%s", recSwitch.Code, recSwitch.Body.String())
+	}
+	if got, _ := m.pg.ProfileByID(zenID); got == nil || got.APIKey != "oc-shared-9999" {
+		t.Fatalf("switched profile lost key: got=%+v", got)
+	}
+
+	// 4. Duplicating a keyless profile still inherits and persists the sibling key.
+	recDup, dupID := saveJSON(map[string]any{
+		"name": "oc-dup-from-keyless", "format": "opencode-go", "model": "glm-5", "api_key": "", "source_profile_id": goKeylessID,
+	})
+	if recDup.Code != http.StatusOK || dupID == 0 {
+		t.Fatalf("duplicate keyless profile: status=%d body=%s", recDup.Code, recDup.Body.String())
+	}
+	createdIDs = append(createdIDs, dupID)
+	if got, _ := m.pg.ProfileByID(dupID); got == nil || got.APIKey != "oc-shared-9999" {
+		t.Fatalf("duplicated keyless profile did not persist sibling key: got=%+v", got)
+	}
+
+	// 5. Updating an existing keyless profile with blank api_key heals and persists the sibling key.
+	recHeal, _ := saveJSON(map[string]any{
+		"id": goKeylessID, "name": "oc-go-healed", "format": "opencode-go", "model": "hy4-flash-free", "api_key": "",
+	})
+	if recHeal.Code != http.StatusOK {
+		t.Fatalf("update keyless profile: status=%d body=%s", recHeal.Code, recHeal.Body.String())
+	}
+	if got, _ := m.pg.ProfileByID(goKeylessID); got == nil || got.APIKey != "oc-shared-9999" {
+		t.Fatalf("updated keyless profile did not persist sibling key: got=%+v", got)
+	}
+
+	// 6. Saving a key backfills keyless canonical siblings, never overwrites distinct keys, and respects proxy.
+	zenKeylessID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-zen-keyless-bf", Format: "opencode-zen", Model: "claude-sonnet-4-6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zenDistinctID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-zen-distinct", Format: "opencode-zen", Model: "claude-sonnet-4-6", APIKey: "oc-distinct-1111",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goProxiedKeylessID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-go-proxied-keyless", Format: "opencode-go", Model: "hungerg-free", Proxy: "http://127.0.0.1:9999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, zenKeylessID, zenDistinctID, goProxiedKeylessID)
+
+	recRotate, _ := saveJSON(map[string]any{
+		"id": goKeyedID, "name": "oc-go-keyed", "format": "opencode-go", "model": "hungerg-free", "api_key": "oc-rotated-7777",
+	})
+	if recRotate.Code != http.StatusOK {
+		t.Fatalf("rotate key save: status=%d body=%s", recRotate.Code, recRotate.Body.String())
+	}
+	if got, _ := m.pg.ProfileByID(zenKeylessID); got == nil || got.APIKey != "oc-rotated-7777" {
+		t.Fatalf("keyless canonical sibling was not backfilled: got=%+v", got)
+	}
+	if got, _ := m.pg.ProfileByID(zenDistinctID); got == nil || got.APIKey != "oc-distinct-1111" {
+		t.Fatalf("distinct sibling key was unexpectedly overwritten: got=%+v", got)
+	}
+	if got, _ := m.pg.ProfileByID(goProxiedKeylessID); got == nil || got.APIKey != "" {
+		t.Fatalf("proxied keyless sibling unexpectedly received direct key: got=%+v", got)
+	}
+
+	// 7. loadLLMConfig inherits a sibling key when the active profile itself has none.
+	origActive, _ := m.pg.ActiveProfile()
+	t.Cleanup(func() {
+		if origActive != nil {
+			_ = m.pg.SetActiveProfile(origActive.ID)
+		}
+	})
+	activeKeylessID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: "oc-active-keyless", Format: "opencode-zen", Model: "claude-sonnet-4-6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdIDs = append(createdIDs, activeKeylessID)
+	if err := m.pg.SetActiveProfile(activeKeylessID); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, ok := s.loadLLMConfig(); !ok || cfg.APIKey == "" {
+		t.Fatalf("loadLLMConfig failed to inherit sibling key for active keyless profile: ok=%v", ok)
+	}
+
+	// 8. testLLM withholds OpenCode key when pointed at a custom non-canonical base_url.
+	other, otherHits, _ := keyRecorder(t)
+	resp := postJSON(t, s.testLLM, "/api/llm/test", map[string]any{
+		"provider": "opencode-zen", "model": "m", "base_url": other.URL, "api_key": "", "profile_id": goKeyedID, "streaming": false,
+	})
+	if otherHits.Load() != 0 || resp["ok"] != false {
+		t.Fatalf("testLLM leaked opencode key to custom host: hits=%d resp=%v", otherHits.Load(), resp)
+	}
+}

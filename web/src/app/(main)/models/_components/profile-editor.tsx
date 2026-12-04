@@ -53,6 +53,7 @@ import {
   buildTestConfigSig,
   CONTEXT_TOKEN_PRESETS,
   deriveSimpleReasoningLevel,
+  findReusableSiblingProfile,
   formatTokensShort,
   fromStore,
   getEffortLevels,
@@ -72,6 +73,7 @@ import {
   providerMeta,
   resolveDuplicateSourceReuse,
   rich,
+  sameApiKeyScope,
   type SimpleReasoningLevel,
   supportedSimpleReasoningLevels,
   thinkingTypeMatchesDetected,
@@ -121,7 +123,7 @@ export function ProfileEditorSheet({
   duplicateFrom?: LLMProfile | null;
   open: boolean;
   onOpenChange: (o: boolean) => void;
-  onSaved: (id: string) => void;
+  onSaved: (id: string) => void | Promise<void>;
   oauthMap: Map<string, OAuthProviderStatus>;
   onReloadOAuth: () => Promise<void>;
   onPollOAuth?: () => Promise<void>;
@@ -180,10 +182,12 @@ export function ProfileEditorSheet({
   // Post-interaction validation state (shown on blur/submit, cleared on edit)
   const [touchedName, setTouchedName] = React.useState(false);
   const [touchedModel, setTouchedModel] = React.useState(false);
+  const [touchedApiKey, setTouchedApiKey] = React.useState(false);
   const [submittedOnce, setSubmittedOnce] = React.useState(false);
 
   const nameInputRef = React.useRef<HTMLInputElement>(null);
   const modelInputRef = React.useRef<HTMLInputElement>(null);
+  const apiKeyInputRef = React.useRef<HTMLInputElement>(null);
   const autoNameRef = React.useRef("");
   const fetchSeqRef = React.useRef(0);
   const testSeqRef = React.useRef(0);
@@ -266,6 +270,7 @@ export function ProfileEditorSheet({
     setTestState({ status: "idle" });
     setTouchedName(false);
     setTouchedModel(false);
+    setTouchedApiKey(false);
     setSubmittedOnce(false);
     setSyncedKey(activeSyncKey);
   }, [open, profile, duplicateFrom, activeSyncKey, clearFetchedModels]);
@@ -285,7 +290,10 @@ export function ProfileEditorSheet({
   const pollOAuth = onPollOAuth ?? onReloadOAuth;
 
   const canReuseStoredKey =
-    !isNew && Boolean(keyHint) && profile?.format === format && (profile?.base_url ?? "").trim() === effectiveBaseUrl;
+    !isNew &&
+    Boolean(keyHint) &&
+    !oauthProv &&
+    sameApiKeyScope(normalizeFormat(profile?.format), profile?.base_url, format, effectiveBaseUrl);
 
   const { canReuseSourceKey, effectiveProfileId, sourceProfileId } = resolveDuplicateSourceReuse({
     profileId: profile?.id,
@@ -299,6 +307,23 @@ export function ProfileEditorSheet({
     keyHint,
     isOAuth: Boolean(oauthProv),
   });
+
+  const reusableSibling = React.useMemo(
+    () =>
+      !canReuseStoredKey && !canReuseSourceKey
+        ? findReusableSiblingProfile(profiles, {
+            format,
+            effectiveBaseUrl,
+            proxy,
+            excludeProfileId: profile?.id ?? null,
+            isOAuth: Boolean(oauthProv),
+          })
+        : null,
+    [canReuseStoredKey, canReuseSourceKey, profiles, format, effectiveBaseUrl, proxy, profile?.id, oauthProv],
+  );
+  const needsApiKeyInput =
+    !oauthProv && format !== "ollama" && !canReuseStoredKey && !canReuseSourceKey && !reusableSibling;
+  const apiKeyInvalid = needsApiKeyInput && (touchedApiKey || submittedOnce) && !effectiveApiKey.trim();
 
   // Reset inline connection test banner when credentials, headers, or model tuning change.
   const testConfigSig = buildTestConfigSig({
@@ -475,7 +500,8 @@ export function ProfileEditorSheet({
       format === "opencode-zen" ||
       format === "opencode-go" ||
       Boolean(canReuseStoredKey) ||
-      Boolean(canReuseSourceKey));
+      Boolean(canReuseSourceKey) ||
+      Boolean(reusableSibling));
 
   const autoFetchTriggerKey = canAutoFetch
     ? `${syncedKey}|${activeSyncKey}|${format}|${oauthStatus?.connected ? 1 : 0}|${ollamaStatus?.state ?? ""}|${profile?.id ?? ""}|${duplicateFrom?.id ?? ""}`
@@ -692,11 +718,18 @@ export function ProfileEditorSheet({
     if (saving) return;
     setSubmittedOnce(true);
 
+    if (needsApiKeyInput && !effectiveApiKey.trim()) {
+      setTouchedApiKey(true);
+      apiKeyInputRef.current?.focus();
+      return;
+    }
+
     if (isBatchCreate) {
       setSaving(true);
       try {
         const createdIds: string[] = [];
         const failed: string[] = [];
+        let firstErr = "";
         for (const mid of batchModels) {
           const d = modelDetails.get(mid);
           const detCtx = detectedContextTokens(d);
@@ -744,8 +777,9 @@ export function ProfileEditorSheet({
               retry,
             });
             createdIds.push(String(id));
-          } catch {
+          } catch (e) {
             failed.push(mid);
+            if (!firstErr) firstErr = (e as Error).message;
           }
         }
         if (createdIds.length > 0) {
@@ -759,10 +793,14 @@ export function ProfileEditorSheet({
               ? t("Created {created} model(s); {failed} failed", { created: createdIds.length, failed: failed.length })
               : t("Created {count} model profiles", { count: createdIds.length }),
           );
-          onSaved(createdIds[0]);
+          await onSaved(createdIds[0]);
           onOpenChange(false);
         } else {
-          toast.error(t("Failed to create selected models"));
+          toast.error(
+            firstErr
+              ? t("Failed to create selected models: {error}", { error: firstErr })
+              : t("Failed to create selected models"),
+          );
         }
       } finally {
         setSaving(false);
@@ -827,7 +865,7 @@ export function ProfileEditorSheet({
           profile?.is_default ? t("Saved; the active profile takes effect immediately, no restart needed") : t("Saved"),
         );
       }
-      onSaved(String(id));
+      await onSaved(String(id));
       onOpenChange(false);
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
@@ -836,6 +874,7 @@ export function ProfileEditorSheet({
     }
   }
 
+  const reuseBannerSource = canReuseSourceKey && duplicateFrom ? duplicateFrom : reusableSibling;
   let keyPlaceholder = "sk-…";
   if (format === "ollama") {
     keyPlaceholder = t("optional — a local Ollama server runs keyless");
@@ -843,6 +882,11 @@ export function ProfileEditorSheet({
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   } else if (canReuseSourceKey && duplicateFrom) {
     keyPlaceholder = t("Reusing key from {name} ({hint})", { name: duplicateFrom.name, hint: keyHint });
+  } else if (reusableSibling?.api_key_hint) {
+    keyPlaceholder = t("Reusing key from {name} ({hint})", {
+      name: reusableSibling.name,
+      hint: reusableSibling.api_key_hint,
+    });
   }
 
   const oauthSignInLabel = () => {
@@ -969,9 +1013,7 @@ export function ProfileEditorSheet({
                                   setProxy("");
                                 }
                                 setLimitsOpen(p.id === "ollama");
-                                if (p.oauthProvider) {
-                                  setApiKey("");
-                                }
+                                setTouchedApiKey(false);
                                 if (p.id !== "anthropic" && p.id !== "claude-cli") {
                                   setThinkingType(NONE);
                                 }
@@ -1040,6 +1082,12 @@ export function ProfileEditorSheet({
                 <div className="flex items-center justify-between gap-2">
                   <Label htmlFor="p-api-key">
                     {format === "ollama" ? t("API Key (optional for Ollama)") : "API Key"}
+                    {needsApiKeyInput && (
+                      <span className="text-destructive" aria-hidden="true">
+                        {" "}
+                        *
+                      </span>
+                    )}
                   </Label>
                   {meta.keyPageUrl && (
                     <a
@@ -1052,22 +1100,31 @@ export function ProfileEditorSheet({
                     </a>
                   )}
                 </div>
-                {canReuseSourceKey && !apiKey.trim() && duplicateFrom && (
+                {reuseBannerSource && !apiKey.trim() && (
                   <div className="flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-emerald-700 text-xs dark:text-emerald-300">
                     <KeyRoundIcon className="size-3.5 shrink-0" />
                     <span>
-                      {t("Reusing saved API key from {name} — leave empty to keep it.", { name: duplicateFrom.name })}
+                      {t("Reusing saved API key from {name} — leave empty to keep it.", {
+                        name: reuseBannerSource.name,
+                      })}
                     </span>
                   </div>
                 )}
                 <div className="relative">
                   <Input
+                    ref={apiKeyInputRef}
                     id="p-api-key"
                     type={showApiKey ? "text" : "password"}
-                    className="pr-9 font-mono text-xs"
+                    className={cn("pr-9 font-mono text-xs", apiKeyInvalid && "border-destructive")}
                     placeholder={keyPlaceholder}
                     value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
+                    onChange={(e) => {
+                      setApiKey(e.target.value);
+                      if (e.target.value.trim()) setTouchedApiKey(false);
+                    }}
+                    onBlur={() => setTouchedApiKey(true)}
+                    aria-invalid={apiKeyInvalid}
+                    aria-describedby={apiKeyInvalid ? "p-api-key-err" : undefined}
                     autoComplete="new-password"
                     autoCapitalize="none"
                     autoCorrect="off"
@@ -1086,6 +1143,11 @@ export function ProfileEditorSheet({
                     {showApiKey ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
                   </button>
                 </div>
+                {apiKeyInvalid && (
+                  <p id="p-api-key-err" className="text-destructive text-xs">
+                    {t("Enter an API key for this provider.")}
+                  </p>
+                )}
               </div>
             )}
 

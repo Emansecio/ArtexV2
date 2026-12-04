@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -544,5 +545,237 @@ func TestMCPConfigChangedDetectsEnvAndInsecure(t *testing.T) {
 	insecureChanged.Insecure = true
 	if !mcpConfigChanged(base, &insecureChanged) {
 		t.Fatal("expected Insecure toggle to be detected")
+	}
+}
+
+func TestMCPPoolSyncsToolsOnDeltaOnly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newMCPPool(ctx)
+	syncedCh := make(chan []db.MCPTool, 4)
+	p.onToolsSynced = func(_ int64, tools []db.MCPTool) {
+		syncedCh <- tools
+	}
+	p.connectFn = func(_ context.Context, _ *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		return &fakeMCPClient{
+			onTools: func(context.Context) ([]actool.CoreTool, error) {
+				return []actool.CoreTool{
+					actool.Build(actool.Spec{Name: "mcp__secrag__kb_search", Description: "search", Schema: map[string]any{"type": "object"}}),
+					actool.Build(actool.Spec{Name: "mcp__secrag__kb_check_package", Description: "check", Schema: map[string]any{"type": "object"}}),
+				}, nil
+			},
+		}, nil
+	}
+
+	m := &db.MCPServer{
+		ID:        8,
+		Name:      "secrag",
+		Transport: "stdio",
+		Command:   "secrag-mcp",
+		Enabled:   true,
+		Tools:     []string{"mcp__secrag__kb_search"},
+	}
+	if _, err := p.Acquire(ctx, m, ExecPrivilege{}); err != nil {
+		t.Fatalf("Acquire 1: %v", err)
+	}
+	select {
+	case got := <-syncedCh:
+		if len(got) != 2 {
+			t.Fatalf("expected 2 synced tools, got %d", len(got))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial tool sync")
+	}
+
+	// Second acquire with same live tool set must not re-trigger sync.
+	if _, err := p.Acquire(ctx, m, ExecPrivilege{}); err != nil {
+		t.Fatalf("Acquire 2: %v", err)
+	}
+	select {
+	case got := <-syncedCh:
+		t.Fatalf("unexpected redundant sync: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+type idempotentFakeTool struct {
+	actool.CoreTool
+	idempotent bool
+}
+
+func (t idempotentFakeTool) IsIdempotent() bool { return t.idempotent }
+
+type pingableFakeMCPClient struct {
+	fakeMCPClient
+	proto    string
+	ins      string
+	pingErr  error
+	pingHits atomic.Int32
+}
+
+func (c *pingableFakeMCPClient) ProtocolVersion() string { return c.proto }
+func (c *pingableFakeMCPClient) Instructions() string    { return c.ins }
+func (c *pingableFakeMCPClient) Ping(context.Context) error {
+	c.pingHits.Add(1)
+	return c.pingErr
+}
+
+func TestMCPPoolCircuitBreakerAndReset(t *testing.T) {
+	t.Setenv("ARTEX_MCP_IDLE_TTL_MIN", "0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newMCPPool(ctx)
+	p.circuitBaseBackoff = 30 * time.Second
+	var dials atomic.Int32
+	shouldFail := atomic.Bool{}
+	shouldFail.Store(true)
+	p.connectFn = func(_ context.Context, _ *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		dials.Add(1)
+		if shouldFail.Load() {
+			return nil, errors.New("dial tcp 127.0.0.1:9999: connection refused")
+		}
+		return &pingableFakeMCPClient{proto: "2025-11-25", ins: "Ready"}, nil
+	}
+	srv := &db.MCPServer{ID: 41, Name: "broken", Transport: "http", URL: "http://127.0.0.1:9999/mcp", Enabled: true}
+
+	if _, err := p.Acquire(ctx, srv, ExecPrivilege{}); err == nil {
+		t.Fatal("expected acquire 1 to fail")
+	}
+	if _, err := p.Acquire(ctx, srv, ExecPrivilege{}); err == nil {
+		t.Fatal("expected acquire 2 to fail")
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("expected 2 dial attempts before circuit opens, got %d", dials.Load())
+	}
+
+	// 3rd call must fast-fail without dialing connectFn.
+	start := time.Now()
+	_, err := p.Acquire(ctx, srv, ExecPrivilege{})
+	if err == nil || !strings.Contains(err.Error(), "circuit open") {
+		t.Fatalf("expected circuit open fast-fail, got %v", err)
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("circuit open took too long: %v", time.Since(start))
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("circuit open must not dial; dials=%d", dials.Load())
+	}
+	snap := p.RuntimeSnapshot(srv.ID)
+	if snap.CircuitState != "open" || snap.State != "circuit_open" || snap.RetryAfterMS <= 0 {
+		t.Fatalf("unexpected open circuit snapshot: %+v", snap)
+	}
+
+	// ResetCircuit clears breaker immediately.
+	shouldFail.Store(false)
+	p.ResetCircuit(srv.ID)
+	if _, err := p.Acquire(ctx, srv, ExecPrivilege{}); err != nil {
+		t.Fatalf("expected acquire after ResetCircuit to succeed, got %v", err)
+	}
+	snap = p.RuntimeSnapshot(srv.ID)
+	if snap.CircuitState != "closed" || snap.State != "connected" || snap.Protocol != "2025-11-25" {
+		t.Fatalf("unexpected healthy snapshot after recovery: %+v", snap)
+	}
+}
+
+func TestMCPPoolTimeoutEvictionMetricsAndIdempotentRetry(t *testing.T) {
+	t.Setenv("ARTEX_MCP_IDLE_TTL_MIN", "0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newMCPPool(ctx)
+	var dials atomic.Int32
+	var calls atomic.Int32
+	p.connectFn = func(_ context.Context, _ *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		n := dials.Add(1)
+		return &fakeMCPClient{
+			onTools: func(context.Context) ([]actool.CoreTool, error) {
+				base := actool.Build(actool.Spec{
+					Name:        "mcp__demo__upsert",
+					Description: "idempotent tool",
+					Schema:      map[string]any{"type": "object"},
+					Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+						c := calls.Add(1)
+						if n == 1 && c == 1 {
+							return actool.Errorf("Error: context deadline exceeded"), nil
+						}
+						return actool.Text("ok"), nil
+					},
+				})
+				return []actool.CoreTool{idempotentFakeTool{CoreTool: base, idempotent: true}}, nil
+			},
+		}, nil
+	}
+
+	srv := &db.MCPServer{ID: 42, Name: "demo", Transport: "http", URL: "http://127.0.0.1:9998/mcp", Enabled: true}
+	tools, err := p.Acquire(ctx, srv, ExecPrivilege{})
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("Acquire failed: err=%v len=%d", err, len(tools))
+	}
+
+	// Non-readOnly but idempotent tool must evict on timeout and retry once on a fresh connection.
+	res, err := tools[0].Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{})
+	if err != nil || res.IsError || res.Content[0].Text != "ok" {
+		t.Fatalf("expected idempotent retry to succeed, got err=%v res=%+v", err, res)
+	}
+	if dials.Load() != 2 || calls.Load() != 2 {
+		t.Fatalf("expected 2 dials and 2 calls across timeout eviction retry, got dials=%d calls=%d", dials.Load(), calls.Load())
+	}
+	snap := p.RuntimeSnapshot(srv.ID)
+	if snap.TotalCalls != 1 || snap.Reconnects != 1 || snap.ErrorCount != 0 {
+		t.Fatalf("unexpected metrics snapshot: %+v", snap)
+	}
+}
+
+func TestMCPPoolTestServerAndCallTool(t *testing.T) {
+	t.Setenv("ARTEX_MCP_IDLE_TTL_MIN", "0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := newMCPPool(ctx)
+	cl := &pingableFakeMCPClient{
+		proto: "2025-11-25",
+		ins:   "Demo server instructions",
+	}
+	cl.onTools = func(context.Context) ([]actool.CoreTool, error) {
+		return []actool.CoreTool{
+			actool.Build(actool.Spec{
+				Name:        "mcp__demo__echo",
+				Description: "echo mode",
+				ReadOnly:    func(json.RawMessage) bool { return true },
+				Schema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"mode": map[string]any{"type": "string", "enum": []any{"fast", "deep"}},
+					},
+					"required": []any{"mode"},
+				},
+				Run: func(_ context.Context, raw json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+					return actool.Text("echo:" + string(raw)), nil
+				},
+			}),
+		}, nil
+	}
+	p.connectFn = func(_ context.Context, _ *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		return cl, nil
+	}
+	srv := &db.MCPServer{ID: 43, Name: "demo", Transport: "http", URL: "http://127.0.0.1:9997/mcp", Enabled: true}
+
+	tr := p.TestServer(ctx, srv, ExecPrivilege{})
+	if !tr.OK || tr.ToolCount != 1 || tr.Protocol != "2025-11-25" || tr.Instructions != "Demo server instructions" || cl.pingHits.Load() != 1 {
+		t.Fatalf("unexpected TestServer result: %+v pingHits=%d", tr, cl.pingHits.Load())
+	}
+
+	// Schema validation catches bad enum before calling server.
+	badRes, err := p.CallTool(ctx, srv, ExecPrivilege{}, "echo", json.RawMessage(`{"mode":"invalid"}`))
+	if err != nil || !badRes.IsError || !strings.Contains(badRes.Output, "allowed:") {
+		t.Fatalf("expected enum validation error, got err=%v res=%+v", err, badRes)
+	}
+
+	// Valid short tool name succeeds.
+	okRes, err := p.CallTool(ctx, srv, ExecPrivilege{}, "echo", json.RawMessage(`{"mode":"fast"}`))
+	if err != nil || okRes.IsError || !strings.Contains(okRes.Output, "fast") {
+		t.Fatalf("expected valid CallTool to succeed, got err=%v res=%+v", err, okRes)
 	}
 }

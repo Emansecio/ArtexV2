@@ -171,3 +171,109 @@ func TestExecuteExtraToolRawInputAndNullParams(t *testing.T) {
 		t.Fatalf("expected non-raw echo tool to reject params:null, got %+v", r)
 	}
 }
+
+func TestRenderDeferredToolsBlockWithMetaAndSearchUnlockRanking(t *testing.T) {
+	block := RenderDeferredToolsBlockWithMeta(
+		[]string{"mcp__secrag__kb_stats", "mcp__browser__browser_navigate"},
+		map[string]string{
+			"secrag": "Local <reference> KB\nline2",
+			"unused": "Should not render when server has no deferred tool",
+		},
+	)
+	if !strings.Contains(block, "# secrag: Local (reference) KB line2") {
+		t.Fatalf("expected sanitized server note in deferred block, got:\n%s", block)
+	}
+	if strings.Contains(block, "unused") {
+		t.Fatalf("unexpected note for server without deferred tools:\n%s", block)
+	}
+
+	lockedTool := Build(Spec{
+		Name:        "mcp__rea__diff_binary",
+		Description: "Diff patched and unpatched binaries.",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{"target": map[string]any{"type": "string", "description": "binary path"}}},
+	})
+	browserNav := Build(Spec{
+		Name:        "mcp__browser__browser_navigate",
+		Description: "Navigate to a URL",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"network_capture": map[string]any{"type": "boolean", "description": "Capture network responses"},
+			},
+		},
+	})
+	reg := NewRegistry(lockedTool, browserNav)
+	unlock := NewUnlockSet("mcp__browser__browser_navigate")
+	hints := map[string]string{"mcp__rea__diff_binary": "rea"}
+	search := NewSearchExtraToolsWithUnlock(reg, []string{"mcp__rea__diff_binary", "mcp__browser__browser_navigate"}, unlock, hints)
+
+	// Multi-word query combining name + inputSchema description + one missing token falls back partially to unlocked browser tool.
+	res, _ := search.Call(context.Background(), json.RawMessage(`{"query":"browser playwright navigate network"}`), nil)
+	txt := res.Content[0].Text
+	if !strings.Contains(txt, "## mcp__browser__browser_navigate") {
+		t.Fatalf("expected schema+partial ranking to match browser_navigate, got:\n%s", txt)
+	}
+
+	// Keyword match hitting only locked tool gives unlock hint instead of callable schema.
+	res, _ = search.Call(context.Background(), json.RawMessage(`{"query":"diff binary"}`), nil)
+	if !strings.Contains(res.Content[0].Text, `Skill("rea")`) {
+		t.Fatalf("expected locked tool skill unlock hint, got:\n%s", res.Content[0].Text)
+	}
+
+	// Locked select: also marks locked + Skill hint.
+	res, _ = search.Call(context.Background(), json.RawMessage(`{"query":"select:mcp__rea__diff_binary"}`), nil)
+	if !strings.Contains(res.Content[0].Text, `[locked: call Skill("rea") first to unlock]`) {
+		t.Fatalf("expected locked marker on select:, got:\n%s", res.Content[0].Text)
+	}
+
+	// ExecuteExtraToolWithHints names the unlocking skill.
+	exec := NewExecuteExtraToolWithHints(reg, unlock, hints)
+	r, _ := exec.Call(context.Background(), json.RawMessage(`{"tool_name":"mcp__rea__diff_binary","params":{}}`), nil)
+	if !r.IsError || !strings.Contains(r.Content[0].Text, `Skill("rea")`) {
+		t.Fatalf("expected Skill(\"rea\") error on locked ExecuteExtraTool, got %+v", r)
+	}
+
+	// Typo in ExecuteExtraTool suggests closest matching tool name.
+	typo, _ := exec.Call(context.Background(), json.RawMessage(`{"tool_name":"mcp__browser__browser_navgate","params":{}}`), nil)
+	if !typo.IsError || !strings.Contains(typo.Content[0].Text, "Did you mean:") || !strings.Contains(typo.Content[0].Text, "mcp__browser__browser_navigate") {
+		t.Fatalf("expected Did you mean suggestion on typo, got %+v", typo)
+	}
+
+	// Zero-match SearchExtraTools returns fuzzy suggestions when close, or available server prefixes when distant.
+	missFuzzy, _ := search.Call(context.Background(), json.RawMessage(`{"query":"browzr_navgate"}`), nil)
+	if !strings.Contains(missFuzzy.Content[0].Text, "Did you mean:") || !strings.Contains(missFuzzy.Content[0].Text, "mcp__browser__browser_navigate") {
+		t.Fatalf("expected fuzzy suggestions on close zero-match, got:\n%s", missFuzzy.Content[0].Text)
+	}
+	missFar, _ := search.Call(context.Background(), json.RawMessage(`{"query":"zzzz_nonexistent"}`), nil)
+	if !strings.Contains(missFar.Content[0].Text, "Available MCP server prefixes:") {
+		t.Fatalf("expected server prefixes on distant zero-match, got:\n%s", missFar.Content[0].Text)
+	}
+}
+
+func TestValidateInputEnumRangeAndCompactSchemaHint(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"query": map[string]any{"type": "string"},
+			"focus": map[string]any{"type": "string", "enum": []any{"bounty", "cloud"}},
+			"top_k": map[string]any{"type": "integer", "minimum": float64(1), "maximum": float64(8)},
+		},
+		"required": []any{"query"},
+	}
+
+	if err := ValidateInput(schema, json.RawMessage(`{"query":"oauth","focus":"bounty","top_k":5}`)); err != nil {
+		t.Fatalf("expected valid input to pass, got %v", err)
+	}
+	if err := ValidateInput(schema, json.RawMessage(`{"query":"oauth","focus":"invalid"}`)); err == nil ||
+		!strings.Contains(err.Error(), "allowed:") || !strings.Contains(err.Error(), "expected params:") {
+		t.Fatalf("expected enum error with compact schema hint, got %v", err)
+	}
+	if err := ValidateInput(schema, json.RawMessage(`{"query":"oauth","top_k":20}`)); err == nil ||
+		!strings.Contains(err.Error(), "exceeds maximum 8") {
+		t.Fatalf("expected maximum bound error, got %v", err)
+	}
+	if err := ValidateInput(schema, json.RawMessage(`{"query":"oauth","top_k":0}`)); err == nil ||
+		!strings.Contains(err.Error(), "below minimum 1") {
+		t.Fatalf("expected minimum bound error, got %v", err)
+	}
+}

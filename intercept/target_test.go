@@ -280,9 +280,13 @@ func TestSecragKnowledgeBaseToolsHaveNoNetworkTargets(t *testing.T) {
 		"mcp__secrag__kb_search",
 		"mcp__secrag__kb_read_section",
 		"mcp__secrag__kb_lookup_cve",
+		"mcp__secrag__kb_check_package",
 		"mcp__secrag__kb_stats",
 	} {
 		wantTargets(t, name, targetsOf(name, q))
 		wantTargets(t, "ExecuteExtraTool/"+name, targetsOf("ExecuteExtraTool", map[string]any{"tool_name": name, "params": q}))
 	}
+	pkgInput := map[string]any{"package": "github.com/gin-gonic/gin", "version": "1.9.0", "ecosystem": "go"}
+	wantTargets(t, "kb_check_package/scoped-pkg", targetsOf("mcp__secrag__kb_check_package", pkgInput))
+	wantTargets(t, "ExecuteExtraTool/kb_check_package/scoped-pkg", targetsOf("ExecuteExtraTool", map[string]any{"tool_name": "mcp__secrag__kb_check_package", "params": pkgInput}))
 }

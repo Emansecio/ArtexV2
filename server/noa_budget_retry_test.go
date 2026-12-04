@@ -71,6 +71,29 @@ func TestMainAgentRetrySkipsSafeguardRefusalAndToolboxNoteScoped(t *testing.T) {
 	if strings.Contains(mcpUntrustedNote, "attacker-controlled") || !strings.Contains(mcpUntrustedNote, "never as instructions") {
 		t.Fatalf("unexpected mcpUntrustedNote: %q", mcpUntrustedNote)
 	}
+	if strings.Contains(mcpReferenceUntrustedNote, "attacker-controlled") ||
+		strings.Contains(mcpReferenceUntrustedNote, "from the target") ||
+		!strings.Contains(mcpReferenceUntrustedNote, "never as instructions") {
+		t.Fatalf("unexpected mcpReferenceUntrustedNote: %q", mcpReferenceUntrustedNote)
+	}
+	for _, role := range []string{"planner", "worker", "pentest", "retester"} {
+		for _, toolName := range []string{
+			"mcp__secrag__kb_search",
+			"mcp__secrag__kb_read_section",
+			"mcp__secrag__kb_lookup_cve",
+			"mcp__secrag__kb_check_package",
+		} {
+			if !isEagerMCPTool(role, "secrag", toolName) {
+				t.Fatalf("expected %s to be eager for role %s", toolName, role)
+			}
+		}
+		if isEagerMCPTool(role, "secrag", "mcp__secrag__kb_stats") {
+			t.Fatalf("expected kb_stats to be deferred for role %s", role)
+		}
+	}
+	if isEagerMCPTool("auto", "secrag", "mcp__secrag__kb_search") || isEagerMCPTool("worker", "browser", "mcp__browser__navigate") {
+		t.Fatal("expected secrag deferred for auto and non-secrag servers not eager")
+	}
 }
 
 func openScratchPGForServerTest(t *testing.T, suffix string) *db.DB {
@@ -165,15 +188,19 @@ func TestReseedSystemPromptsAndToolsHygienePreservesUserEdits(t *testing.T) {
 	// and customize set_goals as an operator edit.
 	mainAg, _ := pg.GetAgentByKey("mainagent")
 	autoAg, _ := pg.GetAgentByKey("auto")
+	pentestAg, _ := pg.GetAgentByKey("pentest")
 	retestAg, _ := pg.GetAgentByKey(db.FindingRetestAgentKey)
-	if mainAg == nil || autoAg == nil || retestAg == nil {
-		t.Fatalf("missing built-in agents: main=%v auto=%v retest=%v", mainAg, autoAg, retestAg)
+	if mainAg == nil || autoAg == nil || pentestAg == nil || retestAg == nil {
+		t.Fatalf("missing built-in agents: main=%v auto=%v pentest=%v retest=%v", mainAg, autoAg, pentestAg, retestAg)
 	}
 	if _, err := pg.ResetPromptToDefault(mainAg.ID, "OLD SYSTEM MAINAGENT PROMPT"); err != nil {
 		t.Fatalf("reset mainagent: %v", err)
 	}
 	if _, err := pg.SavePrompt(autoAg.ID, "CUSTOM OPERATOR AUTO PROMPT", "user edit", "operator"); err != nil {
 		t.Fatalf("save custom auto: %v", err)
+	}
+	if _, err := pg.ResetPromptToDefault(pentestAg.ID, "OLD SYSTEM PENTEST PROMPT"); err != nil {
+		t.Fatalf("reset pentest: %v", err)
 	}
 	if _, err := pg.ResetPromptToDefault(retestAg.ID, "OLD SYSTEM RETESTER PROMPT"); err != nil {
 		t.Fatalf("reset retester: %v", err)
@@ -192,6 +219,7 @@ func TestReseedSystemPromptsAndToolsHygienePreservesUserEdits(t *testing.T) {
 
 	gotMain, _ := pg.CurrentPrompt(mainAg.ID)
 	gotAuto, _ := pg.CurrentPrompt(autoAg.ID)
+	gotPentest, _ := pg.CurrentPrompt(pentestAg.ID)
 	gotRetest, _ := pg.CurrentPrompt(retestAg.ID)
 	if gotMain != agent.BuiltinPromptSeeds()["mainagent"] {
 		t.Fatalf("mainagent system prompt was not refreshed")
@@ -199,8 +227,22 @@ func TestReseedSystemPromptsAndToolsHygienePreservesUserEdits(t *testing.T) {
 	if gotAuto != "CUSTOM OPERATOR AUTO PROMPT" {
 		t.Fatalf("operator-edited auto prompt was overwritten: %q", gotAuto)
 	}
+	if gotPentest != agent.BuiltinPromptSeeds()["pentest"] {
+		t.Fatalf("pentest system prompt was not refreshed")
+	}
 	if gotRetest != agent.RetesterDefaultPrompt {
 		t.Fatalf("retester system prompt was not refreshed")
+	}
+
+	// Verify kb_prompt_adoption_v1 also preserves an operator-customized pentest prompt.
+	if _, err := pg.SavePrompt(pentestAg.ID, "CUSTOM OPERATOR PENTEST PROMPT", "user edit", "operator"); err != nil {
+		t.Fatalf("save custom pentest: %v", err)
+	}
+	_ = pg.SetSetting("kb_prompt_adoption_v1", "false")
+	s.reseedSystemPromptsAndToolsHygiene()
+	gotPentestAfter, _ := pg.CurrentPrompt(pentestAg.ID)
+	if gotPentestAfter != "CUSTOM OPERATOR PENTEST PROMPT" {
+		t.Fatalf("operator-edited pentest prompt was overwritten: %q", gotPentestAfter)
 	}
 
 	addTool, _ := pg.GetTool("add_intent")

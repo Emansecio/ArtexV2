@@ -137,8 +137,8 @@ export default function ModelsPage() {
   const load = React.useCallback(async () => {
     try {
       setProfiles(await api.llmProfiles());
-    } catch {
-      /* ignore */
+    } catch (e) {
+      toast.error(t("Failed to refresh model profiles: {error}", { error: (e as Error).message }));
     }
     await Promise.all([loadPool(), loadAgents(), loadOAuth({ verify: true })]);
   }, [loadPool, loadAgents, loadOAuth]);
@@ -881,9 +881,12 @@ export default function ModelsPage() {
         open={editOpen}
         onOpenChange={(nextOpen) => {
           setEditOpen(nextOpen);
-          if (!nextOpen) setDuplicateFrom(null);
+          if (!nextOpen) {
+            setEditing(null);
+            setDuplicateFrom(null);
+          }
         }}
-        onSaved={() => void load()}
+        onSaved={() => load()}
         oauthMap={oauthMap}
         onReloadOAuth={reloadOAuthForced}
         onPollOAuth={pollOAuth}

@@ -22,10 +22,13 @@ import {
   ArrowDownIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
+  CheckIcon,
   ChevronRightIcon,
   ExternalLinkIcon,
+  FolderIcon,
   FolderInputIcon,
   GripVerticalIcon,
+  ListIcon,
   Loader2Icon,
   MoreHorizontalIcon,
   PaperclipIcon,
@@ -95,6 +98,9 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -134,6 +140,12 @@ import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import {
+  buildTaskGroups,
+  parseCollapsedGroupKeys,
+  type TaskViewMode,
+  toggleCollapsedGroupKey,
+} from "@/lib/task-groups";
 import { parseTaskMaxWorkersInput } from "@/lib/task-workers";
 import type {
   AssetInterceptRuleInput,
@@ -150,6 +162,8 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { NewGroupButton, TaskGroupHeaderRow } from "./_components/task-group-header-row";
 
 // fmtBytes renders a human file size for the upload manifest.
 function fmtBytes(n: number): string {
@@ -256,6 +270,8 @@ const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
 // Select does not accept an empty-string value, so "no category" in the filter, the create form, and the bulk move
 // all use this sentinel value, which is translated back to the backend's null on submit.
 const UNCATEGORIZED_VALUE = "uncategorized";
+const TASK_VIEW_MODE_PREFERENCE_KEY = "artex_tasks_view_mode";
+const TASK_COLLAPSED_GROUPS_KEY = "artex_tasks_collapsed_groups";
 
 // Pausable = non-terminal and not paused, matching the backend's applyTaskControlWithCause gating
 // (done/failed/timeout are terminal); only paused can be resumed. The inline buttons and the bulk controls share this check,
@@ -326,6 +342,9 @@ export default function TasksPage() {
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
+  const [viewMode, setViewMode] = React.useState<TaskViewMode>("list");
+  const [collapsedGroups, setCollapsedGroups] = React.useState<Set<string>>(() => new Set());
+  const [viewHydrated, setViewHydrated] = React.useState(false);
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<Task | null>(null);
   const [archiveTarget, setArchiveTarget] = React.useState<Task | null>(null);
@@ -370,6 +389,25 @@ export default function TasksPage() {
       JSON.stringify({ status: statusFilter, category: categoryFilter }),
     );
   }, [categoryFilter, filtersHydrated, statusFilter]);
+
+  React.useEffect(() => {
+    const rawMode = getLocalStorageValue(TASK_VIEW_MODE_PREFERENCE_KEY);
+    if (rawMode === "list" || rawMode === "grouped") {
+      setViewMode(rawMode);
+    }
+    setCollapsedGroups(parseCollapsedGroupKeys(getLocalStorageValue(TASK_COLLAPSED_GROUPS_KEY)));
+    setViewHydrated(true);
+  }, []);
+
+  React.useEffect(() => {
+    if (!viewHydrated) return;
+    setLocalStorageValue(TASK_VIEW_MODE_PREFERENCE_KEY, viewMode);
+  }, [viewHydrated, viewMode]);
+
+  React.useEffect(() => {
+    if (!viewHydrated) return;
+    setLocalStorageValue(TASK_COLLAPSED_GROUPS_KEY, JSON.stringify([...collapsedGroups]));
+  }, [collapsedGroups, viewHydrated]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -419,6 +457,19 @@ export default function TasksPage() {
     [ordered, page, pageSize],
   );
 
+  const taskGroups = React.useMemo(() => {
+    if (viewMode !== "grouped") return [];
+    const includeEmptyGroups = query.trim() === "" && statusFilter === "all";
+    return buildTaskGroups(ordered, categories, {
+      includeEmptyGroups,
+      selectedCategoryFilter: categoryFilter,
+    });
+  }, [categories, categoryFilter, ordered, query, statusFilter, viewMode]);
+
+  const toggleGroupCollapsed = React.useCallback((key: string) => {
+    setCollapsedGroups((prev) => toggleCollapsedGroupKey(prev, key));
+  }, []);
+
   // Multi-select delete: the selection survives paging/filter changes and only shrinks when a task truly disappears (deleted or no longer returned by the backend).
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
 
@@ -440,30 +491,35 @@ export default function TasksPage() {
     });
   }, []);
 
-  const pageIds = React.useMemo(() => paginated.map((t) => t.id), [paginated]);
+  const visibleSelectionIds = React.useMemo(
+    () => (viewMode === "grouped" ? ordered.map((t) => t.id) : paginated.map((t) => t.id)),
+    [ordered, paginated, viewMode],
+  );
   const pageSelectedCount = React.useMemo(
-    () => pageIds.filter((id) => selectedIds.has(id)).length,
-    [pageIds, selectedIds],
+    () => visibleSelectionIds.filter((id) => selectedIds.has(id)).length,
+    [visibleSelectionIds, selectedIds],
   );
   let headerChecked: boolean | "indeterminate" = false;
-  if (pageIds.length > 0 && pageSelectedCount === pageIds.length) {
+  if (visibleSelectionIds.length > 0 && pageSelectedCount === visibleSelectionIds.length) {
     headerChecked = true;
   } else if (pageSelectedCount > 0) {
     headerChecked = "indeterminate";
   }
 
+  const toggleSelectedMany = React.useCallback((ids: string[], checked: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
   const toggleSelectedPage = React.useCallback(
-    (checked: boolean) => {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of pageIds) {
-          if (checked) next.add(id);
-          else next.delete(id);
-        }
-        return next;
-      });
-    },
-    [pageIds],
+    (checked: boolean) => toggleSelectedMany(visibleSelectionIds, checked),
+    [toggleSelectedMany, visibleSelectionIds],
   );
 
   // lastRef holds the previous poll's serialized payload: the list is re-fetched every
@@ -534,6 +590,78 @@ export default function TasksPage() {
       loadCategories();
     },
     [loadCategories, loadGate],
+  );
+
+  const moveTaskToCategory = React.useCallback(
+    async (task: Task, category: TaskCategory | null) => {
+      if (task.category_id === category?.id || (task.category_id == null && category == null)) return;
+      try {
+        await api.updateTaskCategory(task.id, category?.id);
+        applyTaskCategoryMove(task.id, category);
+        toast.success(
+          t('Task #{id} moved to "{category}"', {
+            id: task.id,
+            category: category?.name ?? t("Uncategorized"),
+          }),
+        );
+      } catch (error) {
+        toast.error(t("Failed to move task: {error}", { error: (error as Error).message }));
+      }
+    },
+    [applyTaskCategoryMove],
+  );
+
+  const createGroupInline = React.useCallback(
+    async (name: string): Promise<boolean> => {
+      try {
+        const created = await api.createTaskCategory(name);
+        setViewMode("grouped");
+        setCollapsedGroups((prev) => {
+          const key = `cat:${created.id}`;
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+        toast.success(t("Category created"));
+        refreshCategoriesAndTasks();
+        return true;
+      } catch (error) {
+        toast.error(t("Failed to create category: {error}", { error: (error as Error).message }));
+        return false;
+      }
+    },
+    [refreshCategoriesAndTasks],
+  );
+
+  const renameGroupInline = React.useCallback(
+    async (categoryId: number, name: string): Promise<boolean> => {
+      try {
+        await api.renameTaskCategory(categoryId, name);
+        toast.success(t("Category updated"));
+        refreshCategoriesAndTasks();
+        return true;
+      } catch (error) {
+        toast.error(t("Failed to update category: {error}", { error: (error as Error).message }));
+        return false;
+      }
+    },
+    [refreshCategoriesAndTasks],
+  );
+
+  const deleteGroupInline = React.useCallback(
+    async (categoryId: number): Promise<boolean> => {
+      try {
+        await api.deleteTaskCategory(categoryId);
+        toast.success(t("Category deleted; its tasks moved to Uncategorized"));
+        refreshCategoriesAndTasks();
+        return true;
+      } catch (error) {
+        toast.error(t("Failed to delete category: {error}", { error: (error as Error).message }));
+        return false;
+      }
+    },
+    [refreshCategoriesAndTasks],
   );
 
   React.useEffect(() => {
@@ -943,6 +1071,41 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
+              <div
+                className="inline-flex items-center rounded-md border bg-muted/40 p-0.5"
+                role="group"
+                aria-label={t("Grouped")}
+              >
+                <button
+                  type="button"
+                  onClick={() => setViewMode("list")}
+                  aria-pressed={viewMode === "list"}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors",
+                    viewMode === "list"
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <ListIcon className="size-3.5" />
+                  {t("List")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("grouped")}
+                  aria-pressed={viewMode === "grouped"}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors",
+                    viewMode === "grouped"
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <FolderIcon className="size-3.5" />
+                  {t("Grouped")}
+                </button>
+              </div>
+              <NewGroupButton onCreate={createGroupInline} />
               <ConcurrencySettingsDialog />
               <CategoryManagementSheet
                 categories={categories}
@@ -1054,11 +1217,15 @@ export default function TasksPage() {
               </div>
             )}
 
-            {tasks.length === 0 ? (
+            {tasks.length === 0 && (viewMode !== "grouped" || categories.length === 0) ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {t("No tasks yet. Click \"New task\" at the top right to start.")}
               </div>
-            ) : filtered.length === 0 ? (
+            ) : viewMode === "list" && filtered.length === 0 ? (
+              <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
+                {t("No matching tasks.")}
+              </div>
+            ) : viewMode === "grouped" && taskGroups.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {t("No matching tasks.")}
               </div>
@@ -1105,34 +1272,82 @@ export default function TasksPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {paginated.map((task) => (
-                    <TaskRow
-                      key={task.id}
-                      task={task}
-                      nowSec={sortField === "duration" && task.status === "running" ? nowSec : 0}
-                      onOpen={openTaskDetail}
-                      onRequestDelete={setDeleteTarget}
-                      onRequestArchive={setArchiveTarget}
-                      onControl={controlTask}
-                      onRename={renameTask}
-                      onTogglePinned={toggleTaskPinned}
-                      selected={selectedIds.has(task.id)}
-                      onSelectedChange={toggleSelected}
-                    />
-                  ))}
+                  {viewMode === "grouped"
+                    ? taskGroups.map((group) => {
+                        const isCollapsed = collapsedGroups.has(group.key);
+                        return (
+                          <React.Fragment key={group.key}>
+                            <TaskGroupHeaderRow
+                              group={group}
+                              collapsed={isCollapsed}
+                              selectedIds={selectedIds}
+                              onToggleCollapse={toggleGroupCollapsed}
+                              onToggleSelectGroup={toggleSelectedMany}
+                              onRenameGroup={renameGroupInline}
+                              onDeleteGroup={deleteGroupInline}
+                            />
+                            {!isCollapsed &&
+                              (group.tasks.length > 0 ? (
+                                group.tasks.map((task) => (
+                                  <TaskRow
+                                    key={task.id}
+                                    task={task}
+                                    nowSec={sortField === "duration" && task.status === "running" ? nowSec : 0}
+                                    categories={categories}
+                                    hideCategoryBadge
+                                    onOpen={openTaskDetail}
+                                    onRequestDelete={setDeleteTarget}
+                                    onRequestArchive={setArchiveTarget}
+                                    onControl={controlTask}
+                                    onRename={renameTask}
+                                    onTogglePinned={toggleTaskPinned}
+                                    onMoveCategory={moveTaskToCategory}
+                                    selected={selectedIds.has(task.id)}
+                                    onSelectedChange={toggleSelected}
+                                  />
+                                ))
+                              ) : (
+                                <TableRow className="hover:bg-transparent">
+                                  <TableCell colSpan={7} className="py-3 pl-12 text-xs text-muted-foreground">
+                                    {t("No tasks in this group yet")}
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                          </React.Fragment>
+                        );
+                      })
+                    : paginated.map((task) => (
+                        <TaskRow
+                          key={task.id}
+                          task={task}
+                          nowSec={sortField === "duration" && task.status === "running" ? nowSec : 0}
+                          categories={categories}
+                          onOpen={openTaskDetail}
+                          onRequestDelete={setDeleteTarget}
+                          onRequestArchive={setArchiveTarget}
+                          onControl={controlTask}
+                          onRename={renameTask}
+                          onTogglePinned={toggleTaskPinned}
+                          onMoveCategory={moveTaskToCategory}
+                          selected={selectedIds.has(task.id)}
+                          onSelectedChange={toggleSelected}
+                        />
+                      ))}
                 </TableBody>
               </Table>
             )}
-            <TablePagination
-              page={page}
-              pageSize={pageSize}
-              total={filtered.length}
-              onPageChange={setPage}
-              onPageSizeChange={(nextPageSize) => {
-                setPageSize(nextPageSize);
-                setPage(1);
-              }}
-            />
+            {viewMode === "list" && (
+              <TablePagination
+                page={page}
+                pageSize={pageSize}
+                total={filtered.length}
+                onPageChange={setPage}
+                onPageSizeChange={(nextPageSize) => {
+                  setPageSize(nextPageSize);
+                  setPage(1);
+                }}
+              />
+            )}
           </CardContent>
         </Card>
         <DeleteTaskDialog
@@ -1335,23 +1550,29 @@ const LiveTaskDuration = React.memo(function LiveTaskDuration({
 const TaskRow = React.memo(function TaskRow({
   task,
   nowSec,
+  categories,
+  hideCategoryBadge = false,
   onOpen,
   onRequestDelete,
   onRequestArchive,
   onControl,
   onRename,
   onTogglePinned,
+  onMoveCategory,
   selected,
   onSelectedChange,
 }: {
   task: Task;
   nowSec: number;
+  categories: TaskCategory[];
+  hideCategoryBadge?: boolean;
   onOpen: (id: string) => void;
   onRequestDelete: (task: Task) => void;
   onRequestArchive: (task: Task) => void;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
+  onMoveCategory: (task: Task, category: TaskCategory | null) => Promise<void>;
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
@@ -1391,7 +1612,7 @@ const TaskRow = React.memo(function TaskRow({
             <code className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px]">
               #{task.id}
             </code>
-            {task.category_name && (
+            {!hideCategoryBadge && task.category_name && (
               <Badge variant="outline" className="h-5 max-w-28 shrink-0 truncate px-1.5 text-[10px] font-normal">
                 {task.category_name}
               </Badge>
@@ -1408,7 +1629,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell>
         <div className="flex flex-wrap items-center gap-1.5">
-          <StatusBadge domain="task" value={task.status} dot />
+          <StatusBadge domain="task" value={task.status} endReason={task.end_reason} dot />
           {task.in_flight && task.in_flight > 0 ? (
             <span
               className="inline-flex items-center gap-1 rounded-md bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-blue-600 dark:text-blue-400"
@@ -1496,6 +1717,36 @@ const TaskRow = React.memo(function TaskRow({
                 {pinned ? <PinOffIcon /> : <PinIcon />}
                 {pinned ? t("Unpin") : t("Pin")}
               </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <FolderInputIcon />
+                  {t("Move to group")}
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-52">
+                  <DropdownMenuItem
+                    onSelect={() => void onMoveCategory(task, null)}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <span className="truncate text-muted-foreground">{t("Uncategorized")}</span>
+                    {task.category_id == null && <CheckIcon className="size-3.5 shrink-0 text-primary" />}
+                  </DropdownMenuItem>
+                  {categories.length > 0 && <DropdownMenuSeparator />}
+                  {categories.length === 0 ? (
+                    <DropdownMenuItem disabled>{t("No groups yet")}</DropdownMenuItem>
+                  ) : (
+                    categories.map((category) => (
+                      <DropdownMenuItem
+                        key={category.id}
+                        onSelect={() => void onMoveCategory(task, category)}
+                        className="flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">{category.name}</span>
+                        {task.category_id === category.id && <CheckIcon className="size-3.5 shrink-0 text-primary" />}
+                      </DropdownMenuItem>
+                    ))
+                  )}
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
               <DropdownMenuItem
                 disabled={Boolean(archiveReason)}
                 title={archiveReason || undefined}
@@ -2680,7 +2931,7 @@ function SourceTaskPicker({
                     </p>
                     {task?.goal && <p className="text-muted-foreground truncate text-xs">{task.goal}</p>}
                   </div>
-                  {task && <StatusBadge domain="task" value={task.status} />}
+                  {task && <StatusBadge domain="task" value={task.status} endReason={task.end_reason} />}
                 </div>
               </ComboboxItem>
             );
@@ -2974,7 +3225,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
         </ItemDescription>
       </ItemContent>
       <ItemActions>
-        <StatusBadge domain="task" value={task.status} />
+        <StatusBadge domain="task" value={task.status} endReason={task.end_reason} />
       </ItemActions>
     </Item>
   );
@@ -3365,6 +3616,21 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner heartbeat (minutes); default 10, minimum 10 (matching the backend)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // dispatch a seed intent at creation so the worker starts without waiting for the first planner round; off by default, standard plan-then-execute
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // asset coverage feature; on by default. Off = no coverage computed/displayed, no scope accumulation, scope-related tools hidden (company links unaffected)
+  const [globalStopLoss, setGlobalStopLoss] = React.useState<{
+    seconds: number;
+    tokens: number;
+    minFindings: number;
+    minSeverity: string;
+    requireVerified: boolean;
+    action: "stop" | "pause";
+  }>({ seconds: 0, tokens: 0, minFindings: 1, minSeverity: "", requireVerified: false, action: "stop" });
+  const [slMode, setSlMode] = React.useState<"inherit" | "custom" | "disabled">("inherit");
+  const [slMinutes, setSlMinutes] = React.useState("30");
+  const [slTokensK, setSlTokensK] = React.useState("1500");
+  const [slMinFindings, setSlMinFindings] = React.useState("1");
+  const [slMinSeverity, setSlMinSeverity] = React.useState("any");
+  const [slRequireVerified, setSlRequireVerified] = React.useState(false);
+  const [slAction, setSlAction] = React.useState<"stop" | "pause">("stop");
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // task-level asset intercept rules (this task only, never entering the global table)
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
@@ -3398,6 +3664,28 @@ function CreateTaskSheet({
       .settings()
       .then((s) => {
         if (s.workers && s.workers > 0) setGlobalDefaultWorkers(s.workers);
+        const defSec = s.stop_loss_seconds ?? 0;
+        const defTok = s.stop_loss_tokens ?? 0;
+        const defMinF = Math.max(1, s.stop_loss_min_findings ?? 1);
+        const defMinS = s.stop_loss_min_severity ?? "";
+        const defVer = !!s.stop_loss_require_verified;
+        const defAct = s.stop_loss_action === "pause" ? "pause" : "stop";
+        setGlobalStopLoss({
+          seconds: defSec,
+          tokens: defTok,
+          minFindings: defMinF,
+          minSeverity: defMinS,
+          requireVerified: defVer,
+          action: defAct,
+        });
+        if (defSec > 0 || defTok > 0) {
+          setSlMinutes(String(Math.round(defSec / 60)));
+          setSlTokensK(String(Math.round(defTok / 1000)));
+          setSlMinFindings(String(defMinF));
+          setSlMinSeverity(defMinS || "any");
+          setSlRequireVerified(defVer);
+          setSlAction(defAct);
+        }
       })
       .catch(() => {});
   }, []);
@@ -3452,6 +3740,21 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
+      const slMinNum = Math.max(0, Math.floor(Number(slMinutes) || 0));
+      const slTokKNum = Math.max(0, Math.floor(Number(slTokensK) || 0));
+      const slOverrides =
+        slMode === "disabled"
+          ? { stopLossSeconds: 0, stopLossTokens: 0 }
+          : slMode === "custom"
+            ? {
+                stopLossSeconds: slMinNum > 0 ? Math.max(60, slMinNum * 60) : 0,
+                stopLossTokens: slTokKNum > 0 ? Math.max(50000, slTokKNum * 1000) : 0,
+                stopLossMinFindings: Math.max(1, Math.floor(Number(slMinFindings) || 1)),
+                stopLossMinSeverity: slMinSeverity === "any" ? "" : slMinSeverity,
+                stopLossRequireVerified: slRequireVerified,
+                stopLossAction: slAction,
+              }
+            : {};
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3467,6 +3770,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        ...slOverrides,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3490,6 +3794,7 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setSlMode("inherit");
       setInterceptRules([]);
       setCredentials([]);
       setUploadCount(0);
@@ -3862,6 +4167,115 @@ function CreateTaskSheet({
                       "On by default: tracks testing progress on the graph and automatically expands the task's asset scope. Turn off to disable coverage tracking and scope-tracking tools (linked company scope is unaffected).",
                     )}
                   </p>
+                </div>
+                <div className="grid gap-3 border-t pt-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <Label htmlFor="sl-mode" className="text-sm font-medium">
+                      {t("Result-based stop-loss")}
+                    </Label>
+                    <Select value={slMode} onValueChange={(v) => setSlMode(v as "inherit" | "custom" | "disabled")}>
+                      <SelectTrigger id="sl-mode" className="w-44">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="inherit">{t("Inherit global default")}</SelectItem>
+                        <SelectItem value="custom">{t("Custom for this task")}</SelectItem>
+                        <SelectItem value="disabled">{t("Disabled")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {slMode === "inherit" && (
+                    <p className="text-muted-foreground text-xs">
+                      {globalStopLoss.seconds > 0 || globalStopLoss.tokens > 0
+                        ? t("Global default: {minutes} min / {tokens}k tokens, min {findings} findings ({action}).", {
+                            minutes: Math.round(globalStopLoss.seconds / 60),
+                            tokens: Math.round(globalStopLoss.tokens / 1000),
+                            findings: globalStopLoss.minFindings,
+                            action: globalStopLoss.action === "pause" ? t("pause") : t("stop"),
+                          })
+                        : t("Global default is currently disabled (no stop-loss limit).")}
+                    </p>
+                  )}
+                  {slMode === "custom" && (
+                    <div className="grid grid-cols-2 gap-3 rounded-md border p-3">
+                      <div className="grid gap-1">
+                        <Label htmlFor="create-sl-min" className="text-xs">
+                          {t("Active minutes (0 = off)")}
+                        </Label>
+                        <Input
+                          id="create-sl-min"
+                          type="number"
+                          min={0}
+                          value={slMinutes}
+                          onChange={(e) => setSlMinutes(e.target.value)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="create-sl-tok" className="text-xs">
+                          {t("Token limit (k tokens)")}
+                        </Label>
+                        <Input
+                          id="create-sl-tok"
+                          type="number"
+                          min={0}
+                          step={50}
+                          value={slTokensK}
+                          onChange={(e) => setSlTokensK(e.target.value)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="create-sl-findings" className="text-xs">
+                          {t("Minimum findings")}
+                        </Label>
+                        <Input
+                          id="create-sl-findings"
+                          type="number"
+                          min={1}
+                          value={slMinFindings}
+                          onChange={(e) => setSlMinFindings(e.target.value)}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="create-sl-sev" className="text-xs">
+                          {t("Minimum severity")}
+                        </Label>
+                        <Select value={slMinSeverity} onValueChange={setSlMinSeverity}>
+                          <SelectTrigger id="create-sl-sev">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="any">{t("Any severity")}</SelectItem>
+                            <SelectItem value="low">{t("Low+")}</SelectItem>
+                            <SelectItem value="medium">{t("Medium+")}</SelectItem>
+                            <SelectItem value="high">{t("High+")}</SelectItem>
+                            <SelectItem value="critical">{t("Critical only")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="grid gap-1">
+                        <Label htmlFor="create-sl-action" className="text-xs">
+                          {t("Action on trigger")}
+                        </Label>
+                        <Select value={slAction} onValueChange={(v) => setSlAction(v === "pause" ? "pause" : "stop")}>
+                          <SelectTrigger id="create-sl-action">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="stop">{t("Stop task")}</SelectItem>
+                            <SelectItem value="pause">{t("Pause task")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <label htmlFor="create-sl-verified" className="flex items-end gap-2 pb-1 text-xs">
+                        <Switch
+                          id="create-sl-verified"
+                          checked={slRequireVerified}
+                          onCheckedChange={setSlRequireVerified}
+                        />
+                        {t("Verified/confirmed only")}
+                      </label>
+                    </div>
+                  )}
                 </div>
               </CollapsibleContent>
             </Collapsible>

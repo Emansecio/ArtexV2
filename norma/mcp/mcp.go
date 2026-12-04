@@ -8,11 +8,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -210,11 +216,47 @@ func (c *conn) writeLocked(v any) error {
 
 // --- client ---
 
+var mcpImageSeq atomic.Int64
+
 // Client is a connection to one MCP server.
 type Client struct {
-	server string
-	conn   *conn
-	closer io.Closer
+	server          string
+	conn            *conn
+	closer          io.Closer
+	mu              sync.RWMutex
+	instructions    string
+	protocolVersion string
+}
+
+// Instructions returns the server-provided MCP initialize.instructions text, if any.
+func (c *Client) Instructions() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	ins := c.instructions
+	c.mu.RUnlock()
+	return ins
+}
+
+// ProtocolVersion returns the negotiated MCP protocol version.
+func (c *Client) ProtocolVersion() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	v := c.protocolVersion
+	c.mu.RUnlock()
+	return v
+}
+
+// Ping sends an MCP JSON-RPC ping to verify the server subprocess is responsive.
+func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.conn == nil {
+		return fmt.Errorf("mcp: client closed")
+	}
+	_, err := c.conn.call(ctx, "ping", map[string]any{})
+	return err
 }
 
 type remoteTool struct {
@@ -222,20 +264,49 @@ type remoteTool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations *struct {
-		ReadOnlyHint bool `json:"readOnlyHint"`
+		ReadOnlyHint    bool `json:"readOnlyHint"`
+		IdempotentHint  bool `json:"idempotentHint"`
+		DestructiveHint bool `json:"destructiveHint"`
 	} `json:"annotations,omitempty"`
 }
 
-// initialize performs the MCP handshake.
+// initialize performs the MCP handshake, negotiating 2025-11-25 with fallback
+// to 2024-11-05 for older stdio servers.
 func (c *Client) initialize(ctx context.Context) error {
-	_, err := c.conn.call(ctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "norma", "version": "0.2"},
-	})
-	if err != nil {
+	versions := []string{"2025-11-25", "2024-11-05"}
+	var raw json.RawMessage
+	var err error
+	negotiatedVer := ""
+	for i, ver := range versions {
+		raw, err = c.conn.call(ctx, "initialize", map[string]any{
+			"protocolVersion": ver,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "norma", "version": "0.2"},
+		})
+		if err == nil {
+			negotiatedVer = ver
+			break
+		}
+		if i+1 < len(versions) && strings.Contains(strings.ToLower(err.Error()), "protocol") {
+			continue
+		}
 		return err
 	}
+	var initRes struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Instructions    string `json:"instructions"`
+	}
+	c.mu.Lock()
+	c.protocolVersion = negotiatedVer
+	if json.Unmarshal(raw, &initRes) == nil {
+		if initRes.ProtocolVersion != "" {
+			c.protocolVersion = initRes.ProtocolVersion
+		}
+		if initRes.Instructions != "" {
+			c.instructions = normalizeMCPInstructions(initRes.Instructions, 500)
+		}
+	}
+	c.mu.Unlock()
 	return c.conn.notify("notifications/initialized", map[string]any{})
 }
 
@@ -283,6 +354,9 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 	// The stdio transport multiplexes concurrent JSON-RPC IDs, so a tool
 	// declaring readOnlyHint may run in parallel like the HTTP/SSE clients do.
 	readOnly := rt.Annotations != nil && rt.Annotations.ReadOnlyHint
+	idempotent := rt.Annotations != nil && rt.Annotations.IdempotentHint
+	destructive := rt.Annotations != nil && rt.Annotations.DestructiveHint
+	concurrent := readOnly || os.Getenv("ARTEX_MCP_CONCURRENT") == "1"
 	spec := tool.Spec{
 		Name:        full,
 		Description: rt.Description,
@@ -302,25 +376,50 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 			if err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
-			text, isErr, err := formatMCPToolResult(raw)
+			outDir := ""
+			if tc != nil {
+				outDir = tc.OutputDir
+			}
+			text, isErr, err := formatMCPToolResultWithDir(raw, outDir)
 			if err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: isErr}, nil
+			// Harness capOutput enforces CaptureOnce + untrusted framing downstream after wrappers inspect full output.
+			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(text)}, IsError: isErr}, nil
 		},
 	}
 	if readOnly {
 		spec.ReadOnly = func(json.RawMessage) bool { return true }
+	}
+	if concurrent {
 		spec.Concurrent = func(json.RawMessage) bool { return true }
 	}
-	return tool.Build(spec)
+	built := tool.Build(spec)
+	if idempotent || destructive {
+		return annotatedMCPTool{CoreTool: built, idempotent: idempotent, destructive: destructive}
+	}
+	return built
 }
 
+type annotatedMCPTool struct {
+	tool.CoreTool
+	idempotent  bool
+	destructive bool
+}
+
+func (t annotatedMCPTool) IsIdempotent() bool  { return t.idempotent }
+func (t annotatedMCPTool) IsDestructive() bool { return t.destructive }
+
 func formatMCPToolResult(raw json.RawMessage) (string, bool, error) {
+	return formatMCPToolResultWithDir(raw, "")
+}
+
+func formatMCPToolResultWithDir(raw json.RawMessage, outputDir string) (string, bool, error) {
 	var res struct {
 		Content []struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
+			Data        string `json:"data"`
 			MimeType    string `json:"mimeType"`
 			URI         string `json:"uri"`
 			Name        string `json:"name"`
@@ -345,7 +444,13 @@ func formatMCPToolResult(raw json.RawMessage) (string, bool, error) {
 		case "", "text":
 			part = blk.Text
 		case "image":
-			if blk.MimeType != "" {
+			if saved := saveMCPImage(outputDir, blk.MimeType, blk.Data); saved != "" {
+				if blk.MimeType != "" {
+					part = fmt.Sprintf("[image: %s saved to %s]", blk.MimeType, saved)
+				} else {
+					part = fmt.Sprintf("[image saved to %s]", saved)
+				}
+			} else if blk.MimeType != "" {
 				part = fmt.Sprintf("[image: %s]", blk.MimeType)
 			} else {
 				part = "[image]"
@@ -396,13 +501,65 @@ func formatMCPToolResult(raw json.RawMessage) (string, bool, error) {
 		}
 		sb.WriteString(part)
 	}
-	if sb.Len() == 0 {
-		trimmed := bytes.TrimSpace(res.StructuredContent)
-		if len(trimmed) > 0 && string(trimmed) != "null" {
+	trimmed := bytes.TrimSpace(res.StructuredContent)
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		if sb.Len() == 0 {
+			sb.Write(trimmed)
+		} else if string(trimmed) != strings.TrimSpace(sb.String()) {
+			sb.WriteString("\n\n[structuredContent]\n")
 			sb.Write(trimmed)
 		}
 	}
 	return sb.String(), res.IsError, nil
+}
+
+func normalizeMCPInstructions(raw string, maxChars int) string {
+	clean := strings.Join(strings.Fields(raw), " ")
+	if clean == "" || maxChars <= 0 {
+		return clean
+	}
+	n := 0
+	for idx := range clean {
+		if n == maxChars {
+			return clean[:idx] + "..."
+		}
+		n++
+	}
+	return clean
+}
+
+func saveMCPImage(outputDir, mimeType, b64 string) string {
+	if outputDir == "" || b64 == "" || len(b64) > 12<<20 {
+		return ""
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	abs, err := filepath.Abs(outputDir)
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return ""
+	}
+	ext := "bin"
+	lowMime := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.Contains(lowMime, "png"):
+		ext = "png"
+	case strings.Contains(lowMime, "jpeg"), strings.Contains(lowMime, "jpg"):
+		ext = "jpg"
+	case strings.Contains(lowMime, "webp"):
+		ext = "webp"
+	case strings.Contains(lowMime, "gif"):
+		ext = "gif"
+	}
+	path := filepath.Join(abs, fmt.Sprintf("mcp-img-%d-%d.%s", time.Now().Unix(), mcpImageSeq.Add(1), ext))
+	if !utf8.ValidString(path) || os.WriteFile(path, data, 0o600) != nil {
+		return ""
+	}
+	return path
 }
 
 // Alive reports whether the underlying transport connection is still open.

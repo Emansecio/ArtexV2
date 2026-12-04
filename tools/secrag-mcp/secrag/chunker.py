@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 
 from .storage import extract_cves, extract_mitre_ids
+from .versions import normalize_ecosystem
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 FENCE_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+|>\s*)*(`{3,}|~{3,})(.*)$")
@@ -26,8 +27,8 @@ def _parse_fence_line(line: str) -> Optional[tuple[str, int, str]]:
     seq = fm.group(1)
     return seq[0], len(seq), fm.group(2).strip()
 
-TARGET_CHUNK_CHARS = 1500
-MAX_CHUNK_CHARS = 2200
+TARGET_CHUNK_CHARS = 1400
+MAX_CHUNK_CHARS = 1900
 MAX_SECTION_CHARS = 14000
 
 
@@ -43,6 +44,136 @@ def strip_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     except Exception:
         pass
     return {}, body
+
+
+_BOILERPLATE_LINE_RES = (
+    re.compile(r"^\s*\{\{#include\b.*\}\}\s*$"),
+    re.compile(r"^\s*>?\s*\*?No vulnerability information available\.?\*?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*>?\s*\*?No official summary provided by the program\.?\*?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*No DoS/Break techniques documented\.?\s*$", re.IGNORECASE),
+)
+_URL_RE = re.compile(r"https?://\S+")
+_MD_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
+_LINK_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[|https?://)")
+
+
+def _strip_boilerplate_lines(text: str) -> str:
+    kept = [
+        ln
+        for ln in text.splitlines()
+        if not any(rx.match(ln) for rx in _BOILERPLATE_LINE_RES)
+    ]
+    return "\n".join(kept).strip()
+
+
+def _split_oversized_block(blk: str, hard_max: int) -> list[str]:
+    """Split an oversized block cleanly, re-closing/re-opening fenced code blocks and wrapping long lines."""
+    lines = blk.splitlines()
+    if not lines:
+        return []
+    open_fence = _parse_fence_line(lines[0])
+    is_fenced = bool(open_fence and (open_fence[0] != "`" or "`" not in open_fence[2]))
+    if is_fenced:
+        open_line = lines[0]
+        fchar, flen, _ = open_fence
+        close_fence = _parse_fence_line(lines[-1]) if len(lines) > 1 else None
+        if close_fence and close_fence[0] == fchar and close_fence[1] >= flen and close_fence[2] == "":
+            close_line = lines[-1]
+            inner_lines = lines[1:-1]
+        else:
+            close_line = fchar * flen
+            inner_lines = lines[1:]
+        line_budget = max(200, hard_max - len(open_line) - len(close_line) - 2)
+    else:
+        open_line = ""
+        close_line = ""
+        inner_lines = lines
+        line_budget = max(200, hard_max)
+
+    wrapped_lines: list[str] = []
+    for ln in inner_lines:
+        if len(ln) <= line_budget:
+            wrapped_lines.append(ln)
+        else:
+            for pos in range(0, len(ln), line_budget):
+                wrapped_lines.append(ln[pos : pos + line_budget])
+
+    if not wrapped_lines:
+        return []
+
+    pieces: list[str] = []
+    sub_lines: list[str] = []
+    sub_len = 0
+    for ln in wrapped_lines:
+        add_len = len(ln) + (1 if sub_lines else 0)
+        if sub_lines and sub_len + add_len > line_budget:
+            body = "\n".join(sub_lines).strip("\n")
+            if body.strip():
+                pieces.append(f"{open_line}\n{body}\n{close_line}" if is_fenced else body)
+            sub_lines = [ln]
+            sub_len = len(ln)
+        else:
+            sub_lines.append(ln)
+            sub_len += add_len
+    if sub_lines:
+        body = "\n".join(sub_lines).strip("\n")
+        if body.strip():
+            pieces.append(f"{open_line}\n{body}\n{close_line}" if is_fenced else body)
+    return pieces
+
+
+def is_non_english_text(text: str) -> bool:
+    """Return True when natural-language prose is predominantly non-ASCII/non-English."""
+    if not text:
+        return False
+    prose_lines: list[str] = []
+    in_fence = False
+    fchar = ""
+    flen = 0
+    for ln in text.splitlines():
+        fence = _parse_fence_line(ln)
+        if fence:
+            m, l, info = fence
+            if not in_fence and (m != "`" or "`" not in info):
+                in_fence, fchar, flen = True, m, l
+                continue
+            elif in_fence and m == fchar and l >= flen and info == "":
+                in_fence = False
+                continue
+        if not in_fence:
+            prose_lines.append(ln)
+    prose = _URL_RE.sub(" ", "\n".join(prose_lines))
+    alpha = 0
+    non_ascii = 0
+    for ch in prose:
+        if ch.isalpha():
+            alpha += 1
+            if ord(ch) > 127:
+                non_ascii += 1
+    return alpha >= 40 and (non_ascii / alpha) > 0.15
+
+
+def is_link_farm(text: str) -> bool:
+    """Return True for pure link/course roundups lacking technical prose or code blocks."""
+    if not text:
+        return False
+    for ln in text.splitlines():
+        fence = _parse_fence_line(ln)
+        if fence and (fence[0] != "`" or "`" not in fence[2]):
+            return False
+    urls = _URL_RE.findall(text)
+    md_links = _MD_LINK_RE.findall(text)
+    if len(urls) < 3 and len(md_links) < 3:
+        return False
+    compact_len = max(1, len(re.sub(r"\s+", "", text)))
+    link_chars = sum(len(u) for u in urls)
+    if (link_chars / compact_len) > 0.55:
+        return True
+    body_lines = [ln for ln in text.splitlines() if ln.strip() and not HEADING_RE.match(ln)]
+    if not body_lines:
+        return False
+    link_list_lines = sum(1 for ln in body_lines if _LINK_LIST_LINE_RE.match(ln))
+    return (link_list_lines / len(body_lines)) > 0.60
 
 
 def _split_section_to_chunks(content: str, target: int = TARGET_CHUNK_CHARS, hard_max: int = MAX_CHUNK_CHARS) -> list[str]:
@@ -107,25 +238,22 @@ def _split_section_to_chunks(content: str, target: int = TARGET_CHUNK_CHARS, har
                 chunks.append("\n\n".join(buf))
                 buf = []
                 buf_len = 0
-            # Split oversized single block cleanly on line boundaries.
-            sub_lines: list[str] = []
-            sub_len = 0
-            for ln in blk.splitlines():
-                if sub_len + len(ln) + 1 > hard_max and sub_lines:
-                    chunks.append("\n".join(sub_lines))
-                    sub_lines = [ln]
-                    sub_len = len(ln)
-                else:
-                    sub_lines.append(ln)
-                    sub_len += len(ln) + 1
-            if sub_lines:
-                chunks.append("\n".join(sub_lines))
+            chunks.extend(_split_oversized_block(blk, hard_max))
             continue
 
         if buf and buf_len + len(blk) + 2 > target:
             chunks.append("\n\n".join(buf))
-            # Keep last short paragraph as light overlap if non-code and small
-            if len(buf[-1]) <= 220 and not buf[-1].startswith("```"):
+            # Keep last short paragraph as light overlap if non-code and within hard_max
+            prev_first_line = buf[-1].splitlines()[0] if buf[-1] else ""
+            is_code_or_quote = (
+                _parse_fence_line(prev_first_line) is not None
+                or prev_first_line.lstrip().startswith(">")
+            )
+            if (
+                len(buf[-1]) <= 220
+                and not is_code_or_quote
+                and len(buf[-1]) + len(blk) + 2 <= hard_max
+            ):
                 buf = [buf[-1], blk]
                 buf_len = len(buf[0]) + len(blk) + 2
             else:
@@ -146,13 +274,14 @@ def chunk_markdown(
     doc_title: str,
     root_breadcrumb: str = "",
     min_section_chars: int = 25,
+    min_body_chars: int = 0,
 ) -> list[tuple[str, str, str, list[str]]]:
     """Parse Markdown into heading-aware sections and code-safe chunks.
 
     Returns list of (heading, breadcrumb, section_content, [chunk_texts]).
     """
     _, body = strip_frontmatter(text)
-    body = body.strip()
+    body = _strip_boilerplate_lines(body)
     if not body:
         return []
 
@@ -214,12 +343,13 @@ def chunk_markdown(
 
     out: list[tuple[str, str, str, list[str]]] = []
     for heading, breadcrumb, lines in sections_raw:
-        sec_text = "\n".join(lines).strip()
-        if len(sec_text) < min_section_chars:
+        sec_text = "\n".join(lines).strip()[:MAX_SECTION_CHARS]
+        body_text = "\n".join(ln for ln in sec_text.splitlines() if not HEADING_RE.match(ln)).strip()
+        if not body_text or len(sec_text) < min_section_chars or len(body_text) < min_body_chars:
             continue
         chunks = _split_section_to_chunks(sec_text)
         if chunks:
-            out.append((heading, breadcrumb, sec_text[:MAX_SECTION_CHARS], chunks))
+            out.append((heading, breadcrumb, sec_text, chunks))
     return out
 
 
@@ -257,7 +387,7 @@ _CATEGORY_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "mobile",
-        _tok_re("mobile", "android", "ios", "apk", "ipa", "mastg", "frida", "webview"),
+        _tok_re("mobile", "android", "ios", "apk", "ipa", "mastg", "maswe", "frida", "webview"),
     ),
     (
         "api",
@@ -309,7 +439,9 @@ def infer_category_from_path(source: str, rel_path: str) -> str:
     p = rel_path.lower().replace("\\", "/")
     if source in ("hacktricks-cloud", "hacking-the-cloud"):
         return "cloud"
-    if source in ("cisa-kev", "cvelist-v5", "trickest-cve", "ghsa-advisories"):
+    if source == "api-security":
+        return "api"
+    if source in ("cisa-kev", "cvelist-v5", "trickest-cve", "ghsa-advisories", "osv-advisories"):
         return "cve"
     if source in ("hackerone-disclosed", "bugbounty-writeups"):
         return "writeups"
@@ -327,21 +459,17 @@ def infer_category_from_path(source: str, rel_path: str) -> str:
         return "privesc"
     if source in ("wadcoms",):
         return "ad"
-    if source in ("bugbounty-writeups",):
-        return "writeups"
-    if source in ("exploitdb",):
-        return "exploits"
     if source in ("primus-seed",):
         return "threat-intel"
-    if source in ("sigma-rules",):
-        return "detection"
-    if source in ("poc-in-github",):
-        return "exploits"
 
     norm = _NORM_SEP_RE.sub("-", p)
     for category, pattern in _CATEGORY_RULES:
         if pattern.search(norm):
             return category
+    if source in ("assetnote-research", "portswigger-research"):
+        return "web"
+    if source == "oauth-auth":
+        return "api"
     return "general"
 
 
@@ -569,6 +697,7 @@ def parse_cve_v5_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str,
         return None
 
     affected_strs: list[str] = []
+    raw_affected_pkgs: list[tuple[str, str, str, str, str]] = []
     for aff in (cna.get("affected") or [])[:6]:
         if not isinstance(aff, dict):
             continue
@@ -576,6 +705,33 @@ def parse_cve_v5_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str,
         product = str(aff.get("product", "") or "").strip()
         if vendor or product:
             affected_strs.append(f"{vendor} {product}".strip())
+        pkg_name = str(aff.get("packageName") or product or "").strip()
+        if not pkg_name or pkg_name.lower() in ("n/a", "unspecified", "unknown"):
+            continue
+        eco = normalize_ecosystem(str(aff.get("collectionURL") or "")) or "cna"
+        for ver_obj in (aff.get("versions") or [])[:6]:
+            if not isinstance(ver_obj, dict):
+                continue
+            if str(ver_obj.get("status") or "").strip().lower() != "affected":
+                continue
+            intro = str(ver_obj.get("version") or "").strip()
+            fix = str(ver_obj.get("lessThan") or "").strip()
+            last_aff = str(ver_obj.get("lessThanOrEqual") or "").strip()
+            if intro.lower() in ("n/a", "unspecified", "unknown", "*"):
+                intro = "0"
+            # Single-version CVE v5 entries (no lessThan/lessThanOrEqual and a
+            # concrete version without range operators) represent an exact
+            # affected version rather than an unbounded [version, +inf) range.
+            if (
+                not fix
+                and not last_aff
+                and intro
+                and intro != "0"
+                and not any(op in intro for op in (",", "<", ">", "=", "*"))
+            ):
+                last_aff = intro
+            if fix or last_aff or (intro and intro != "0"):
+                raw_affected_pkgs.append((eco, pkg_name, intro, fix, last_aff))
 
     def _extract_cwes(problem_types: Any) -> list[str]:
         found: list[str] = []
@@ -650,6 +806,11 @@ def parse_cve_v5_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str,
         cvss_float = 0.0
     is_high_signal = cvss_float >= 7.0 or severity in ("high", "critical")
 
+    package_entries = [
+        (cve_id, cve_id, eco, pkg_name, intro, fix, last_aff, severity, summary[:240])
+        for eco, pkg_name, intro, fix, last_aff in raw_affected_pkgs
+    ] or None
+
     return {
         "title": heading[:240],
         "category": "cve",
@@ -659,6 +820,7 @@ def parse_cve_v5_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str,
         "full_text": body,
         "sections": [(heading, f"CVEListV5 > {cve_id}", body, _split_section_to_chunks(body))],
         "cve_entries": [(cve_id, severity, False, summary)],
+        "package_entries": package_entries,
         "cvss_float": cvss_float,
         "is_high_signal": is_high_signal,
     }
@@ -840,7 +1002,7 @@ def parse_hackerone_report_md(raw_md: str, rel_path: str) -> Optional[dict[str, 
     root_bc = " > ".join(
         p for p in ["HackerOne Disclosed", weakness or program or "Report", title[:90]] if p
     )
-    sections = chunk_markdown(cleaned[:45_000], doc_title=title[:200], root_breadcrumb=root_bc)
+    sections = chunk_markdown(cleaned[:45_000], doc_title=title[:200], root_breadcrumb=root_bc, min_body_chars=60)
     if not sections:
         return None
 
@@ -848,7 +1010,7 @@ def parse_hackerone_report_md(raw_md: str, rel_path: str) -> Optional[dict[str, 
     is_high_signal = (
         severity_low in ("critical", "high")
         or has_bounty
-        or len(cleaned) >= 1200
+        or (severity_low == "medium" and len(cleaned) >= 1200)
     )
     tags = list(
         dict.fromkeys(
@@ -874,8 +1036,17 @@ def parse_hackerone_report_md(raw_md: str, rel_path: str) -> Optional[dict[str, 
     }
 
 
+_TRICKEST_FEED_BLOCKLIST = (
+    "fkie-cad/nvd-json-data-feeds",
+    "w4zu/debian_security",
+    "cveproject/cvelist",
+    "trickest/cve",
+    "nomi-sec/poc-in-github",
+)
+
+
 def parse_trickest_cve_md(raw_md: str, rel_path: str) -> Optional[dict[str, Any]]:
-    """Parse one Trickest CVE Markdown file, keeping only CVEs with PoC or HackerOne references."""
+    """Parse one Trickest CVE Markdown file, keeping only CVEs with real PoC or HackerOne references."""
     if not raw_md:
         return None
     # Only index Trickest entries that add concrete PoC / HackerOne signal beyond bare CVEListV5.
@@ -891,16 +1062,22 @@ def parse_trickest_cve_md(raw_md: str, rel_path: str) -> Optional[dict[str, Any]
         return None
     cve_id = cves[0]
 
-    # Cap noisy mega-lists of 200+ duplicate GitHub forks
+    # Filter metadata-feed mirrors and cap noisy mega-lists of 200+ duplicate GitHub forks
     poc_lines: list[str] = []
     github_count = 0
     for ln in cleaned.splitlines():
-        if "https://github.com/" in ln and ln.lstrip().startswith("-"):
+        ln_low = ln.lower()
+        if "https://github.com/" in ln_low and ln.lstrip().startswith("-"):
+            if any(b in ln_low for b in _TRICKEST_FEED_BLOCKLIST):
+                continue
             github_count += 1
             if github_count > 12:
                 continue
         poc_lines.append(ln)
     body = "\n".join(poc_lines).strip()[:16_000]
+    body_low = body.lower()
+    if github_count == 0 and "hackerone.com/reports/" not in body_low and "exploit-db.com/" not in body_low:
+        return None
     if len(body) < 80:
         return None
 
@@ -918,12 +1095,25 @@ def parse_trickest_cve_md(raw_md: str, rel_path: str) -> Optional[dict[str, Any]
     }
 
 
-def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, Any]]:
-    """Parse one GitHub Security Advisory (OSV JSON) from github/advisory-database."""
+def _parse_osv_record(
+    data: dict[str, Any],
+    *,
+    allowed_prefixes: Optional[tuple[str, ...]] = None,
+    skip_prefixes: tuple[str, ...] = (),
+    url_builder: Optional[Callable[[str, list[str]], str]] = None,
+    breadcrumb_prefix: str = "OSV",
+    base_tag: str = "osv",
+    index_advisory_id: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Parse one OSV JSON advisory record into secrag document/cve/package payloads."""
     if not isinstance(data, dict):
         return None
-    ghsa_id = str(data.get("id") or "").strip().upper()
-    if not ghsa_id.startswith("GHSA-"):
+    adv_id = str(data.get("id") or "").strip().upper()
+    if not adv_id:
+        return None
+    if allowed_prefixes and not adv_id.startswith(allowed_prefixes):
+        return None
+    if skip_prefixes and adv_id.startswith(skip_prefixes):
         return None
     if data.get("withdrawn"):
         return None
@@ -934,7 +1124,7 @@ def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, A
         return None
 
     aliases = [str(a).strip().upper() for a in (data.get("aliases") or []) if isinstance(a, str)]
-    cves = [a for a in aliases if a.startswith("CVE-")]
+    cves = list(dict.fromkeys(a for a in aliases if a.startswith("CVE-")))
     if not cves:
         cves = extract_cves(summary + "\n" + details)
 
@@ -947,6 +1137,8 @@ def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, A
     pkgs: list[str] = []
     ecosystems: list[str] = []
     affected_lines: list[str] = []
+    package_entries: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    primary_cve = cves[0] if cves else ""
     for aff in (data.get("affected") or [])[:8]:
         if not isinstance(aff, dict):
             continue
@@ -960,17 +1152,48 @@ def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, A
         if name not in pkgs:
             pkgs.append(name)
         ver_parts: list[str] = []
+        eco_norm = normalize_ecosystem(eco)
+        pkg_intervals: list[tuple[str, str, str]] = []
         for rng in (aff.get("ranges") or [])[:4]:
             if not isinstance(rng, dict):
                 continue
+            if str(rng.get("type") or "").upper() == "GIT":
+                continue
+            cur_intro = ""
+            has_open = False
             for ev in rng.get("events") or []:
                 if isinstance(ev, dict):
-                    if ev.get("introduced"):
-                        ver_parts.append(f">={ev['introduced']}")
+                    if ev.get("introduced") is not None:
+                        intro_v = str(ev["introduced"]).strip()
+                        if intro_v:
+                            ver_parts.append(f">={intro_v}")
+                            if has_open and cur_intro:
+                                pkg_intervals.append((cur_intro, "", ""))
+                            cur_intro = intro_v
+                            has_open = True
                     if ev.get("fixed"):
-                        ver_parts.append(f"fixed:{ev['fixed']}")
+                        fix_v = str(ev["fixed"]).strip()
+                        ver_parts.append(f"fixed:{fix_v}")
+                        pkg_intervals.append((cur_intro or "0", fix_v, ""))
+                        cur_intro = ""
+                        has_open = False
                     if ev.get("last_affected"):
-                        ver_parts.append(f"<={ev['last_affected']}")
+                        last_v = str(ev["last_affected"]).strip()
+                        ver_parts.append(f"<={last_v}")
+                        pkg_intervals.append((cur_intro or "0", "", last_v))
+                        cur_intro = ""
+                        has_open = False
+            if has_open and cur_intro:
+                pkg_intervals.append((cur_intro, "", ""))
+        if pkg_intervals:
+            for intro_v, fix_v, last_v in pkg_intervals:
+                package_entries.append(
+                    (adv_id, primary_cve, eco_norm, name, intro_v, fix_v, last_v, severity, summary[:240])
+                )
+        else:
+            package_entries.append(
+                (adv_id, primary_cve, eco_norm, name, "", "", "", severity, summary[:240])
+            )
         affected_lines.append(f"- `{eco}:{name}` ({', '.join(ver_parts[:6])})" if ver_parts else f"- `{eco}:{name}`")
 
     refs = [
@@ -978,7 +1201,7 @@ def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, A
         for r in (data.get("references") or [])[:6]
         if isinstance(r, dict) and r.get("url")
     ]
-    heading = f"{ghsa_id}" + (f" ({cves[0]})" if cves else "") + (f": {summary}" if summary else "")
+    heading = f"{adv_id}" + (f" ({cves[0]})" if cves else "") + (f": {summary}" if summary else "")
     body_lines = [
         f"# {heading}",
         f"Severity: {severity or 'unknown'}" + (f" | CWE: {', '.join(cwes[:4])}" if cwes else ""),
@@ -992,24 +1215,53 @@ def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, A
     body = "\n".join(body_lines).strip()
 
     eco_label = ecosystems[0] if ecosystems else "ecosystem"
-    bc = f"GHSA > {eco_label} > {pkgs[0] if pkgs else ghsa_id} ({ghsa_id})"
+    bc = f"{breadcrumb_prefix} > {eco_label} > {pkgs[0] if pkgs else adv_id} ({adv_id})"
     is_high_signal = severity in ("high", "critical")
+    cve_ids_for_index = list(cves[:5])
+    if index_advisory_id and adv_id not in cve_ids_for_index:
+        cve_ids_for_index.append(adv_id)
     cve_entries = [
-        (c, severity, False, f"[{ghsa_id} / {eco_label} {', '.join(pkgs[:2])}] {summary[:200]}")
-        for c in cves[:5]
+        (c, severity, False, f"[{adv_id} / {eco_label} {', '.join(pkgs[:2])}] {summary[:200]}")
+        for c in cve_ids_for_index
     ] or None
+    doc_url = url_builder(adv_id, refs) if url_builder else (refs[0] if refs else f"https://osv.dev/vulnerability/{adv_id}")
 
     return {
         "title": heading[:240],
         "category": "cve",
-        "tags": list(dict.fromkeys(["ghsa", severity, *ecosystems[:3], *pkgs[:3], *cwes[:3]])),
+        "tags": list(dict.fromkeys([base_tag, severity, *ecosystems[:3], *pkgs[:3], *cwes[:3]])),
         "cves": cves,
-        "url": f"https://github.com/advisories/{ghsa_id}",
+        "url": doc_url,
         "full_text": body,
         "sections": [(heading[:140], bc, body, _split_section_to_chunks(body))],
         "cve_entries": cve_entries,
+        "package_entries": package_entries or None,
         "is_high_signal": is_high_signal,
     }
+
+
+def parse_ghsa_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, Any]]:
+    """Parse one GitHub Security Advisory (OSV JSON) from github/advisory-database."""
+    return _parse_osv_record(
+        data,
+        allowed_prefixes=("GHSA-",),
+        url_builder=lambda adv_id, _refs: f"https://github.com/advisories/{adv_id}",
+        breadcrumb_prefix="GHSA",
+        base_tag="ghsa",
+        index_advisory_id=False,
+    )
+
+
+def parse_osv_json(data: dict[str, Any], rel_path: str) -> Optional[dict[str, Any]]:
+    """Parse one non-GHSA, non-MAL native OSV JSON advisory record."""
+    return _parse_osv_record(
+        data,
+        skip_prefixes=("GHSA-", "MAL-"),
+        url_builder=lambda adv_id, refs: f"https://osv.dev/vulnerability/{adv_id}",
+        breadcrumb_prefix="OSV",
+        base_tag="osv",
+        index_advisory_id=True,
+    )
 
 
 def parse_semgrep_yaml(raw_yaml: str, rel_path: str) -> Optional[dict[str, Any]]:

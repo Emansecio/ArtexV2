@@ -51,7 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         terminateProcess(proc)
     }
 
-    private let appDir = "/Users/thiagomacbookpro/ArtexV2"
+    private let appDir = ProcessInfo.processInfo.environment["ARTEX_HOME"] ?? "\(NSHomeDirectory())/ArtexV2"
     private let serverAddr = "127.0.0.1:8797"
     private let proxyAddr = "127.0.0.1:8798"
     private var baseURL: URL { URL(string: "http://\(serverAddr)/")! }

@@ -64,10 +64,12 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 		return err
 	}
 	updateMCPHealthImmediate(s.m.pg, m.ID, true, "")
-	tools := make([]db.MCPTool, 0, len(ts))
-	for _, t := range ts {
-		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
+	if ip, ok := cl.(interface{ Instructions() string }); ok {
+		if ins := ip.Instructions(); ins != "" {
+			_ = s.m.pg.UpdateMCPInstructions(m.ID, ins)
+		}
 	}
+	tools := extractDBMCPTools(ts)
 	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
 		return err
 	}
@@ -76,9 +78,8 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 }
 
 // discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run). Runs sequentially in one
-// goroutine so we never spawn many stdio servers at once, and never blocks
-// startup. Best-effort: a failure leaves the cache empty to retry next start.
+// yet (notably the seeded browser MCP on first run), and then pre-warms enabled
+// MCP servers in the runtime pool so the first agent turn avoids cold-start lag.
 func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return
@@ -100,5 +101,8 @@ func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
 			log.Printf("[mcp] startup auto-discovery of %s failed: %v", m.Name, err)
 		}
 		cancel()
+	}
+	if s.mcpPool != nil && (ctx == nil || ctx.Err() == nil) {
+		s.mcpPool.PrewarmEnabled(ctx, servers, s.execPriv)
 	}
 }

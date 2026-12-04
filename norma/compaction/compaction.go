@@ -72,8 +72,14 @@ type Config struct {
 	// OnMicroSpill is invoked once per MicroCompact pass that wrote at least one
 	// spill file in MicroSpillDir (e.g. to grant executor read permissions).
 	OnMicroSpill func(dir string)
+	// OnCompact is invoked whenever MicroCompact ("micro") or AutoCompact
+	// ("auto"/"reactive") drops or summarizes prior tool results from the active API context.
+	OnCompact func(kind string)
 	// ExtraCompactableTools registers additional tool names eligible for MicroCompact.
 	ExtraCompactableTools []string
+	// CompactableMCPFunc decides whether an MCP tool (mcp__server__tool) not listed
+	// in ExtraCompactableTools is read-only / safe to clear in MicroCompact.
+	CompactableMCPFunc func(name string) bool
 	// CustomSummaryPrompt optionally overrides the default AutoCompact summary prompt.
 	CustomSummaryPrompt string
 	// SummaryMaxTokens optionally caps the summary output tokens and summary reservation.
@@ -157,22 +163,36 @@ func (c *Compactor) isCompactableTool(name string) bool {
 	return compactableTools[name]
 }
 
-// isCompactableUse resolves the effective tool name for a tool_use block:
-// deferred built-ins and MCP tools invoked through ExecuteExtraTool report
-// their inner tool_name, and MCP results (mcp__server__tool) are always
-// re-fetchable read payloads, so they are compactable by construction.
-func (c *Compactor) isCompactableUse(b llm.ContentBlock) bool {
-	name := b.Name
-	if name == "ExecuteExtraTool" {
+// resolveUseToolName returns the effective tool name for a tool_use block,
+// unwrapping ExecuteExtraTool to its inner tool_name.
+func resolveUseToolName(b llm.ContentBlock) string {
+	if b.Name == "ExecuteExtraTool" {
 		var in struct {
 			ToolName string `json:"tool_name"`
 		}
 		if err := json.Unmarshal(b.Input, &in); err != nil || in.ToolName == "" {
-			return false
+			return ""
 		}
-		name = in.ToolName
+		return in.ToolName
 	}
-	return c.isCompactableTool(name) || strings.HasPrefix(name, "mcp__")
+	return b.Name
+}
+
+// isCompactableUse resolves whether a tool_use block's result is safe for
+// MicroCompact: built-in/registered compactable tools plus MCP tools explicitly
+// reported read-only by CompactableMCPFunc.
+func (c *Compactor) isCompactableUse(b llm.ContentBlock) bool {
+	name := resolveUseToolName(b)
+	if name == "" {
+		return false
+	}
+	if c.isCompactableTool(name) {
+		return true
+	}
+	if strings.HasPrefix(name, "mcp__") && c.cfg.CompactableMCPFunc != nil {
+		return c.cfg.CompactableMCPFunc(name)
+	}
+	return false
 }
 
 // --- threshold math ---
@@ -282,28 +302,43 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	if !overRatio && !overStale && !needAuto && !needSpec {
 		return msgs
 	}
+	preAuto := msgs
+	origTok := tok
+	microChanged := false
 	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
 	// re-estimate when it actually changed the array; otherwise the gate count
 	// (which prefers the accurate last-response size) still holds.
 	if overRatio || overStale {
-		if out, changed := c.microCompact(msgs); changed {
+		if out, changed := c.microCompactWithOptions(msgs, false, false); changed {
 			msgs = out
+			microChanged = true
 			tok = c.count(msgs, 0)
 		}
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
-		// If MicroBatchInterval deferred clearing recent batches, flush them before
-		// triggering a full AutoCompact LLM summary call.
-		if out, changed := c.microCompactWithFlush(msgs, true); changed {
+		// If MicroBatchInterval deferred clearing recent batches, flush first to see if
+		// clearing alone avoids an AutoCompact LLM summary call; if AutoCompact still runs,
+		// summarize preAuto so concise KB/MCP payloads reach the summarizer intact while
+		// retaining the micro-compacted tail so cleared tool results are not restored.
+		if out, changed := c.microCompactWithOptions(msgs, true, false); changed {
 			msgs = out
-			tok = c.count(msgs, 0)
-		}
-		if tok >= c.autoThreshold() || c.predictiveOver(tok) {
-			if out, ok := c.autoCompact(ctx, msgs, tok, "auto"); ok {
-				msgs = out
+			microChanged = true
+			tokFlush := c.count(msgs, 0)
+			if tokFlush < c.autoThreshold() && !c.predictiveOver(tokFlush) {
+				if c.cfg.OnCompact != nil {
+					c.cfg.OnCompact("micro")
+				}
+				return msgs
 			}
 		}
+		if out, ok := c.autoCompactWithTail(ctx, preAuto, msgs, origTok, "auto", c.cfg.KeepRecent); ok {
+			return out
+		}
+		if microChanged && c.cfg.OnCompact != nil {
+			c.cfg.OnCompact("micro")
+		}
+		return msgs
 	} else if c.cfg.SpeculativePreCompact && !c.tripped && c.summarize != nil {
 		// 0.90 (not 0.80): speculative summarization is a full-context LLM
 		// call — starting it at 80% burned a mostly-discarded summary on runs
@@ -311,6 +346,9 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 		if tok >= int(float64(c.autoThreshold())*0.90) {
 			c.maybeStartSpeculative(ctx, msgs)
 		}
+	}
+	if microChanged && c.cfg.OnCompact != nil {
+		c.cfg.OnCompact("micro")
 	}
 	return msgs
 }
@@ -386,6 +424,9 @@ func (c *Compactor) tryTakeSpeculative(ctx context.Context, start, tailStart int
 		}
 		return job.summary, job.tail, job.sumCount, true
 	case <-ctx.Done():
+		if job.cancel != nil {
+			job.cancel()
+		}
 		return "", 0, 0, false
 	}
 }
@@ -395,7 +436,26 @@ func (c *Compactor) tryTakeSpeculative(ctx context.Context, start, tailStart int
 // no micro/collapse/snip cascade). Returns whether the API view shrank.
 func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Message, bool) {
 	before := c.count(msgs, 0)
-	if out, ok := c.autoCompact(ctx, msgs, before, "reactive"); ok {
+	keep := c.cfg.KeepRecent
+	start, tailStart := c.workingBoundsForKeep(msgs, keep)
+	if tailStart <= start {
+		// If the active working set has <= KeepRecent messages (e.g. a few huge
+		// non-compactable tool outputs), shrink keep adaptively so Reactive can
+		// summarize older turns instead of failing immediately.
+		active := 0
+		for i := start; i < len(msgs); i++ {
+			if !llm.IsBoundaryMarker(msgs[i]) {
+				active++
+			}
+		}
+		if active > 2 {
+			keep = max(active/2, 2)
+			if keep >= active {
+				keep = active - 1
+			}
+		}
+	}
+	if out, ok := c.autoCompactWithTail(ctx, msgs, msgs, before, "reactive", keep); ok {
 		return out, c.count(out, 0) < before
 	}
 	return msgs, false
@@ -421,9 +481,48 @@ func IsOverflow(err error) bool {
 // boundary marker (0 if none); tailStart is where the preserved recent tail
 // begins. Messages in [start, tailStart) are eligible for summary.
 func (c *Compactor) workingBounds(msgs []llm.Message) (start, tailStart int) {
+	return c.workingBoundsForKeep(msgs, c.cfg.KeepRecent)
+}
+
+func (c *Compactor) workingBoundsForKeep(msgs []llm.Message, keep int) (start, tailStart int) {
 	start = llm.LastBoundaryIndex(msgs) + 1
-	tailStart = max(lastNNonMarkerStart(msgs, c.cfg.KeepRecent), start)
+	tailStart = max(lastNNonMarkerStart(msgs, keep), start)
+	// Never split a tool_use / tool_result pair across the compaction boundary:
+	// if msgs[tailStart] is a RoleUser carrying BlockToolResult, either pull its
+	// preceding assistant tool_use into the tail (when above start) or advance
+	// past the tool_result message so both sides stay together in the summary.
+	for tailStart < len(msgs) && hasToolResultBlock(msgs[tailStart]) {
+		if tailStart-1 > start && msgs[tailStart-1].Role == llm.RoleAssistant && hasToolUseBlock(msgs[tailStart-1]) {
+			tailStart--
+			break
+		}
+		tailStart++
+	}
 	return
+}
+
+func hasToolResultBlock(m llm.Message) bool {
+	if m.Role != llm.RoleUser {
+		return false
+	}
+	for _, b := range m.Content {
+		if b.Type == llm.BlockToolResult {
+			return true
+		}
+	}
+	return false
+}
+
+func hasToolUseBlock(m llm.Message) bool {
+	if m.Role != llm.RoleAssistant {
+		return false
+	}
+	for _, b := range m.Content {
+		if b.Type == llm.BlockToolUse {
+			return true
+		}
+	}
+	return false
 }
 
 func lastNNonMarkerStart(msgs []llm.Message, keep int) int {
@@ -447,13 +546,19 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 }
 
 func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) ([]llm.Message, bool) {
+	return c.microCompactWithOptions(msgs, forceFlush, true)
+}
+
+func (c *Compactor) microCompactWithOptions(msgs []llm.Message, forceFlush, emitCallback bool) ([]llm.Message, bool) {
 	start := llm.LastBoundaryIndex(msgs) + 1
 	// Collect compactable tool_use ids in encounter order from the active working set.
 	var ids []string
+	idNames := make(map[string]string)
 	for _, m := range msgs[start:] {
 		for _, b := range m.Content {
 			if b.Type == llm.BlockToolUse && c.isCompactableUse(b) {
 				ids = append(ids, b.ID)
+				idNames[b.ID] = resolveUseToolName(b)
 			}
 		}
 	}
@@ -497,7 +602,7 @@ func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) (
 				replacement := microClearedMessage
 				if path := extractPersistedPath(b.Content, c.cfg.MicroSpillDir); path != "" {
 					replacement = microClearedSpillPrefix + path + "]"
-				} else if path := c.spillClearedResult(b.ToolUseID, b.Content); path != "" {
+				} else if path := c.spillClearedResultForTool(b.ToolUseID, idNames[b.ToolUseID], b.Content); path != "" {
 					wroteSpill = true
 					replacement = microClearedSpillPrefix + path + "]"
 				}
@@ -515,10 +620,16 @@ func (c *Compactor) microCompactWithFlush(msgs []llm.Message, forceFlush bool) (
 	if !changed {
 		return msgs, false
 	}
+	if emitCallback && c.cfg.OnCompact != nil {
+		c.cfg.OnCompact("micro")
+	}
 	return out, true
 }
 
-const microSpillMinChars = 1500
+const (
+	microSpillMinChars      = 1500
+	microKBSpillMinChars    = 256
+)
 
 func (c *Compactor) staleCompactableChars(msgs []llm.Message) int {
 	start := llm.LastBoundaryIndex(msgs) + 1
@@ -553,6 +664,10 @@ func (c *Compactor) staleCompactableChars(msgs []llm.Message) int {
 }
 
 func (c *Compactor) spillClearedResult(toolUseID string, blocks []llm.ContentBlock) string {
+	return c.spillClearedResultForTool(toolUseID, "", blocks)
+}
+
+func (c *Compactor) spillClearedResultForTool(toolUseID, toolName string, blocks []llm.ContentBlock) string {
 	if c.cfg.MicroSpillDir == "" {
 		return ""
 	}
@@ -566,7 +681,11 @@ func (c *Compactor) spillClearedResult(toolUseID string, blocks []llm.ContentBlo
 		}
 		sb.WriteString(blk.Text)
 	}
-	if sb.Len() < microSpillMinChars {
+	minChars := microSpillMinChars
+	if strings.HasPrefix(toolName, "mcp__secrag__") {
+		minChars = microKBSpillMinChars
+	}
+	if sb.Len() < minChars {
 		return ""
 	}
 	abs, err := filepath.Abs(c.cfg.MicroSpillDir)
@@ -700,15 +819,22 @@ func isSafePersistedPath(p string) bool {
 // --- AutoCompact: non-destructive boundary + summary ---
 
 func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok int, trigger string) ([]llm.Message, bool) {
+	return c.autoCompactWithTail(ctx, msgs, msgs, preTok, trigger, c.cfg.KeepRecent)
+}
+
+func (c *Compactor) autoCompactWithTail(ctx context.Context, sumSrc, tailSrc []llm.Message, preTok int, trigger string, keep int) ([]llm.Message, bool) {
 	if c.summarize == nil || c.tripped {
-		return msgs, false
+		return tailSrc, false
 	}
-	start, tailStart := c.workingBounds(msgs)
+	if len(tailSrc) != len(sumSrc) {
+		tailSrc = sumSrc
+	}
+	start, tailStart := c.workingBoundsForKeep(sumSrc, keep)
 	if tailStart <= start {
-		return msgs, false
+		return tailSrc, false
 	}
-	if toSummarize := contentOnly(msgs[start:tailStart]); len(toSummarize) == 0 {
-		return msgs, false
+	if toSummarize := contentOnly(sumSrc[start:tailStart]); len(toSummarize) == 0 {
+		return tailSrc, false
 	} else {
 		var summary string
 		sumCount := len(toSummarize)
@@ -720,16 +846,20 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 			var err error
 			summary, err = c.summarize(ctx, toSummarize)
 			if err != nil || strings.TrimSpace(summary) == "" {
-				c.failures++
-				if c.failures >= maxAutoCompactFails {
-					c.tripped = true
+				// Caller context cancellation is not a summarizer fault; do not trip
+				// the permanent circuit breaker on user pause/abort.
+				if ctx == nil || ctx.Err() == nil {
+					c.failures++
+					if c.failures >= maxAutoCompactFails {
+						c.tripped = true
+					}
 				}
-				return msgs, false
+				return tailSrc, false
 			}
 		}
 		c.failures = 0
 
-		reinjected := reinjectSkills(msgs, tailStart)
+		reinjected := reinjectSkills(sumSrc, tailStart)
 		boundary := llm.BoundaryMessage(llm.BoundaryMeta{
 			Trigger:            trigger,
 			PreTokens:          preTok,
@@ -739,11 +869,14 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 		summaryMsg := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.TextBlock(compactContinuationPreamble + summary),
 		}}
-		out := make([]llm.Message, 0, len(msgs)+2+len(reinjected))
-		out = append(out, msgs[:tailStart]...)
+		out := make([]llm.Message, 0, len(tailSrc)+2+len(reinjected))
+		out = append(out, tailSrc[:tailStart]...)
 		out = append(out, boundary, summaryMsg)
 		out = append(out, reinjected...)
-		out = append(out, msgs[tailStart:]...)
+		out = append(out, tailSrc[tailStart:]...)
+		if c.cfg.OnCompact != nil {
+			c.cfg.OnCompact(trigger)
+		}
 		return out, true
 	}
 }

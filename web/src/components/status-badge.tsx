@@ -1,4 +1,5 @@
 import { cn } from "@/lib/utils";
+import { t } from "@/i18n";
 import {
   statusMeta,
   toneClasses,
@@ -10,15 +11,24 @@ import {
 export function StatusBadge({
   domain,
   value,
+  endReason,
   dot = false,
   className,
 }: {
   domain: StatusDomain;
   value: string;
+  endReason?: string;
   dot?: boolean;
   className?: string;
 }) {
-  const meta = statusMeta(domain, value);
+  let meta = statusMeta(domain, value);
+  if (endReason === "no_result" && value === "timeout") {
+    meta = { label: t("Stopped: no results"), tone: "amber" };
+  } else if (endReason === "no_result_paused" && value === "paused") {
+    meta = { label: t("Paused: no results"), tone: "amber" };
+  } else if (endReason === "budget" && value === "timeout") {
+    meta = { label: t("Stopped: budget"), tone: "violet" };
+  }
   return (
     <span
       className={cn(

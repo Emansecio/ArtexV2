@@ -197,6 +197,8 @@ export function computeReorderedPriorities(
   toIndex: number,
 ): Array<{ id: string; priority: number }> {
   if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
     fromIndex === toIndex ||
     fromIndex < 0 ||
     toIndex < 0 ||
@@ -311,6 +313,85 @@ export interface DuplicateSourceReuseResult {
   sourceProfileId: number | undefined;
 }
 
+const CANONICAL_BASE_URLS: Record<string, string> = {
+  "opencode-zen": "https://opencode.ai/zen/v1",
+  "opencode-go": "https://opencode.ai/zen/go/v1",
+  chatgpt: "https://api.openai.com/v1",
+  "anthropic-oauth": "https://api.anthropic.com",
+  ollama: "http://127.0.0.1:11434/v1",
+};
+
+export function normalizeBaseUrlForScope(format: string, baseUrl?: string | null): string {
+  let u = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (format === "openai" || format === "opencode-zen" || format === "opencode-go") {
+    u = u.replace(/\/chat\/completions$/, "").replace(/\/+$/, "");
+  } else if (format === "openai-responses" || format === "chatgpt") {
+    u = u.replace(/\/responses$/, "").replace(/\/+$/, "");
+  } else if (format === "anthropic" || format === "anthropic-oauth") {
+    u = u.replace(/\/v1\/messages$/, "").replace(/\/+$/, "");
+  }
+  if (!u && CANONICAL_BASE_URLS[format]) {
+    return CANONICAL_BASE_URLS[format];
+  }
+  return u;
+}
+
+function isCanonicalOpenCodeEndpoint(format: string, normBase: string): boolean {
+  return (
+    (format === "opencode-zen" && normBase === CANONICAL_BASE_URLS["opencode-zen"]) ||
+    (format === "opencode-go" && normBase === CANONICAL_BASE_URLS["opencode-go"])
+  );
+}
+
+export function sameApiKeyScope(
+  fmtA: string,
+  baseA: string | undefined | null,
+  fmtB: string,
+  baseB: string | undefined | null,
+): boolean {
+  const normA = normalizeBaseUrlForScope(fmtA, baseA);
+  const normB = normalizeBaseUrlForScope(fmtB, baseB);
+  if (fmtA === fmtB && normA === normB) {
+    return true;
+  }
+  return isCanonicalOpenCodeEndpoint(fmtA, normA) && isCanonicalOpenCodeEndpoint(fmtB, normB);
+}
+
+export interface ReusableSiblingProfile {
+  id: string;
+  name: string;
+  format: string;
+  base_url?: string;
+  proxy?: string;
+  api_key_hint?: string;
+  is_default?: boolean;
+}
+
+export function findReusableSiblingProfile<T extends ReusableSiblingProfile>(
+  profiles: T[],
+  opts: {
+    format: string;
+    effectiveBaseUrl: string;
+    proxy: string;
+    excludeProfileId?: string | null;
+    isOAuth: boolean;
+  },
+): T | null {
+  if (opts.isOAuth || opts.format === "ollama") return null;
+  if (opts.proxy.trim()) return null;
+  let best: T | null = null;
+  for (const p of profiles) {
+    if (opts.excludeProfileId && p.id === opts.excludeProfileId) continue;
+    if (!p.api_key_hint) continue;
+    const pFmt = p.format === "anthropic-oauth" ? "claude-cli" : p.format;
+    if (!sameApiKeyScope(opts.format, opts.effectiveBaseUrl, pFmt, p.base_url)) continue;
+    if (!best || (p.is_default && !best.is_default) || (!best.is_default && Number(p.id) > Number(best.id))) {
+      best = p;
+    }
+  }
+  return best;
+}
+
 /**
  * Resolves whether a duplicated profile reuses the source profile's stored API key
  * and/or masked proxy, and determines the profile IDs to send to test/list/save APIs.
@@ -318,11 +399,18 @@ export interface DuplicateSourceReuseResult {
 export function resolveDuplicateSourceReuse(input: DuplicateSourceReuseInput): DuplicateSourceReuseResult {
   const isEditing = input.profileId !== undefined && input.profileId !== null && String(input.profileId) !== "";
   const duplicateFrom = !isEditing ? input.duplicateFrom : null;
-  const dupBaseUrl = input.isOAuth ? "" : (duplicateFrom?.base_url ?? "").trim();
   const sameDuplicateEndpoint =
-    Boolean(duplicateFrom) && duplicateFrom?.format === input.format && dupBaseUrl === input.effectiveBaseUrl;
+    Boolean(duplicateFrom) &&
+    duplicateFrom?.format === input.format &&
+    normalizeBaseUrlForScope(duplicateFrom.format, input.isOAuth ? "" : duplicateFrom.base_url) ===
+      normalizeBaseUrlForScope(input.format, input.effectiveBaseUrl);
+  const sameDuplicateKeyScope =
+    duplicateFrom !== null &&
+    duplicateFrom !== undefined &&
+    !input.isOAuth &&
+    sameApiKeyScope(duplicateFrom.format, duplicateFrom.base_url, input.format, input.effectiveBaseUrl);
 
-  const canReuseSourceKey = sameDuplicateEndpoint && Boolean(input.keyHint) && !input.isOAuth;
+  const canReuseSourceKey = sameDuplicateKeyScope && Boolean(input.keyHint);
   const reusingSourceKey = canReuseSourceKey && !input.effectiveApiKey.trim();
   const reusingSourceProxy = sameDuplicateEndpoint && isMaskedSecretValue(input.proxy);
 

@@ -4,9 +4,11 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
 
@@ -62,5 +64,72 @@ func TestSessionHeaderSkippedWhenNoSessionID(t *testing.T) {
 	}
 	if got := base.seen.Header.Get("x-session-id"); got != "" {
 		t.Fatalf("x-session-id = %q, want empty when no session id on context", got)
+	}
+}
+
+func TestOpenCodeDefaultSessionHeader(t *testing.T) {
+	var seen http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name       string
+		cfg        Config
+		ctx        context.Context
+		wantHeader string
+		wantExact  string
+	}{
+		{
+			name:       "opencode-go with context session",
+			cfg:        Config{Format: FormatOpenCodeGo, BaseURL: srv.URL, APIKey: "k", Model: "hungerg-free"},
+			ctx:        transcript.WithSessionID(context.Background(), "exp1-worker"),
+			wantHeader: DefaultOpenCodeSessionHeader,
+			wantExact:  "exp1-worker",
+		},
+		{
+			name:       "opencode-go without context session uses fallback",
+			cfg:        Config{Format: FormatOpenCodeGo, BaseURL: srv.URL, APIKey: "k", Model: "hungerg-free"},
+			ctx:        context.Background(),
+			wantHeader: DefaultOpenCodeSessionHeader,
+		},
+		{
+			name:       "opencode-zen defaults to x-opencode-session",
+			cfg:        Config{Format: FormatOpenCodeZen, BaseURL: srv.URL, APIKey: "k", Model: "claude-sonnet-4-6"},
+			ctx:        transcript.WithSessionID(context.Background(), "zen-42"),
+			wantHeader: DefaultOpenCodeSessionHeader,
+			wantExact:  "zen-42",
+		},
+		{
+			name:       "explicit SessionHeaderKey override wins",
+			cfg:        Config{Format: FormatOpenCodeGo, BaseURL: srv.URL, APIKey: "k", Model: "hungerg-free", SessionHeaderKey: "x-custom-session"},
+			ctx:        transcript.WithSessionID(context.Background(), "custom-7"),
+			wantHeader: "x-custom-session",
+			wantExact:  "custom-7",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			prov, err := tc.cfg.NewProvider()
+			if err != nil {
+				t.Fatalf("NewProvider: %v", err)
+			}
+			if _, _, _, err := prov.Complete(tc.ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("ping")}}); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			got := seen.Get(tc.wantHeader)
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("%s = %q, want %q", tc.wantHeader, got, tc.wantExact)
+			}
+			if tc.wantExact == "" && got == "" {
+				t.Fatalf("%s was empty, want non-empty fallback session id", tc.wantHeader)
+			}
+		})
+	}
+	if !isOpenCodeEndpoint(llm.FormatOpenAI, "https://opencode.ai/zen/go/v1") {
+		t.Fatal("expected opencode.ai URL to be detected as OpenCode endpoint")
 	}
 }

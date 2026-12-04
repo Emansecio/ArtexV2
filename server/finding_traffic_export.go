@@ -26,14 +26,14 @@ func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage str
 
 func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
-	used := map[string]int{}
+	used := map[string]bool{}
 	for _, f := range findings {
 		base := report.FindingFilename(f)
 		name := base
-		if n := used[base]; n > 0 {
-			name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n+1)
+		for n := 2; used[name]; n++ {
+			name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n)
 		}
-		used[base]++
+		used[name] = true
 		w, err := zw.Create(name)
 		if err != nil {
 			return err

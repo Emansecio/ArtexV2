@@ -123,7 +123,7 @@ func readApplied(t *testing.T, d *DB) []appliedMigration {
 // embedded migration is recorded with the SHA-256 of its file.
 func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 	t.Helper()
-	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions"} {
+	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions", "passive_signals"} {
 		var exists bool
 		if err := d.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
 			t.Fatal(err)
@@ -142,9 +142,11 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{11, "0011_traffic_tamper_hooks.sql"}, {12, "0012_perf_indexes.sql"}, {13, "0013_expnodes_updated_at_trigger.sql"},
 		{14, "0014_oauth_credentials.sql"}, {15, "0015_audit_perf_indexes.sql"}, {16, "0016_devin_antigravity.sql"},
 		{17, "0017_llm_thinking_and_ttft.sql"}, {18, "0018_task_role_llm_and_workers.sql"}, {19, "0019_claude_cli.sql"},
-		{20, "0020_consolidate_claude_cli.sql"}, {21, "0021_scope_mainagent_secrag.sql"}, {22, "0022_task_engagement_charter.sql"}}
+		{20, "0020_consolidate_claude_cli.sql"}, {21, "0021_scope_mainagent_secrag.sql"}, {22, "0022_task_engagement_charter.sql"},
+		{23, "0023_finding_playbook_state.sql"}, {24, "0024_task_stop_loss.sql"}, {25, "0025_finding_verification_pipeline.sql"},
+		{26, "0026_passive_signals.sql"}, {27, "0027_mcp_tool_metadata.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 22", applied)
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 27", applied)
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)

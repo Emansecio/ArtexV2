@@ -98,6 +98,8 @@ type Server struct {
 
 	modelCatalogMu         sync.Mutex
 	modelCatalogCache      map[string]cachedModelCatalog
+	kbPlaybookMu           sync.Mutex
+	secragIngestBin        string // optional test seam; empty resolves secrag-ingest on PATH/host
 	modelCatalogGen        map[string]uint64
 	modelCatalogRefreshing map[string]bool
 	modelReg               *modelRegistry
@@ -195,9 +197,17 @@ type Server struct {
 	txMu    sync.Mutex
 	txStore *transcript.Store
 
-	agentCacheMu sync.Mutex
-	agentCache   map[string]cachedAgentEntry
-	httpProxyTr  sync.Map // key: proxyStr+"\x00"+caFile -> *http.Transport
+	agentCacheMu     sync.Mutex
+	agentCache       map[string]cachedAgentEntry
+	httpProxyTr      sync.Map // key: proxyStr+"\x00"+caFile -> *http.Transport
+	httpProxyTrCount atomic.Int64
+
+	// Native finding verification pipeline (Phase A) concurrency gate and test seams.
+	verifySemOnce           sync.Once
+	verifySem               chan struct{}
+	oracleAllowLoopback     bool
+	xssOracleScriptOverride string
+	oracleNodeBinOverride   string
 }
 
 func (s *Server) sharedTranscriptStore() *transcript.Store {
@@ -271,6 +281,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.onLLMProviderRecovered()
 	})
 	if m != nil && m.pg != nil {
+		s.mcpPool.onToolsSynced = func(serverID int64, tools []db.MCPTool) {
+			if err := m.pg.SaveMCPTools(serverID, tools); err != nil {
+				log.Printf("[mcp] failed to sync tools cache for server %d: %v", serverID, err)
+			}
+		}
+		s.mcpPool.onInstructionsSynced = func(serverID int64, instructions string) {
+			if err := m.pg.UpdateMCPInstructions(serverID, instructions); err != nil {
+				log.Printf("[mcp] failed to sync instructions for server %d: %v", serverID, err)
+			}
+		}
 		s.oauth = oauth.NewManager(m.pg)
 		s.oauth.StartProactiveRefresh(ctx)
 	} else {
@@ -1158,6 +1178,11 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	}
 	// Ollama and OAuth profiles run without a static API key; other formats need one.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+		if shared := s.findEndpointAPIKey(p.Format, p.BaseURL, p.Proxy); shared != "" {
+			cfg.APIKey = shared
+		}
+	}
+	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -1360,9 +1385,58 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 		return cfg, false
 	}
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+		if shared := s.findEndpointAPIKey(p.Format, p.BaseURL, p.Proxy); shared != "" {
+			cfg.APIKey = shared
+		}
+	}
+	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
 	return cfg, true
+}
+
+// findEndpointAPIKey returns a stored API key from another profile in the same
+// API key scope and compatible proxy. Never crosses unrelated providers, custom
+// hosts, or proxy boundaries.
+func (s *Server) findEndpointAPIKey(format, baseURL, proxy string) string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return ""
+	}
+	candidates, err := s.m.pg.ProfilesWithKeysByFormats(apiKeyScopeFormats(format)...)
+	if err != nil {
+		return ""
+	}
+	for _, cand := range candidates {
+		if k := strings.TrimSpace(cand.APIKey); k != "" &&
+			sameAPIKeyScope(format, baseURL, cand.Format, cand.BaseURL) &&
+			sameLLMProxy(proxy, cand.Proxy) {
+			return k
+		}
+	}
+	return ""
+}
+
+// backfillKeylessSiblingProfiles writes p.APIKey onto existing keyless siblings
+// in the same API key scope and compatible proxy. Never overwrites a non-empty key.
+func (s *Server) backfillKeylessSiblingProfiles(p *db.LLMProfile) {
+	if s == nil || s.m == nil || s.m.pg == nil || p == nil || strings.TrimSpace(p.APIKey) == "" {
+		return
+	}
+	siblings, err := s.m.pg.KeylessProfilesByFormats(apiKeyScopeFormats(p.Format)...)
+	if err != nil {
+		return
+	}
+	for _, cand := range siblings {
+		if cand.ID == p.ID {
+			continue
+		}
+		if !sameAPIKeyScope(cand.Format, cand.BaseURL, p.Format, p.BaseURL) || !sameLLMProxy(cand.Proxy, p.Proxy) {
+			continue
+		}
+		if err := s.m.pg.SetProfileAPIKeyIfEmpty(cand.ID, p.APIKey); err != nil {
+			log.Printf("[llm-profile] backfill sibling #%d api_key failed: %v", cand.ID, err)
+		}
+	}
 }
 
 // effectiveProfileForAgent resolves the LLM profile id an agent should run on, by
@@ -1578,6 +1652,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-archives/{id}", s.queueTaskArchiveDelete)
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
+	mux.HandleFunc("GET /api/tasks/{id}/kb-telemetry", s.taskKBTelemetry)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
@@ -1604,6 +1679,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // constraint management: edit a constraint
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // constraint management: delete a constraint
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
+	mux.HandleFunc("PUT /api/tasks/{id}/stop-loss", s.updateTaskStopLoss)
+	mux.HandleFunc("POST /api/tasks/{id}/stop-loss/resume", s.resumeStopLossTask)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("PUT /api/tasks/{id}/workers", s.updateTaskWorkers)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
@@ -1644,7 +1721,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
+	mux.HandleFunc("POST /api/exploration/findings/{id}/verify", s.verifyFinding)
+	mux.HandleFunc("POST /api/exploration/findings/bulk-verify", s.bulkVerifyFindings)
 	mux.HandleFunc("PATCH /api/exploration/findings/{id}", s.patchFinding)
+	mux.HandleFunc("POST /api/exploration/findings/{id}/export-playbook", s.exportFindingPlaybook)
+	mux.HandleFunc("DELETE /api/exploration/findings/{id}/export-playbook", s.deleteFindingPlaybook)
+	mux.HandleFunc("POST /api/exploration/findings/bulk-export-playbooks", s.bulkExportFindingPlaybooks)
 	mux.HandleFunc("POST /api/exploration/findings/bulk-status", s.bulkPatchFindingStatus)
 	mux.HandleFunc("POST /api/exploration/findings/bulk-report-state", s.bulkPatchFindingReportState)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
@@ -1759,6 +1841,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
 	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/test", s.pgTestMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/reset-circuit", s.pgResetMCPCircuit)
+	mux.HandleFunc("POST /api/mcp/{id}/call", s.pgCallMCPTool)
 	// asset sync — ScopeSentry data source
 	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
 	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
@@ -2504,7 +2589,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		// the saved key to any host typed into the form.
 		withheld := false
 		if stored != nil && cfg.APIKey == "" {
-			if sameLLMEndpoint(req.Provider, baseURL, stored.Format, stored.BaseURL) && sameLLMProxy(proxy, stored.Proxy) {
+			if sameAPIKeyScope(req.Provider, baseURL, stored.Format, stored.BaseURL) && sameLLMProxy(proxy, stored.Proxy) {
 				// Trim like ConfigFrom does for form values: a key stored with
 				// surrounding whitespace runs fine in conversations (the runtime
 				// path re-trims) but would be sent raw here and fail auth.
@@ -2518,11 +2603,16 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			global := s.llmCfg
 			s.cfgMu.Unlock()
 			if global.APIKey != "" {
-				if sameLLMEndpoint(req.Provider, baseURL, global.Provider(), global.BaseURL) && sameLLMProxy(proxy, global.Proxy) {
+				if sameAPIKeyScope(req.Provider, baseURL, global.Provider(), global.BaseURL) && sameLLMProxy(proxy, global.Proxy) {
 					cfg.APIKey = global.APIKey
 				} else {
 					withheld = true
 				}
+			}
+		}
+		if cfg.APIKey == "" && cfg.NeedsAPIKey() && !withheld {
+			if shared := s.findEndpointAPIKey(req.Provider, baseURL, proxy); shared != "" {
+				cfg.APIKey = shared
 			}
 		}
 		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
@@ -2580,6 +2670,33 @@ func sameLLMEndpoint(provA, baseA, provB, baseB string) bool {
 	return a.Format == b.Format && a.BaseURL == b.BaseURL
 }
 
+func isCanonicalOpenCode(cfg agent.Config) bool {
+	return (cfg.Format == agent.FormatOpenCodeZen && cfg.BaseURL == agent.DefaultOpenCodeZenBaseURL) ||
+		(cfg.Format == agent.FormatOpenCodeGo && cfg.BaseURL == agent.DefaultOpenCodeGoBaseURL)
+}
+
+func apiKeyScopeFormats(format string) []string {
+	norm := agent.ConfigFrom(format, "", "", "", "").Provider()
+	switch norm {
+	case string(agent.FormatOpenCodeZen), string(agent.FormatOpenCodeGo):
+		return []string{string(agent.FormatOpenCodeGo), string(agent.FormatOpenCodeZen)}
+	default:
+		return []string{norm}
+	}
+}
+
+// sameAPIKeyScope reports whether two provider/base URL pairs share the same
+// API key boundary: either the exact same endpoint, or both are canonical
+// first-party OpenCode endpoints (opencode-zen / opencode-go on opencode.ai).
+func sameAPIKeyScope(provA, baseA, provB, baseB string) bool {
+	if sameLLMEndpoint(provA, baseA, provB, baseB) {
+		return true
+	}
+	a := agent.ConfigFrom(provA, "", baseA, "", "")
+	b := agent.ConfigFrom(provB, "", baseB, "", "")
+	return isCanonicalOpenCode(a) && isCanonicalOpenCode(b)
+}
+
 // normalizeLLMProxy normalizes a proxy URL for security comparison.
 func normalizeLLMProxy(raw string) string {
 	s := proxyURLString(raw)
@@ -2635,6 +2752,12 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
+	StopLossSeconds         *int    `json:"stop_loss_seconds,omitempty"`
+	StopLossTokens          *int64  `json:"stop_loss_tokens,omitempty"`
+	StopLossMinFindings     *int    `json:"stop_loss_min_findings,omitempty"`
+	StopLossMinSeverity     *string `json:"stop_loss_min_severity,omitempty"`
+	StopLossRequireVerified *bool   `json:"stop_loss_require_verified,omitempty"`
+	StopLossAction          *string `json:"stop_loss_action,omitempty"`
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
@@ -2683,6 +2806,30 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
+	slCfg := s.m.StopLossDefaults()
+	if req.StopLossSeconds != nil {
+		slCfg.Seconds = *req.StopLossSeconds
+	}
+	if req.StopLossTokens != nil {
+		slCfg.Tokens = *req.StopLossTokens
+	}
+	if req.StopLossMinFindings != nil {
+		slCfg.MinFindings = *req.StopLossMinFindings
+	}
+	if req.StopLossMinSeverity != nil {
+		slCfg.MinSeverity = *req.StopLossMinSeverity
+	}
+	if req.StopLossRequireVerified != nil {
+		slCfg.RequireVerified = *req.StopLossRequireVerified
+	}
+	if req.StopLossAction != nil {
+		slCfg.Action = *req.StopLossAction
+	}
+	slCfg, err = db.NormalizeStopLossConfig(slCfg)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount))
 		return
@@ -2722,6 +2869,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:  interceptRules,
 		LLMRotate:       req.LLMRotate,
 		TargetGate:      req.TargetGate,
+		StopLoss:        &slCfg,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3110,6 +3258,22 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, cov)
 }
 
+// taskKBTelemetry returns read-only secrag knowledge-base usage telemetry for a task.
+func (s *Server) taskKBTelemetry(w http.ResponseWriter, r *http.Request) {
+	t := s.m.ResolveTask(r.PathValue("id"))
+	if t == nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	tel, err := t.Store.KBTelemetry()
+	if err != nil {
+		log.Printf("[kb-telemetry] query failed for task %s: %v", t.ID, err)
+		writeErr(w, 500, "kb telemetry query failed")
+		return
+	}
+	writeJSON(w, 200, tel)
+}
+
 // taskCoverageGraph returns the force-directed asset coverage graph for a task:
 // all in-scope assets (of every type) + the connecting root-domain/company nodes, each carrying tested/in_scope.
 func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
@@ -3473,6 +3637,9 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		// empty filter = no conditions added.
 	case "filtered", "":
 		filter = findingFilterFromQuery(q)
+		if filter.VerificationStatus == "" && q.Get("include_unverified") != "true" {
+			filter.ExcludeQuarantined = true
+		}
 	default:
 		writeErr(w, 400, "bad scope: "+scope)
 		return
@@ -3608,19 +3775,65 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status      *string `json:"status"`
-		ReportState *string `json:"report_state"`
-		Severity    *string `json:"severity"`
-		Name        *string `json:"name"`
-		VulnClass   *string `json:"vulnclass"`
+		Status             *string `json:"status"`
+		ReportState        *string `json:"report_state"`
+		Severity           *string `json:"severity"`
+		Name               *string `json:"name"`
+		VulnClass          *string `json:"vulnclass"`
+		VerificationStatus *string `json:"verification_status"`
+		PoELevel           *int    `json:"poe_level"`
+		VerificationNote   *string `json:"verification_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.ReportState == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/report_state")
+	if body.Status == nil && body.ReportState == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil &&
+		body.VerificationStatus == nil && body.PoELevel == nil && body.VerificationNote == nil {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/report_state/verification_status")
 		return
+	}
+	if body.VerificationStatus != nil || body.PoELevel != nil || body.VerificationNote != nil {
+		cur, gErr := s.m.pg.GetFinding(id)
+		if gErr != nil {
+			writeErr(w, 500, gErr.Error())
+			return
+		}
+		if cur == nil {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+		nextVerif := cur.VerificationStatus
+		if body.VerificationStatus != nil {
+			nextVerif = strings.TrimSpace(*body.VerificationStatus)
+			if !db.ValidVerificationStatus(nextVerif) {
+				writeErr(w, 400, "bad verification_status: "+nextVerif)
+				return
+			}
+		}
+		nextPoE := cur.PoELevel
+		if body.PoELevel != nil {
+			if *body.PoELevel < 0 || *body.PoELevel > 4 {
+				writeErr(w, 400, "poe_level must be 0..4")
+				return
+			}
+			nextPoE = *body.PoELevel
+		} else if nextVerif == db.VerificationVerified && nextPoE < 3 {
+			nextPoE = 3
+		}
+		nextNote := cur.VerificationNote
+		if body.VerificationNote != nil {
+			nextNote = strings.TrimSpace(*body.VerificationNote)
+		}
+		promoted, vErr := s.m.pg.ApplyFindingVerificationDecisionForce(r.Context(), id, nextVerif, nextPoE, nextNote, nil, "")
+		if vErr != nil {
+			writeErr(w, 500, vErr.Error())
+			return
+		}
+		if promoted {
+			s.triggerReporterForVerifiedFinding(id)
+			s.m.wakeNotifier()
+		}
 	}
 	if body.Status != nil {
 		if !db.ValidFindingStatus(*body.Status) {
@@ -4947,9 +5160,10 @@ func (s *Server) settingsPayload() map[string]any {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
 	limits := notifyLimits(s.m.pg)
+	sl := s.m.StopLossDefaults()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
-		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"agent_traffic_binding":    defaultAgentTrafficBinding(s.m.pg, s.m.TrafficEnabled()),
 		"llm_record":               s.m.LLMRecordEnabled(),
 		"web_search_enabled":       on,
 		"web_search_backend":       backend,
@@ -4986,6 +5200,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"noise_profile": egress.CurrentProfile().Name,
 		// Autonomous unattended mode (off by default): stored setting, else ARTEX_UNATTENDED_MODE.
 		"unattended_mode": s.m.UnattendedMode(),
+		// Global defaults for result-based stop-loss.
+		"stop_loss_seconds":          sl.Seconds,
+		"stop_loss_tokens":           sl.Tokens,
+		"stop_loss_min_findings":     sl.MinFindings,
+		"stop_loss_min_severity":     sl.MinSeverity,
+		"stop_loss_require_verified": sl.RequireVerified,
+		"stop_loss_action":           sl.Action,
 	}
 }
 
@@ -5067,12 +5288,50 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoiseProfile *string `json:"noise_profile"`
 		// Autonomous unattended mode: when true, ask_operator logs without pausing the intent.
 		UnattendedMode *bool `json:"unattended_mode"`
+		// Global defaults for result-based stop-loss.
+		StopLossSeconds         *int    `json:"stop_loss_seconds"`
+		StopLossTokens          *int64  `json:"stop_loss_tokens"`
+		StopLossMinFindings     *int    `json:"stop_loss_min_findings"`
+		StopLossMinSeverity     *string `json:"stop_loss_min_severity"`
+		StopLossRequireVerified *bool   `json:"stop_loss_require_verified"`
+		StopLossAction          *string `json:"stop_loss_action"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	// Validated before any other field is written, so a bad value changes nothing.
+	var slCfg db.StopLossConfig
+	hasStopLossUpdate := req.StopLossSeconds != nil || req.StopLossTokens != nil ||
+		req.StopLossMinFindings != nil || req.StopLossMinSeverity != nil ||
+		req.StopLossRequireVerified != nil || req.StopLossAction != nil
+	if hasStopLossUpdate {
+		slCfg = s.m.StopLossDefaults()
+		if req.StopLossSeconds != nil {
+			slCfg.Seconds = *req.StopLossSeconds
+		}
+		if req.StopLossTokens != nil {
+			slCfg.Tokens = *req.StopLossTokens
+		}
+		if req.StopLossMinFindings != nil {
+			slCfg.MinFindings = *req.StopLossMinFindings
+		}
+		if req.StopLossMinSeverity != nil {
+			slCfg.MinSeverity = *req.StopLossMinSeverity
+		}
+		if req.StopLossRequireVerified != nil {
+			slCfg.RequireVerified = *req.StopLossRequireVerified
+		}
+		if req.StopLossAction != nil {
+			slCfg.Action = *req.StopLossAction
+		}
+		var err error
+		slCfg, err = db.NormalizeStopLossConfig(slCfg)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	var noise egress.Profile
 	if req.NoiseProfile != nil {
 		var ok bool
@@ -5110,6 +5369,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.UnattendedMode != nil {
 		if err := s.m.SetUnattendedMode(*req.UnattendedMode); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if hasStopLossUpdate {
+		if _, err := s.m.SetStopLossDefaults(slCfg); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -5746,9 +6011,24 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
-// isOriginAllowed reports whether orig is same-origin with host or explicitly
-// listed in ARTEX_ALLOWED_ORIGINS (comma-separated origins, e.g. "http://localhost:3000").
+// isOriginAllowed reports whether orig is same-origin with host (requiring an
+// http/https scheme) or explicitly listed in ARTEX_ALLOWED_ORIGINS.
 func isOriginAllowed(orig, host string) bool {
+	return isOriginAllowedWithScheme(orig, host, "")
+}
+
+func isOriginAllowedForRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	reqScheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		reqScheme = "https"
+	}
+	return isOriginAllowedWithScheme(r.Header.Get("Origin"), r.Host, reqScheme)
+}
+
+func isOriginAllowedWithScheme(orig, host, reqScheme string) bool {
 	orig = strings.TrimSpace(orig)
 	if orig == "" {
 		return true
@@ -5757,8 +6037,14 @@ func isOriginAllowed(orig, host string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
 	if strings.EqualFold(u.Host, host) {
-		return true
+		if reqScheme == "" || scheme == reqScheme {
+			return true
+		}
 	}
 	if allow := strings.TrimSpace(os.Getenv("ARTEX_ALLOWED_ORIGINS")); allow != "" {
 		for _, part := range strings.Split(allow, ",") {
@@ -5774,14 +6060,15 @@ func isOriginAllowed(orig, host string) bool {
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		orig := strings.TrimSpace(r.Header.Get("Origin"))
-		if orig != "" && isOriginAllowed(orig, r.Host) {
+		allowed := orig != "" && isOriginAllowedForRequest(r)
+		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", orig)
 			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		}
 		if r.Method == http.MethodOptions {
-			if orig != "" && !isOriginAllowed(orig, r.Host) {
+			if orig != "" && !allowed {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

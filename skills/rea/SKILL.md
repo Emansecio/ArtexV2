@@ -6,16 +6,16 @@ mcps: rea
 
 # rea: binary and application reverse engineering
 
-The rea MCP server runs on the host machine, not inside this container. Its tools are named `mcp__rea__<tool>`. After this skill loads, their names appear as deferred tools: fetch each tool's schema with SearchExtraTools (for example `select:mcp__rea__open_binary`, or keywords like `rea strings`), then invoke it with ExecuteExtraTool. Use the tool that directly answers the question; do not enumerate the whole catalog.
+The rea MCP server runs natively on the local host (ArtexV2 is Zero-Docker). Its tools are named `mcp__rea__<tool>`. After this skill loads, their names appear as deferred tools: fetch each tool's schema with SearchExtraTools (for example `select:mcp__rea__open_binary`, or keywords like `rea strings`), then invoke it with ExecuteExtraTool. Use the tool that directly answers the question; do not enumerate the whole catalog.
 
-## 1. File paths: container view vs host view
+## 1. File paths (native host filesystem)
 
-rea opens files on the HOST filesystem, not inside the container. Only files under the bind-mounted data directory are visible to both sides; the exact host prefix is deployment-specific (check the compose file, or ask the operator via task chat when unknown).
+Because ArtexV2 and rea both run directly on the local host, they share the same filesystem with no container bind-mount translation.
 
 Rules:
-- Save or download every target file inside your run directory, with a relative path such as `rea/` (your working directory is the run directory, and it sits under the bind-mounted data directory, so both sides can see it). Do not save to an absolute path outside the run directory: the Write tool refuses it. Files elsewhere in the container are invisible to rea.
-- Always pass the host-side path in rea tool parameters: take the absolute container path of that directory (`pwd` in the run directory, plus `rea/`) and replace the container data directory prefix with the host prefix of the same mount. If open_binary reports the path as missing, you passed a container path: retry with the host-side equivalent of the same mount.
-- Verify the file exists on your side (ls) before opening it with rea.
+- Save or download every target file inside your run directory, with a relative path such as `rea/` (the Write tool restricts writes to the run directory).
+- Pass the full local absolute path (`$(pwd)/rea/<file>`) to `open_binary`.
+- Verify the file exists (`ls`) before opening it with rea.
 
 ## 2. Session lifecycle
 
@@ -36,4 +36,4 @@ Rules:
 - Large results are truncated to the session output limit with spill to disk; narrow the query instead of paging through huge output.
 - If a call fails with `capability_unavailable`, read the message: it usually lists the exact candidate provider ids or the remediation to apply.
 - rea reads files only; it never executes the target.
-- rea cannot see container-only paths; do not try to open files outside the shared data mount.
+- Keep target artifacts scoped inside the task run directory (`rea/`).

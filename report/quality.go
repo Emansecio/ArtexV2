@@ -214,13 +214,35 @@ func detailedReportLimit(body, heading string, limit int) string {
 // first non-space content is ``` — an opening fence with an info string and a bare
 // closing fence both count, which is exactly what a Markdown renderer pairs up.
 func unbalancedFence(s string) bool {
-	fences := 0
+	openLen := 0
+	var openChar byte
 	for _, line := range strings.Split(s, "\n") {
-		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
-			fences++
+		trimmed := strings.TrimLeft(line, " \t")
+		if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+			continue
+		}
+		ch := trimmed[0]
+		n := 0
+		for n < len(trimmed) && trimmed[n] == ch {
+			n++
+		}
+		if n < 3 {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[n:])
+		if openLen == 0 {
+			// Backtick info strings cannot contain backticks per CommonMark.
+			if ch == '`' && strings.ContainsRune(rest, '`') {
+				continue
+			}
+			openLen = n
+			openChar = ch
+		} else if ch == openChar && n >= openLen && rest == "" {
+			openLen = 0
+			openChar = 0
 		}
 	}
-	return fences%2 == 1
+	return openLen > 0
 }
 
 // verificationLabel renders a verification state for a human-readable document.
@@ -239,6 +261,10 @@ func verificationLabel(s string) string {
 		return "Not assessed"
 	case db.VerificationFalsePositive:
 		return "False positive"
+	case db.VerificationCandidate:
+		return "Candidate (verifying)"
+	case db.VerificationNeedsReview:
+		return "Needs manual review"
 	}
 	return s
 }

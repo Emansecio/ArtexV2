@@ -922,7 +922,7 @@ func TestTaskRoleAgentBindingGoalsFallbackMatchesResolution(t *testing.T) {
 
 	stamp := time.Now().UnixNano()
 	brokenGoalsID, err := m.pg.SaveProfile(&db.LLMProfile{
-		Name: fmt.Sprintf("broken-goals-%d", stamp), Format: "openai", Model: "broken-model", APIKey: "",
+		Name: fmt.Sprintf("broken-goals-%d", stamp), Format: "openai", BaseURL: fmt.Sprintf("https://broken-goals-%d.invalid/v1", stamp), Model: "broken-model", APIKey: "",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1575,7 +1575,13 @@ func TestTaskRoleRuntimeAvailableLazyChainAndGlobalResolution(t *testing.T) {
 	rolePlannerID := saveProf("role-planner", "m-planner", "sk-planner")
 	roleWorkerID := saveProf("role-worker", "m-worker", "sk-worker")
 	validChainID := saveProf("valid-chain", "m-chain", "sk-chain")
-	brokenChainID := saveProf("broken-chain", "m-broken", "")
+	brokenChainID, err := m.pg.SaveProfile(&db.LLMProfile{
+		Name: fmt.Sprintf("lazy-broken-chain-%d", stamp), Format: "openai", BaseURL: fmt.Sprintf("https://broken-chain-%d.invalid/v1", stamp), Model: "m-broken", APIKey: "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteProfile(brokenChainID) })
 
 	taskAllOverridden, err := m.CreateTaskWithOptions("lazy overrides", "all checked roles overridden", db.TaskCreateOptions{
 		LLMProfileIDs:   []int64{validChainID},

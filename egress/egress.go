@@ -246,13 +246,30 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 }
 
 // reserve takes a token from h and returns how long to wait for it.
+// During an active notBefore backoff window, token debiting is anchored at
+// notBefore so concurrent waiters serialize at 1/RPS after backoff ends instead
+// of releasing simultaneously in a thundering herd.
 func (g *Governor) reserve(h *hostState) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS) - 1
-	h.last = now
-	return max(time.Duration(-h.tokens/g.p.RPS*float64(time.Second)), h.notBefore.Sub(now), 0)
+	base := now
+	if h.notBefore.After(base) {
+		base = h.notBefore
+	}
+	if base.After(h.last) {
+		h.tokens = min(float64(g.p.Burst), h.tokens+base.Sub(h.last).Seconds()*g.p.RPS)
+		h.last = base
+	}
+	h.tokens -= 1
+	wait := base.Sub(now)
+	if h.tokens < 0 {
+		wait += time.Duration(-h.tokens / g.p.RPS * float64(time.Second))
+	}
+	if wait < 0 {
+		return 0
+	}
+	return wait
 }
 
 // backoff is the wait after a 429/503: Retry-After (seconds or HTTP date), else
@@ -556,7 +573,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var hdr bytes.Buffer
 	_ = req.Header.Write(&hdr)
 	var own *http.Response // the leader's response when too large to share
-	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + hdr.String()
+	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + req.Host + "\x00" + hdr.String()
 	v, err := t.g.share(req.Context(), HostKey(req.URL), key, func() (any, time.Duration, error) {
 		resp, err := t.send(req)
 		if err != nil {
@@ -617,9 +634,13 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		d, ok := t.g.backoff(resp.Header, attempt)
+		pause := d
+		if !ok && pause == 0 {
+			pause = t.g.p.MaxDelay
+		}
 		t.g.mu.Lock()
 		h := t.g.hosts[host]
-		if until := time.Now().Add(min(d, t.g.p.MaxDelay)); until.After(h.notBefore) {
+		if until := time.Now().Add(min(pause, t.g.p.MaxDelay)); until.After(h.notBefore) {
 			h.notBefore = until
 		}
 		t.g.mu.Unlock()

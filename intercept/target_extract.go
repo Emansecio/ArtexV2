@@ -42,9 +42,9 @@ var noTargetTools = toolSet(
 	"ask_operator",
 	// recorded traffic
 	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages",
-	// local offline cybersecurity knowledge base (secrag MCP — zero network I/O)
+	// local offline cybersecurity knowledge base (secrag MCP, zero network I/O)
 	"mcp__secrag__kb_search", "mcp__secrag__kb_read_section",
-	"mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_stats",
+	"mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_check_package", "mcp__secrag__kb_stats",
 )
 
 func toolSet(names ...string) map[string]bool {
@@ -212,9 +212,27 @@ func (l *targetList) scan(s string) {
 			}
 		}
 	}
-	each(reURL, func(m []int) bool {
+	for {
+		m := reURL.FindSubmatchIndex(b)
+		if m == nil {
+			break
+		}
+		start, end := m[0], m[1]
+		authEnd := m[5]
+		// For unquoted URLs in shell commands, stop before shell separators (;, |, &&,
+		// {, }, (, )) so chained targets without whitespace (e.g. ;curl${IFS}http://...)
+		// are never swallowed or blanked, and exact_url retains the clean URL.
+		quoted := start > 0 && (s[start-1] == '\'' || s[start-1] == '"')
+		if !quoted {
+			if cut := findUnquotedShellSep(b[m[4]:end]); cut >= 0 {
+				end = m[4] + cut
+				if authEnd > end {
+					authEnd = end
+				}
+			}
+		}
 		scheme, found := string(b[m[2]:m[3]]), false
-		for _, host := range urlHosts(string(b[m[4]:m[5]])) {
+		for _, host := range urlHosts(string(b[m[4]:authEnd])) {
 			// A host that is not a name ($HOST, a glob) is what the shell or the
 			// client will make of it, which the gate cannot read.
 			if t, ok := NormalizeTarget(scheme + host); ok && (t.Kind != TargetDomain || validHostname(t.Host)) {
@@ -223,15 +241,16 @@ func (l *targetList) scan(s string) {
 			}
 		}
 		if found {
-			// The whole token, path and query included, from the original string.
-			l.urls = append(l.urls, s[m[0]:m[1]])
+			// The whole URL token, path and query included, from the original string.
+			l.urls = append(l.urls, s[start:end])
+			blank(start, end)
+		} else {
+			// The scheme and what follows the authority are never read again. An
+			// authority that named no host is: an address written in it still counts.
+			blank(start, m[4])
+			blank(authEnd, end)
 		}
-		// The scheme and what follows the authority are never read again. An
-		// authority that named no host is: an address written in it still counts.
-		blank(m[0], m[4])
-		blank(m[5], m[1])
-		return found
-	})
+	}
 	each(reBracketed, func(m []int) bool {
 		a, err := netip.ParseAddr(string(b[m[2]:m[3]]))
 		if err != nil {
@@ -310,6 +329,27 @@ func (l *targetList) scan(s string) {
 		l.add(Target{Kind: TargetDomain, Host: host, Port: n})
 		return true
 	})
+}
+
+func findUnquotedShellSep(tok []byte) int {
+	for i := 0; i < len(tok); i++ {
+		switch tok[i] {
+		case '|', '{', '}', '(', ')':
+			return i
+		case '&':
+			if i+1 < len(tok) && tok[i+1] == '&' {
+				return i
+			}
+		case ';':
+			// Preserve authority userinfo tricks like http://pinned;@evil/ where '@'
+			// immediately follows ';'.
+			if i+1 < len(tok) && tok[i+1] == '@' {
+				continue
+			}
+			return i
+		}
+	}
+	return -1
 }
 
 // endsToken reports whether the token that ends before b[i] really ends there:
