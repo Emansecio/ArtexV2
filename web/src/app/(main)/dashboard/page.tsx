@@ -1,6 +1,5 @@
 "use client";
 import * as React from "react";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
   ActivityIcon, ArrowUpRightIcon, BugIcon, ClockIcon, MessageSquareIcon, NetworkIcon,
@@ -18,10 +17,7 @@ import { fmtRelTime, fmtTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import type { Activity, ConvTokenSummary, Finding, InterceptPending, LLMProfile, Settings, Stats, Task, TrafficExchange, UsageStats } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-const DailyTrendChart = dynamic(() => import("./_components/daily-trend-chart").then((m) => m.DailyTrendChart), {
-  ssr: false, loading: () => <Skeleton className="h-[200px] w-full" />,
-});
+import { DailyTrendChart } from "./_components/daily-trend-chart";
 
 const ASSET_COLORS: Record<string, string> = {
   root_domain: "bg-blue-500", ip: "bg-indigo-400", subdomain: "bg-violet-500",

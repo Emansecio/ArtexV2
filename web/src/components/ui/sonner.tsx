@@ -1,14 +1,14 @@
 "use client"
 
 import * as React from "react"
-import { useTheme } from "next-themes"
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
 
 import { t } from "@/i18n"
+import { useOptionalResolvedThemeMode } from "@/stores/preferences/preferences-provider"
 
 const Toaster = ({ toastOptions, ...props }: ToasterProps) => {
-  const { theme = "system" } = useTheme()
+  const resolvedTheme = useOptionalResolvedThemeMode()
 
   // Sonner 2.x sets `interacting = true` on pointerdown inside the toaster <ol>
   // and only clears it on pointerup on that same <ol>. Selecting/copying error
@@ -63,7 +63,6 @@ const Toaster = ({ toastOptions, ...props }: ToasterProps) => {
 
   return (
     <Sonner
-      theme={theme as ToasterProps["theme"]}
       className="toaster group"
       closeButton
       duration={5000}
@@ -91,6 +90,7 @@ const Toaster = ({ toastOptions, ...props }: ToasterProps) => {
         },
       }}
       {...props}
+      theme={props.theme ?? resolvedTheme}
     />
   )
 }

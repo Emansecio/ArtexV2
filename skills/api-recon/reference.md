@@ -151,15 +151,15 @@ Read the consumer code to confirm how `getResultTree(tree, permissions)` filters
 ```
 
 Field notes:
-- `runtimeMode`: `depth` (Puppeteer), `coverage` (browser MCP), `both`
+- `runtimeMode`: `depth` (Patchright headless), `coverage` (browser MCP), `both`
 - `cookies[].value` prefixes: `b64json:` → base64(JSON); `json:` → raw JSON; no prefix → literal
 - `forward: true` forwards real requests and rewrites the code fields; `false` means fully offline stubs
 - `mockTier`: which tiers the preload enables in coverage mode, e.g. `L1+L2`, `L1+L2+L3`
 - `routes` comes from `routes.txt`; after forging menus the harness appends `<a href>` automatically
 - `captureResponses` / `recordWs` only take effect in depth mode
-- `waitUntil`: use `domcontentloaded` for large SPAs to avoid hanging on `networkidle2`
+- `waitUntil`: use `domcontentloaded` for large SPAs to avoid hanging on `networkidle` (legacy `networkidle2`/`networkidle0` are normalized to `networkidle`)
 - `routeTimeout`: per-route `page.goto` timeout (milliseconds)
-- `proxy`: Puppeteer `--proxy-server`; you can also set `HTTP_PROXY` / `HTTPS_PROXY`
+- `proxy`: Patchright proxy URL (e.g. `http://127.0.0.1:8080`, `http://user:pass@host:port`, `socks5://...`); you can also set `HTTP_PROXY` / `HTTPS_PROXY`
 
 ### B1. Dual stub template (role_permissions + permissions/all)
 
@@ -280,8 +280,8 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 | Vue still redirects to login | preload is not document-start → change the injection timing; or clear guards manually when `neutralizeVueRouter: false` |
 | URLs in responses but not in the log | Enable `extractUrlsFromResponse`; or extract manually from `__API_RECON_DETAIL__` |
 | Unknown Authorization header name | Enable `observe.xhrHeaders` or inspect request headers in DevTools |
-| runtime extremely slow / times out | Switch to `waitUntil: domcontentloaded`; lower `routeTimeout`; do not use `networkidle2` |
-| Proxy connection failed | Check `proxy` / env vars; Puppeteer and curl must use the same proxy port |
+| runtime extremely slow / times out | Switch to `waitUntil: domcontentloaded`; lower `routeTimeout`; do not use `networkidle` |
+| Proxy connection failed | Check `proxy` / env vars; Patchright and curl must use the same proxy port |
 
 ---
 

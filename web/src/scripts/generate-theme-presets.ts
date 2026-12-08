@@ -17,18 +17,26 @@
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const presetDir = path.resolve(__dirname, "../styles/presets");
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+const presetDir = path.resolve(scriptDir, "../styles/presets");
 
 if (!fs.existsSync(presetDir)) {
   console.error(`❌ Preset directory not found at: ${presetDir}`);
   process.exit(1);
 }
 
-const outputPath = path.resolve(__dirname, "../lib/preferences/theme.ts");
+const outputPath = path.resolve(scriptDir, "../lib/preferences/theme.ts");
 
-const files = fs.readdirSync(presetDir).filter((file) => file.endsWith(".css"));
+const files = fs
+  .readdirSync(presetDir)
+  .filter((file) => file.endsWith(".css"))
+  .sort();
 
 if (files.length === 0) {
   console.warn("⚠️ No preset CSS files found. Only default preset will be included.");
@@ -66,7 +74,7 @@ const presets = files.map((file) => {
   return { label, value, primary };
 });
 
-const globalStylesPath = path.resolve(__dirname, "../app/globals.css");
+const globalStylesPath = path.resolve(scriptDir, "../app/globals.css");
 
 let globalContent = "";
 try {
@@ -92,7 +100,7 @@ presets.unshift({ label: "Default", value: "default", primary: defaultPrimary })
 
 const generatedBlock = `// --- generated:themePresets:start ---
 
-export const THEME_PRESET_OPTIONS = ${JSON.stringify(presets, null, 2)} as const;
+export const THEME_PRESET_OPTIONS = ${JSON.stringify(presets, null, 2).replace('"label": "Default"', 'label: t("Default")')} as const;
 
 export const THEME_PRESET_VALUES = THEME_PRESET_OPTIONS.map((p) => p.value);
 

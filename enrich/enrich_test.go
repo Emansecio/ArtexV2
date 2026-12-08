@@ -31,7 +31,7 @@ func TestR6_SRV04_EngineCloseCancelsInFlightAndJoinsWorkers(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Build a minimal Engine without dnsx network init and with a direct HTTP
+	// Build a minimal Engine without DNS resolver init and with a direct HTTP
 	// client so the test stays deterministic and loopback-only.
 	ctx, cancel := context.WithCancel(context.Background())
 	tr := &http.Transport{DisableKeepAlives: true}

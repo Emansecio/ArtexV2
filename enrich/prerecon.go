@@ -24,7 +24,6 @@ import (
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/toolbox"
-	"github.com/projectdiscovery/dnsx/libs/dnsx"
 )
 
 const (
@@ -1219,13 +1218,16 @@ func parseDNSXLines(lines []string) []string {
 	return out
 }
 
-func filterResolvableDomains(ctx context.Context, resolv *dnsx.DNSX, domains []string) []string {
+func filterResolvableDomains(ctx context.Context, resolv *dnsResolver, domains []string) []string {
+	if resolv == nil {
+		return nil
+	}
 	out := make([]string, 0, len(domains))
 	for _, d := range domains {
 		if ctx.Err() != nil {
 			break
 		}
-		data, err := resolv.QueryMultiple(d)
+		data, err := resolv.QueryMultiple(ctx, d)
 		if err == nil && data != nil && (len(data.A) > 0 || len(data.AAAA) > 0 || len(data.CNAME) > 0) {
 			out = append(out, d)
 		}

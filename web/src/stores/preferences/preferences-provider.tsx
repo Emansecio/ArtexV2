@@ -1,11 +1,11 @@
 "use client";
 
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { type StoreApi, useStore } from "zustand";
 
-import { type FontKey, fontRegistry } from "@/lib/fonts/registry";
 import { getClientCookie } from "@/lib/cookie.client";
+import { type FontKey, fontRegistry } from "@/lib/fonts/registry";
 import { getLocalStorageValue } from "@/lib/local-storage.client";
 import {
   CONTENT_LAYOUT_VALUES,
@@ -34,11 +34,7 @@ function getSafeValue<T extends string>(raw: string | null | undefined, allowed:
   return allowed.includes(raw as T) ? (raw as T) : undefined;
 }
 
-function readPersistedOrAttr<T extends string>(
-  key: string,
-  attrName: string,
-  allowed: readonly T[],
-): T | undefined {
+function readPersistedOrAttr<T extends string>(key: string, attrName: string, allowed: readonly T[]): T | undefined {
   const fromStorage = getSafeValue(getLocalStorageValue(key), allowed);
   if (fromStorage) return fromStorage;
   const fromCookie = getSafeValue(getClientCookie(key), allowed);
@@ -162,4 +158,20 @@ export const usePreferencesStore = <T,>(selector: (state: PreferencesState) => T
   const store = useContext(PreferencesStoreContext);
   if (!store) throw new Error("Missing PreferencesStoreProvider");
   return useStore(store, selector);
+};
+
+const noopUnsubscribe = () => {
+  /* no-op */
+};
+const noopSubscribe = () => noopUnsubscribe;
+const getSystemFallback = (): "light" | "dark" | "system" => "system";
+
+export const useOptionalResolvedThemeMode = (): "light" | "dark" | "system" => {
+  const store = useContext(PreferencesStoreContext);
+  const subscribe = store ? store.subscribe : noopSubscribe;
+  const getSnapshot = useCallback(
+    (): "light" | "dark" | "system" => (store ? store.getState().resolvedThemeMode : getSystemFallback()),
+    [store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 };
