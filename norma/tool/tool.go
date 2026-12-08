@@ -18,6 +18,10 @@ type ProgressInfo struct {
 	Message string
 }
 
+// ShellCommandWrapper optionally rewrites a shell invocation (e.g. to wrap it
+// in an OS sandbox like Seatbelt or Landlock) before execution.
+type ShellCommandWrapper func(shell string, args []string, workDir string) (string, []string, error)
+
 // ToolContext carries per-call execution state into a tool.
 type ToolContext struct {
 	WorkingDir string
@@ -47,6 +51,12 @@ type ToolContext struct {
 	// DEBIAN_FRONTEND — see tool.nonInteractiveEnv), which override any value
 	// inherited for those four keys. Naming one here is how a host takes it back.
 	Env []string
+	// ConfineWorkdir, when true, rejects Bash workdir inputs that resolve
+	// outside WorkingDir (lexically or via symlinks).
+	ConfineWorkdir bool
+	// ShellWrapper, when non-nil, wraps shell invocations in Bash, Monitor, and
+	// interactive PTY sessions.
+	ShellWrapper ShellCommandWrapper
 }
 
 func (tc *ToolContext) progress(msg string) {

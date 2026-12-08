@@ -1259,3 +1259,62 @@ func TestForceRefreshWaiterDoesNotReceiveUnrefreshedFallbackOnTransientError(t *
 		t.Fatalf("forceRefresh waiter = (%+v, %v), want (nil, *TransientError)", fr.cred, fr.err)
 	}
 }
+
+func TestVerifyForceRefreshesRefreshableAndPreservesNonRefreshable(t *testing.T) {
+	t.Run("refreshable_provider_force_true_hits_upstream", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "fresh-forced-token",
+				"refresh_token": "fresh-rt",
+				"expires_in":    3600,
+			})
+		}))
+		defer srv.Close()
+
+		st := newMemStore()
+		_ = st.UpsertOAuthCredential(&Credential{
+			Provider:     ProviderChatGPT,
+			ClientID:     "oaiapp_test",
+			AccessToken:  "old-unexpired-token",
+			RefreshToken: "rt-1",
+			Scopes:       chatGPTScope,
+			ExpiresAt:    time.Now().Unix() + 3600, // well outside 180s expiry margin
+		})
+		mgr := NewManager(st)
+		mgr.chatGPTTokenURL = srv.URL
+
+		stNoForce := mgr.Verify(context.Background(), ProviderChatGPT, false)
+		if !stNoForce.Connected || hits.Load() != 0 {
+			t.Fatalf("Verify(force=false) on unexpired token: status=%+v hits=%d, want connected & 0 hits", stNoForce, hits.Load())
+		}
+
+		stForce := mgr.Verify(context.Background(), ProviderChatGPT, true)
+		if !stForce.Connected || stForce.State != "connected" || hits.Load() != 1 {
+			t.Fatalf("Verify(force=true) did not force upstream refresh: status=%+v hits=%d", stForce, hits.Load())
+		}
+		if got, _ := st.GetOAuthCredential(ProviderChatGPT); got == nil || got.AccessToken != "fresh-forced-token" {
+			t.Fatalf("stored credential not updated by Verify(force=true): %+v", got)
+		}
+	})
+
+	t.Run("non_refreshable_provider_force_true_preserves_valid_session", func(t *testing.T) {
+		st := newMemStore()
+		_ = st.UpsertOAuthCredential(&Credential{
+			Provider:    ProviderDevin,
+			AccessToken: "devin-valid-token",
+			ExpiresAt:   time.Now().Unix() + 3600,
+		})
+		mgr := NewManager(st)
+
+		got := mgr.Verify(context.Background(), ProviderDevin, true)
+		if !got.Connected || got.State != "connected" || got.LastError != "" {
+			t.Fatalf("Verify(force=true) on non-refreshable Devin corrupted valid session: %+v", got)
+		}
+		if c, _ := st.GetOAuthCredential(ProviderDevin); c == nil || c.AccessToken != "devin-valid-token" {
+			t.Fatalf("Verify(force=true) deleted valid non-refreshable Devin credential: %+v", c)
+		}
+	})
+}

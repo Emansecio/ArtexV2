@@ -162,6 +162,10 @@ type Config struct {
 	// StripOldReasoning, when true, omits reasoning_content on assistant turns
 	// older than the latest user turn in OpenAI Chat Completions requests.
 	StripOldReasoning bool
+	// PreserveCachedReasoning, when true alongside StripOldReasoning and an
+	// active prompt cache key, skips mutating prior user-turn reasoning_content
+	// so automatic prefix caches (DeepSeek/GLM/OpenAI) keep hitting across turns.
+	PreserveCachedReasoning bool
 	// StreamIdleTimeout bounds how long an open SSE stream may go without
 	// delivering any data frame before timing out and allowing failover.
 	// 0 uses the default (120s, or NORMA_STREAM_IDLE_TIMEOUT_SEC); negative disables.

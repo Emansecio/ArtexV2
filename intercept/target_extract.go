@@ -30,7 +30,7 @@ var noTargetTools = toolSet(
 	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",
-	"save_task_credential", "list_task_credentials", "ingest_bbot", "ingest_scan_output", "record_coverage",
+	"save_task_credential", "list_task_credentials", "ingest_bbot", "ingest_scan_output", "record_coverage", "clone_reference_dir",
 	// cross-task orchestration, findings and retests (server)
 	"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph",
 	"list_task_findings", "add_task_hint", "get_task_worker_trace",
@@ -40,8 +40,11 @@ var noTargetTools = toolSet(
 	"delete_assets_by_host", "create_skill", "update_skill_file",
 	// the operator runs the command, not the platform
 	"ask_operator",
-	// recorded traffic
-	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages",
+	// recorded traffic and platform-scoped traffic state (active network-sending tools:
+	// traffic_replay, traffic_auth_matrix, traffic_race, traffic_fuzz, traffic_ws_send,
+	// traffic_token_entropy, and traffic_session are intentionally omitted so they remain target-gated)
+	"traffic_search", "traffic_sitemap", "traffic_get", "traffic_blob", "traffic_messages",
+	"traffic_rewrite_rule", "traffic_oob",
 	// local offline cybersecurity knowledge base (secrag MCP, zero network I/O)
 	"mcp__secrag__kb_search", "mcp__secrag__kb_read_section",
 	"mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_check_package", "mcp__secrag__kb_stats",
@@ -98,10 +101,51 @@ func extractDeclared(toolName string, input []byte) targetList {
 		out.scan(declaredFields(input).Command)
 	case "shell_send":
 		out.scan(declaredFields(input).Text)
+	case "traffic_replay":
+		var in struct {
+			URL           string `json:"url"`
+			CSRFSourceURL string `json:"csrf_source_url"`
+		}
+		_ = json.Unmarshal(input, &in)
+		out.addNormalizedURL(in.URL)
+		out.addNormalizedURL(in.CSRFSourceURL)
+	case "traffic_race":
+		var in struct {
+			Requests []struct {
+				URL           string `json:"url"`
+				CSRFSourceURL string `json:"csrf_source_url"`
+			} `json:"requests"`
+		}
+		_ = json.Unmarshal(input, &in)
+		for _, r := range in.Requests {
+			out.addNormalizedURL(r.URL)
+			out.addNormalizedURL(r.CSRFSourceURL)
+		}
+	case "traffic_session":
+		var in struct {
+			ValidityOracle struct {
+				CheckURL string `json:"check_url"`
+			} `json:"validity_oracle"`
+		}
+		_ = json.Unmarshal(input, &in)
+		out.addNormalizedURL(in.ValidityOracle.CheckURL)
+	case "traffic_fuzz", "traffic_ws_send", "traffic_auth_matrix", "traffic_token_entropy":
+		// Payload strings (SSRF/OOB URLs in fuzz payload_sets, ws frames, etc.) are target inputs,
+		// not platform destinations. Runtime GateRenderedURL + PinnedDialer gate resolved destinations.
 	default:
 		out.scanStrings(input)
 	}
 	return out
+}
+
+func (l *targetList) addNormalizedURL(rawURL string) {
+	if strings.TrimSpace(rawURL) == "" {
+		return
+	}
+	if t, ok := NormalizeTarget(rawURL); ok {
+		l.add(t)
+		l.urls = append(l.urls, strings.TrimSpace(rawURL))
+	}
 }
 
 // declaredInput holds the fields of the built-in tools that carry a target.

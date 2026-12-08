@@ -16,6 +16,7 @@ import (
 )
 
 func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
+	t.Parallel()
 	trafficDir := t.TempDir()
 	tr, err := Open(trafficDir, "127.0.0.1:0")
 	if err != nil {
@@ -194,6 +195,7 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestTrafficArchiveV2RewriteProvenanceRoundTripAndByteIdentical(t *testing.T) {
+	t.Parallel()
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +356,7 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 }
 
 func TestTrafficArchiveV1FixtureImportsWithoutRewritten(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "traffic")
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		t.Fatal(err)
@@ -432,6 +435,7 @@ func TestTrafficArchiveV1FixtureImportsWithoutRewritten(t *testing.T) {
 }
 
 func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -457,6 +461,7 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 // and must batch rewrite rule provenance. Constraining SQLite to 1 open
 // connection proves there is no nested-connection deadlock.
 func TestExportHostsSinglePoolConnNoDeadlockAndBatchedRewrites(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -563,6 +568,7 @@ VALUES(?,?,?,?,?)`, id, "GET /"+id+" HTTP/1.1", []byte("rq"), "HTTP 200", []byte
 // bodies beyond the 8 KiB preview into ex_fts, skip binary bodies, and apply
 // collapseIndexRuns.
 func TestImportArchiveFTSIndexesSpilledBodiesSkipsBinaryAndCollapsesRuns(t *testing.T) {
+	t.Parallel()
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

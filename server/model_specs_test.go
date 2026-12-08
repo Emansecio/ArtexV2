@@ -18,15 +18,19 @@ func TestLookupKnownModelSpec(t *testing.T) {
 		wantFld  string
 		wantThk  string
 	}{
-		{"anthropic", "claude-sonnet-4-6", 200_000, 64_000, "", "adaptive"},
-		{"anthropic-oauth", "claude-opus-4-6", 200_000, 64_000, "", "adaptive"},
+		{"anthropic", "claude-sonnet-4-6", 200_000, 128_000, "", "adaptive"},
+		{"anthropic-oauth", "claude-opus-4-6", 200_000, 128_000, "", "adaptive"},
 		{"anthropic-oauth", "claude-haiku-4-5", 200_000, 64_000, "", "enabled"},
 		{"openai", "gpt-5.4", 1_000_000, 128_000, llm.MaxTokensFieldCompletion, ""},
+		{"devin", "gpt-5-4", 272_000, 128_000, "", ""},
+		{"devin", "swe-2", 262_144, 128_000, "", ""},
 		{"openai", "o3", 200_000, 100_000, llm.MaxTokensFieldCompletion, ""},
 		{"openai-responses", "o3", 200_000, 100_000, "", ""},
 		{"openai", "gpt-4o", 128_000, 16_384, "", ""},
-		{"openai", "anthropic/claude-sonnet-4-6:beta", 200_000, 64_000, "", ""},
+		{"openai", "anthropic/claude-sonnet-4-6:beta", 200_000, 128_000, "", ""},
 		{"antigravity-cli", "gemini-4-carbon", 1_000_000, 65_536, "", ""},
+		{"antigravity-cli", "gemini-4-argon", 1_048_576, 32_768, "", ""},
+		{"antigravity-cli", "gemini-4-hydrogen", 1_048_576, 65_536, "", ""},
 		{"opencode-go", "deepseek-v3.2", 128_000, 64_000, "", ""},
 	}
 	for _, tc := range cases {

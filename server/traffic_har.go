@@ -13,23 +13,13 @@ import (
 
 func parseTrafficPageQuery(q url.Values) traffic.PageQuery {
 	return traffic.PageQuery{
-		Host:      q.Get("host"),
-		Method:    q.Get("method"),
-		Query:     q.Get("q"),
-		Body:      q.Get("body"),
-		Path:      q.Get("path"),
-		Status:    q.Get("status"),
-		Rewritten: q.Get("rewritten"),
-		RespMin:   int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax:   int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:      q.Get("sort"),
-		Order:     q.Get("order"),
+		Host: q.Get("host"), Method: q.Get("method"), Query: q.Get("q"), Body: q.Get("body"),
+		Path: q.Get("path"), Status: q.Get("status"), Rewritten: q.Get("rewritten"),
+		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)), RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
+		Sort: q.Get("sort"), Order: q.Get("order"),
 	}
 }
 
-// importTrafficHAR accepts a raw HAR 1.2 JSON document (capped at decodeMaxBytes,
-// 32 MiB) and imports valid entries into the traffic store with deterministic
-// IDs. Imported traffic never passes through capture rewrite rules.
 func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
@@ -45,42 +35,31 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "HAR payload exceeds 32 MiB limit")
-			return
+		} else {
+			writeErr(w, http.StatusBadRequest, "failed to read HAR body: "+err.Error())
 		}
-		writeErr(w, http.StatusBadRequest, "failed to read HAR body: "+err.Error())
 		return
 	}
 	res, err := tr.ImportHAR(raw, traffic.HARImportOptions{})
-	if err != nil {
-		if errors.Is(err, traffic.ErrInvalidHAR) {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if errors.Is(err, traffic.ErrInvalidHAR) {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSONOrErr(w, http.StatusOK, res, err)
 }
 
-// exportTrafficHAR exports recorded traffic matching the query filters as an
-// application/json HAR 1.2 document in stable chronological order. Entry and
-// total-byte caps are enforced and reported via both X-ARTEX-HAR-* headers and
-// HAR 1.2 custom fields (_truncated, _truncatedReason, _totalMatched).
 func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, http.StatusServiceUnavailable, "traffic store is not available")
 		return
 	}
-	pq := parseTrafficPageQuery(r.URL.Query())
-	doc, meta, err := tr.ExportHAR(pq, traffic.HARExportOptions{CreatorVersion: BuildVersion})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	doc, meta, err := tr.ExportHAR(parseTrafficPageQuery(r.URL.Query()), traffic.HARExportOptions{CreatorVersion: BuildVersion})
+	if checkErr(w, err) {
 		return
 	}
 	payload, err := json.Marshal(doc)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if checkErr(w, err) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

@@ -333,14 +333,21 @@ exit 1
 // generation + pending checks so concurrent SignOut is never clobbered.
 func TestOAuthClaudeCLILoginWaitDelayAndGenerationGuard(t *testing.T) {
 	t.Run("grandchild_holding_stdio_does_not_hang_cleanup", func(t *testing.T) {
+		if claudeCLILoginWaitDelay != 2*time.Second {
+			t.Fatalf("unexpected default claudeCLILoginWaitDelay: %v", claudeCLILoginWaitDelay)
+		}
+		origDelay := claudeCLILoginWaitDelay
+		claudeCLILoginWaitDelay = 80 * time.Millisecond
+		t.Cleanup(func() { claudeCLILoginWaitDelay = origDelay })
+
 		dir := t.TempDir()
 		loginStarted := filepath.Join(dir, "login_started")
 		bin := writeFakeClaudeAuthBinary(t, `
 if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
   # Spawn a background child inheriting stdout/stderr pipes, then block.
-  sleep 30 &
+  sleep 5 &
   touch "`+loginStarted+`"
-  sleep 30
+  sleep 5
   exit 0
 fi
 if [ "$1" = "auth" ] && [ "$2" = "logout" ]; then

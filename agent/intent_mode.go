@@ -20,30 +20,18 @@ const (
 
 // NormalizeIntentMode returns the canonical intent mode name or "" when unset/invalid.
 func NormalizeIntentMode(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case IntentModeActiveVerification:
-		return IntentModeActiveVerification
-	case IntentModePassiveDiscovery:
-		return IntentModePassiveDiscovery
-	case IntentModeStaticAnalysis:
-		return IntentModeStaticAnalysis
-	case IntentModeReporting:
-		return IntentModeReporting
+	switch m := strings.ToLower(strings.TrimSpace(raw)); m {
+	case IntentModeActiveVerification, IntentModePassiveDiscovery, IntentModeStaticAnalysis, IntentModeReporting:
+		return m
 	default:
 		return ""
 	}
 }
 
-// IntentModeUsesActiveToolbox reports whether a worker running this mode should
-// receive active scanner/wordlist Bash notes and persistent PTY shell_* tools.
-// Unknown or empty modes fail open (true) so active verification is never crippled.
+// IntentModeUsesActiveToolbox reports whether a worker mode gets active scanner/PTY tools (fails open).
 func IntentModeUsesActiveToolbox(mode string) bool {
-	switch NormalizeIntentMode(mode) {
-	case IntentModeStaticAnalysis, IntentModeReporting:
-		return false
-	default:
-		return true
-	}
+	m := NormalizeIntentMode(mode)
+	return m != IntentModeStaticAnalysis && m != IntentModeReporting
 }
 
 var activeIntentSignals = []string{
@@ -72,9 +60,7 @@ var reportingIntentSignals = []string{
 	"compile report", "report preparation",
 }
 
-// ResolveIntentMode returns the intent's declared mode when valid, or falls back
-// to a conservative classifier on the summary text. Any signal of active testing
-// fails open to IntentModeActiveVerification.
+// ResolveIntentMode returns the declared mode or classifies the summary (failing open to active verification).
 func ResolveIntentMode(intent *db.Node) string {
 	if intent == nil {
 		return IntentModeActiveVerification
@@ -83,7 +69,7 @@ func ResolveIntentMode(intent *db.Node) string {
 		Mode    string `json:"mode"`
 		Summary string `json:"summary"`
 	}
-	if err := json.Unmarshal(intent.Payload, &p); err == nil {
+	if json.Unmarshal(intent.Payload, &p) == nil {
 		if m := NormalizeIntentMode(p.Mode); m != "" {
 			return m
 		}
@@ -92,19 +78,18 @@ func ResolveIntentMode(intent *db.Node) string {
 	if low == "" {
 		return IntentModeActiveVerification
 	}
-	for _, sig := range activeIntentSignals {
-		if containsWordPhrase(low, sig) {
-			return IntentModeActiveVerification
-		}
-	}
-	for _, sig := range staticIntentSignals {
-		if containsWordPhrase(low, sig) {
-			return IntentModeStaticAnalysis
-		}
-	}
-	for _, sig := range reportingIntentSignals {
-		if containsWordPhrase(low, sig) {
-			return IntentModeReporting
+	for _, group := range []struct {
+		signals []string
+		mode    string
+	}{
+		{activeIntentSignals, IntentModeActiveVerification},
+		{staticIntentSignals, IntentModeStaticAnalysis},
+		{reportingIntentSignals, IntentModeReporting},
+	} {
+		for _, sig := range group.signals {
+			if containsWordPhrase(low, sig) {
+				return group.mode
+			}
 		}
 	}
 	return IntentModeActiveVerification
@@ -114,24 +99,18 @@ func isASCIIWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-// containsWordPhrase reports whether phrase appears in s bounded by non-word
-// ASCII characters on both sides, preventing short acronyms like "rce" or "rfi"
-// from matching inside unrelated words such as "source" or "verify".
 func containsWordPhrase(s, phrase string) bool {
 	if phrase == "" {
 		return false
 	}
-	offset := 0
-	for {
+	for offset := 0; ; {
 		idx := strings.Index(s[offset:], phrase)
 		if idx < 0 {
 			return false
 		}
 		start := offset + idx
 		end := start + len(phrase)
-		leftOK := start == 0 || !isASCIIWordByte(s[start-1])
-		rightOK := end == len(s) || !isASCIIWordByte(s[end])
-		if leftOK && rightOK {
+		if (start == 0 || !isASCIIWordByte(s[start-1])) && (end == len(s) || !isASCIIWordByte(s[end])) {
 			return true
 		}
 		offset = start + 1

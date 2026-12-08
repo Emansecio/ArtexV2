@@ -119,6 +119,10 @@ func TestExemptionChangeIsLogged(t *testing.T) {
 		return changes
 	}
 	before := logged()
+	var beforeMaxID int64
+	if len(before) > 0 {
+		beforeMaxID = before[0].ID
+	}
 
 	first := []db.TargetExemption{{Host: "PyPI.org.", Port: 443, Note: " index "}, {Host: "10.0.0.5", Port: 8080}, {Host: "pypi.org", Port: 443, Note: "duplicate"}}
 	stored, digest, err := ic.SetExemptions(first, "alice")
@@ -145,11 +149,16 @@ func TestExemptionChangeIsLogged(t *testing.T) {
 		t.Fatalf("after the refused change: list=%+v digest=%q err=%v", list, got, err)
 	}
 
-	changes := logged()
-	if len(changes) != len(before)+2 {
-		t.Fatalf("%d log rows added, want 2", len(changes)-len(before))
+	var added []db.TargetExemptionChange
+	for _, c := range logged() {
+		if c.ID > beforeMaxID {
+			added = append(added, c)
+		}
 	}
-	newest, older := changes[0], changes[1]
+	if len(added) != 2 {
+		t.Fatalf("%d log rows added, want 2", len(added))
+	}
+	newest, older := added[0], added[1]
 	var olderBefore, olderAfter, newestBefore, newestAfter []db.TargetExemption
 	for raw, into := range map[*json.RawMessage]*[]db.TargetExemption{&older.Before: &olderBefore, &older.After: &olderAfter, &newest.Before: &newestBefore, &newest.After: &newestAfter} {
 		if len(*raw) > 0 {

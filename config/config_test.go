@@ -42,6 +42,37 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 	}
 }
 
+func TestBuildDSNFormatsIPv6Hosts(t *testing.T) {
+	cases := []struct {
+		name string
+		db   Database
+		want string
+	}{
+		{
+			name: "loopback ipv6",
+			db:   Database{Host: "::1", Port: 5432, User: "u", Password: "p", DBName: "artex"},
+			want: "postgres://u:p@[::1]:5432/artex?sslmode=disable",
+		},
+		{
+			name: "bracketed ipv6",
+			db:   Database{Host: "[::1]", Port: 5433, User: "u", DBName: "artex", SSLMode: "require"},
+			want: "postgres://u@[::1]:5433/artex?sslmode=require",
+		},
+		{
+			name: "full ipv6",
+			db:   Database{Host: "2001:db8::1", DBName: "artex"},
+			want: "postgres://[2001:db8::1]:5432/artex?sslmode=disable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.db.buildDSN(); got != tc.want {
+				t.Fatalf("buildDSN() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // A config file that exists but is not valid JSON must fail loudly, not run with
 // defaults (or report "no database config") as if the file were absent.
 func TestRedactMasksEveryDSNPasswordForm(t *testing.T) {

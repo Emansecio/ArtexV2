@@ -87,6 +87,44 @@ func WordlistsDir() string {
 	return activeWordlistsDir
 }
 
+// WordlistNames returns the sorted names of embedded wordlists without requiring Materialize.
+func WordlistNames() []string {
+	entries, err := wordlistsFS.ReadDir("wordlists")
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ReadWordlist reads and returns non-empty, non-comment lines from an embedded wordlist by name.
+func ReadWordlist(name string) ([]string, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" || clean == "." || clean == ".." || strings.ContainsAny(clean, `/\`) {
+		return nil, fmt.Errorf("invalid wordlist name %q", name)
+	}
+	raw, err := wordlistsFS.ReadFile("wordlists/" + clean)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded wordlist %q: %w", clean, err)
+	}
+	rawLines := strings.Split(string(raw), "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
 // BashPromptNote returns a short description addendum telling agents which
 // embedded security binaries and wordlists are ready via Bash, or "" when none are active.
 func BashPromptNote() string {
@@ -303,9 +341,9 @@ func materializeArchiveReader(dataDir, tag string, openArchive func() (io.ReadCl
 		} else {
 			cleanup = false
 		}
-		pruneOldVersions(rootDir, tag)
 		debug.FreeOSMemory()
 	}
+	pruneOldVersions(rootDir, tag)
 
 	prependPath(binDir)
 	stateMu.Lock()
@@ -415,18 +453,71 @@ func listBinaries(binDir string) ([]string, error) {
 	return names, nil
 }
 
+const staleExtractAge = time.Hour
+
 func pruneOldVersions(rootDir, keepTag string) {
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
 		return
 	}
+	now := time.Now()
 	for _, e := range entries {
 		name := e.Name()
-		if name == keepTag || name == "wordlists" || strings.HasPrefix(name, ".extract-") {
+		if name == keepTag || name == "wordlists" {
 			continue
+		}
+		if strings.HasPrefix(name, ".extract-") {
+			info, err := e.Info()
+			if err != nil || now.Sub(info.ModTime()) <= staleExtractAge {
+				continue
+			}
 		}
 		_ = os.RemoveAll(filepath.Join(rootDir, name))
 	}
+}
+
+// PruneStaleExtracts removes leftover .extract-* staging directories under
+// <dataDir>/toolbox older than maxAge (defaulting to 1 hour if <= 0).
+func PruneStaleExtracts(dataDir string, maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		maxAge = staleExtractAge
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return 0, fmt.Errorf("resolve data dir: %w", err)
+	}
+	rootDir := filepath.Join(absData, "toolbox")
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	now := time.Now()
+	var removed int
+	var errs []error
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".extract-") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if now.Sub(info.ModTime()) <= maxAge {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(rootDir, e.Name())); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
 }
 
 func prependPath(binDir string) {

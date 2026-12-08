@@ -216,6 +216,9 @@ func runWithRipgrep(ctx context.Context, rg string, r ripgrepReq, tc *ToolContex
 		headLimit = *r.headLimit
 	}
 	kept, more := applyHeadOffset(lines, headLimit, r.offset)
+	if r.mode == "content" {
+		kept = clipGrepLines(kept)
+	}
 	res := strings.Join(kept, "\n")
 	if len(kept) > 0 {
 		res += "\n"

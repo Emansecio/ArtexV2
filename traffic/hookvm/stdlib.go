@@ -8,16 +8,193 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
-const regexpCompileCost = 32 << 10
+const (
+	regexpCompileCost = 32 << 10
+	// MaxRegexOps caps the expanded NFA complexity of a compiled regexp so
+	// nested quantifiers such as a{1000}{1000} cannot exhaust CPU or memory.
+	MaxRegexOps       = 10_000
+	maxRegexASTDepth  = 64
+	maxRegexCacheSize = 512
+)
+
+// ErrRegexComplexity marks a regexp whose expanded NFA exceeds MaxRegexOps.
+var ErrRegexComplexity = errors.New("regexp exceeds complexity limit")
+
+var (
+	multiTrueNil  = multiVal{true, nil}
+	multiFalseNil = multiVal{false, nil}
+	expandedLen   = ExpandedLen
+
+	regexCacheMu sync.RWMutex
+	regexCache   = make(map[string]*cachedRegex, 64)
+)
+
+type cachedRegex struct {
+	pat           string
+	re            *regexp.Regexp
+	hasLeft       bool
+	mustBeginText bool
+	subexpNames   []string
+	numSubexp     int
+	reNextOnce    sync.Once
+	reNext        *regexp.Regexp
+	reNextErr     error
+}
+
+func (c *cachedRegex) getReNext() (*regexp.Regexp, error) {
+	c.reNextOnce.Do(func() { c.reNext, c.reNextErr = regexp.Compile(`(?s:\A.+?)(` + c.pat + `)`) })
+	return c.reNext, c.reNextErr
+}
+
+func hasLeftAnchor(r *syntax.Regexp) bool {
+	switch r.Op {
+	case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	}
+	for _, sub := range r.Sub {
+		if hasLeftAnchor(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func regexAnchors(simplified *syntax.Regexp, prog *syntax.Prog) (hasLeft, mustBeginText bool) {
+	if prog != nil && prog.StartCond()&syntax.EmptyBeginText != 0 {
+		return true, true
+	}
+	return hasLeftAnchor(simplified), false
+}
+
+// ValidateRegexComplexity bounds pat's expanded NFA size BEFORE Simplify/Compile
+// can materialize exponential repetition trees like a{1000}{1000}.
+func ValidateRegexComplexity(pat string, maxOps int) (hasLeft, mustBeginText bool, err error) {
+	parsed, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return false, false, err
+	}
+	limit := int64(maxOps)
+	var estimate func(r *syntax.Regexp, depth int) (int64, error)
+	tooComplex := func(msg string, args ...any) (int64, error) {
+		return 0, fmt.Errorf("%w: "+msg, append([]any{ErrRegexComplexity}, args...)...)
+	}
+	estimate = func(r *syntax.Regexp, depth int) (int64, error) {
+		if depth > maxRegexASTDepth {
+			return tooComplex("nesting depth exceeds %d", maxRegexASTDepth)
+		}
+		switch r.Op {
+		case syntax.OpLiteral:
+			return max(int64(len(r.Rune)), 1), nil
+		case syntax.OpCharClass:
+			return max(int64(len(r.Rune))/2, 1), nil
+		case syntax.OpConcat, syntax.OpAlternate:
+			var sum int64 = 1
+			for _, sub := range r.Sub {
+				c, err := estimate(sub, depth+1)
+				if err != nil {
+					return 0, err
+				}
+				if c > limit-sum {
+					return tooComplex("exceeds %d ops", maxOps)
+				}
+				sum += c
+			}
+			return sum, nil
+		case syntax.OpRepeat, syntax.OpCapture, syntax.OpStar, syntax.OpPlus, syntax.OpQuest:
+			if len(r.Sub) == 0 {
+				return 1, nil
+			}
+			subCost, err := estimate(r.Sub[0], depth+1)
+			if err != nil {
+				return 0, err
+			}
+			if r.Op != syntax.OpRepeat {
+				if subCost+2 > limit {
+					return tooComplex("exceeds %d ops", maxOps)
+				}
+				return subCost + 2, nil
+			}
+			rep := int64(r.Min) + 1
+			if r.Max >= 0 {
+				rep = int64(r.Max) + max(int64(r.Max-r.Min), 0)
+			}
+			rep = max(rep, 1)
+			if subCost > limit/rep || rep*subCost+1 > limit {
+				return tooComplex("repetition expands past %d ops", maxOps)
+			}
+			return rep*subCost + 1, nil
+		default:
+			return 1, nil
+		}
+	}
+	if _, err := estimate(parsed, 0); err != nil {
+		return false, false, err
+	}
+	simplified := parsed.Simplify()
+	prog, err := syntax.Compile(simplified)
+	if err != nil {
+		return false, false, err
+	}
+	if len(prog.Inst) > maxOps {
+		return false, false, fmt.Errorf("%w: compiled NFA has %d instructions (max %d)", ErrRegexComplexity, len(prog.Inst), maxOps)
+	}
+	hasLeft, mustBeginText = regexAnchors(simplified, prog)
+	return hasLeft, mustBeginText, nil
+}
+
+// RegexLeftContext reports whether pat contains any zero-width assertion inspecting
+// text left of match start (^, \A, (?m)^, \b, \B) and whether matches must start at 0.
+func RegexLeftContext(pat string) (hasLeft, mustBeginText bool) {
+	parsed, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return true, false
+	}
+	simplified := parsed.Simplify()
+	prog, _ := syntax.Compile(simplified)
+	return regexAnchors(simplified, prog)
+}
+
+func compileCachedRegex(pat string) (*cachedRegex, error) {
+	regexCacheMu.RLock()
+	c, ok := regexCache[pat]
+	regexCacheMu.RUnlock()
+	if ok {
+		return c, nil
+	}
+	hasLeft, mustBeginText, err := ValidateRegexComplexity(pat, MaxRegexOps)
+	if err != nil {
+		return nil, err
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	c = &cachedRegex{
+		pat: pat, re: re, hasLeft: hasLeft, mustBeginText: mustBeginText,
+		subexpNames: re.SubexpNames(), numSubexp: re.NumSubexp(),
+	}
+	regexCacheMu.Lock()
+	defer regexCacheMu.Unlock()
+	if existing, ok := regexCache[pat]; ok {
+		return existing, nil
+	}
+	if len(regexCache) >= maxRegexCacheSize {
+		clear(regexCache)
+	}
+	regexCache[pat] = c
+	return c, nil
+}
 
 func (e *vm) checkRepeat(elemLen, cnt int64) int {
 	if cnt < 0 {
@@ -35,40 +212,45 @@ func (e *vm) checkReplaceAll(srcLen, oldLen, newLen, count int64) {
 		e.alloc(srcLen)
 		return
 	}
-	delta := newLen - oldLen
-	if delta > 0 {
-		if delta > e.memLimit/count {
+	if delta := newLen - oldLen; delta > 0 {
+		if delta > e.memLimit/count || srcLen > e.memLimit-count*delta {
 			e.fail(ErrMemoryLimit)
 		}
-		add := count * delta
-		if srcLen > e.memLimit-add {
-			e.fail(ErrMemoryLimit)
-		}
-		e.alloc(srcLen + add)
+		e.alloc(srcLen + count*delta)
 		return
 	}
-	projected := srcLen + count*delta
-	if projected < 0 {
-		projected = 0
-	}
-	e.alloc(projected)
+	e.alloc(max(srcLen+count*(newLen-oldLen), 0))
 }
 
-func (e *vm) checkJSONBudget(v any) {
-	var est int64
-	rem := e.memLimit - e.memUsed
+func (e *vm) checkBudgetScale(n, mult int64) {
+	if rem := e.memLimit - e.memUsed; rem < 0 || n > rem/mult {
+		e.fail(ErrMemoryLimit)
+	}
+}
+
+func hmacSHA256(key, data []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write(data)
+	return m.Sum(nil)
+}
+func (e *vm) newBudget() (rem int64, charge func(int64)) {
+	rem = e.memLimit - e.memUsed
 	if rem < 0 {
 		e.fail(ErrMemoryLimit)
 	}
-	charge := func(n int64) {
-		if n < 0 {
-			return
+	var est int64
+	return rem, func(n int64) {
+		if n > 0 {
+			if n > rem || est > rem-n {
+				e.fail(ErrMemoryLimit)
+			}
+			est += n
 		}
-		if n > rem || est > rem-n {
-			e.fail(ErrMemoryLimit)
-		}
-		est += n
 	}
+}
+
+func (e *vm) checkJSONBudget(v any) {
+	_, charge := e.newBudget()
 	var walk func(x any, depth int)
 	walk = func(x any, depth int) {
 		if depth > 256 {
@@ -115,64 +297,20 @@ func (e *vm) checkJSONBudget(v any) {
 }
 
 func (e *vm) checkQueryBudget(m map[string][]string) {
-	rem := e.memLimit - e.memUsed
-	if rem < 0 {
-		e.fail(ErrMemoryLimit)
-	}
-	var est int64
-	charge := func(n int64) {
-		if n < 0 {
-			return
-		}
-		if n > rem || est > rem-n {
-			e.fail(ErrMemoryLimit)
-		}
-		est += n
-	}
+	rem, charge := e.newBudget()
 	charge3x := func(n int) {
-		l := int64(n)
-		if l > rem/3 {
+		if int64(n) > rem/3 {
 			e.fail(ErrMemoryLimit)
 		}
-		charge(l * 3)
+		charge(int64(n) * 3)
 	}
 	for k, vs := range m {
 		for _, v := range vs {
 			charge3x(len(k))
 			charge3x(len(v))
-			charge(2) // '=' and '&'
+			charge(2)
 		}
 	}
-}
-
-// regexLeftContext reports whether pat contains any zero-width assertion that
-// inspects text to the left of the match start (^, \A, (?m)^, \b, \B), and
-// whether every match must begin at byte offset 0 (\A or non-multiline ^).
-func regexLeftContext(pat string) (hasLeft, mustBeginText bool) {
-	parsed, err := syntax.Parse(pat, syntax.Perl)
-	if err != nil {
-		return true, false
-	}
-	parsed = parsed.Simplify()
-	if prog, err := syntax.Compile(parsed); err == nil {
-		if prog.StartCond()&syntax.EmptyBeginText != 0 {
-			return true, true
-		}
-	}
-	var walk func(*syntax.Regexp) bool
-	walk = func(r *syntax.Regexp) bool {
-		switch r.Op {
-		case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
-			return true
-		}
-		for _, sub := range r.Sub {
-			if walk(sub) {
-				return true
-			}
-		}
-		return false
-	}
-	return walk(parsed), false
 }
 
 func (e *vm) chargeSteps(n int) {
@@ -190,66 +328,66 @@ func (e *vm) chargeSteps(n int) {
 }
 
 func (e *vm) boundedRegexpReplaceAll(re *regexp.Regexp, s, repl string) string {
-	hasDollar := strings.Contains(repl, "$")
-	hasLeft, mustBeginText := regexLeftContext(re.String())
-	var reNext *regexp.Regexp
-	var subexpNames []string
-	if hasDollar {
-		subexpNames = re.SubexpNames()
-	}
-	matchStepCost := 1
-	if hasDollar || hasLeft {
-		matchStepCost += re.NumSubexp()
-	}
+	hasLeft, mustBeginText := RegexLeftContext(re.String())
+	return e.boundedRegexpReplaceAllCached(&cachedRegex{
+		pat: re.String(), re: re, hasLeft: hasLeft, mustBeginText: mustBeginText,
+		subexpNames: re.SubexpNames(), numSubexp: re.NumSubexp(),
+	}, s, repl)
+}
 
+func (e *vm) boundedRegexpReplaceAllCached(cr *cachedRegex, s, repl string) string {
+	re, hasDollar := cr.re, strings.Contains(repl, "$")
+	matchStepCost := 1
+	if hasDollar || cr.hasLeft {
+		matchStepCost += cr.numSubexp
+	}
+	find := func(str string) []int {
+		if hasDollar {
+			return re.FindStringSubmatchIndex(str)
+		}
+		return re.FindStringIndex(str)
+	}
+	shift := func(m []int, off int) {
+		for i := range m {
+			if m[i] >= 0 {
+				m[i] += off
+			}
+		}
+	}
 	var out []byte
-	lastMatchEnd := 0
-	searchPos := 0
+	var reNext *regexp.Regexp
+	reNextCharged, lastMatchEnd, searchPos := false, 0, 0
 	for searchPos <= len(s) {
 		e.chargeSteps(matchStepCost)
 		var m []int
-		if searchPos == 0 {
-			if hasDollar {
-				m = re.FindStringSubmatchIndex(s)
-			} else {
-				m = re.FindStringIndex(s)
-			}
-		} else if mustBeginText {
-			break
-		} else if !hasLeft {
-			if hasDollar {
-				m = re.FindStringSubmatchIndex(s[searchPos:])
-			} else {
-				m = re.FindStringIndex(s[searchPos:])
-			}
-			for i := range m {
-				if m[i] >= 0 {
-					m[i] += searchPos
-				}
-			}
-		} else {
-			if reNext == nil {
+		switch {
+		case searchPos == 0:
+			m = find(s)
+		case cr.mustBeginText:
+		case !cr.hasLeft:
+			m = find(s[searchPos:])
+			shift(m, searchPos)
+		default:
+			if !reNextCharged {
+				reNextCharged = true
+				e.alloc(regexpCompileCost + int64(len(cr.pat))*32)
 				var err error
-				reNext, err = regexp.Compile(`(?s:\A.+?)(` + re.String() + `)`)
-				if err != nil {
+				if reNext, err = cr.getReNext(); err != nil {
 					e.fail(err)
 				}
-				e.alloc(regexpCompileCost + int64(len(re.String()))*32)
 			}
 			_, prevWidth := utf8.DecodeLastRuneInString(s[:searchPos])
 			base := searchPos - prevWidth
-			full := reNext.FindStringSubmatchIndex(s[base:])
-			if len(full) >= 4 {
+			if full := reNext.FindStringSubmatchIndex(s[base:]); len(full) >= 4 {
 				m = full[2:]
-				for i := range m {
-					if m[i] >= 0 {
-						m[i] += base
-					}
-				}
+				shift(m, base)
 			}
 		}
 		if len(m) == 0 {
 			break
+		}
+		if out == nil {
+			out = make([]byte, 0, len(s))
 		}
 		lit := s[lastMatchEnd:m[0]]
 		e.alloc(int64(len(lit)))
@@ -259,38 +397,30 @@ func (e *vm) boundedRegexpReplaceAll(re *regexp.Regexp, s, repl string) string {
 				e.alloc(int64(len(repl)))
 				out = append(out, repl...)
 			} else {
-				rem := e.memLimit - e.memUsed
-				if _, ok := expandedLen(subexpNames, repl, m, rem); !ok {
+				if _, ok := ExpandedLen(cr.subexpNames, repl, m, e.memLimit-e.memUsed); !ok {
 					e.fail(ErrMemoryLimit)
 				}
 				before := len(out)
 				out = re.ExpandString(out, repl, s, m)
-				if added := int64(len(out) - before); added > 0 {
-					e.alloc(added)
-				}
+				e.alloc(int64(len(out) - before))
 			}
 		}
 		lastMatchEnd = m[1]
 		_, width := utf8.DecodeRuneInString(s[searchPos:])
-		if searchPos+width > m[1] {
-			searchPos += width
-		} else if searchPos+1 > m[1] {
-			searchPos++
-		} else {
-			searchPos = m[1]
-		}
+		searchPos = max(m[1], searchPos+max(width, 1))
+	}
+	if out == nil {
+		e.alloc(int64(len(s)))
+		return s
 	}
 	tail := s[lastMatchEnd:]
 	e.alloc(int64(len(tail)))
-	out = append(out, tail...)
-	return string(out)
+	return string(append(out, tail...))
 }
 
-// expandedLen computes the exact byte length re.ExpandString would append for
-// template against match, returning false as soon as the projected length
-// exceeds limit. Mirrors stdlib regexp.(*Regexp).expand + extract with zero
-// allocations.
-func expandedLen(subexpNames []string, template string, match []int, limit int64) (int64, bool) {
+// ExpandedLen computes the exact byte length re.Expand/ExpandString appends for
+// template against match, returning false if the projected length exceeds limit.
+func ExpandedLen(subexpNames []string, template string, match []int, limit int64) (int64, bool) {
 	if limit < 0 {
 		return 0, false
 	}
@@ -305,10 +435,7 @@ func expandedLen(subexpNames []string, template string, match []int, limit int64
 	for len(template) > 0 {
 		before, after, ok := strings.Cut(template, "$")
 		if !ok {
-			if !add(int64(len(template))) {
-				return 0, false
-			}
-			return total, true
+			return total, add(int64(len(template)))
 		}
 		if !add(int64(len(before))) {
 			return 0, false
@@ -329,21 +456,17 @@ func expandedLen(subexpNames []string, template string, match []int, limit int64
 			continue
 		}
 		template = rest
-		if num >= 0 {
-			if 2*num+1 < len(match) && match[2*num] >= 0 {
-				if !add(int64(match[2*num+1] - match[2*num])) {
-					return 0, false
-				}
-			}
-		} else {
+		idx := num
+		if idx < 0 {
 			for i, namei := range subexpNames {
 				if name == namei && 2*i+1 < len(match) && match[2*i] >= 0 {
-					if !add(int64(match[2*i+1] - match[2*i])) {
-						return 0, false
-					}
+					idx = i
 					break
 				}
 			}
+		}
+		if idx >= 0 && 2*idx+1 < len(match) && match[2*idx] >= 0 && !add(int64(match[2*idx+1]-match[2*idx])) {
+			return 0, false
 		}
 	}
 	return total, true
@@ -353,9 +476,8 @@ func extractExpandName(str string) (name string, num int, rest string, ok bool) 
 	if str == "" {
 		return
 	}
-	brace := false
-	if str[0] == '{' {
-		brace = true
+	brace := str[0] == '{'
+	if brace {
 		str = str[1:]
 	}
 	i := 0
@@ -366,17 +488,13 @@ func extractExpandName(str string) (name string, num int, rest string, ok bool) 
 		}
 		i += size
 	}
-	if i == 0 {
+	if i == 0 || (brace && (i >= len(str) || str[i] != '}')) {
 		return
 	}
 	name = str[:i]
 	if brace {
-		if i >= len(str) || str[i] != '}' {
-			return
-		}
 		i++
 	}
-	num = 0
 	for j := 0; j < len(name); j++ {
 		if name[j] < '0' || '9' < name[j] || num >= 1e8 {
 			num = -1
@@ -387,257 +505,228 @@ func extractExpandName(str string) (name string, num int, rest string, ok bool) 
 	if name[0] == '0' && len(name) > 1 {
 		num = -1
 	}
-	rest = str[i:]
-	ok = true
-	return
+	return name, num, str[i:], true
 }
 
-func (e *vm) callPkg(pkg, fn string, args []any) any {
-	need := func(n int) {
-		if len(args) != n {
-			e.failf("%s.%s expects %d arg(s)", pkg, fn, n)
-		}
+type stdlibFn struct {
+	arity int
+	fn    func(*vm, []any) any
+}
+
+func b64Encode(enc *base64.Encoding) stdlibFn {
+	return stdlibFn{1, func(e *vm, a []any) any {
+		b := e.bytes(a[0])
+		e.alloc(int64(enc.EncodedLen(len(b))))
+		return enc.EncodeToString(b)
+	}}
+}
+
+func b64Decode(enc *base64.Encoding) stdlibFn {
+	return stdlibFn{1, func(e *vm, a []any) any {
+		s := e.str(a[0])
+		e.alloc(int64(len(s)))
+		b, err := enc.DecodeString(s)
+		return multiVal{b, err}
+	}}
+}
+
+func (e *vm) compileRegexpArg(pat string) *cachedRegex {
+	if len(pat) > DefaultMaxRegexBytes {
+		e.failf("regexp pattern exceeds %d bytes", DefaultMaxRegexBytes)
 	}
-	switch pkg {
-	case "strings":
-		switch fn {
-		case "Contains", "HasPrefix", "HasSuffix", "Index", "TrimPrefix", "TrimSuffix", "Split", "Join", "Repeat":
-			need(2)
-			switch fn {
-			case "Contains":
-				return strings.Contains(e.str(args[0]), e.str(args[1]))
-			case "HasPrefix":
-				return strings.HasPrefix(e.str(args[0]), e.str(args[1]))
-			case "HasSuffix":
-				return strings.HasSuffix(e.str(args[0]), e.str(args[1]))
-			case "Index":
-				return int64(strings.Index(e.str(args[0]), e.str(args[1])))
-			case "TrimPrefix":
-				return strings.TrimPrefix(e.str(args[0]), e.str(args[1]))
-			case "TrimSuffix":
-				return strings.TrimSuffix(e.str(args[0]), e.str(args[1]))
-			case "Split":
-				a, sep := e.str(args[0]), e.str(args[1])
-				var cnt int64
-				if sep == "" {
-					cnt = int64(utf8.RuneCountInString(a))
-				} else {
-					cnt = int64(strings.Count(a, sep)) + 1
-				}
-				rem := e.memLimit - e.memUsed
-				if rem < 0 || cnt > rem/32 {
-					e.fail(ErrMemoryLimit)
-				}
-				e.alloc(int64(len(a)) + cnt*32)
-				parts := strings.Split(a, sep)
-				out := make([]any, len(parts))
-				for i, p := range parts {
-					out[i] = p
-				}
-				return out
-			case "Join":
-				ss, sep := e.strSlice(args[0]), e.str(args[1])
-				var est int64
-				for _, p := range ss {
-					est += int64(len(p) + len(sep))
-				}
-				e.alloc(est)
-				return strings.Join(ss, sep)
-			case "Repeat":
-				s := e.str(args[0])
-				return strings.Repeat(s, e.checkRepeat(int64(len(s)), e.int(args[1])))
-			}
-		case "ToLower", "ToUpper", "TrimSpace":
-			need(1)
-			s := e.str(args[0])
-			if fn == "TrimSpace" {
-				return strings.TrimSpace(s)
-			}
-			e.alloc(int64(len(s)))
-			if fn == "ToLower" {
-				return strings.ToLower(s)
-			}
-			return strings.ToUpper(s)
-		case "ReplaceAll":
-			need(3)
-			s, old, repl := e.str(args[0]), e.str(args[1]), e.str(args[2])
+	e.alloc(regexpCompileCost + int64(len(pat))*32)
+	cr, err := compileCachedRegex(pat)
+	if err != nil {
+		e.fail(err)
+	}
+	return cr
+}
+
+var stdlibTable = map[string]map[string]stdlibFn{
+	"strings": {
+		"Contains":   {2, func(e *vm, a []any) any { return strings.Contains(e.str(a[0]), e.str(a[1])) }},
+		"HasPrefix":  {2, func(e *vm, a []any) any { return strings.HasPrefix(e.str(a[0]), e.str(a[1])) }},
+		"HasSuffix":  {2, func(e *vm, a []any) any { return strings.HasSuffix(e.str(a[0]), e.str(a[1])) }},
+		"Index":      {2, func(e *vm, a []any) any { return int64(strings.Index(e.str(a[0]), e.str(a[1]))) }},
+		"TrimPrefix": {2, func(e *vm, a []any) any { return strings.TrimPrefix(e.str(a[0]), e.str(a[1])) }},
+		"TrimSuffix": {2, func(e *vm, a []any) any { return strings.TrimSuffix(e.str(a[0]), e.str(a[1])) }},
+		"TrimSpace":  {1, func(e *vm, a []any) any { return strings.TrimSpace(e.str(a[0])) }},
+		"ToLower":    {1, func(e *vm, a []any) any { s := e.str(a[0]); e.alloc(int64(len(s))); return strings.ToLower(s) }},
+		"ToUpper":    {1, func(e *vm, a []any) any { s := e.str(a[0]); e.alloc(int64(len(s))); return strings.ToUpper(s) }},
+		"Repeat": {2, func(e *vm, a []any) any {
+			s := e.str(a[0])
+			return strings.Repeat(s, e.checkRepeat(int64(len(s)), e.int(a[1])))
+		}},
+		"ReplaceAll": {3, func(e *vm, a []any) any {
+			s, old, repl := e.str(a[0]), e.str(a[1]), e.str(a[2])
 			e.checkReplaceAll(int64(len(s)), int64(len(old)), int64(len(repl)), int64(strings.Count(s, old)))
 			return strings.ReplaceAll(s, old, repl)
-		}
-	case "bytes":
-		switch fn {
-		case "Contains", "HasPrefix", "HasSuffix", "Equal", "Index", "Repeat":
-			need(2)
-			switch fn {
-			case "Contains":
-				return bytes.Contains(e.bytes(args[0]), e.bytes(args[1]))
-			case "HasPrefix":
-				return bytes.HasPrefix(e.bytes(args[0]), e.bytes(args[1]))
-			case "HasSuffix":
-				return bytes.HasSuffix(e.bytes(args[0]), e.bytes(args[1]))
-			case "Equal":
-				return bytes.Equal(e.bytes(args[0]), e.bytes(args[1]))
-			case "Index":
-				return int64(bytes.Index(e.bytes(args[0]), e.bytes(args[1])))
-			case "Repeat":
-				b := e.bytes(args[0])
-				return bytes.Repeat(b, e.checkRepeat(int64(len(b)), e.int(args[1])))
+		}},
+		"Split": {2, func(e *vm, a []any) any {
+			s, sep := e.str(a[0]), e.str(a[1])
+			cnt := int64(strings.Count(s, sep)) + 1
+			if sep == "" {
+				cnt = int64(utf8.RuneCountInString(s))
 			}
-		case "TrimSpace", "ToLower", "ToUpper":
-			need(1)
-			b := e.bytes(args[0])
+			e.checkBudgetScale(cnt, 32)
+			e.alloc(int64(len(s)) + cnt*32)
+			parts := strings.Split(s, sep)
+			out := make([]any, len(parts))
+			for i, p := range parts {
+				out[i] = p
+			}
+			return out
+		}},
+		"Join": {2, func(e *vm, a []any) any {
+			ss, sep := e.strSlice(a[0]), e.str(a[1])
+			var est int64
+			for _, p := range ss {
+				est += int64(len(p) + len(sep))
+			}
+			e.alloc(est)
+			return strings.Join(ss, sep)
+		}},
+	},
+	"bytes": {
+		"Contains":  {2, func(e *vm, a []any) any { return bytes.Contains(e.bytes(a[0]), e.bytes(a[1])) }},
+		"HasPrefix": {2, func(e *vm, a []any) any { return bytes.HasPrefix(e.bytes(a[0]), e.bytes(a[1])) }},
+		"HasSuffix": {2, func(e *vm, a []any) any { return bytes.HasSuffix(e.bytes(a[0]), e.bytes(a[1])) }},
+		"Equal":     {2, func(e *vm, a []any) any { return bytes.Equal(e.bytes(a[0]), e.bytes(a[1])) }},
+		"Index":     {2, func(e *vm, a []any) any { return int64(bytes.Index(e.bytes(a[0]), e.bytes(a[1]))) }},
+		"Repeat": {2, func(e *vm, a []any) any {
+			b := e.bytes(a[0])
+			return bytes.Repeat(b, e.checkRepeat(int64(len(b)), e.int(a[1])))
+		}},
+		"TrimSpace": {1, func(e *vm, a []any) any {
+			b := e.bytes(a[0])
 			e.alloc(int64(len(b)))
-			if fn == "TrimSpace" {
-				return append([]byte(nil), bytes.TrimSpace(b)...)
-			}
-			if fn == "ToLower" {
-				return bytes.ToLower(b)
-			}
-			return bytes.ToUpper(b)
-		case "ReplaceAll":
-			need(3)
-			b, old, repl := e.bytes(args[0]), e.bytes(args[1]), e.bytes(args[2])
+			return append([]byte(nil), bytes.TrimSpace(b)...)
+		}},
+		"ToLower": {1, func(e *vm, a []any) any { b := e.bytes(a[0]); e.alloc(int64(len(b))); return bytes.ToLower(b) }},
+		"ToUpper": {1, func(e *vm, a []any) any { b := e.bytes(a[0]); e.alloc(int64(len(b))); return bytes.ToUpper(b) }},
+		"ReplaceAll": {3, func(e *vm, a []any) any {
+			b, old, repl := e.bytes(a[0]), e.bytes(a[1]), e.bytes(a[2])
 			e.checkReplaceAll(int64(len(b)), int64(len(old)), int64(len(repl)), int64(bytes.Count(b, old)))
 			return bytes.ReplaceAll(b, old, repl)
-		}
-	case "encoding/json":
-		need(1)
-		if fn == "Marshal" {
-			e.checkJSONBudget(args[0])
-			raw, err := json.Marshal(args[0])
+		}},
+	},
+	"encoding/json": {
+		"Marshal": {1, func(e *vm, a []any) any {
+			e.checkJSONBudget(a[0])
+			raw, err := json.Marshal(a[0])
 			if err == nil {
 				e.alloc(int64(len(raw)))
 			}
 			return multiVal{raw, err}
-		}
-		if fn == "Decode" {
-			b := e.bytes(args[0])
-			e.alloc(int64(len(b)) * 4)
+		}},
+		"Decode": {1, func(e *vm, a []any) any {
+			b := e.bytes(a[0])
+			e.checkBudgetScale(int64(len(b)), 16)
+			e.alloc(int64(len(b)) * 16)
 			var dst any
 			return multiVal{dst, json.Unmarshal(b, &dst)}
-		}
-	case "encoding/base64":
-		need(1)
-		enc := base64.StdEncoding
-		if strings.HasPrefix(fn, "URL") {
-			enc = base64.RawURLEncoding
-		}
-		if strings.HasSuffix(fn, "EncodeToString") {
-			b := e.bytes(args[0])
-			e.alloc(int64(enc.EncodedLen(len(b))))
-			return enc.EncodeToString(b)
-		}
-		if strings.HasSuffix(fn, "DecodeString") {
-			s := e.str(args[0])
-			e.alloc(int64(len(s)))
-			b, err := enc.DecodeString(s)
-			return multiVal{b, err}
-		}
-	case "encoding/hex":
-		need(1)
-		if fn == "EncodeToString" {
-			b := e.bytes(args[0])
-			e.alloc(int64(len(b) * 2))
-			return hex.EncodeToString(b)
-		}
-		if fn == "DecodeString" {
-			s := e.str(args[0])
+		}},
+	},
+	"encoding/base64": {
+		"EncodeToString":    b64Encode(base64.StdEncoding),
+		"DecodeString":      b64Decode(base64.StdEncoding),
+		"URLEncodeToString": b64Encode(base64.RawURLEncoding),
+		"URLDecodeString":   b64Decode(base64.RawURLEncoding),
+	},
+	"encoding/hex": {
+		"EncodeToString": {1, func(e *vm, a []any) any { b := e.bytes(a[0]); e.alloc(int64(len(b) * 2)); return hex.EncodeToString(b) }},
+		"DecodeString": {1, func(e *vm, a []any) any {
+			s := e.str(a[0])
 			e.alloc(int64(len(s)))
 			b, err := hex.DecodeString(s)
 			return multiVal{b, err}
-		}
-	case "net/url":
-		need(1)
-		switch fn {
-		case "QueryEscape":
-			out := url.QueryEscape(e.str(args[0]))
+		}},
+	},
+	"net/url": {
+		"QueryEscape": {1, func(e *vm, a []any) any {
+			s := e.str(a[0])
+			e.checkBudgetScale(int64(len(s)), 3)
+			out := url.QueryEscape(s)
 			e.alloc(int64(len(out)))
 			return out
-		case "QueryUnescape":
-			out, err := url.QueryUnescape(e.str(args[0]))
+		}},
+		"QueryUnescape": {1, func(e *vm, a []any) any {
+			out, err := url.QueryUnescape(e.str(a[0]))
 			if err == nil {
 				e.alloc(int64(len(out)))
 			}
 			return multiVal{out, err}
-		case "ParseQuery":
-			s := e.str(args[0])
-			e.alloc(int64(len(s)) * 2)
+		}},
+		"ParseQuery": {1, func(e *vm, a []any) any {
+			s := e.str(a[0])
+			var pairs int64
+			if len(s) > 0 {
+				pairs = int64(strings.Count(s, "&")) + 1
+			}
+			if rem := e.memLimit - e.memUsed; rem < 0 || pairs > rem/64 || int64(len(s)) > (rem-pairs*64)/2 {
+				e.fail(ErrMemoryLimit)
+			}
+			e.alloc(int64(len(s))*2 + pairs*64 + 32)
 			v, err := url.ParseQuery(s)
 			return multiVal{map[string][]string(v), err}
-		case "EncodeQuery":
-			m, ok := args[0].(map[string][]string)
-			if !ok {
-				e.failf("url.EncodeQuery expects map[string][]string")
-			}
+		}},
+		"EncodeQuery": {1, func(e *vm, a []any) any {
+			m := expect[map[string][]string](e, a[0], "map[string][]string")
 			e.checkQueryBudget(m)
 			out := url.Values(m).Encode()
 			e.alloc(int64(len(out)))
 			return out
+		}},
+	},
+	"regexp": {
+		"MatchString": {2, func(e *vm, a []any) any {
+			if e.compileRegexpArg(e.str(a[0])).re.MatchString(e.str(a[1])) {
+				return multiTrueNil
+			}
+			return multiFalseNil
+		}},
+		"FindString": {2, func(e *vm, a []any) any { return e.compileRegexpArg(e.str(a[0])).re.FindString(e.str(a[1])) }},
+		"ReplaceAllString": {3, func(e *vm, a []any) any {
+			return e.boundedRegexpReplaceAllCached(e.compileRegexpArg(e.str(a[0])), e.str(a[1]), e.str(a[2]))
+		}},
+	},
+	"crypto/sha256": {
+		"Sum256":    {1, func(e *vm, a []any) any { sum := sha256.Sum256(e.bytes(a[0])); return append([]byte(nil), sum[:]...) }},
+		"Sum256Hex": {1, func(e *vm, a []any) any { sum := sha256.Sum256(e.bytes(a[0])); return hex.EncodeToString(sum[:]) }},
+	},
+	"crypto/hmac": {
+		"SHA256":    {2, func(e *vm, a []any) any { return hmacSHA256(e.bytes(a[0]), e.bytes(a[1])) }},
+		"SHA256Hex": {2, func(e *vm, a []any) any { return hex.EncodeToString(hmacSHA256(e.bytes(a[0]), e.bytes(a[1]))) }},
+	},
+	"strconv": {
+		"Atoi":       {1, func(e *vm, a []any) any { n, err := strconv.Atoi(e.str(a[0])); return multiVal{int64(n), err} }},
+		"Itoa":       {1, func(e *vm, a []any) any { return strconv.FormatInt(e.int(a[0]), 10) }},
+		"ParseBool":  {1, func(e *vm, a []any) any { b, err := strconv.ParseBool(e.str(a[0])); return multiVal{b, err} }},
+		"FormatBool": {1, func(e *vm, a []any) any { return strconv.FormatBool(e.bool(a[0])) }},
+	},
+	"errors": {
+		"New": {1, func(e *vm, a []any) any { return errors.New(e.str(a[0])) }},
+	},
+}
+
+func (e *vm) callPkg(pkg, fn string, args []any) any {
+	if len(args) == 2 {
+		if pkg == "strings" && fn == "Contains" {
+			return strings.Contains(e.str(args[0]), e.str(args[1]))
 		}
-	case "regexp":
-		if len(args) < 2 {
-			e.failf("regexp.%s expects at least 2 args", fn)
-		}
-		pat, s := e.str(args[0]), e.str(args[1])
-		if len(pat) > DefaultMaxRegexBytes {
-			e.failf("regexp pattern exceeds %d bytes", DefaultMaxRegexBytes)
-		}
-		e.alloc(regexpCompileCost + int64(len(pat))*32)
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			e.fail(err)
-		}
-		switch fn {
-		case "MatchString":
-			need(2)
-			return multiVal{re.MatchString(s), nil}
-		case "FindString":
-			need(2)
-			return re.FindString(s)
-		case "ReplaceAllString":
-			need(3)
-			return e.boundedRegexpReplaceAll(re, s, e.str(args[2]))
-		}
-	case "crypto/sha256":
-		need(1)
-		sum := sha256.Sum256(e.bytes(args[0]))
-		if fn == "Sum256" {
-			return append([]byte(nil), sum[:]...)
-		}
-		if fn == "Sum256Hex" {
-			return hex.EncodeToString(sum[:])
-		}
-	case "crypto/hmac":
-		need(2)
-		m := hmac.New(sha256.New, e.bytes(args[0]))
-		m.Write(e.bytes(args[1]))
-		sum := m.Sum(nil)
-		if fn == "SHA256" {
-			return sum
-		}
-		if fn == "SHA256Hex" {
-			return hex.EncodeToString(sum)
-		}
-	case "strconv":
-		need(1)
-		switch fn {
-		case "Atoi":
-			n, err := strconv.Atoi(e.str(args[0]))
-			return multiVal{int64(n), err}
-		case "Itoa":
-			return strconv.FormatInt(e.int(args[0]), 10)
-		case "ParseBool":
-			b, err := strconv.ParseBool(e.str(args[0]))
-			return multiVal{b, err}
-		case "FormatBool":
-			return strconv.FormatBool(e.bool(args[0]))
-		}
-	case "errors":
-		if fn == "New" {
-			need(1)
-			return errors.New(e.str(args[0]))
+		if pkg == "regexp" && fn == "MatchString" {
+			if e.compileRegexpArg(e.str(args[0])).re.MatchString(e.str(args[1])) {
+				return multiTrueNil
+			}
+			return multiFalseNil
 		}
 	}
-	e.failf("unsupported stdlib call %s.%s", pkg, fn)
-	return nil
+	entry, ok := stdlibTable[pkg][fn]
+	if !ok {
+		e.failf("unsupported stdlib call %s.%s", pkg, fn)
+	}
+	if len(args) != entry.arity {
+		e.failf("%s.%s expects %d arg(s)", pkg, fn, entry.arity)
+	}
+	return entry.fn(e, args)
 }

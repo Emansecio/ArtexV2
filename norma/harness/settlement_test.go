@@ -135,6 +135,41 @@ func TestNoSettlementFinishesImmediately(t *testing.T) {
 	}
 }
 
+func TestSettlementPreservesReasoningEffortOnLongCachedSession(t *testing.T) {
+	var effortsSeen []string
+	m := &scriptedModel{turns: [][]llm.StreamEvent{
+		toolTurn("a", "Bash", `{"command":"echo 1"}`),
+		textTurn("settled cleanly"),
+	}}
+	call := func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		effortsSeen = append(effortsSeen, req.ReasoningEffort)
+		return m.call(ctx, req)
+	}
+	history := []llm.Message{
+		llm.UserText("u1"), llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a1")}},
+		llm.UserText("u2"), llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a2")}},
+		llm.UserText("u3"), llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a3")}},
+		llm.UserText("go"),
+	}
+	in := QueryInput{
+		Messages:        history,
+		Tools:           tool.NewRegistry(tool.NewBash()),
+		PermissionMode:  permission.ModeBypass,
+		WorkingDir:      t.TempDir(),
+		MaxTurns:        1,
+		PromptCacheKey:  "cached-sess",
+		ReasoningEffort: "high",
+		Settlement:      &Settlement{Prompt: "SETTLE_NOW", DisabledTools: []string{"Bash"}},
+	}
+	term := drain(t, in, QueryDeps{CallModel: call})
+	if term.Reason != ReasonMaxTurns {
+		t.Fatalf("reason=%v, want ReasonMaxTurns", term.Reason)
+	}
+	if len(effortsSeen) < 2 || effortsSeen[0] != "high" || effortsSeen[1] != "high" {
+		t.Fatalf("expected cached long-session settlement to preserve ReasoningEffort='high', got %v", effortsSeen)
+	}
+}
+
 func contains(xs []string, s string) bool {
 	for _, x := range xs {
 		if x == s {

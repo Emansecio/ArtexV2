@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
@@ -23,21 +24,19 @@ func (s *Server) evidenceStore() *evidence.Store {
 	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
 }
 
-// Add only new optional properties; preserve edited descriptions, existing
-// properties, agent bindings and disabled flags. The one-time flag also keeps
-// subsequent user unbinding of the evidence reader intact.
+// One-time upgrade adding optional evidence properties while preserving user edits and bindings.
 func (s *Server) seedFindingTrafficTools() {
 	const flag = "finding_traffic_tools_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	for _, key := range []string{"report_finding", "update_finding_report"} {
+	for _, spec := range [][2]string{{"report_finding", "traffic_refs"}, {"update_finding_report", "evidence_version"}} {
 		var schema any
-		if key == "update_finding_report" {
+		if spec[0] == "update_finding_report" {
 			schema = s.toolUpdateFindingReport().InputSchema()
 		} else {
 			for _, seed := range agent.BuiltinToolSeeds() {
-				if seed.Key == key {
+				if seed.Key == spec[0] {
 					schema = seed.Schema
 					break
 				}
@@ -48,33 +47,17 @@ func (s *Server) seedFindingTrafficTools() {
 			log.Printf("[evidence] tool schema: %v", err)
 			return
 		}
-		var obj map[string]json.RawMessage
-		if err = json.Unmarshal(raw, &obj); err != nil {
+		var obj, props map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil || json.Unmarshal(obj["properties"], &props) != nil || len(props[spec[1]]) == 0 {
 			return
 		}
-		// BuiltinToolSeeds stores Schema as RawMessage; both forms marshal as JSON.
-		var properties map[string]json.RawMessage
-		if err = json.Unmarshal(obj["properties"], &properties); err != nil {
-			return
-		}
-		name := "traffic_refs"
-		if key == "update_finding_report" {
-			name = "evidence_version"
-		}
-		if len(properties[name]) == 0 {
-			return
-		}
-		_, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
-WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, name, string(properties[name]))
-		if err != nil {
-			log.Printf("[evidence] upgrade tool %s: %v", key, err)
+		if _, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now() WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, spec[0], spec[1], string(props[spec[1]])); err != nil {
+			log.Printf("[evidence] upgrade tool %s: %v", spec[0], err)
 			return
 		}
 	}
-	if reporter, _ := s.m.pg.GetAgentByKey("reporter"); reporter != nil {
-		if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"get_finding_traffic"}); err != nil {
-			return
-		}
+	if reporter, _ := s.m.pg.GetAgentByKey("reporter"); reporter != nil && s.m.pg.AddAgentToToolBinding("reporter", []string{"get_finding_traffic"}) != nil {
+		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	s.m.pg.InvalidateToolCache()
@@ -82,107 +65,113 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 
 func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 	base := "/api/exploration/findings/{id}/traffic"
-	mux.HandleFunc("GET "+base, s.getFindingTraffic)
-	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
-	mux.HandleFunc("PATCH "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("DELETE "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
-	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
-	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	for pattern, h := range map[string]http.HandlerFunc{
+		"GET " + base: s.getFindingTraffic, "POST " + base: s.bindFindingTraffic, "PUT " + base + "/order": s.editFindingTraffic,
+		"PATCH " + base + "/{binding_id}": s.editFindingTraffic, "DELETE " + base + "/{binding_id}": s.editFindingTraffic,
+		"GET " + base + "/{binding_id}": s.getFindingTrafficDetail, "GET " + base + "/{binding_id}/body": s.getFindingTrafficBody,
+	} {
+		mux.HandleFunc(pattern, h)
+	}
 }
-
 func evidenceError(w http.ResponseWriter, err error) {
-	status := http.StatusUnprocessableEntity
-	if errors.Is(err, db.ErrEvidenceConflict) || errors.Is(err, db.ErrTaskArchiveState) {
-		status = http.StatusConflict
+	writeMappedErr(w, err, http.StatusUnprocessableEntity, errRule{db.ErrFindingNotFound, 404, ""}, errRule{db.ErrEvidenceNotFound, 404, ""}, errRule{db.ErrEvidenceConflict, 409, ""}, errRule{db.ErrTaskArchiveState, 409, ""})
+}
+func writeEvidenceOrErr(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		evidenceError(w, err)
+	} else {
+		writeJSON(w, 200, v)
 	}
-	if errors.Is(err, db.ErrFindingNotFound) || errors.Is(err, db.ErrEvidenceNotFound) {
-		status = http.StatusNotFound
-	}
-	writeErr(w, status, err.Error())
 }
 
 func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, write bool) (int64, bool) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeErr(w, 400, "invalid finding id")
+	id, ok := pathInt(r, "id")
+	if checkCond(w, 400, !ok || id <= 0, "invalid finding id") {
 		return 0, false
 	}
 	f, err := s.m.pg.GetFinding(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return 0, false
-	}
-	if f == nil {
-		writeErr(w, 404, "finding not found")
+	if !checkFound(w, f, err, "finding not found") {
 		return 0, false
 	}
 	if taskID := r.URL.Query().Get("context_task"); taskID != "" {
 		task := s.m.ResolveTask(taskID)
-		if task == nil {
-			writeErr(w, 404, "context task not found")
+		if checkCond(w, 404, task == nil, "context task not found") {
 			return 0, false
 		}
 		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
-		if !allowed {
-			writeErr(w, 404, "finding not available in task context")
-			return 0, false
-		}
-		if write && inherited {
-			writeErr(w, 403, "inherited findings are read-only; modify them in the source task")
+		if checkCond(w, 404, !allowed, "finding not available in task context") || checkCond(w, 403, write && inherited, "inherited findings are read-only; modify them in the source task") {
 			return 0, false
 		}
 	}
 	return id, true
 }
-
+func (s *Server) findingTrafficBinding(w http.ResponseWriter, r *http.Request) (*evidence.Store, *db.FindingTrafficBinding, int64, bool) {
+	id, ok := s.findingTrafficAccess(w, r, false)
+	if !ok {
+		return nil, nil, 0, false
+	}
+	bid, ok := pathInt(r, "binding_id")
+	if checkCond(w, 400, !ok || bid <= 0, "invalid binding id") {
+		return nil, nil, 0, false
+	}
+	store := s.evidenceStore()
+	b, err := store.Binding(r.Context(), id, bid)
+	if err != nil {
+		evidenceError(w, err)
+		return nil, nil, 0, false
+	}
+	return store, &b, bid, true
+}
 func trafficSummary(in *db.FindingTraffic) *db.FindingTraffic {
 	out := *in
 	out.Bindings = append([]db.FindingTrafficBinding{}, in.Bindings...)
 	for i := range out.Bindings {
-		out.Bindings[i].Snapshot.ReqHead = ""
-		out.Bindings[i].Snapshot.RespHead = ""
+		out.Bindings[i].Snapshot.ReqHead, out.Bindings[i].Snapshot.RespHead = "", ""
 	}
 	return &out
 }
 
 func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.findingTrafficAccess(w, r, false)
-	if !ok {
-		return
+	if id, ok := s.findingTrafficAccess(w, r, false); ok {
+		if out, err := s.m.pg.GetFindingTraffic(r.Context(), id); err != nil {
+			evidenceError(w, err)
+		} else {
+			writeJSON(w, 200, trafficSummary(out))
+		}
 	}
-	out, err := s.m.pg.GetFindingTraffic(r.Context(), id)
-	if err != nil {
-		evidenceError(w, err)
-		return
+}
+func hasProofOrVerificationRef(refs []db.TrafficRef) bool {
+	for _, r := range refs {
+		role := strings.ToLower(strings.TrimSpace(r.Role))
+		if role == "proof" || role == "verification" {
+			return true
+		}
 	}
-	writeJSON(w, 200, trafficSummary(out))
+	return false
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.findingTrafficAccess(w, r, true)
-	if !ok {
-		return
+	if id, ok := s.findingTrafficAccess(w, r, true); ok {
+		var body struct {
+			Refs []db.TrafficRef `json:"traffic_refs"`
+		}
+		if checkCond(w, 400, json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body) != nil, "invalid body") || checkCond(w, 400, len(body.Refs) == 0, "no traffic selected") {
+			return
+		}
+		var beforeVer int64 = -1
+		if cur, gErr := s.m.pg.GetFinding(id); gErr == nil && cur != nil {
+			beforeVer = cur.EvidenceVersion
+		}
+		if out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs); err != nil {
+			evidenceError(w, err)
+		} else {
+			if hasProofOrVerificationRef(body.Refs) && (beforeVer < 0 || out.Version > beforeVer) {
+				s.enqueueFindingReverificationOnBind(id)
+			}
+			writeJSON(w, 200, trafficSummary(out))
+		}
 	}
-	var body struct {
-		Refs []db.TrafficRef `json:"traffic_refs"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid body")
-		return
-	}
-	if len(body.Refs) == 0 {
-		writeErr(w, 400, "no traffic selected")
-		return
-	}
-	out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	writeJSON(w, 200, trafficSummary(out))
 }
-
 func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.findingTrafficAccess(w, r, true)
 	if !ok {
@@ -194,38 +183,35 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		Note    *string  `json:"note"`
 		Order   []string `json:"binding_ids"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
-		writeErr(w, 400, "version and a valid request body are required")
+	if checkCond(w, 400, json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body) != nil || body.Version == nil, "version and a valid request body are required") {
 		return
 	}
 	var order []int64
-	bindingID := int64(0)
+	var bindingID int64
 	if r.Method == http.MethodPut {
-		if body.Order == nil {
-			writeErr(w, 400, "binding_ids is required")
+		if checkCond(w, 400, body.Order == nil, "binding_ids is required") {
 			return
 		}
-		order = []int64{}
+		order = make([]int64, 0, len(body.Order))
 		for _, raw := range body.Order {
 			v, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil || v <= 0 {
-				writeErr(w, 400, "invalid binding id")
+			if checkCond(w, 400, err != nil || v <= 0, "invalid binding id") {
 				return
 			}
 			order = append(order, v)
 		}
-	} else {
-		var err error
-		bindingID, err = strconv.ParseInt(r.PathValue("binding_id"), 10, 64)
-		if err != nil || bindingID <= 0 {
-			writeErr(w, 400, "invalid binding id")
-			return
-		}
+	} else if bindingID, ok = pathInt(r, "binding_id"); checkCond(w, 400, !ok || bindingID <= 0, "invalid binding id") {
+		return
 	}
-	err := s.m.pg.EditFindingTraffic(r.Context(), id, bindingID, *body.Version, body.Role, body.Note, r.Method == http.MethodDelete, order)
-	if err != nil {
+	if err := s.m.pg.EditFindingTraffic(r.Context(), id, bindingID, *body.Version, body.Role, body.Note, r.Method == http.MethodDelete, order); err != nil {
 		evidenceError(w, err)
 		return
+	}
+	if r.Method == http.MethodPatch && body.Role != nil {
+		role := strings.ToLower(strings.TrimSpace(*body.Role))
+		if role == "proof" || role == "verification" {
+			s.enqueueFindingReverificationOnBind(id)
+		}
 	}
 	s.getFindingTraffic(w, r)
 }
@@ -261,8 +247,6 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	if err != nil {
 		return out, err
 	}
-	// Leave an incomplete trailing UTF-8 rune for the next page. Explicit byte
-	// offsets are still accepted; complete downloads always retain original bytes.
 	if offset+int64(len(raw)) < total && len(raw) >= utf8.UTFMax {
 		start := len(raw) - 1
 		for start > 0 && raw[start]&0xc0 == 0x80 {
@@ -272,8 +256,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 			raw = raw[:start]
 		}
 	}
-	out = evidencePreview{Offset: offset, Total: total, NextOffset: offset + int64(len(raw)), Truncated: offset+int64(len(raw)) < total,
-		Binary: bytes.IndexByte(raw, 0) >= 0 || (offset == 0 && !utf8.Valid(raw))}
+	out = evidencePreview{Offset: offset, Total: total, NextOffset: offset + int64(len(raw)), Truncated: offset+int64(len(raw)) < total, Binary: bytes.IndexByte(raw, 0) >= 0 || (offset == 0 && !utf8.Valid(raw))}
 	if out.Binary {
 		out.Content = fmt.Sprintf("[binary body, %d bytes; download to view]", total)
 	} else {
@@ -283,71 +266,41 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 }
 
 func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.findingTrafficAccess(w, r, false)
-	if !ok {
-		return
+	if store, b, _, ok := s.findingTrafficBinding(w, r); ok {
+		req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
+		if err != nil {
+			evidenceError(w, err)
+			return
+		}
+		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
+		writeEvidenceOrErr(w, map[string]any{"binding": b, "request": req, "response": resp}, err)
 	}
-	bid, err := strconv.ParseInt(r.PathValue("binding_id"), 10, 64)
-	if err != nil || bid <= 0 {
-		writeErr(w, 400, "invalid binding id")
-		return
-	}
-	store := s.evidenceStore()
-	b, err := store.Binding(r.Context(), id, bid)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"binding": b, "request": req, "response": resp})
 }
-
 func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.findingTrafficAccess(w, r, false)
+	store, b, bid, ok := s.findingTrafficBinding(w, r)
 	if !ok {
 		return
 	}
-	bid, err := strconv.ParseInt(r.PathValue("binding_id"), 10, 64)
-	if err != nil || bid <= 0 {
-		writeErr(w, 400, "invalid binding id")
-		return
-	}
-	side := r.URL.Query().Get("side")
-	store := s.evidenceStore()
-	// Resolve the binding under the evidence lock, then read the blob without it:
-	// both paths below are O(body size) and would otherwise stall every evidence
-	// write for as long as the client takes to receive the data.
-	b, err := store.Binding(r.Context(), id, bid)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	if r.URL.Query().Get("download") == "1" {
+	q := r.URL.Query()
+	side := q.Get("side")
+	if q.Get("download") == "1" {
 		f, length, err := store.OpenBody(b.Snapshot, side)
 		if err != nil {
 			evidenceError(w, err)
 			return
 		}
 		defer f.Close()
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"evidence-%d-%s.bin\"", bid, side))
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		h := w.Header()
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"evidence-%d-%s.bin\"", bid, side))
+		h.Set("Content-Length", strconv.FormatInt(length, 10))
 		_, _ = io.Copy(w, f)
 		return
 	}
 	offset, length := int64(0), int64(8192)
 	for name, dst := range map[string]*int64{"offset": &offset, "length": &length} {
-		if raw := r.URL.Query().Get(name); raw != "" {
+		if raw := q.Get(name); raw != "" {
 			v, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil {
 				evidenceError(w, err)
@@ -357,11 +310,7 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	preview, err := readEvidencePreview(store, b.Snapshot, side, offset, length)
-	if err != nil {
-		evidenceError(w, err)
-		return
-	}
-	writeJSON(w, 200, preview)
+	writeEvidenceOrErr(w, preview, err)
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
@@ -388,20 +337,17 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				}
 				return jsonResult(trafficSummary(list))
 			}
-			if a.Side == "" {
-				a.Side = "response"
-			}
-			store := s.evidenceStore()
+			side, store := firstNonEmpty(a.Side, "response"), s.evidenceStore()
 			b, err := store.Binding(ctx, id, bid)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			preview, err := readEvidencePreview(store, b.Snapshot, a.Side, a.Offset, a.Length)
+			preview, err := readEvidencePreview(store, b.Snapshot, side, a.Offset, a.Length)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			head := b.Snapshot.ReqHead
-			if a.Side == "response" {
+			if side == "response" {
 				head = b.Snapshot.RespHead
 			}
 			return jsonResult(map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview})

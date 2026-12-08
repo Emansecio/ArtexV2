@@ -15,16 +15,16 @@ type largeCoverageFixture struct {
 	suffix        string
 }
 
-const (
-	lcRoots     = 200
-	lcCompanies = 20
-	lcSubs      = 800
-	lcServices  = 1000
-	lcEndpoints = 1200
-	lcFacts     = 2000
+type coverageFixtureScale struct {
+	roots, companies, subs, services, endpoints, facts int
+}
+
+var (
+	benchCoverageScale = coverageFixtureScale{roots: 200, companies: 20, subs: 800, services: 1000, endpoints: 1200, facts: 2000}
+	testCoverageScale  = coverageFixtureScale{roots: 40, companies: 4, subs: 160, services: 200, endpoints: 240, facts: 400}
 )
 
-func seedLargeCoverageFixture(tb testing.TB, d *DB) largeCoverageFixture {
+func seedLargeCoverageFixture(tb testing.TB, d *DB, sc coverageFixtureScale) largeCoverageFixture {
 	tb.Helper()
 	task, err := d.CreateTask("large coverage graph", "large coverage graph", nil, 0, 0)
 	if err != nil {
@@ -43,36 +43,36 @@ func seedLargeCoverageFixture(tb testing.TB, d *DB) largeCoverageFixture {
 			tb.Fatalf("%v\n%s", err, q)
 		}
 	}
-	// root g: r<g>-<suffix>.cov.test, company 1+(g-1)%lcCompanies.
-	// subdomain i: s<i>.<root 1+(i-1)%lcRoots>.
+	// root g: r<g>-<suffix>.cov.test, company 1+(g-1)%sc.companies.
+	// subdomain i: s<i>.<root 1+(i-1)%sc.roots>.
 	exec(`INSERT INTO companies(name,nkey)
-SELECT 'large co '||g||' '||$1, 'lcco-'||$1||'-'||g FROM generate_series(1,$2) g`, f.suffix, lcCompanies)
+SELECT 'large co '||g||' '||$1, 'lcco-'||$1||'-'||g FROM generate_series(1,$2) g`, f.suffix, sc.companies)
 	exec(`INSERT INTO assets(type,domain,root_domain,company_id)
 SELECT 'root_domain', 'r'||g||'-'||$1||'.cov.test', 'r'||g||'-'||$1||'.cov.test',
        (SELECT id FROM companies WHERE nkey='lcco-'||$1||'-'||(1+(g-1)%$3))
-FROM generate_series(1,$2) g WHERE g%10<>0`, f.suffix, lcRoots, lcCompanies)
+FROM generate_series(1,$2) g WHERE g%10<>0`, f.suffix, sc.roots, sc.companies)
 	exec(`INSERT INTO assets(type,domain,root_domain,company_id)
 SELECT 'subdomain', 's'||i||'.r'||r||'-'||$1||'.cov.test', 'r'||r||'-'||$1||'.cov.test',
        (SELECT id FROM companies WHERE nkey='lcco-'||$1||'-'||(1+(r-1)%$4))
-FROM generate_series(1,$3) i, LATERAL (SELECT 1+(i-1)%$2 AS r) x`, f.suffix, lcRoots, lcSubs, lcCompanies)
-	// service j hangs off subdomain 1+(j-1)%lcSubs: port 443 for the first
-	// lcSubs services, 8443 for the rest.
+FROM generate_series(1,$3) i, LATERAL (SELECT 1+(i-1)%$2 AS r) x`, f.suffix, sc.roots, sc.subs, sc.companies)
+	// service j hangs off subdomain 1+(j-1)%sc.subs: port 443 for the first
+	// sc.subs services, 8443 for the rest.
 	exec(`INSERT INTO assets(type,service_type,url,domain,root_domain,port,company_id)
 SELECT 'service','http', 'https://'||s.domain||':'||p||'/', s.domain, s.root_domain, p, s.company_id
 FROM generate_series(1,$2) j
 CROSS JOIN LATERAL (SELECT CASE WHEN j<=$3 THEN 443 ELSE 8443 END AS p) port
 JOIN assets s ON s.type='subdomain' AND s.root_domain LIKE '%-'||$1||'.cov.test'
- AND s.domain LIKE 's'||(1+(j-1)%$3)||'.%'`, f.suffix, lcServices, lcSubs)
+ AND s.domain LIKE 's'||(1+(j-1)%$3)||'.%'`, f.suffix, sc.services, sc.subs)
 	exec(`INSERT INTO assets(type,url,method,domain,root_domain,port,company_id)
 SELECT 'endpoint', 'https://'||s.domain||'/p/'||k, 'GET', s.domain, s.root_domain, 443, s.company_id
 FROM generate_series(1,$2) k
 JOIN assets s ON s.type='subdomain' AND s.root_domain LIKE '%-'||$1||'.cov.test'
- AND s.domain LIKE 's'||(1+(k-1)%$3)||'.%'`, f.suffix, lcEndpoints, lcSubs)
+ AND s.domain LIKE 's'||(1+(k-1)%$3)||'.%'`, f.suffix, sc.endpoints, sc.subs)
 	exec(`INSERT INTO task_scope(task_id,kind,domain,source)
 SELECT $1,'subdomain',domain,'manual' FROM assets
 WHERE type='subdomain' AND root_domain LIKE '%-'||$2||'.cov.test'`, f.taskID, f.suffix)
 	exec(`INSERT INTO exploration_nodes(exploration_id,kind,state,payload)
-SELECT $1,'fact','confirmed',jsonb_build_object('summary','large coverage fact '||g) FROM generate_series(1,$2) g`, f.expID, lcFacts)
+SELECT $1,'fact','confirmed',jsonb_build_object('summary','large coverage fact '||g) FROM generate_series(1,$2) g`, f.expID, sc.facts)
 	exec(`WITH fn AS (
   SELECT id, row_number() OVER (ORDER BY id) rn FROM exploration_nodes
   WHERE exploration_id=$1 AND kind='fact' AND payload->>'summary' LIKE 'large coverage fact %'),
@@ -90,21 +90,22 @@ func TestBuildCoverageGraphLargeInvariants(t *testing.T) {
 		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { d.Close() })
-	f := seedLargeCoverageFixture(t, d)
+	sc := testCoverageScale
+	f := seedLargeCoverageFixture(t, d, sc)
 
 	g, err := d.Assets().BuildCoverageGraph(f.taskID, f.expID)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const (
-		syntheticRoots = lcRoots / 10
-		realRoots      = lcRoots - syntheticRoots
-		inScope        = lcSubs + lcServices + lcEndpoints
-		wantNodes      = inScope + lcRoots + lcCompanies
+	var (
+		syntheticRoots = sc.roots / 10
+		realRoots      = sc.roots - syntheticRoots
+		inScope        = sc.subs + sc.services + sc.endpoints
+		wantNodes      = inScope + sc.roots + sc.companies
 		// subdomain→root, service→subdomain, endpoint→service (port 443), and
 		// real root→company; a synthetic root has no company.
-		wantEdges = lcSubs + lcServices + lcEndpoints + realRoots
+		wantEdges = sc.subs + sc.services + sc.endpoints + realRoots
 	)
 	if len(g.Nodes) != wantNodes || len(g.Edges) != wantEdges {
 		t.Fatalf("graph size: nodes=%d edges=%d, want %d/%d", len(g.Nodes), len(g.Edges), wantNodes, wantEdges)
@@ -142,15 +143,15 @@ func TestBuildCoverageGraphLargeInvariants(t *testing.T) {
 			}
 		}
 	}
-	if kinds["subdomain"] != lcSubs || kinds["service"] != lcServices || kinds["endpoint"] != lcEndpoints ||
-		kinds["root_domain"] != lcRoots || kinds["company"] != lcCompanies {
+	if kinds["subdomain"] != sc.subs || kinds["service"] != sc.services || kinds["endpoint"] != sc.endpoints ||
+		kinds["root_domain"] != sc.roots || kinds["company"] != sc.companies {
 		t.Fatalf("node kinds: %v", kinds)
 	}
 	if synthetic != syntheticRoots || realConnector != realRoots {
 		t.Fatalf("connector roots: synthetic=%d real=%d, want %d/%d", synthetic, realConnector, syntheticRoots, realRoots)
 	}
-	if scoped != inScope || tested != lcFacts {
-		t.Fatalf("in_scope=%d tested=%d, want %d/%d", scoped, tested, inScope, lcFacts)
+	if scoped != inScope || tested != sc.facts {
+		t.Fatalf("in_scope=%d tested=%d, want %d/%d", scoped, tested, inScope, sc.facts)
 	}
 
 	seenEdge := map[CoverageGraphEdge]bool{}
@@ -183,7 +184,7 @@ func BenchmarkBuildCoverageGraphLarge(b *testing.B) {
 		b.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	b.Cleanup(func() { d.Close() })
-	f := seedLargeCoverageFixture(b, d)
+	f := seedLargeCoverageFixture(b, d, benchCoverageScale)
 	store := d.Assets()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

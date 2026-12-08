@@ -505,12 +505,26 @@ func formatMCPToolResultWithDir(raw json.RawMessage, outputDir string) (string, 
 	if len(trimmed) > 0 && string(trimmed) != "null" {
 		if sb.Len() == 0 {
 			sb.Write(trimmed)
-		} else if string(trimmed) != strings.TrimSpace(sb.String()) {
+		} else if !structuredContentDuplicatesText(trimmed, strings.TrimSpace(sb.String())) {
 			sb.WriteString("\n\n[structuredContent]\n")
 			sb.Write(trimmed)
 		}
 	}
 	return sb.String(), res.IsError, nil
+}
+
+// structuredContentDuplicatesText checks whether FastMCP's structuredContent is
+// identical to the plain text response (either verbatim or as {"result":"<text>"}).
+func structuredContentDuplicatesText(trimmed []byte, text string) bool {
+	if string(trimmed) == text {
+		return true
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || len(obj) != 1 {
+		return false
+	}
+	s, ok := obj["result"].(string)
+	return ok && strings.TrimSpace(s) == text
 }
 
 func normalizeMCPInstructions(raw string, maxChars int) string {

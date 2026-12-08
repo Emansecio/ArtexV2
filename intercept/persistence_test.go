@@ -16,14 +16,17 @@ func builtinAsk(enabled bool) db.InterceptRule {
 	}
 }
 
-func TestPersistenceToolsAreSixNamedTools(t *testing.T) {
-	if len(PersistenceTools) != 6 {
-		t.Fatalf("got %d persistence tools, want 6", len(PersistenceTools))
+func TestPersistenceToolsAreSevenNamedTools(t *testing.T) {
+	if len(PersistenceTools) != 7 {
+		t.Fatalf("got %d persistence tools, want 7", len(PersistenceTools))
 	}
 	for _, name := range PersistenceTools {
 		if !IsPersistenceTool(name) {
 			t.Fatalf("%s not recognised", name)
 		}
+	}
+	if !IsPersistenceTool("install_skill") {
+		t.Fatal("install_skill must be recognised as a persistence tool")
 	}
 	if IsPersistenceTool("Bash") {
 		t.Fatal("Bash is not a persistence tool")

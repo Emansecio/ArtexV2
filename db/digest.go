@@ -1,59 +1,30 @@
 package db
 
-// cold-digest §1/§2.3/§5: persistence for cold-node compression — the round
-// counter, cold_since_round stamps, content versions, digest nodes and the
-// covers edges that are the source of truth for "which digest folds node X".
-
 import (
 	"database/sql"
 	"encoding/json"
-	"fmt"
-	"sort"
-	"strings"
+	"slices"
 )
 
-// BumpRound advances this exploration's planner-round counter and returns the
-// new value (§2.3). Called once per planner wake-up.
+// BumpRound advances this exploration's planner-round counter and returns the new value.
 func (s *ExplorationStore) BumpRound() (int64, error) {
-	var r int64
-	// Bypass s.db.QueryRow so bookkeeping-only planner-round increments do not
-	// bump graphVer and invalidate overviewCache across all tasks.
-	err := s.db.DB.QueryRow(`UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID).Scan(&r)
-	return r, err
+	// Bypass s.db.QueryRow so bookkeeping-only round increments do not bump graphVer.
+	return queryScalar[int64](s.db.DB, `UPDATE explorations SET round_no = round_no + 1 WHERE id=$1 RETURNING round_no`, s.expID)
 }
 
 // RoundNo returns the current planner-round counter.
 func (s *ExplorationStore) RoundNo() (int64, error) {
-	var r int64
-	err := s.db.QueryRow(`SELECT round_no FROM explorations WHERE id=$1`, s.expID).Scan(&r)
-	return r, err
+	return queryScalar[int64](s.db, `SELECT round_no FROM explorations WHERE id=$1`, s.expID)
 }
 
-// ColdStamps returns cold_since_round for every foldable node (intent/fact):
-// id → *round (nil when the node is hot / unstamped). Used to compute the ≥R
-// debounce and to know which stamps to set/clear this round.
+// ColdStamps returns cold_since_round for every foldable node (intent/fact).
 func (s *ExplorationStore) ColdStamps() (map[int64]*int64, error) {
-	rows, err := s.db.Query(`SELECT id, cold_since_round FROM exploration_nodes
-		WHERE exploration_id=$1 AND kind IN ('intent','fact')`, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]*int64{}
-	for rows.Next() {
+	return queryMapBy(s.db, func(r rowScanner) (int64, *int64, error) {
 		var id int64
 		var cs sql.NullInt64
-		if err := rows.Scan(&id, &cs); err != nil {
-			return nil, err
-		}
-		if cs.Valid {
-			v := cs.Int64
-			out[id] = &v
-		} else {
-			out[id] = nil
-		}
-	}
-	return out, rows.Err()
+		err := r.Scan(&id, &cs)
+		return id, nullPtrInt64(cs), err
+	}, `SELECT id, cold_since_round FROM exploration_nodes WHERE exploration_id=$1 AND kind IN ('intent','fact')`, s.expID)
 }
 
 // StampOp is one cold_since_round change: Set stamps Round; !Set clears it.
@@ -64,8 +35,6 @@ type StampOp struct {
 }
 
 // ApplyStampOps writes a batch of cold_since_round changes in one transaction.
-// Ops are grouped into one bulk UPDATE per (round) plus one for the clears — a
-// 200-op round runs 2-3 statements instead of 200 sequential UPDATEs.
 func (s *ExplorationStore) ApplyStampOps(ops []StampOp) error {
 	if len(ops) == 0 {
 		return nil
@@ -79,202 +48,124 @@ func (s *ExplorationStore) ApplyStampOps(ops []StampOp) error {
 			clears = append(clears, o.ID)
 		}
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for round, ids := range setByRound {
-		if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=$1
-WHERE exploration_id=$2 AND id = ANY($3::bigint[])`, round, s.expID, ids); err != nil {
-			return err
+	// Bookkeeping-only cold_since_round updates intentionally do not bump graphVer.
+	return withTx(s.db, func(tx *sql.Tx) error {
+		for round, ids := range setByRound {
+			if err := execIgnore(tx, `UPDATE exploration_nodes SET cold_since_round=$1 WHERE exploration_id=$2 AND id = ANY($3::bigint[])`, round, s.expID, ids); err != nil {
+				return err
+			}
 		}
-	}
-	if len(clears) > 0 {
-		if _, err := tx.Exec(`UPDATE exploration_nodes SET cold_since_round=NULL
-WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, clears); err != nil {
-			return err
+		if len(clears) > 0 {
+			return execIgnore(tx, `UPDATE exploration_nodes SET cold_since_round=NULL WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, clears)
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// Bookkeeping-only cold_since_round stamp updates intentionally do not bump
-	// graphVer (matching 0013_expnodes_updated_at_trigger.sql and HeartbeatIntentClaim).
-	return nil
+		return nil
+	})
 }
 
-// ContentVersions returns id → content_version for all nodes (§5.3 signature).
+// ContentVersions returns id -> content_version for all nodes.
 func (s *ExplorationStore) ContentVersions() (map[int64]int, error) {
-	rows, err := s.db.Query(`SELECT id, content_version FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]int{}
-	for rows.Next() {
-		var id int64
-		var v int
-		if err := rows.Scan(&id, &v); err != nil {
-			return nil, err
-		}
-		out[id] = v
-	}
-	return out, rows.Err()
+	return queryMap[int64, int](s.db, `SELECT id, content_version FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
 }
 
-// ActiveDigests returns the exploration's live digest nodes (state='active'),
-// oldest first.
+// ActiveDigests returns the exploration's live digest nodes, oldest first.
 func (s *ExplorationStore) ActiveDigests() ([]*Node, error) {
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes
 		WHERE exploration_id=$1 AND kind=$2 AND state=$3 ORDER BY id`, s.expID, KindDigest, StateDigestActive)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
 }
 
-// AddDigest writes one digest node and its covers edges (digest→member) in a
-// single transaction. payload is the digest body + member_ids + generation +
-// signature (see cold-digest §1). Returns the new digest id.
+// AddDigest writes one digest node and its covers edges in a single transaction.
 func (s *ExplorationStore) AddDigest(payload map[string]any, memberIDs []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 	var id int64
-	if err := tx.QueryRow(`
+	if err := withTx(s.db, func(tx *sql.Tx) error {
+		var err error
+		if id, err = queryScalar[int64](tx, `
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`,
-		s.expID, KindDigest, string(raw), StateDigestActive).Scan(&id); err != nil {
-		return 0, err
-	}
-	for _, m := range memberIDs {
-		if m == id {
-			continue
+VALUES ($1, $2, $3, 0, $4, 'compactor') RETURNING id`, s.expID, KindDigest, string(raw), StateDigestActive); err != nil {
+			return err
 		}
-		if _, err := tx.Exec(`
+		for _, m := range memberIDs {
+			if m == id {
+				continue
+			}
+			if err := execIgnore(tx, `
 INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
 ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelCovers, m); err != nil {
-			return 0, err
+				return err
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	s.db.BumpGraphVersion()
 	return id, nil
 }
 
-// CoveredMembers maps member id → covering digest id, for ACTIVE digests only
-// (§6.1 point 1). A node with no entry is not currently folded. Should a member
-// carry covers edges from two digests (a torn major write), the lowest digest id
-// wins deterministically — callers dedupe on this.
+// CoveredMembers maps member id -> lowest active covering digest id.
 func (s *ExplorationStore) CoveredMembers() (map[int64]int64, error) {
-	rows, err := s.db.Query(`
-SELECT e.dst_id, e.src_id
-FROM exploration_edges e
+	pairs, err := querySlice(s.db, func(r rowScanner) ([2]int64, error) {
+		var p [2]int64
+		return p, r.Scan(&p[0], &p[1])
+	}, `
+SELECT e.dst_id, e.src_id FROM exploration_edges e
 JOIN exploration_nodes d ON d.id=e.src_id AND d.exploration_id=e.exploration_id
 WHERE e.exploration_id=$1 AND e.rel=$2 AND d.kind=$3 AND d.state=$4
 ORDER BY e.src_id`, s.expID, RelCovers, KindDigest, StateDigestActive)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64]int64{}
-	for rows.Next() {
-		var member, digest int64
-		if err := rows.Scan(&member, &digest); err != nil {
-			return nil, err
-		}
-		if _, seen := out[member]; !seen { // first (lowest digest id) wins
-			out[member] = digest
+	out := make(map[int64]int64, len(pairs))
+	for _, p := range pairs {
+		if _, seen := out[p[0]]; !seen {
+			out[p[0]] = p[1]
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// DigestMembers returns the member ids a digest covers (covers edges), sorted.
+// DigestMembers returns the sorted member ids a digest covers.
 func (s *ExplorationStore) DigestMembers(digestID int64) ([]int64, error) {
-	rows, err := s.db.Query(`SELECT dst_id FROM exploration_edges
-		WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, digestID, RelCovers)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return ids, rows.Err()
+	ids, err := queryScalars[int64](s.db, `SELECT dst_id FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, digestID, RelCovers)
+	slices.Sort(ids)
+	return ids, err
 }
 
-// SupersedeDigests retires digest nodes (state→superseded) AND removes their
-// covers edges, atomically, so the active-coverage set (CoveredMembers) never
-// double-counts a member during a major recompaction (§5.1). The digest node
-// itself is kept (node_detail can still resolve it).
+// SupersedeDigests atomically retires digest nodes and removes their covers edges.
 func (s *ExplorationStore) SupersedeDigests(ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, id := range ids {
-		if _, err := tx.Exec(`DELETE FROM exploration_edges
-			WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, s.expID, id, RelCovers); err != nil {
+	if err := withTx(s.db, func(tx *sql.Tx) error {
+		if err := execIgnore(tx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=ANY($2::bigint[]) AND rel=$3`, s.expID, ids, RelCovers); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2 AND exploration_id=$3 AND kind=$4`,
-			StateDigestSuperseded, id, s.expID, KindDigest); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
+		return execIgnore(tx, `UPDATE exploration_nodes SET state=$1 WHERE id=ANY($2::bigint[]) AND exploration_id=$3 AND kind=$4`,
+			StateDigestSuperseded, ids, s.expID, KindDigest)
+	}); err != nil {
 		return err
 	}
 	s.db.BumpGraphVersion()
 	return nil
 }
 
-// NodeAssets maps each of the given node ids → the asset ids it is anchored to
-// (exploration_anchors). Used to group cold digests by asset (§6.2 index).
+// NodeAssets maps each node id -> anchored asset ids.
 func (s *ExplorationStore) NodeAssets(ids []int64) (map[int64][]int64, error) {
 	out := map[int64][]int64{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, s.expID)
-	for i, id := range ids {
-		placeholders[i] = fmt.Sprintf("$%d", i+2)
-		args = append(args, id)
-	}
-	rows, err := s.db.Query(`SELECT a.node_id, a.asset_id
-		FROM exploration_anchors a
-		JOIN exploration_nodes n ON n.id=a.node_id
-		WHERE n.exploration_id=$1 AND a.node_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	pairs, err := querySlice(s.db, func(r rowScanner) ([2]int64, error) {
+		var p [2]int64
+		return p, r.Scan(&p[0], &p[1])
+	}, `SELECT a.node_id, a.asset_id FROM exploration_anchors a
+JOIN exploration_nodes n ON n.id=a.node_id
+WHERE n.exploration_id=$1 AND a.node_id=ANY($2::bigint[])`, s.expID, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var node, asset int64
-		if err := rows.Scan(&node, &asset); err != nil {
-			return nil, err
-		}
-		out[node] = append(out[node], asset)
+	for _, p := range pairs {
+		out[p[0]] = append(out[p[0]], p[1])
 	}
-	return out, rows.Err()
+	return out, nil
 }

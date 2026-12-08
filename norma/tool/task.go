@@ -70,9 +70,9 @@ type Task struct {
 	OutputPath  string
 
 	// internal, guarded by Manager.mu
-	backgrounded bool          // surfaced as a background task: notify on exit
-	notified     bool          // completion already enqueued into pending
-	oversize     bool          // terminated by the size watchdog
+	backgrounded bool // surfaced as a background task: notify on exit
+	notified     bool // completion already enqueued into pending
+	oversize     bool // terminated by the size watchdog
 	cmd          *exec.Cmd
 	done         chan struct{} // closed by watch when the process exits
 }
@@ -88,15 +88,15 @@ func (t *Task) info() TaskInfo {
 
 // TaskInfo is an immutable snapshot of a task for safe reads outside the lock.
 type TaskInfo struct {
-	ID          string
-	Kind        TaskKind
-	Command     string
-	Description string
-	Status      TaskStatus
-	ExitCode    int
-	StartTime   time.Time
-	EndTime     time.Time
-	OutputPath  string
+	ID           string
+	Kind         TaskKind
+	Command      string
+	Description  string
+	Status       TaskStatus
+	ExitCode     int
+	StartTime    time.Time
+	EndTime      time.Time
+	OutputPath   string
 	Backgrounded bool
 }
 
@@ -131,6 +131,9 @@ type SpawnSpec struct {
 	// Env holds extra "KEY=VALUE" entries layered onto the process environment for
 	// this command (see ToolContext.Env). Empty still applies nonInteractiveEnv.
 	Env []string
+	// ShellWrapper, when non-nil, overrides Manager's default shell wrapper for
+	// this spawn.
+	ShellWrapper ShellCommandWrapper
 }
 
 // nonInteractiveEnv are defaults every spawned shell gets, whether or not the
@@ -209,8 +212,9 @@ type Manager struct {
 	dir     string
 	seq     int
 
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
+	rootCtx      context.Context
+	rootCancel   context.CancelFunc
+	shellWrapper ShellCommandWrapper
 
 	// interactive PTY shell sessions (see shell_session.go). Separate map + mutex
 	// from the file-based tasks above: sessions are persistent, stdin-driven, and
@@ -311,6 +315,21 @@ func newestMTime(dir string) time.Time {
 // Spawn launches a process detached from the per-turn context. Its output streams
 // to a file; a watch goroutine records the exit status and (if backgrounded) a
 // completion notification.
+// SetShellWrapper configures an optional command wrapper applied to spawned
+// background and interactive shell processes.
+func (m *Manager) SetShellWrapper(fn ShellCommandWrapper) {
+	m.mu.Lock()
+	m.shellWrapper = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) getShellWrapper() ShellCommandWrapper {
+	m.mu.Lock()
+	fn := m.shellWrapper
+	m.mu.Unlock()
+	return fn
+}
+
 func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	m.mu.Lock()
 	m.seq++
@@ -327,8 +346,17 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	if kind == "" {
 		kind = KindBash
 	}
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, spec.Command)...)
+	wrapper := spec.ShellWrapper
+	if wrapper == nil {
+		wrapper = m.getShellWrapper()
+	}
+	prog, args, err := buildShellCmd(wrapper, spec.WorkingDir, spec.Command)
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(outPath)
+		return nil, err
+	}
+	cmd := exec.CommandContext(m.rootCtx, prog, args...)
 	cmd.Dir = spec.WorkingDir
 	cmd.Env = withEnv(spec.Env)
 	cmd.Stdout = f
@@ -724,6 +752,17 @@ func shellCmd() (string, []string) {
 		return "powershell", []string{"-NoProfile", "-NonInteractive", "-Command"}
 	}
 	return "bash", []string{"-c"}
+}
+
+func buildShellCmd(wrapper ShellCommandWrapper, workDir, command string) (string, []string, error) {
+	shell, flags := shellCmd()
+	args := make([]string, 0, len(flags)+1)
+	args = append(args, flags...)
+	args = append(args, command)
+	if wrapper != nil {
+		return wrapper(shell, args, workDir)
+	}
+	return shell, args, nil
 }
 
 // short trims a command to a compact single-line label for summaries.

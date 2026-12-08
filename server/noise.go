@@ -24,9 +24,38 @@ func startupNoiseProfile(pg *db.DB) egress.Profile {
 	return egress.ProfileFromEnv()
 }
 
-// noiseStatus returns the current noise profile and the per-host counters of
-// its governor, read without starting a new minute.
+func egressSnapshotPayload(g *egress.Governor) map[string]any {
+	hosts := g.Snapshot()
+	quarantined := 0
+	for _, h := range hosts {
+		if h.Quarantined {
+			quarantined++
+		}
+	}
+	return map[string]any{
+		"profile":           g.Profile().Name,
+		"adaptive":          egress.AdaptiveEnabled(),
+		"quarantined_count": quarantined,
+		"hosts":             hosts,
+	}
+}
+
+// noiseStatus returns the current noise profile and the per-host counters and
+// adaptive egress state (dynamic limit, backoff, quarantine) of its governor,
+// read without starting a new minute.
 func (s *Server) noiseStatus(w http.ResponseWriter, r *http.Request) {
-	g := egress.Current()
-	writeJSON(w, 200, map[string]any{"profile": g.Profile().Name, "hosts": g.Snapshot()})
+	writeJSON(w, 200, egressSnapshotPayload(egress.Current()))
+}
+
+// taskEgressTelemetry exposes the current egress governor state (dynamic host
+// limits, backoff windows, and quarantined hosts) for a task's telemetry view.
+func (s *Server) taskEgressTelemetry(w http.ResponseWriter, r *http.Request) {
+	t := s.m.ResolveTask(r.PathValue("id"))
+	if t == nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	payload := egressSnapshotPayload(egress.Current())
+	payload["task_id"] = t.ID
+	writeJSON(w, 200, payload)
 }

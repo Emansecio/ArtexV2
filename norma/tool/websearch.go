@@ -212,9 +212,9 @@ type webSearchFlight struct {
 }
 
 type webSearchCache struct {
-	mu      sync.Mutex
-	entries map[string]*list.Element
-	lru     *list.List
+	mu       sync.Mutex
+	entries  map[string]*list.Element
+	lru      *list.List
 	inflight map[string]*webSearchFlight
 }
 
@@ -340,11 +340,11 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 			if err != nil {
 				return "", err
 			}
-			out, _ := json.MarshalIndent(map[string]any{
+			out, _ := json.Marshal(map[string]any{
 				"backend": prov.Name(),
 				"query":   query,
 				"results": results,
-			}, "", "  ")
+			})
 			return truncate(string(out), 50000), nil
 		})
 		if err != nil {

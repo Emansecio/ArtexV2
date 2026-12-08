@@ -626,7 +626,7 @@ func (p *antigravityProvider) Stream(ctx context.Context, req CompletionRequest)
 			if cwd == "" {
 				cwd = geminiDir
 			}
-			proc, serr := spawnAgyProcess(turnCtx, binary, geminiDir, cwd, systemPrompt, req.Tools, toolsKey, systemHash, credVersion)
+			proc, serr := spawnAgyProcess(turnCtx, binary, geminiDir, cwd, systemPrompt, req.Tools, toolsKey, systemHash, credVersion, p.cfg.Proxy)
 			if serr != nil {
 				yield(StreamEvent{}, serr)
 				return
@@ -696,7 +696,7 @@ func (p *antigravityProvider) Stream(ctx context.Context, req CompletionRequest)
 			proc.deliveredHashes = agyHashMessages(req.Messages)
 		}
 
-		if aborted, err := agyDriveTurn(turnCtx, proc, yield); err != nil {
+		if aborted, err := agyDriveTurnWithTimeout(turnCtx, proc, p.cfg.streamIdleTimeout(), yield); err != nil {
 			proc.Kill()
 			slot.proc = nil
 			yield(StreamEvent{}, err)
@@ -714,6 +714,7 @@ func spawnAgyProcess(
 	toolsKey string,
 	systemHash uint64,
 	credVersion string,
+	proxy string,
 ) (*agyProcess, error) {
 	if !HasNCOnPath() {
 		return nil, errors.New("Antigravity CLI requires `nc` (netcat) on PATH for the MCP tool bridge")
@@ -731,7 +732,7 @@ func spawnAgyProcess(
 		"--dangerously-skip-permissions",
 	)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), AgyCredentialEnv()...)
+	cmd.Env = append(ApplyProxyEnv(os.Environ(), proxy), AgyCredentialEnv()...)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -881,6 +882,10 @@ func configureAgySession(ctx context.Context, proc *agyProcess, modelID, effort 
 }
 
 func agyDriveTurn(ctx context.Context, proc *agyProcess, yield func(StreamEvent, error) bool) (bool, error) {
+	return agyDriveTurnWithTimeout(ctx, proc, agyEventIdleTimeout, yield)
+}
+
+func agyDriveTurnWithTimeout(ctx context.Context, proc *agyProcess, idleTimeout time.Duration, yield func(StreamEvent, error) bool) (bool, error) {
 	promptID := proc.activePromptID
 	started := false
 	sawToolCall := false
@@ -910,8 +915,31 @@ func agyDriveTurn(ctx context.Context, proc *agyProcess, yield func(StreamEvent,
 		return emit(StreamEvent{Type: SETextDelta, Text: txt})
 	}
 
-	idleTimer := time.NewTimer(agyEventIdleTimeout)
-	defer idleTimer.Stop()
+	var idleTimer *time.Timer
+	var idleCh <-chan time.Time
+	resetIdle := func() {
+		if idleTimeout <= 0 {
+			return
+		}
+		if idleTimer == nil {
+			idleTimer = time.NewTimer(idleTimeout)
+			idleCh = idleTimer.C
+		} else {
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(idleTimeout)
+		}
+	}
+	resetIdle()
+	defer func() {
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}()
 	var debounceTimer *time.Timer
 	var debounceCh <-chan time.Time
 
@@ -938,7 +966,7 @@ func agyDriveTurn(ctx context.Context, proc *agyProcess, yield func(StreamEvent,
 			return false, nil
 
 		case parked := <-proc.bridge.callCh:
-			idleTimer.Reset(agyEventIdleTimeout)
+			resetIdle()
 			if !flushBanner() {
 				return true, nil
 			}
@@ -971,7 +999,7 @@ func agyDriveTurn(ctx context.Context, proc *agyProcess, yield func(StreamEvent,
 			}
 
 		case msg, ok := <-proc.msgCh:
-			idleTimer.Reset(agyEventIdleTimeout)
+			resetIdle()
 			if !ok || msg.kind == agyMsgEOF {
 				proc.activePromptID = 0
 				return false, errors.New("Antigravity CLI subprocess exited unexpectedly")
@@ -1050,11 +1078,11 @@ func agyDriveTurn(ctx context.Context, proc *agyProcess, yield func(StreamEvent,
 				return false, nil
 			}
 
-		case <-idleTimer.C:
+		case <-idleCh:
 			return false, &HTTPStatusError{
 				Prefix:     "antigravity-cli",
 				StatusCode: http.StatusGatewayTimeout,
-				Body:       fmt.Sprintf("Antigravity CLI timed out waiting for ACP event after %s", agyEventIdleTimeout),
+				Body:       fmt.Sprintf("Antigravity CLI timed out waiting for ACP event after %s", idleTimeout),
 			}
 		}
 	}

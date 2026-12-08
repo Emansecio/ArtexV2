@@ -16,28 +16,14 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// captureRun drives one agent turn-to-completion over Session.Prompt and emits a
-// coalesced ActivityRecord per execution step (tool_use / tool_result / text /
-// thinking / result). It is shared by every LLM agent in the system (worker,
-// planner, …) so their execution is visible instead of a black box — the old
-// agentcore.Run discarded every event. The emitted records carry only
-// Kind/Tool/ToolUseID/IsError/Summary/Detail; the caller's emit fills in
-// IntentID/Worker. Returns the final assistant text + terminal error.
-//
-// KindText/KindThinking arrive as streaming deltas (one event per fragment); a
-// contiguous run is coalesced into a single record so the trace shows whole
-// messages, not dozens of fragments.
+// captureRun drives one agent turn-to-completion over Session.Prompt and emits coalesced Activity records.
 func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	s := agentcore.NewSession(opts)
-	defer s.Close() // release the session's background-task manager (temp dir + processes)
+	defer s.Close()
 	text, reason, _, err := captureRunSession(ctx, s, input, emit)
 	return text, reason, err
 }
 
-// captureRunSession is captureRun over an existing session, so a caller can run
-// multiple prompts on the SAME conversation (e.g. a settlement round that reuses
-// the worker's accumulated context after the main run hit max_turns). It also
-// returns the last provider stop reason observed during the run.
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, string, error) {
 	text, reason, stopReason, _, err := captureRunSessionWithTurns(ctx, s, input, emit)
 	return text, reason, stopReason, err
@@ -46,8 +32,6 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, string, int, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
-	// Observe each model call's stop reason, so a provider refusal is reported as
-	// one (terminalText) and is not answered with an idle-turn rerun (steerHooks).
 	ctx = WithStopTracker(ctx)
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
@@ -58,20 +42,22 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 			emit(r)
 		}
 	}
-	toolNames := map[string]string{} // tool_use id -> name, to label results
+	toolNames := map[string]string{}
 
 	deltaSink := deltaSinkFrom(ctx)
 	var deltaMu sync.Mutex
-	var dbuf strings.Builder
-	var dkind string
+	var dbuf, tbuf strings.Builder
+	var dkind, tkind string
 	var tailTimer *time.Timer
-	firstDelta := true
-	lastDeltaFlush := time.Now()
-	flushDeltaLocked := func() {
+	firstDelta, lastDeltaFlush := true, time.Now()
+	stopTimerLocked := func() {
 		if tailTimer != nil {
 			tailTimer.Stop()
 			tailTimer = nil
 		}
+	}
+	flushDeltaLocked := func() {
+		stopTimerLocked()
 		if dbuf.Len() == 0 || deltaSink == nil {
 			dbuf.Reset()
 			dkind = ""
@@ -79,27 +65,19 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 		}
 		ev := DeltaEvent{Kind: dkind, Text: dbuf.String()}
 		dbuf.Reset()
-		dkind = ""
-		lastDeltaFlush = time.Now()
+		dkind, lastDeltaFlush = "", time.Now()
 		deltaSink(ev)
 	}
-	flushDelta := func() {
-		deltaMu.Lock()
-		flushDeltaLocked()
-		deltaMu.Unlock()
-	}
+	flushDelta := func() { deltaMu.Lock(); flushDeltaLocked(); deltaMu.Unlock() }
 	defer flushDelta()
 
-	var tbuf strings.Builder
-	var tkind string
 	flush := func() {
 		flushDelta()
 		firstDelta = true
 		if tbuf.Len() == 0 {
 			return
 		}
-		s := strings.TrimSpace(tbuf.String())
-		k := tkind
+		s, k := strings.TrimSpace(tbuf.String()), tkind
 		tbuf.Reset()
 		tkind = ""
 		if s != "" {
@@ -108,13 +86,9 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 	}
 	discardPending := func() {
 		deltaMu.Lock()
-		if tailTimer != nil {
-			tailTimer.Stop()
-			tailTimer = nil
-		}
+		stopTimerLocked()
 		dbuf.Reset()
-		dkind = ""
-		firstDelta = true
+		dkind, firstDelta = "", true
 		deltaMu.Unlock()
 		tbuf.Reset()
 		tkind = ""
@@ -136,28 +110,24 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 			}
 			dkind = kind
 			dbuf.WriteString(text)
-			// Emit the very first token of a block with zero coalescing delay (TTFT),
-			// then coalesce rapid bursts in 40ms/256B windows with a tail timer so
-			// chunks are never stranded when the model pauses.
-			if firstDelta || dbuf.Len() >= 256 || time.Since(lastDeltaFlush) >= 40*time.Millisecond {
+			if firstDelta || dbuf.Len() >= 256 || time.Since(lastDeltaFlush) >= 16*time.Millisecond {
 				firstDelta = false
 				flushDeltaLocked()
 			} else if tailTimer == nil {
-				tailTimer = time.AfterFunc(40*time.Millisecond, flushDelta)
+				tailTimer = time.AfterFunc(16*time.Millisecond, flushDelta)
 			}
 			deltaMu.Unlock()
 		}
 	}
 	lastTool := &runTrace{startedAt: time.Now()}
 	var lastUsage *llm.Usage
-
 	var finalText string
 	var turns int
 	var rerr error
 	for ev, err := range s.Prompt(ctx, input) {
 		if err != nil {
 			flush()
-			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
+			if ctx.Err() != nil {
 				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
 				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
 				return finalText, reason, LastStopReason(ctx), turns, ctx.Err()
@@ -175,8 +145,7 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 			in := string(ev.ToolUse.Input)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
-			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
-				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
+			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID, Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
 		case harness.KindToolResult:
 			if ev.ToolResult == nil {
 				continue
@@ -185,8 +154,7 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 			out := blocksText(ev.ToolResult.Content)
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID, IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -194,49 +162,37 @@ func captureRunSessionWithTurns(ctx context.Context, s *agentcore.Session, input
 		case harness.KindTurnRetry:
 			discardPending()
 		case harness.KindUsage:
-			// live cumulative token usage (per model turn). Emitted as a non-rendered
-			// "usage" activity carrying only the token fields; the UI uses the latest
-			// one for a running session's live token count. Don't flush() here — the
-			// buffered final-answer text must stay for the KindResult de-dup.
 			if ev.Usage != nil {
 				u := *ev.Usage
 				lastUsage = &u
-				rec(db.Activity{Kind: "usage",
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
+				rec(activityWithUsage(db.Activity{Kind: "usage"}, &u))
 			}
 		case harness.KindResult:
-			if ev.Terminal != nil {
-				if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
-					sidequestion.Finish(ctx, ev.Terminal.Messages)
-				}
-				finalText = ev.Terminal.Text
-				reason = ev.Terminal.Reason
-				turns = ev.Terminal.Turns
-				// the buffered tail text usually equals Terminal.Text (final answer);
-				// drop it to avoid a duplicate record, the result row carries it.
-				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
-					tbuf.Reset()
-					tkind = ""
-				}
-				flush() // flush any trailing thinking / non-final text
-				sum, detail := ev.Terminal.Text, ev.Terminal.Text
-				if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
-					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
-				}
-				u := ev.Terminal.Usage // cumulative token usage for this session
-				isErr := ev.Terminal.Err != nil && !errors.Is(context.Cause(ctx), AbortWaitingForOperator)
-				rec(db.Activity{Kind: "result", IsError: isErr,
-					Summary: firstLine(sum, 400), Detail: detail,
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-				if ev.Terminal.Err != nil {
-					rerr = ev.Terminal.Err
-				}
+			if ev.Terminal == nil {
+				continue
+			}
+			if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
+				sidequestion.Finish(ctx, ev.Terminal.Messages)
+			}
+			finalText, reason, turns = ev.Terminal.Text, ev.Terminal.Reason, ev.Terminal.Turns
+			if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
+				tbuf.Reset()
+				tkind = ""
+			}
+			flush()
+			sum, detail := ev.Terminal.Text, ev.Terminal.Text
+			if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
+				sum, detail = terminalText(ctx, ev.Terminal, lastTool)
+			}
+			u := ev.Terminal.Usage
+			isErr := ev.Terminal.Err != nil && !errors.Is(context.Cause(ctx), AbortWaitingForOperator)
+			rec(activityWithUsage(db.Activity{Kind: "result", IsError: isErr, Summary: firstLine(sum, 400), Detail: detail}, &u))
+			if ev.Terminal.Err != nil {
+				rerr = ev.Terminal.Err
 			}
 		}
 	}
-	flush() // safety: any unflushed text if the stream ended without KindResult
+	flush()
 	return finalText, reason, LastStopReason(ctx), turns, rerr
 }
 
@@ -245,14 +201,11 @@ func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
 		return activity
 	}
 	u := *usage
-	activity.InputTokens = &u.InputTokens
-	activity.OutputTokens = &u.OutputTokens
-	activity.CacheReadTokens = &u.CacheReadTokens
-	activity.CacheWriteTokens = &u.CacheWriteTokens
+	activity.InputTokens, activity.OutputTokens = &u.InputTokens, &u.OutputTokens
+	activity.CacheReadTokens, activity.CacheWriteTokens = &u.CacheReadTokens, &u.CacheWriteTokens
 	return activity
 }
 
-// blocksText concatenates the text of a tool-result's content blocks.
 func blocksText(blocks []llm.ContentBlock) string {
 	var b strings.Builder
 	for _, bl := range blocks {
@@ -266,21 +219,18 @@ func blocksText(blocks []llm.ContentBlock) string {
 	return b.String()
 }
 
-// firstLine returns a single-line, rune-capped preview for the summary column.
 func firstLine(s string, max int) string {
 	s = strings.TrimSpace(s)
 	if before, _, found := strings.Cut(s, "\n"); found {
 		s = before
 	}
 	if utf8.RuneCountInString(s) > max {
-		s = string([]rune(s)[:max]) + "…"
+		return string([]rune(s)[:max]) + "…"
 	}
 	return s
 }
 
-// Preserve the recorded session's visible messages, excluding thinking blocks.
-// This is audit context; the judge receives only bounded, paired execution
-// evidence selected from it, never assistant prose or thinking blocks.
+// approvalHistory preserves visible session messages (excluding thinking blocks) for audit context.
 func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 	var entries []db.InterceptContextEntry
 	for _, message := range messages {

@@ -416,99 +416,135 @@ func eligibleRemainingMembers(rest []*Member, minWindow int, refusedModels map[s
 	return out
 }
 
+type failoverTrack struct {
+	sessionKey      string
+	minWindow       int
+	attempts        []string
+	refusedModels   map[string]bool
+	refusedFamilies map[string]bool
+	lastErr         error
+}
+
+func (ft *failoverTrack) skipMember(m *Member) bool {
+	return (ft.minWindow > 0 && m.WindowTokens <= ft.minWindow) ||
+		ft.refusedModels[safeguardModelKey(m.Format, m.Model)]
+}
+
+func (ft *failoverTrack) markRefused(p *Pool, m *Member, reason string, rest []*Member) {
+	if ft.refusedModels == nil {
+		ft.refusedModels = map[string]bool{}
+	}
+	if ft.refusedFamilies == nil {
+		ft.refusedFamilies = map[string]bool{}
+	}
+	ft.refusedModels[safeguardModelKey(m.Format, m.Model)] = true
+	ft.refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
+	p.health.RecordSafeguardRefusal(m.ID, ft.sessionKey, m.Format, m.Model, reason)
+	prioritizeOtherFamiliesInPlace(rest, ft.refusedFamilies)
+}
+
+func (ft *failoverTrack) recordPreCommitFailover(ctx context.Context, p *Pool, m *Member, rem []*Member, err error, rest []*Member, streaming bool, token uint64) (handled bool) {
+	if shouldFailover(ctx, err) {
+		ft.lastErr = err
+		ft.attempts = append(ft.attempts, formatMemberFailure(m, err, ""))
+		if tripped, msg := p.health.recordCallWithToken(ctx, m.ID, streaming, false, err, token); tripped {
+			log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
+		}
+		if len(rem) > 0 && rest != nil {
+			log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s", m.Name, m.Model, rem[0].Name, rem[0].Model, trimErr(err))
+		}
+		return true
+	}
+	if canFailoverContextOverflow(ctx, err, m, rem) {
+		if m.WindowTokens > ft.minWindow {
+			ft.minWindow = m.WindowTokens
+		}
+		ft.lastErr = err
+		ft.attempts = append(ft.attempts, formatMemberFailure(m, err, "context overflow"))
+		log.Printf("[llmpool] context overflow on %q(%s) (window=%d), failing over to larger-window member: %s", m.Name, m.Model, m.WindowTokens, trimErr(err))
+		return true
+	}
+	if canFailoverSafeguardRefusal(ctx, err, m, rem) {
+		ft.markRefused(p, m, trimErr(err), rest)
+		ft.lastErr = err
+		ft.attempts = append(ft.attempts, formatMemberFailure(m, err, "safeguard refusal"))
+		log.Printf("[llmpool] safeguard refusal on %q(%s), failing over without tripping breaker: %s", m.Name, m.Model, trimErr(err))
+		return true
+	}
+	if canFailoverProviderIncompatible(ctx, err, m, rem) {
+		ft.lastErr = err
+		ft.attempts = append(ft.attempts, formatMemberFailure(m, err, ""))
+		log.Printf("[llmpool] provider-incompatible HTTP %d on %q(%s), failing over without tripping breaker: %s", statusOf(err), m.Name, m.Model, trimErr(err))
+		return true
+	}
+	return false
+}
+
+func (p *Pool) handleMidStreamErr(ctx context.Context, m *Member, est int, sessionKey string, sawVisible, sawToolUse bool, err error, tok *uint64) {
+	if err == nil {
+		return
+	}
+	isRefusal := llm.IsSafeguardRefusal(err)
+	if isRefusal {
+		p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(err))
+	}
+	if !sawToolUse && (shouldFailover(ctx, err) || (isRefusal && p.hasUntriedAlternateModel(ctx, m, est))) {
+		hasAlt := p.hasUntriedAlternate(ctx, m.ID, est)
+		if isRefusal {
+			hasAlt = p.hasUntriedAlternateModel(ctx, m, est)
+		}
+		llm.MarkProviderFailover(ctx, m.ID, hasAlt)
+		if !sawVisible && !isRefusal {
+			var t uint64
+			if tok != nil {
+				t, *tok = *tok, 0
+			}
+			if tripped, msg := p.health.recordCallWithToken(ctx, m.ID, true, false, err, t); tripped {
+				log.Printf("[llmpool] profile %q(%s) breaker tripped after pre-text stream drop: %s", m.Name, m.Model, msg)
+			}
+		}
+	}
+}
+
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		est := estimateTokens(req)
-		order, allFallback := p.order(ctx, req)
-		sessionKey := safeguardSessionKey(req)
-		var lastErr error
-		var attempts []string
-		var refusedModels map[string]bool
-		var refusedFamilies map[string]bool
+		order, allFallback := p.orderWithTokens(ctx, req, est)
+		ft := failoverTrack{sessionKey: safeguardSessionKey(req)}
 		startIdx := 0
-		minWindow := 0
-		triedAny := false
 		thinking := (req.Thinking != "" && req.Thinking != "disabled") || (req.Thinking == "" && len(order) > 0 && (order[0].Thinking || (req.ReasoningEffort != "" && req.ReasoningEffort != "none")))
 		if !thinking && len(order) >= 2 {
 			if hedgeWait := p.effectiveHedgeDelay(order[0], order[1]); hedgeWait > 0 {
-				done, hedgeTried, hedgeMinWindow, hedgeAttempts, hedgeRefModels, hedgeRefFamilies, err := p.streamHedgedFirstTwo(ctx, req, order[0], order[1], order[2:], allFallback, hedgeWait, yield)
-				if done {
+				if p.streamHedgedFirstTwo(ctx, req, order[0], order[1], order[2:], allFallback, hedgeWait, &ft, yield) {
 					return
 				}
-				if hedgeTried {
-					triedAny = true
-				}
-				if hedgeMinWindow > minWindow {
-					minWindow = hedgeMinWindow
-				}
-				attempts = append(attempts, hedgeAttempts...)
-				if len(hedgeRefModels) > 0 {
-					refusedModels = hedgeRefModels
-				}
-				if len(hedgeRefFamilies) > 0 {
-					refusedFamilies = hedgeRefFamilies
-					prioritizeOtherFamiliesInPlace(order[2:], refusedFamilies)
-				}
-				if err != nil {
-					lastErr = err
+				if len(ft.refusedFamilies) > 0 {
+					prioritizeOtherFamiliesInPlace(order[2:], ft.refusedFamilies)
 				}
 				startIdx = 2
 			}
 		}
 		for i := startIdx; i < len(order); i++ {
 			m := order[i]
-			if minWindow > 0 && m.WindowTokens <= minWindow {
+			if ft.skipMember(m) {
 				continue
 			}
-			if refusedModels[safeguardModelKey(m.Format, m.Model)] {
+			eligibleRest := eligibleRemainingMembers(order[i+1:], ft.minWindow, ft.refusedModels)
+			usable, probeToken := p.health.tryAcquireForAttempt(m.ID, allFallback)
+			if !usable {
 				continue
 			}
-			eligibleRest := eligibleRemainingMembers(order[i+1:], minWindow, refusedModels)
-			hasNext := len(eligibleRest) > 0
-			var probeToken uint64
-			if !allFallback {
-				var usable bool
-				usable, probeToken = p.health.acquireUsableToken(m.ID)
-				if !usable && (hasNext || triedAny) {
-					continue
-				}
-			}
-			triedAny = true
 			if func() bool {
-				defer p.health.releaseProbeToken(m.ID, probeToken)
-				attemptCtx := memberAttemptContext(ctx, i, hasNext, req.PromptCacheKey)
+				defer func() { p.health.releaseProbeToken(m.ID, probeToken) }()
+				attemptCtx := memberAttemptContext(ctx, i, len(eligibleRest) > 0, req.PromptCacheKey)
 				startAt := time.Now()
-				firstTTFT := false
-				emitted := false
-				sawVisible := false
-				sawToolUse := false
-				overflowSkip := false
-				incompatSkip := false
-				safeguardSkip := false
-				refusedFailover := false
+				firstTTFT, emitted, sawVisible, sawToolUse, refusedFailover := false, false, false, false, false
 				var buffered []llm.StreamEvent
 				var failed error
 				for ev, err := range m.Prov.Stream(attemptCtx, req) {
-					if err != nil && !emitted {
-						if shouldFailover(ctx, err) {
-							failed = err
-							break // safe window: nothing committing reached the caller yet
-						}
-						if canFailoverContextOverflow(ctx, err, m, eligibleRest) {
-							failed = err
-							overflowSkip = true
-							break
-						}
-						if canFailoverSafeguardRefusal(ctx, err, m, eligibleRest) {
-							failed = err
-							safeguardSkip = true
-							break
-						}
-						if canFailoverProviderIncompatible(ctx, err, m, eligibleRest) {
-							failed = err
-							incompatSkip = true
-							break
-						}
+					if err != nil && !emitted && (shouldFailover(ctx, err) || canFailoverContextOverflow(ctx, err, m, eligibleRest) || canFailoverSafeguardRefusal(ctx, err, m, eligibleRest) || canFailoverProviderIncompatible(ctx, err, m, eligibleRest)) {
+						failed = err
+						break
 					}
 					if err == nil && !emitted && ev.Type == llm.SEMessageStart {
 						buffered = append(buffered, ev)
@@ -519,7 +555,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 							refusedFailover = true
 							break
 						}
-						p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
+						p.health.RecordSafeguardRefusal(m.ID, ft.sessionKey, m.Format, m.Model, "refusal")
 						if emitted && p.hasUntriedAlternateModel(ctx, m, est) {
 							llm.MarkProviderFailover(ctx, m.ID, true)
 						}
@@ -537,55 +573,21 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 						buffered = nil
 					}
 					emitted = true
-					if err == nil && isVisibleStreamEvent(ev) {
-						sawVisible = true
+					if err == nil {
+						sawVisible = sawVisible || isVisibleStreamEvent(ev)
+						sawToolUse = sawToolUse || isToolStreamEvent(ev)
+					} else {
+						p.handleMidStreamErr(ctx, m, est, ft.sessionKey, sawVisible, sawToolUse, err, &probeToken)
 					}
-					if err == nil && isToolStreamEvent(ev) {
-						sawToolUse = true
-					}
-					if err != nil && llm.IsSafeguardRefusal(err) {
-						p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(err))
-					}
-					if err != nil && !sawToolUse && (shouldFailover(ctx, err) || (llm.IsSafeguardRefusal(err) && p.hasUntriedAlternateModel(ctx, m, est))) {
-						// Stream dropped (or hit an upstream safeguard refusal) before any
-						// tool call (during thinking or partial prose). Mark this profile
-						// failed for the turn so the harness can discard the un-committed
-						// draft and fail over cleanly to an untried backup member without
-						// duplicating tool side effects. Only record breaker health when no
-						// visible text was committed and the error is not a content refusal.
-						hasAlt := p.hasUntriedAlternate(ctx, m.ID, est)
-						if llm.IsSafeguardRefusal(err) {
-							hasAlt = p.hasUntriedAlternateModel(ctx, m, est)
-						}
-						llm.MarkProviderFailover(ctx, m.ID, hasAlt)
-						if !sawVisible && !llm.IsSafeguardRefusal(err) {
-							if tripped, msg := p.health.RecordCall(ctx, m.ID, true, false, err); tripped {
-								log.Printf("[llmpool] profile %q(%s) breaker tripped after pre-text stream drop: %s", m.Name, m.Model, msg)
-							}
-						}
-					}
-					if !yield(ev, err) {
-						return true // caller stopped consuming (cancel / early exit)
-					}
-					if err != nil {
-						return true // terminal error already handed to the caller
+					if !yield(ev, err) || err != nil {
+						return true
 					}
 				}
 				if refusedFailover {
-					if refusedModels == nil {
-						refusedModels = map[string]bool{}
-					}
-					if refusedFamilies == nil {
-						refusedFamilies = map[string]bool{}
-					}
-					refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-					refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-					p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
-					prioritizeOtherFamiliesInPlace(order[i+1:], refusedFamilies)
-					attempts = append(attempts, formatMemberFailure(m, nil, "refusal"))
-					if nextRest := eligibleRemainingMembers(order[i+1:], minWindow, refusedModels); len(nextRest) > 0 {
-						n := nextRest[0]
-						log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", m.Name, m.Model, n.Name, n.Model)
+					ft.markRefused(p, m, "refusal", order[i+1:])
+					ft.attempts = append(ft.attempts, formatMemberFailure(m, nil, "refusal"))
+					if nextRest := eligibleRemainingMembers(order[i+1:], ft.minWindow, ft.refusedModels); len(nextRest) > 0 {
+						log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", m.Name, m.Model, nextRest[0].Name, nextRest[0].Model)
 					}
 					return false
 				}
@@ -611,62 +613,24 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				}
 				if failed == nil {
 					if !sawToolUse {
-						p.bindSoftRefusalHandler(ctx, m, sessionKey, est)
+						p.bindSoftRefusalHandler(ctx, m, ft.sessionKey, est)
 					}
-					p.health.RecordCall(ctx, m.ID, true, false, nil) // completed: Pass
+					p.health.recordCallWithToken(ctx, m.ID, true, false, nil, probeToken)
+					probeToken = 0
 					return true
 				}
-				lastErr = failed
-				if overflowSkip {
-					attempts = append(attempts, formatMemberFailure(m, failed, "context overflow"))
-					if m.WindowTokens > minWindow {
-						minWindow = m.WindowTokens
-					}
-					log.Printf("[llmpool] context overflow on %q(%s) (window=%d), failing over to larger-window member: %s",
-						m.Name, m.Model, m.WindowTokens, trimErr(failed))
-					return false
-				}
-				if safeguardSkip {
-					if refusedModels == nil {
-						refusedModels = map[string]bool{}
-					}
-					if refusedFamilies == nil {
-						refusedFamilies = map[string]bool{}
-					}
-					refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-					refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-					p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(failed))
-					prioritizeOtherFamiliesInPlace(order[i+1:], refusedFamilies)
-					attempts = append(attempts, formatMemberFailure(m, failed, "safeguard refusal"))
-					log.Printf("[llmpool] safeguard refusal on %q(%s), failing over without tripping breaker: %s",
-						m.Name, m.Model, trimErr(failed))
-					return false
-				}
-				if incompatSkip {
-					attempts = append(attempts, formatMemberFailure(m, failed, ""))
-					log.Printf("[llmpool] provider-incompatible HTTP %d on %q(%s), failing over without tripping breaker: %s",
-						statusOf(failed), m.Name, m.Model, trimErr(failed))
-					return false
-				}
-				attempts = append(attempts, formatMemberFailure(m, failed, ""))
-				if tripped, msg := p.health.RecordCall(ctx, m.ID, true, false, failed); tripped {
-					log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
-				}
-				if hasNext {
-					n := eligibleRest[0]
-					log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-						m.Name, m.Model, n.Name, n.Model, trimErr(failed))
-				}
+				ft.recordPreCommitFailover(ctx, p, m, eligibleRest, failed, order[i+1:], true, probeToken)
+				probeToken = 0
 				return false
 			}() {
 				return
 			}
 		}
-		if lastErr == nil {
-			lastErr = ErrExhausted
+		if ft.lastErr == nil {
+			ft.lastErr = ErrExhausted
 		}
-		log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(lastErr))
-		yield(llm.StreamEvent{}, formatExhaustedErr(attempts, lastErr))
+		log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(ft.lastErr))
+		yield(llm.StreamEvent{}, formatExhaustedErr(ft.attempts, ft.lastErr))
 	}
 }
 
@@ -692,478 +656,274 @@ func (p *Pool) streamHedgedFirstTwo(
 	rest []*Member,
 	allFallback bool,
 	hedgeWait time.Duration,
+	ft *failoverTrack,
 	yield func(llm.StreamEvent, error) bool,
-) (bool, bool, int, []string, map[string]bool, map[string]bool, error) {
+) bool {
 	est := estimateTokens(req)
-	sessionKey := safeguardSessionKey(req)
-	var minWindow int
-	var attempts []string
-	var refusedModels map[string]bool
-	var refusedFamilies map[string]bool
-	triedAny := false
 	runMember := func(mctx context.Context, m *Member, out chan<- hedgeResult) {
 		defer close(out)
 		var buffered []llm.StreamEvent
 		committed := false
+		send := func(res hedgeResult) bool {
+			select {
+			case out <- res:
+				return true
+			case <-mctx.Done():
+				return false
+			}
+		}
 		for ev, err := range m.Prov.Stream(mctx, req) {
 			if err != nil {
 				res := hedgeResult{err: err}
 				if !committed {
-					res.buffered = buffered
-					buffered = nil
+					res.buffered, buffered = buffered, nil
 				}
-				select {
-				case out <- res:
-				case <-mctx.Done():
-				}
+				send(res)
 				return
 			}
 			if !committed && ev.Type == llm.SEMessageStart {
 				buffered = append(buffered, ev)
 				continue
 			}
-			if !committed && ev.Type == llm.SEMessageDelta && isRefusalStopReason(ev.StopReason) {
-				res := hedgeResult{
-					buffered:   buffered,
-					ev:         ev,
-					hasEv:      true,
-					preRefusal: true,
-				}
-				buffered = nil
-				committed = true
-				select {
-				case out <- res:
-				case <-mctx.Done():
-					return
-				}
-				continue
-			}
 			res := hedgeResult{ev: ev, hasEv: true}
 			if !committed {
-				res.buffered = buffered
-				buffered = nil
-				committed = true
+				res.buffered, buffered, committed = buffered, nil, true
+				if ev.Type == llm.SEMessageDelta && isRefusalStopReason(ev.StopReason) {
+					res.preRefusal = true
+				}
 			}
-			select {
-			case out <- res:
-			case <-mctx.Done():
+			if !send(res) {
 				return
 			}
 		}
 		if !committed && len(buffered) > 0 {
-			select {
-			case out <- hedgeResult{buffered: buffered}:
-			case <-mctx.Done():
-			}
+			send(hedgeResult{buffered: buffered})
 		}
 	}
 
-	var (
-		ctx0      context.Context
-		cancel0   context.CancelFunc
-		ch0       chan hedgeResult
-		start0    time.Time
-		tok0      uint64
-		m0Dead    bool
-		ctx1      context.Context
-		cancel1   context.CancelFunc
-		ch1       chan hedgeResult
-		start1    time.Time
-		tok1      uint64
-		m1Started bool
-		m1Dead    bool
-		lastErr   error
-	)
-	releaseM0 := func() {
-		if tok0 != 0 {
-			p.health.releaseProbeToken(m0.ID, tok0)
-			tok0 = 0
+	type hedgeSlot struct {
+		m       *Member
+		ctx     context.Context
+		cancel  context.CancelFunc
+		ch      chan hedgeResult
+		start   time.Time
+		tok     uint64
+		started bool
+		dead    bool
+	}
+	releaseSlot := func(s *hedgeSlot) {
+		if s.tok != 0 && s.m != nil {
+			p.health.releaseProbeToken(s.m.ID, s.tok)
+			s.tok = 0
 		}
 	}
-	releaseM1 := func() {
-		if tok1 != 0 && m1 != nil {
-			p.health.releaseProbeToken(m1.ID, tok1)
-			tok1 = 0
+	s0, s1 := hedgeSlot{m: m0}, hedgeSlot{m: m1}
+	defer func() {
+		releaseSlot(&s0)
+		releaseSlot(&s1)
+		if s0.cancel != nil {
+			s0.cancel()
 		}
-	}
-	defer releaseM0()
-	defer releaseM1()
+		if s1.cancel != nil {
+			s1.cancel()
+		}
+	}()
 
-	m0Usable := true
-	if !allFallback {
-		m0Usable, tok0 = p.health.acquireUsableToken(m0.ID)
-	}
-	if m0Usable {
-		ctx0, cancel0 = context.WithCancel(memberAttemptContext(ctx, 0, true, req.PromptCacheKey))
-		defer cancel0()
-		ch0 = make(chan hedgeResult, 16)
-		start0 = time.Now()
-		triedAny = true
-		go runMember(ctx0, m0, ch0)
+	if usable, tok := p.health.tryAcquireForAttempt(m0.ID, allFallback); usable {
+		s0.tok, s0.started, s0.start = tok, true, time.Now()
+		s0.ctx, s0.cancel = context.WithCancel(memberAttemptContext(ctx, 0, true, req.PromptCacheKey))
+		s0.ch = make(chan hedgeResult, 16)
+		go runMember(s0.ctx, m0, s0.ch)
 	} else {
-		m0Dead = true
+		s0.dead = true
 	}
 
-	drainWinner := func(m *Member, start time.Time, first hedgeResult, ch <-chan hedgeResult, cancelLoser context.CancelFunc, releaseLoser func()) (bool, bool, int, []string, map[string]bool, map[string]bool, error) {
-		if cancelLoser != nil {
-			cancelLoser()
+	drainWinner := func(win, lose *hedgeSlot, first hedgeResult) bool {
+		if lose.cancel != nil {
+			lose.cancel()
 		}
-		if releaseLoser != nil {
-			releaseLoser()
-		}
-		p.health.RecordTTFT(m.ID, time.Since(start))
-		sawVisible := false
-		sawToolUse := false
+		releaseSlot(lose)
+		p.health.RecordTTFT(win.m.ID, time.Since(win.start))
+		sawVisible, sawToolUse := false, false
 		for _, bev := range first.buffered {
 			if !yield(bev, nil) {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
+				return true
 			}
 		}
-		if first.hasEv {
-			if isVisibleStreamEvent(first.ev) {
-				sawVisible = true
-			}
-			if isToolStreamEvent(first.ev) {
-				sawToolUse = true
-			}
-			if !sawVisible && first.ev.Type == llm.SEMessageDelta && isRefusalStopReason(first.ev.StopReason) {
-				p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
-				if p.hasUntriedAlternateModel(ctx, m, est) {
-					llm.MarkProviderFailover(ctx, m.ID, true)
-				}
-			}
-			if !yield(first.ev, nil) {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
-			}
-		}
-		for res := range ch {
-			if res.err == nil && isVisibleStreamEvent(res.ev) {
-				sawVisible = true
-			}
-			if res.err == nil && isToolStreamEvent(res.ev) {
-				sawToolUse = true
-			}
-			if res.err == nil && !sawVisible && res.ev.Type == llm.SEMessageDelta && isRefusalStopReason(res.ev.StopReason) {
-				p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
-				if p.hasUntriedAlternateModel(ctx, m, est) {
-					llm.MarkProviderFailover(ctx, m.ID, true)
-				}
-			}
-			if res.err != nil && llm.IsSafeguardRefusal(res.err) {
-				p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(res.err))
-			}
-			if res.err != nil && !sawToolUse && (shouldFailover(ctx, res.err) || (llm.IsSafeguardRefusal(res.err) && p.hasUntriedAlternateModel(ctx, m, est))) {
-				hasAlt := p.hasUntriedAlternate(ctx, m.ID, est)
-				if llm.IsSafeguardRefusal(res.err) {
-					hasAlt = p.hasUntriedAlternateModel(ctx, m, est)
-				}
-				llm.MarkProviderFailover(ctx, m.ID, hasAlt)
-				if !sawVisible && !llm.IsSafeguardRefusal(res.err) {
-					if tripped, msg := p.health.RecordCall(ctx, m.ID, true, false, res.err); tripped {
-						log.Printf("[llmpool] profile %q(%s) breaker tripped after pre-text stream drop: %s", m.Name, m.Model, msg)
+		emitEv := func(ev llm.StreamEvent, err error) bool {
+			if err == nil {
+				sawVisible = sawVisible || isVisibleStreamEvent(ev)
+				sawToolUse = sawToolUse || isToolStreamEvent(ev)
+				if !sawVisible && ev.Type == llm.SEMessageDelta && isRefusalStopReason(ev.StopReason) {
+					p.health.RecordSafeguardRefusal(win.m.ID, ft.sessionKey, win.m.Format, win.m.Model, "refusal")
+					if p.hasUntriedAlternateModel(ctx, win.m, est) {
+						llm.MarkProviderFailover(ctx, win.m.ID, true)
 					}
 				}
+			} else {
+				p.handleMidStreamErr(ctx, win.m, est, ft.sessionKey, sawVisible, sawToolUse, err, &win.tok)
 			}
-			if !yield(res.ev, res.err) {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
-			}
-			if res.err != nil {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
+			return yield(ev, err) && err == nil
+		}
+		if first.hasEv && !emitEv(first.ev, nil) {
+			return true
+		}
+		for res := range win.ch {
+			if !emitEv(res.ev, res.err) {
+				return true
 			}
 		}
 		if err := ctx.Err(); err != nil {
 			yield(llm.StreamEvent{}, err)
-			return true, triedAny, minWindow, attempts, nil, nil, nil
+			return true
 		}
 		if !sawToolUse {
-			p.bindSoftRefusalHandler(ctx, m, sessionKey, est)
+			p.bindSoftRefusalHandler(ctx, win.m, ft.sessionKey, est)
 		}
-		p.health.RecordCall(ctx, m.ID, true, false, nil)
-		return true, triedAny, minWindow, attempts, nil, nil, nil
-	}
-
-	failMember := func(m *Member, err error) {
-		lastErr = err
-		attempts = append(attempts, formatMemberFailure(m, err, ""))
-		if tripped, msg := p.health.RecordCall(ctx, m.ID, true, false, err); tripped {
-			log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
-		}
-	}
-
-	emitNonFailover := func(res hedgeResult, cancelLoser context.CancelFunc, releaseLoser func()) {
-		if cancelLoser != nil {
-			cancelLoser()
-		}
-		if releaseLoser != nil {
-			releaseLoser()
-		}
-		for _, bev := range res.buffered {
-			if !yield(bev, nil) {
-				return
-			}
-		}
-		yield(llm.StreamEvent{}, res.err)
-	}
-
-	remainingFor := func(otherAlive *Member) []*Member {
-		eligible := eligibleRemainingMembers(rest, minWindow, refusedModels)
-		if otherAlive == nil {
-			return eligible
-		}
-		if (minWindow > 0 && otherAlive.WindowTokens <= minWindow) || refusedModels[safeguardModelKey(otherAlive.Format, otherAlive.Model)] {
-			return eligible
-		}
-		rem := make([]*Member, 0, 1+len(eligible))
-		rem = append(rem, otherAlive)
-		rem = append(rem, eligible...)
-		return rem
-	}
-
-	handlePreRefusal := func(m *Member, otherAlive *Member, cancelSelf context.CancelFunc, releaseSelf func()) bool {
-		rem := remainingFor(otherAlive)
-		if !hasDistinctModelCandidate(m, rem) {
-			return false
-		}
-		if cancelSelf != nil {
-			cancelSelf()
-		}
-		if releaseSelf != nil {
-			releaseSelf()
-		}
-		if refusedModels == nil {
-			refusedModels = map[string]bool{}
-		}
-		if refusedFamilies == nil {
-			refusedFamilies = map[string]bool{}
-		}
-		refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-		refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-		p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
-		prioritizeOtherFamiliesInPlace(rest, refusedFamilies)
-		attempts = append(attempts, formatMemberFailure(m, nil, "refusal"))
-		if nextRem := remainingFor(otherAlive); len(nextRem) > 0 {
-			n := nextRem[0]
-			log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", m.Name, m.Model, n.Name, n.Model)
-		}
+		tok := win.tok
+		win.tok = 0
+		p.health.recordCallWithToken(ctx, win.m.ID, true, false, nil, tok)
 		return true
 	}
 
-	// handleHedgeErr processes a pre-commit failure on m. Returns true when the
-	// error is non-failover and was already emitted to the caller.
-	handleHedgeErr := func(m *Member, otherAlive *Member, res hedgeResult, cancelLoser context.CancelFunc, releaseLoser func()) bool {
-		if shouldFailover(ctx, res.err) {
-			failMember(m, res.err)
-			return false
+	remainingFor := func(other *Member) []*Member {
+		eligible := eligibleRemainingMembers(rest, ft.minWindow, ft.refusedModels)
+		if other == nil || ft.skipMember(other) {
+			return eligible
 		}
-		rem := remainingFor(otherAlive)
-		if canFailoverContextOverflow(ctx, res.err, m, rem) {
-			if m.WindowTokens > minWindow {
-				minWindow = m.WindowTokens
+		return append([]*Member{other}, eligible...)
+	}
+
+	handleOutcome := func(cur, other *hedgeSlot, otherPreStart *Member, res hedgeResult, ok bool) (done bool) {
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				yield(llm.StreamEvent{}, err)
+				return true
 			}
-			lastErr = res.err
-			attempts = append(attempts, formatMemberFailure(m, res.err, "context overflow"))
-			log.Printf("[llmpool] context overflow on %q(%s) (window=%d), failing over to larger-window member: %s",
-				m.Name, m.Model, m.WindowTokens, trimErr(res.err))
-			return false
+			res.err = ErrExhausted
 		}
-		if canFailoverSafeguardRefusal(ctx, res.err, m, rem) {
-			if refusedModels == nil {
-				refusedModels = map[string]bool{}
-			}
-			if refusedFamilies == nil {
-				refusedFamilies = map[string]bool{}
-			}
-			refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-			refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-			p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(res.err))
-			lastErr = res.err
-			attempts = append(attempts, formatMemberFailure(m, res.err, "safeguard refusal"))
-			log.Printf("[llmpool] safeguard refusal on %q(%s), failing over without tripping breaker: %s",
-				m.Name, m.Model, trimErr(res.err))
-			return false
+		otherAlive := otherPreStart
+		if otherAlive == nil && other.started && !other.dead {
+			otherAlive = other.m
 		}
-		if canFailoverProviderIncompatible(ctx, res.err, m, rem) {
-			lastErr = res.err
-			attempts = append(attempts, formatMemberFailure(m, res.err, ""))
-			log.Printf("[llmpool] provider-incompatible HTTP %d on %q(%s), failing over without tripping breaker: %s",
-				statusOf(res.err), m.Name, m.Model, trimErr(res.err))
+		if res.err == nil && res.preRefusal {
+			if hasDistinctModelCandidate(cur.m, remainingFor(otherAlive)) {
+				if cur.cancel != nil {
+					cur.cancel()
+				}
+				releaseSlot(cur)
+				ft.markRefused(p, cur.m, "refusal", rest)
+				ft.attempts = append(ft.attempts, formatMemberFailure(cur.m, nil, "refusal"))
+				if nextRem := remainingFor(otherAlive); len(nextRem) > 0 {
+					log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", cur.m.Name, cur.m.Model, nextRem[0].Name, nextRem[0].Model)
+				}
+				cur.dead = true
+				return false
+			}
+		}
+		if res.err == nil {
+			return drainWinner(cur, other, res)
+		}
+		tok := cur.tok
+		cur.tok = 0
+		if ft.recordPreCommitFailover(ctx, p, cur.m, remainingFor(otherAlive), res.err, nil, true, tok) {
+			releaseSlot(cur)
+			cur.dead = true
 			return false
 		}
 		if llm.IsSafeguardRefusal(res.err) {
-			p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(res.err))
+			p.health.RecordSafeguardRefusal(cur.m.ID, ft.sessionKey, cur.m.Format, cur.m.Model, trimErr(res.err))
 		}
-		emitNonFailover(res, cancelLoser, releaseLoser)
+		if other.cancel != nil {
+			other.cancel()
+		}
+		releaseSlot(other)
+		for _, bev := range res.buffered {
+			if !yield(bev, nil) {
+				return true
+			}
+		}
+		yield(llm.StreamEvent{}, res.err)
 		return true
 	}
 
-	// Fast path: wait up to hedgeWait for m0 before hedging m1.
-	if !m0Dead {
+	if !s0.dead {
 		timer := time.NewTimer(hedgeWait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			yield(llm.StreamEvent{}, ctx.Err())
-			return true, triedAny, minWindow, attempts, nil, nil, nil
-		case res, ok := <-ch0:
+			return true
+		case res, ok := <-s0.ch:
 			timer.Stop()
-			if !ok {
-				if err := ctx.Err(); err != nil {
-					yield(llm.StreamEvent{}, err)
-					return true, triedAny, minWindow, attempts, nil, nil, nil
-				}
-				res.err = ErrExhausted
-			}
-			if res.err == nil && res.preRefusal && handlePreRefusal(m0, m1, cancel0, releaseM0) {
-				m0Dead = true
-			} else if res.err == nil {
-				return drainWinner(m0, start0, res, ch0, nil, nil)
-			} else {
-				if handleHedgeErr(m0, m1, res, nil, nil) {
-					return true, triedAny, minWindow, attempts, nil, nil, nil
-				}
-				releaseM0()
-				m0Dead = true
+			if handleOutcome(&s0, &s1, m1, res, ok) {
+				return true
 			}
 		case <-timer.C:
 			if err := ctx.Err(); err != nil {
 				yield(llm.StreamEvent{}, err)
-				return true, triedAny, minWindow, attempts, nil, nil, nil
+				return true
 			}
 		}
 	}
 
-	// Launch speculative backup m1 immediately (either m0 timed out on TTFT or m0 failed fast),
-	// skipping m1 if m0 already proved its context window too small or refused its exact model.
-	if m1 != nil && (minWindow == 0 || m1.WindowTokens > minWindow) && !refusedModels[safeguardModelKey(m1.Format, m1.Model)] {
-		eligibleRest := eligibleRemainingMembers(rest, minWindow, refusedModels)
-		m1Usable := true
-		if !allFallback {
-			m1Usable, tok1 = p.health.acquireUsableToken(m1.ID)
-			if !m1Usable && !triedAny && m0Dead && len(eligibleRest) == 0 {
-				m1Usable = true
-			}
-		}
-		if m1Usable {
+	if m1 != nil && !ft.skipMember(m1) {
+		eligibleRest := eligibleRemainingMembers(rest, ft.minWindow, ft.refusedModels)
+		if usable, tok := p.health.tryAcquireForAttempt(m1.ID, allFallback); usable {
 			bctx := ctx
-			if len(eligibleRest) > 0 || !m0Dead {
+			if len(eligibleRest) > 0 || !s0.dead {
 				bctx = llm.WithMaxRetries(ctx, 0)
 			}
-			ctx1, cancel1 = context.WithCancel(bctx)
-			defer cancel1()
-			ch1 = make(chan hedgeResult, 16)
-			start1 = time.Now()
-			m1Started = true
-			triedAny = true
-			go runMember(ctx1, m1, ch1)
-			if !m0Dead {
-				log.Printf("[llmpool] speculative hedge: racing %q(%s) alongside slow %q(%s) after %v",
-					m1.Name, m1.Model, m0.Name, m0.Model, hedgeWait)
-			} else if lastErr != nil {
-				log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-					m0.Name, m0.Model, m1.Name, m1.Model, trimErr(lastErr))
+			s1.tok, s1.started, s1.start = tok, true, time.Now()
+			s1.ctx, s1.cancel = context.WithCancel(bctx)
+			s1.ch = make(chan hedgeResult, 16)
+			go runMember(s1.ctx, m1, s1.ch)
+			if !s0.dead {
+				log.Printf("[llmpool] speculative hedge: racing %q(%s) alongside slow %q(%s) after %v", m1.Name, m1.Model, m0.Name, m0.Model, hedgeWait)
+			} else if ft.lastErr != nil {
+				log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s", m0.Name, m0.Model, m1.Name, m1.Model, trimErr(ft.lastErr))
 			}
 		}
 	}
 
-	for !(m0Dead && (!m1Started || m1Dead)) {
-		var c0 <-chan hedgeResult
-		var c1 <-chan hedgeResult
-		if !m0Dead {
-			c0 = ch0
+	for !(s0.dead && (!s1.started || s1.dead)) {
+		var c0, c1 <-chan hedgeResult
+		if !s0.dead {
+			c0 = s0.ch
 		}
-		if m1Started && !m1Dead {
-			c1 = ch1
+		if s1.started && !s1.dead {
+			c1 = s1.ch
 		}
 		select {
 		case <-ctx.Done():
 			yield(llm.StreamEvent{}, ctx.Err())
-			return true, triedAny, minWindow, attempts, nil, nil, nil
+			return true
 		case res, ok := <-c0:
-			if !ok {
-				if err := ctx.Err(); err != nil {
-					yield(llm.StreamEvent{}, err)
-					return true, triedAny, minWindow, attempts, nil, nil, nil
-				}
-				res.err = ErrExhausted
+			if handleOutcome(&s0, &s1, nil, res, ok) {
+				return true
 			}
-			var other *Member
-			if m1Started && !m1Dead {
-				other = m1
-			}
-			if res.err == nil && res.preRefusal && handlePreRefusal(m0, other, cancel0, releaseM0) {
-				m0Dead = true
-				continue
-			}
-			if res.err == nil {
-				return drainWinner(m0, start0, res, ch0, cancel1, releaseM1)
-			}
-			if handleHedgeErr(m0, other, res, cancel1, releaseM1) {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
-			}
-			releaseM0()
-			m0Dead = true
 		case res, ok := <-c1:
-			if !ok {
-				if err := ctx.Err(); err != nil {
-					yield(llm.StreamEvent{}, err)
-					return true, triedAny, minWindow, attempts, nil, nil, nil
-				}
-				res.err = ErrExhausted
+			if handleOutcome(&s1, &s0, nil, res, ok) {
+				return true
 			}
-			var other *Member
-			if !m0Dead {
-				other = m0
-			}
-			if res.err == nil && res.preRefusal && handlePreRefusal(m1, other, cancel1, releaseM1) {
-				m1Dead = true
-				continue
-			}
-			if res.err == nil {
-				return drainWinner(m1, start1, res, ch1, cancel0, releaseM0)
-			}
-			if handleHedgeErr(m1, other, res, cancel0, releaseM0) {
-				return true, triedAny, minWindow, attempts, nil, nil, nil
-			}
-			releaseM1()
-			m1Dead = true
 		}
 	}
-	return false, triedAny, minWindow, attempts, refusedModels, refusedFamilies, lastErr
+	return false
 }
 
-// Complete implements llm.Provider with failover for non-streaming calls. A
-// non-streaming request is atomic — it never delivers partial output — so every
-// failover-eligible failure lands in the safe window and the next member can be
-// tried without risk of duplicated output. Mirrors Stream's health-tripping and
-// chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	est := estimateTokens(req)
-	order, allFallback := p.order(ctx, req)
-	sessionKey := safeguardSessionKey(req)
-	var lastErr error
-	var attempts []string
-	var refusedModels map[string]bool
-	var refusedFamilies map[string]bool
-	minWindow := 0
-	triedAny := false
+	order, allFallback := p.orderWithTokens(ctx, req, est)
+	ft := failoverTrack{sessionKey: safeguardSessionKey(req)}
 	for i, m := range order {
-		if minWindow > 0 && m.WindowTokens <= minWindow {
+		if ft.skipMember(m) {
 			continue
 		}
-		if refusedModels[safeguardModelKey(m.Format, m.Model)] {
+		eligibleRest := eligibleRemainingMembers(order[i+1:], ft.minWindow, ft.refusedModels)
+		usable, probeToken := p.health.tryAcquireForAttempt(m.ID, allFallback)
+		if !usable {
 			continue
 		}
-		eligibleRest := eligibleRemainingMembers(order[i+1:], minWindow, refusedModels)
-		hasNext := len(eligibleRest) > 0
-		var probeToken uint64
-		if !allFallback {
-			var usable bool
-			usable, probeToken = p.health.acquireUsableToken(m.ID)
-			if !usable && (hasNext || triedAny) {
-				continue
-			}
-		}
-		triedAny = true
 		var (
 			doneMsg   llm.Message
 			doneSR    string
@@ -1172,102 +932,49 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			done      bool
 		)
 		func() {
-			defer p.health.releaseProbeToken(m.ID, probeToken)
-			attemptCtx := memberAttemptContext(ctx, i, hasNext, req.PromptCacheKey)
+			defer func() { p.health.releaseProbeToken(m.ID, probeToken) }()
+			attemptCtx := memberAttemptContext(ctx, i, len(eligibleRest) > 0, req.PromptCacheKey)
 			msg, sr, usage, err := m.Prov.Complete(attemptCtx, req)
 			if err == nil {
 				if isRefusalStopReason(sr) && strings.TrimSpace(msg.Text()) == "" && len(msg.ToolUses()) == 0 {
-					p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, "refusal")
 					if hasDistinctModelCandidate(m, eligibleRest) {
-						if refusedModels == nil {
-							refusedModels = map[string]bool{}
-						}
-						if refusedFamilies == nil {
-							refusedFamilies = map[string]bool{}
-						}
-						refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-						refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-						prioritizeOtherFamiliesInPlace(order[i+1:], refusedFamilies)
-						attempts = append(attempts, formatMemberFailure(m, nil, "refusal"))
-						if nextRest := eligibleRemainingMembers(order[i+1:], minWindow, refusedModels); len(nextRest) > 0 {
-							n := nextRest[0]
-							log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", m.Name, m.Model, n.Name, n.Model)
+						ft.markRefused(p, m, "refusal", order[i+1:])
+						ft.attempts = append(ft.attempts, formatMemberFailure(m, nil, "refusal"))
+						if nextRest := eligibleRemainingMembers(order[i+1:], ft.minWindow, ft.refusedModels); len(nextRest) > 0 {
+							log.Printf("[llmpool] provider refusal on %q(%s), failing over to %q(%s)", m.Name, m.Model, nextRest[0].Name, nextRest[0].Model)
 						}
 						return
 					}
+					p.health.RecordSafeguardRefusal(m.ID, ft.sessionKey, m.Format, m.Model, "refusal")
 				}
 				if len(msg.ToolUses()) == 0 {
-					p.bindSoftRefusalHandler(ctx, m, sessionKey, est)
+					p.bindSoftRefusalHandler(ctx, m, ft.sessionKey, est)
 				}
-				p.health.RecordCall(ctx, m.ID, false, false, nil) // Pass
+				p.health.recordCallWithToken(ctx, m.ID, false, false, nil, probeToken)
+				probeToken = 0
 				doneMsg, doneSR, doneUsage, done = msg, sr, usage, true
 				return
 			}
-			if !shouldFailover(ctx, err) {
-				if canFailoverContextOverflow(ctx, err, m, eligibleRest) {
-					attempts = append(attempts, formatMemberFailure(m, err, "context overflow"))
-					if m.WindowTokens > minWindow {
-						minWindow = m.WindowTokens
-					}
-					lastErr = err
-					log.Printf("[llmpool] context overflow on %q(%s) (window=%d), failing over to larger-window member: %s",
-						m.Name, m.Model, m.WindowTokens, trimErr(err))
-					return
-				}
-				if canFailoverSafeguardRefusal(ctx, err, m, eligibleRest) {
-					if refusedModels == nil {
-						refusedModels = map[string]bool{}
-					}
-					if refusedFamilies == nil {
-						refusedFamilies = map[string]bool{}
-					}
-					refusedModels[safeguardModelKey(m.Format, m.Model)] = true
-					refusedFamilies[safeguardModelFamily(m.Format, m.Model)] = true
-					p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(err))
-					prioritizeOtherFamiliesInPlace(order[i+1:], refusedFamilies)
-					attempts = append(attempts, formatMemberFailure(m, err, "safeguard refusal"))
-					lastErr = err
-					log.Printf("[llmpool] safeguard refusal on %q(%s), failing over without tripping breaker: %s",
-						m.Name, m.Model, trimErr(err))
-					return
-				}
-				if canFailoverProviderIncompatible(ctx, err, m, eligibleRest) {
-					attempts = append(attempts, formatMemberFailure(m, err, ""))
-					lastErr = err
-					log.Printf("[llmpool] provider-incompatible HTTP %d on %q(%s), failing over without tripping breaker: %s",
-						statusOf(err), m.Name, m.Model, trimErr(err))
-					return
-				}
-				// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-				// without tripping health. RecordCall clears the state on an atomic
-				// call, matching the historical Pass here.
-				p.health.RecordCall(ctx, m.ID, false, false, err)
-				if llm.IsSafeguardRefusal(err) {
-					p.health.RecordSafeguardRefusal(m.ID, sessionKey, m.Format, m.Model, trimErr(err))
-				}
-				doneErr, done = err, true
+			tok := probeToken
+			probeToken = 0
+			if ft.recordPreCommitFailover(ctx, p, m, eligibleRest, err, order[i+1:], false, tok) {
 				return
 			}
-			lastErr = err
-			attempts = append(attempts, formatMemberFailure(m, err, ""))
-			if tripped, msg := p.health.RecordCall(ctx, m.ID, false, false, err); tripped {
-				log.Printf("[llmpool] profile %q(%s) breaker tripped: %s", m.Name, m.Model, msg)
+			p.health.recordCallWithToken(ctx, m.ID, false, false, err, tok)
+			if llm.IsSafeguardRefusal(err) {
+				p.health.RecordSafeguardRefusal(m.ID, ft.sessionKey, m.Format, m.Model, trimErr(err))
 			}
-			if hasNext {
-				n := eligibleRest[0]
-				log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(err))
-			}
+			doneErr, done = err, true
 		}()
 		if done {
 			return doneMsg, doneSR, doneUsage, doneErr
 		}
 	}
-	if lastErr == nil {
-		lastErr = ErrExhausted
+	if ft.lastErr == nil {
+		ft.lastErr = ErrExhausted
 	}
-	log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, formatExhaustedErr(attempts, lastErr)
+	log.Printf("[llmpool] failover chain exhausted (all %d profiles failed), last error: %s", len(order), trimErr(ft.lastErr))
+	return llm.Message{}, "", llm.Usage{}, formatExhaustedErr(ft.attempts, ft.lastErr)
 }
 
 func formatMemberFailure(m *Member, err error, explicitReason string) string {
@@ -1314,7 +1021,10 @@ func formatExhaustedErr(attempts []string, lastErr error) error {
 // order is read-only with respect to half-open probe tokens; callers claim and
 // release probe tokens lazily around each member's actual attempt.
 func (p *Pool) order(ctx context.Context, req llm.CompletionRequest) ([]*Member, bool) {
-	est := estimateTokens(req)
+	return p.orderWithTokens(ctx, req, estimateTokens(req))
+}
+
+func (p *Pool) orderWithTokens(ctx context.Context, req llm.CompletionRequest, est int) ([]*Member, bool) {
 	var open []*Member
 	for _, m := range p.members {
 		if !p.health.isUsableReadOnly(m.ID) {
@@ -1558,7 +1268,13 @@ func isHardFailure(err error) bool {
 
 // trimErr shortens an error for logs/UI — provider bodies can be long.
 func trimErr(err error) string {
+	if err == nil {
+		return ""
+	}
 	s := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
 	if len(s) > 300 {
 		cut := 300
 		for cut > 0 && !utf8.RuneStart(s[cut]) {

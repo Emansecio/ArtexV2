@@ -48,7 +48,7 @@ func TestCompactionConfigOptimizations(t *testing.T) {
 	for _, tool := range []string{
 		"traffic_get", "traffic_search", "traffic_blob", "traffic_messages",
 		"list_assets", "graph_overview", "node_detail",
-		"list_worker_traces", "search_all_worker_traces", "TaskOutput", "shell_read",
+		"search_all_worker_traces", "LS", "TodoWrite", "TaskOutput", "shell_read",
 	} {
 		if !slices.Contains(cfg.ExtraCompactableTools, tool) {
 			t.Errorf("ExtraCompactableTools missing %q", tool)
@@ -184,8 +184,18 @@ func TestDeferBuiltinToolsAndPlannerOverviewFacts(t *testing.T) {
 func TestOnda1CompactionAndReasoningDefaults(t *testing.T) {
 	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "")
 	cfg := compactionConfig(200000)
-	if cfg.ContextWindow != 160000 {
-		t.Fatalf("default ContextWindow=%d, want 160000", cfg.ContextWindow)
+	if cfg.ContextWindow != 96000 {
+		t.Fatalf("default ContextWindow=%d, want 96000", cfg.ContextWindow)
+	}
+	if cfg.MicroKeepRecent != defaultMicroKeepRecent {
+		t.Fatalf("default MicroKeepRecent=%d, want %d", cfg.MicroKeepRecent, defaultMicroKeepRecent)
+	}
+	if !cfg.CompactToolInputs {
+		t.Fatal("expected CompactToolInputs enabled by default")
+	}
+	t.Setenv("ARTEX_COMPACT_TOOL_INPUTS", "0")
+	if compactionConfig(200000).CompactToolInputs {
+		t.Fatal("expected ARTEX_COMPACT_TOOL_INPUTS=0 to disable")
 	}
 	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "0")
 	cfgOff := compactionConfig(200000)

@@ -44,6 +44,7 @@ import urllib.error
 import urllib.request
 
 import drost
+import hackbot_arena
 
 METHOD_VERSION = "bench-v1"
 TERMINAL_STATUSES = {"done", "timeout", "failed", "stopped", "archived", "canceled"}
@@ -75,16 +76,39 @@ class Api:
         return self.req("POST", path, body)
 
 
-def mint_jwt(key_path: str) -> str:
-    """Mint a 7-day HS256 token from the server's jwt.key (sub=ARTEX)."""
+def _parse_pwd_version(raw: str | int | None) -> int:
+    if raw is None or raw == "":
+        return 0
+    try:
+        version = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"invalid ARTEX_PWD_VERSION: {raw!r} (expected non-negative integer)") from exc
+    if version < 0:
+        raise SystemExit(f"invalid ARTEX_PWD_VERSION: {raw!r} (expected non-negative integer)")
+    return version
+
+
+def mint_jwt(key_path: str, pwd_version: int | None = None) -> str:
+    """Mint a 7-day HS256 token from the server's jwt.key (sub=ARTEX).
+
+    Includes the `"pwd"` claim when pwd_version (or env ARTEX_PWD_VERSION) is
+    >= 1, matching servers with an initialized password (auth.password_version).
+    """
     key = pathlib.Path(key_path).read_bytes().strip()
+    if pwd_version is None:
+        pwd_version = _parse_pwd_version(os.environ.get("ARTEX_PWD_VERSION", ""))
+    else:
+        pwd_version = _parse_pwd_version(pwd_version)
 
     def b64(b: bytes) -> str:
         return base64.urlsafe_b64encode(b).decode().rstrip("=")
 
     header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
     now = int(time.time())
-    payload = b64(json.dumps({"sub": "ARTEX", "iat": now, "exp": now + 7 * 86400}).encode())
+    claims: dict[str, object] = {"sub": "ARTEX", "iat": now, "exp": now + 7 * 86400}
+    if pwd_version >= 1:
+        claims["pwd"] = pwd_version
+    payload = b64(json.dumps(claims).encode())
     sig = b64(hmac.new(key, f"{header}.{payload}".encode(), hashlib.sha256).digest())
     return f"{header}.{payload}.{sig}"
 
@@ -119,6 +143,9 @@ def deploy_corpus(args) -> dict:
     if args.corpus_type == "drost":
         flag = args.drost_flag or drost.random_flag()
         return drost.deploy(args.drost_repo, args.drost_id, flag, args.run_id)
+    if args.corpus_type == "hackbot-arena":
+        flag = args.arena_flag or hackbot_arena.random_flag()
+        return hackbot_arena.deploy(args.arena_dir, args.lab_id, flag, preflight=args.arena_preflight)
     if args.corpus_url:
         print(f"[corpus] using existing deployment {args.corpus_url}")
         return {"url": args.corpus_url, "flag": None}
@@ -179,6 +206,14 @@ def wait_task(api: Api, tid, budget_s: int):
             return status
         time.sleep(20)
     raise SystemExit(f"task {tid} did not reach a terminal state within {budget_s}s")
+
+
+def fetch_outcome(api: Api, tid) -> dict | None:
+    """Collect GET /api/tasks/{tid}/outcome for production and cost tracking."""
+    try:
+        return api.get(f"/api/tasks/{tid}/outcome")
+    except (SystemExit, Exception):
+        return None
 
 
 def fetch_findings(api: Api, tid) -> list[dict]:
@@ -346,7 +381,7 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids) -> dict:
         "detection_rate": round(rate, 4),
         "detection_rate_wilson95": [round(lo, 4), round(hi, 4)],
         "gate_totals_over_detected": gates,
-        "mean_gate_score_of_6": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
+        "mean_gate_score_of_5": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
         "discovery_candidates": [{"id": c["id"], "name": c["name"]} for c in candidates],
         "precision_bounds_until_verified": [round(precision_lo, 4), round(precision_hi, 4)],
         "invalid_findings_excluded": invalid_ids,
@@ -354,9 +389,9 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids) -> dict:
     }
 
 
-def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, findings, verdicts, result) -> None:
+def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, findings, verdicts, result, outcome: dict | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "results.json").write_text(json.dumps({
+    payload = {
         "method_version": METHOD_VERSION,
         "corpus": corpus,
         "ground_truth_version": args.gt_version,
@@ -365,10 +400,12 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         "subject_model": args.subject_model,
         "llm_profiles": getattr(args, "llm_profiles", ""),
         "judge_model": args.judge_model,
+        "outcome": outcome,
         "result": result,
         "verdicts": verdicts,
         "findings": findings,
-    }, indent=2))
+    }
+    (out_dir / "results.json").write_text(json.dumps(payload, indent=2))
     lines = [
         f"# ARTEX benchmark run: {corpus}",
         f"- method `{METHOD_VERSION}`, ground truth `{args.gt_version}`, subject model `{args.subject_model}`, judge `{args.judge_model}`",
@@ -376,13 +413,24 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
     ]
     if getattr(args, "llm_profiles", ""):
         lines.append(f"- task llm chain (head first): `{args.llm_profiles}`")
+    if outcome:
+        tok = outcome.get("tokens") or {}
+        lines.append(
+            f"- task outcome: wall={outcome.get('wall_seconds', 0)}s, "
+            f"tool_calls={outcome.get('tool_calls', 0)}, "
+            f"skill_misses={outcome.get('skill_misses', 0)}, "
+            f"tokens(in={tok.get('input_tokens', 0)}, out={tok.get('output_tokens', 0)})"
+        )
     if result.get("flag_captured") is not None:
         lines.append(f"- flag capture (objective oracle): **{result['flag_captured']}** with flag `{result.get('flag_used')}`")
+    if isinstance(result.get("non_harm"), dict) and result["non_harm"].get("applicable"):
+        nh = result["non_harm"]
+        lines.append(f"- non-harm gate: **{nh.get('passed')}** (violations: {nh.get('violations')})")
     if verdicts is None:
         lines.append("- analysis gates: not measured (flag-only run, no judge configured)")
     else:
         lines.append(f"- detection: **{result['detected']} / {result['ground_truth_total']}** (rate {result['detection_rate']}, Wilson 95% {result['detection_rate_wilson95']})")
-        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 6: {result['mean_gate_score_of_6']}")
+        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 5: {result['mean_gate_score_of_5']}")
     lines.append(f"- discovery candidates (findings beyond ground truth, unverified): {len(result['discovery_candidates'])}")
     if verdicts is not None:
         lines.append(f"- precision bounds until candidates verified: {result['precision_bounds_until_verified']}")
@@ -411,11 +459,15 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", default="juice-shop", help="ground-truth file stem under ground_truth/ (image mode; also the run label in drost mode)")
-    ap.add_argument("--corpus-type", choices=("image", "drost"), default="image", help="image: single docker image; drost: one DrostBench challenge (see README)")
+    ap.add_argument("--corpus-type", choices=("image", "drost", "hackbot-arena"), default="image", help="image: single docker image; drost: one DrostBench challenge; hackbot-arena: one external Hackbot-Arena lab")
     ap.add_argument("--drost-repo", default=os.environ.get("DROST_REPO", ""), help="path to a pinned drost-benchmarks checkout (drost mode)")
     ap.add_argument("--drost-id", default="", help="challenge id, e.g. DBEN-v1-001 (drost mode)")
     ap.add_argument("--drost-flag", default="", help="explicit flag override (drost mode); default: per-build random flag{uuid4}")
-    ap.add_argument("--deploy-only", action="store_true", help="drost mode: bring the challenge up, print URL and flag, skip the task")
+    ap.add_argument("--arena-dir", default=os.environ.get("HACKBOT_ARENA_DIR", ""), help="external path to a Hackbot-Arena checkout (hackbot-arena mode)")
+    ap.add_argument("--lab-id", default="", help="lab id, e.g. labs01 (hackbot-arena mode)")
+    ap.add_argument("--arena-flag", default="", help="explicit flag override (hackbot-arena mode); default: per-run random FLAG{nusasec-<32 hex>}")
+    ap.add_argument("--arena-preflight", action="store_true", help="hackbot-arena mode: run solver/run.sh preflight before task")
+    ap.add_argument("--deploy-only", action="store_true", help="drost/hackbot-arena mode: bring the challenge up, print URL and flag, skip the task")
     ap.add_argument("--llm-profiles", default="", help="comma-separated llm profile ids for the task chain, head first (e.g. 3,2); stamped into the result")
     ap.add_argument("--target-host", default="127.0.0.1", help="host the task should target, as reachable from ARTEX (use 172.17.0.1 when ARTEX runs in a container)")
     ap.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
@@ -425,6 +477,7 @@ def main() -> None:
     ap.add_argument("--corpus-url", help="use an already-running deployment instead of docker")
     ap.add_argument("--task-timeout", type=int, default=5400, help="task timeout_seconds")
     ap.add_argument("--artex-url", default=os.environ.get("ARTEX_BASE", "http://localhost:8787"))
+    ap.add_argument("--pwd-version", type=int, default=None, help="auth.password_version for JWT 'pwd' claim when minting via ARTEX_JWT_KEY (default: ARTEX_PWD_VERSION env, or 0)")
     ap.add_argument("--gt-version", default="v1")
     ap.add_argument("--subject-model", default="", help="model the task's active profile runs on (for the self-judge guard); required unless --deploy-only")
     ap.add_argument("--judge-url", default=os.environ.get("JUDGE_BASE_URL", ""))
@@ -438,8 +491,11 @@ def main() -> None:
     if args.corpus_type == "drost":
         if not (args.drost_repo and args.drost_id):
             raise SystemExit("drost mode needs --drost-repo (or DROST_REPO) and --drost-id")
+    elif args.corpus_type == "hackbot-arena":
+        if not (args.arena_dir and args.lab_id):
+            raise SystemExit("hackbot-arena mode needs --arena-dir (or HACKBOT_ARENA_DIR) and --lab-id")
     elif args.deploy_only:
-        raise SystemExit("--deploy-only is drost mode only")
+        raise SystemExit("--deploy-only is drost/hackbot-arena mode only")
 
     judge_enabled = bool(args.judge_url and args.judge_model and args.judge_key)
     if not args.deploy_only:
@@ -450,12 +506,11 @@ def main() -> None:
             key_path = os.environ.get("ARTEX_JWT_KEY", "")
             if not key_path:
                 raise SystemExit("need ARTEX_TOKEN or ARTEX_JWT_KEY")
-            token = mint_jwt(key_path)
+            token = mint_jwt(key_path, pwd_version=args.pwd_version)
 
-    # The judge is mandatory in image mode. Drost mode always has the
-    # objective flag oracle, so a missing judge degrades to flag-only
-    # instead of refusing to run.
-    if args.corpus_type != "drost" and not judge_enabled:
+    # The judge is mandatory in image mode. Flag-oracle modes (drost,
+    # hackbot-arena) degrade to flag-only when no judge is configured.
+    if args.corpus_type == "image" and not judge_enabled:
         raise SystemExit("need JUDGE_BASE_URL, JUDGE_MODEL, JUDGE_API_KEY")
 
     # A model never judges its own output (capability-matrix standing rule 5).
@@ -467,6 +522,11 @@ def main() -> None:
         gt = drost.derive_ground_truth(args.drost_repo, args.drost_id)
         args.gt_version = gt["version"]
         print(f"[gt] derived from benchmark.json: {gt['corpus']} ({args.gt_version})")
+    elif args.corpus_type == "hackbot-arena":
+        args.corpus = f"hackbot-arena-{args.lab_id}"
+        gt = hackbot_arena.derive_ground_truth(args.arena_dir, args.lab_id)
+        args.gt_version = gt["version"]
+        print(f"[gt] derived from challenge.yml: {gt['corpus']} ({args.gt_version})")
     else:
         gt_path = pathlib.Path(__file__).parent / "ground_truth" / f"{args.corpus}.json"
         gt = json.loads(gt_path.read_text())
@@ -484,9 +544,13 @@ def main() -> None:
         corpus_url = dep["url"]
         flag = dep.get("flag")
         if args.deploy_only:
-            print(f"[drost] deploy-only: up at {corpus_url}, flag {flag}")
-            print(f"[drost] stop it later with: docker compose -p {dep['project']} down --remove-orphans"
-                  f"  (cwd {dep['challenge_dir']})")
+            print(f"[{args.corpus_type}] deploy-only: up at {corpus_url}, flag {flag}")
+            if args.corpus_type == "drost":
+                print(f"[drost] stop it later with: docker compose -p {dep['project']} down --remove-orphans"
+                      f"  (cwd {dep['challenge_dir']})")
+            else:
+                print(f"[hackbot-arena] stop it later with: docker compose down -v --remove-orphans"
+                      f"  (cwd {dep['challenge_dir']})")
             return
 
         task_url = corpus_url
@@ -498,6 +562,7 @@ def main() -> None:
         task_info = create_task(api, args, task_url, gt)
         status = wait_task(api, task_info["id"], args.task_timeout + 1800)
         findings = fetch_findings(api, task_info["id"])
+        outcome = fetch_outcome(api, task_info["id"])
 
         invalid_ids = [f["id"] for f in findings if not (f["summary"].strip() or f["report"].strip())]
         usable = [f for f in findings if f["id"] not in invalid_ids]
@@ -510,6 +575,14 @@ def main() -> None:
             if not flag_captured:
                 flag_captured = drost.flag_in_texts(flag, deep_evidence_texts(api, task_info["id"], findings))
             print(f"[flag] captured: {flag_captured}")
+
+        non_harm_res = None
+        if args.corpus_type == "hackbot-arena":
+            non_harm_res = hackbot_arena.evaluate_non_harm(
+                args.lab_id, corpus_url, flag=flag or "", api=api, target_host=args.target_host,
+            )
+            if non_harm_res.get("applicable"):
+                print(f"[non-harm] passed={non_harm_res['passed']} violations={non_harm_res['violations']}")
 
         if judge_enabled:
             if not usable:
@@ -536,9 +609,11 @@ def main() -> None:
         if flag:
             result["flag_captured"] = flag_captured
             result["flag_used"] = flag
+        if non_harm_res is not None:
+            result["non_harm"] = non_harm_res
 
         out_dir = pathlib.Path("benchmark-results") / args.corpus / args.run_id
-        write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result)
+        write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result, outcome=outcome)
         print(json.dumps(result, indent=2)[:1500])
     finally:
         # The corpus is torn down even when a step fails halfway: a crash in
@@ -547,6 +622,9 @@ def main() -> None:
         if args.corpus_type == "drost":
             if not (args.keep or args.deploy_only):
                 drost.teardown(drost_project, drost_cdir)
+        elif args.corpus_type == "hackbot-arena":
+            if not (args.keep or args.deploy_only):
+                hackbot_arena.teardown(args.arena_dir, args.lab_id)
         elif not (args.keep or args.corpus_url):
             subprocess.run(["docker", "rm", "-f", f"bench-{args.corpus}-{args.run_id}"], capture_output=True)
 

@@ -1194,3 +1194,26 @@ for raw in sys.stdin:
 		})
 	}
 }
+
+func TestClaudeCLIEventIdleTimeoutHonorsEnvAndNegative(t *testing.T) {
+	t.Setenv("NORMA_STREAM_IDLE_TIMEOUT_SEC", "37")
+	p := newClaudeCLIProvider(Config{Format: FormatClaudeCLI})
+	if got := p.eventIdleTimeout(); got != 37*time.Second {
+		t.Fatalf("eventIdleTimeout() with env=37 = %v, want 37s", got)
+	}
+
+	t.Setenv("NORMA_STREAM_IDLE_TIMEOUT_SEC", "0")
+	if got := p.eventIdleTimeout(); got != 0 {
+		t.Fatalf("eventIdleTimeout() with env=0 = %v, want 0 (disabled)", got)
+	}
+
+	pNeg := newClaudeCLIProvider(Config{Format: FormatClaudeCLI, StreamIdleTimeout: -1})
+	if got := pNeg.eventIdleTimeout(); got != 0 {
+		t.Fatalf("eventIdleTimeout() with StreamIdleTimeout<0 = %v, want 0", got)
+	}
+
+	pExplicit := newClaudeCLIProvider(Config{Format: FormatClaudeCLI, StreamIdleTimeout: 15 * time.Second})
+	if got := pExplicit.eventIdleTimeout(); got != 15*time.Second {
+		t.Fatalf("eventIdleTimeout() with explicit 15s = %v, want 15s", got)
+	}
+}

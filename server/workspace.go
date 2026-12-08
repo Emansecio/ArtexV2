@@ -8,107 +8,87 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 )
 
-// Workspace file manager — browse / view / edit / download / upload / delete the
-// shared work dir (s.m.dir), where all agents write their artifacts. Every path is
-// confined to the work dir root (traversal via ".." is neutralised). All routes sit
-// behind requireAuth (see Handler()).
-
+// Workspace file manager confined to s.m.dir (behind requireAuth).
 const (
-	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
+	maxWorkspaceRead   = 2 << 20   // 2 MiB inline view/edit limit
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
-// wsResolveConfined maps a user-supplied relative path to a canonicalized path
-// inside the work dir, resolving symlinks in every component and rejecting any
-// traversal, broken symlink, symlink loop, or target that escapes s.m.dir.
+// Platform-internal subtrees (CA private key, traffic SQLite index) denied to the workspace manager.
+var (
+	workspaceDeniedPrefixes = []string{"traffic/_ca", "traffic/_index"}
+	filenameSanitizer       = strings.NewReplacer("\"", "", "\\", "", "\n", "", "\r", "")
+)
+
 func (s *Server) wsResolveConfined(rel string) (confinedPath, bool) {
 	cp, err := resolveWithinRoot(s.m.dir, rel, true)
-	if err != nil {
-		return confinedPath{}, false
-	}
-	if workspacePathDenied(cp.realRoot, cp.realPath) {
+	if err != nil || workspacePathDenied(cp.realRoot, cp.realPath) {
 		return confinedPath{}, false
 	}
 	return cp, true
 }
 
-// workspaceDeniedPrefixes are platform-internal subtrees under the data dir
-// that the workspace file manager must not expose. traffic/_ca holds the
-// capture proxy CA private key; traffic/_index holds the SQLite exchange index.
-var workspaceDeniedPrefixes = []string{"traffic/_ca", "traffic/_index"}
+func workspaceNormRel(realRoot, realPath string) (string, bool) {
+	rel, err := filepath.Rel(realRoot, realPath)
+	if err != nil {
+		return "", false
+	}
+	if rel = filepath.ToSlash(rel); rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return "", false
+	}
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		segs[i] = strings.ToLower(strings.TrimRight(seg, ". "))
+	}
+	return strings.Join(segs, "/"), true
+}
 
-// workspacePathDenied reports whether realPath lands in a platform-internal
-// subtree. It compares the canonicalized path relative to the real root, so a
-// symlink alias cannot reach a denied directory. Segments are lower-cased and
-// trailing dots/spaces are trimmed because Windows resolves those spellings to
-// the same directory.
 func workspacePathDenied(realRoot, realPath string) bool {
-	rel, err := filepath.Rel(realRoot, realPath)
-	if err != nil {
-		return true // fail closed
-	}
-	rel = filepath.ToSlash(rel)
-	if rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
-		return true // outside the root: fail closed
-	}
-	segs := strings.Split(rel, "/")
-	for i, seg := range segs {
-		segs[i] = strings.ToLower(strings.TrimRight(seg, ". "))
-	}
-	rel = strings.Join(segs, "/")
-	for _, prefix := range workspaceDeniedPrefixes {
-		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
-			return true
-		}
-	}
-	return false
+	rel, ok := workspaceNormRel(realRoot, realPath)
+	return !ok || slices.ContainsFunc(workspaceDeniedPrefixes, func(p string) bool { return rel == p || strings.HasPrefix(rel, p+"/") })
 }
 
-// workspacePathContainsDenied reports whether realPath is an ancestor of any
-// platform-internal subtree in workspaceDeniedPrefixes (for example "traffic",
-// which contains "traffic/_ca" and "traffic/_index"). Deleting such a directory
-// would recursively wipe protected internal state.
 func workspacePathContainsDenied(realRoot, realPath string) bool {
-	rel, err := filepath.Rel(realRoot, realPath)
-	if err != nil {
-		return true
-	}
-	rel = filepath.ToSlash(rel)
-	if rel == "." || rel == "" {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
-		return true
-	}
-	segs := strings.Split(rel, "/")
-	for i, seg := range segs {
-		segs[i] = strings.ToLower(strings.TrimRight(seg, ". "))
-	}
-	rel = strings.Join(segs, "/")
-	for _, prefix := range workspaceDeniedPrefixes {
-		if strings.HasPrefix(prefix, rel+"/") {
-			return true
-		}
-	}
-	return false
+	rel, ok := workspaceNormRel(realRoot, realPath)
+	return !ok || rel == "." || rel == "" || slices.ContainsFunc(workspaceDeniedPrefixes, func(p string) bool { return strings.HasPrefix(p, rel+"/") })
 }
 
-// wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
 	base, err := resolveRealRoot(s.m.dir)
 	if err != nil {
 		base = filepath.Clean(s.m.dir)
 	}
-	rel, err := filepath.Rel(base, abs)
-	if err != nil || rel == "." {
-		return ""
+	if rel, err := filepath.Rel(base, abs); err == nil && rel != "." {
+		return filepath.ToSlash(rel)
 	}
-	return filepath.ToSlash(rel)
+	return ""
+}
+
+func (s *Server) wsResolveQuery(w http.ResponseWriter, r *http.Request) (confinedPath, bool) {
+	cp, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
+	checkCond(w, 400, !ok, "invalid path")
+	return cp, ok
+}
+
+func (s *Server) wsResolveTarget(w http.ResponseWriter, rel string) (confinedPath, bool) {
+	cp, ok := s.wsResolveConfined(rel)
+	ok = ok && cp.realPath != cp.realRoot
+	checkCond(w, 400, !ok, "invalid path")
+	return cp, ok
+}
+
+func checkFSErr(w http.ResponseWriter, err error) bool {
+	if err != nil {
+		writeErr(w, 500, safeFSErr(err))
+		return true
+	}
+	return false
 }
 
 type wsEntry struct {
@@ -116,46 +96,36 @@ type wsEntry struct {
 	Path  string `json:"path"`
 	Dir   bool   `json:"dir"`
 	Size  int64  `json:"size"`
-	MTime int64  `json:"mtime"` // unix millis
+	MTime int64  `json:"mtime"`
 }
 
-// GET /api/workspace/list?path=<rel>
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
-	cp, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
+	cp, ok := s.wsResolveQuery(w, r)
 	if !ok {
-		writeErr(w, 400, "invalid path")
 		return
 	}
 	abs := cp.realPath
 	fi, err := os.Stat(abs)
-	if err != nil {
-		writeErr(w, 404, "path does not exist")
-		return
-	}
-	if !fi.IsDir() {
-		writeErr(w, 400, "not a directory")
+	if checkCond(w, 404, err != nil, "path does not exist") || checkCond(w, 400, !fi.IsDir(), "not a directory") {
 		return
 	}
 	ents, err := os.ReadDir(abs)
-	if err != nil {
-		writeErr(w, 500, safeFSErr(err))
+	if checkFSErr(w, err) {
 		return
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
-		info, err := e.Info()
-		if err != nil {
+		entryAbs := filepath.Join(abs, e.Name())
+		if workspacePathDenied(cp.realRoot, entryAbs) {
 			continue
 		}
-		out = append(out, wsEntry{
-			Name:  e.Name(),
-			Path:  s.wsRel(filepath.Join(abs, e.Name())),
-			Dir:   e.IsDir(),
-			Size:  info.Size(),
-			MTime: info.ModTime().UnixMilli(),
-		})
+		if resolved, err := filepath.EvalSymlinks(entryAbs); err == nil && workspacePathDenied(cp.realRoot, resolved) {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			out = append(out, wsEntry{e.Name(), s.wsRel(entryAbs), e.IsDir(), info.Size(), info.ModTime().UnixMilli()})
+		}
 	}
-	// Directories first, each sorted by name.
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {
 			return out[i].Dir
@@ -165,148 +135,85 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "entries": out})
 }
 
-// GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize
-// files return {binary:true}/{too_large:true} with no content (use download instead).
 func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
-	cp, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
+	cp, ok := s.wsResolveQuery(w, r)
 	if !ok {
-		writeErr(w, 400, "invalid path")
 		return
 	}
 	abs := cp.realPath
 	fi, err := os.Stat(abs)
-	if err != nil {
-		writeErr(w, 404, "file does not exist")
+	if checkCond(w, 404, err != nil, "file does not exist") || checkCond(w, 400, fi.IsDir(), "is a directory, cannot be read as a file") {
 		return
 	}
-	if fi.IsDir() {
-		writeErr(w, 400, "is a directory, cannot be read as a file")
-		return
-	}
+	rel := s.wsRel(abs)
 	if fi.Size() > maxWorkspaceRead {
-		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
+		writeJSON(w, 200, map[string]any{"path": rel, "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
 	data, err := os.ReadFile(abs)
-	if err != nil {
-		writeErr(w, 500, safeFSErr(err))
+	if checkFSErr(w, err) {
 		return
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "binary": true})
+		writeJSON(w, 200, map[string]any{"path": rel, "size": fi.Size(), "binary": true})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "binary": false, "content": string(data)})
+	writeJSON(w, 200, map[string]any{"path": rel, "size": fi.Size(), "binary": false, "content": string(data)})
 }
 
-// POST /api/workspace/write  {path, content} — create/overwrite a text file.
 func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
-	var req struct {
+	req, ok := decodeJSON[struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
-	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	}](w, r, 0)
+	if !ok {
 		return
 	}
-	cp, ok := s.wsResolveConfined(req.Path)
-	if !ok || cp.realPath == cp.realRoot {
-		writeErr(w, 400, "invalid path")
-		return
+	if cp, ok := s.wsResolveTarget(w, req.Path); ok {
+		abs := cp.realPath
+		fi, err := os.Stat(abs)
+		if !checkCond(w, 400, err == nil && fi.IsDir(), "target is a directory") && !checkFSErr(w, os.MkdirAll(filepath.Dir(abs), 0o755)) && !checkFSErr(w, os.WriteFile(abs, []byte(req.Content), 0o644)) {
+			writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
+		}
 	}
-	abs := cp.realPath
-	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
-		writeErr(w, 400, "target is a directory")
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	if err := os.WriteFile(abs, []byte(req.Content), 0o644); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
 }
 
-// POST /api/workspace/mkdir  {path}
 func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
-	var req struct {
+	if req, ok := decodeJSON[struct {
 		Path string `json:"path"`
+	}](w, r, 0); ok {
+		if cp, ok := s.wsResolveTarget(w, req.Path); ok && !checkFSErr(w, os.MkdirAll(cp.realPath, 0o755)) {
+			writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(cp.realPath)})
+		}
 	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	cp, ok := s.wsResolveConfined(req.Path)
-	if !ok || cp.realPath == cp.realRoot {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	abs := cp.realPath
-	if err := os.MkdirAll(abs, 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
 }
 
-// DELETE /api/workspace/delete?path=<rel> — removes a file or a directory tree
-// (confined to the work dir; the root itself can't be deleted).
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
-	cp, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, "invalid path")
-		return
+	if cp, ok := s.wsResolveQuery(w, r); ok &&
+		!checkCond(w, 400, cp.realPath == cp.realRoot, "cannot delete the workspace root directory") &&
+		!checkCond(w, 400, workspacePathContainsDenied(cp.realRoot, cp.realPath), "cannot delete directory containing protected internal paths") &&
+		!checkCond(w, 404, !cp.exists, "path does not exist") &&
+		!checkFSErr(w, os.RemoveAll(cp.entryPath)) {
+		writeOK(w)
 	}
-	if cp.realPath == cp.realRoot {
-		writeErr(w, 400, "cannot delete the workspace root directory")
-		return
-	}
-	if workspacePathContainsDenied(cp.realRoot, cp.realPath) {
-		writeErr(w, 400, "cannot delete directory containing protected internal paths")
-		return
-	}
-	if !cp.exists {
-		writeErr(w, 404, "path does not exist")
-		return
-	}
-	if err := os.RemoveAll(cp.entryPath); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// GET /api/workspace/download?path=<rel> — stream a file as an attachment.
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
-	cp, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
-	if !ok {
-		writeErr(w, 400, "invalid path")
-		return
+	if cp, ok := s.wsResolveQuery(w, r); ok {
+		if fi, err := os.Stat(cp.realPath); !checkCond(w, 404, err != nil || fi.IsDir(), "file does not exist") {
+			name := filepath.Base(cp.entryPath)
+			w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
+			http.ServeFile(w, r, cp.realPath)
+		}
 	}
-	abs := cp.realPath
-	fi, err := os.Stat(abs)
-	if err != nil || fi.IsDir() {
-		writeErr(w, 404, "file does not exist")
-		return
-	}
-	name := filepath.Base(cp.entryPath)
-	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
-	http.ServeFile(w, r, abs)
 }
 
-// POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
-	dir, ok := s.wsResolveConfined(r.URL.Query().Get("path"))
+	dir, ok := s.wsResolveQuery(w, r)
 	if !ok {
-		writeErr(w, 400, "invalid path")
 		return
 	}
-	if fi, err := os.Stat(dir.realPath); err != nil || !fi.IsDir() {
-		writeErr(w, 400, "target directory does not exist")
+	if fi, err := os.Stat(dir.realPath); checkCond(w, 400, err != nil || !fi.IsDir(), "target directory does not exist") {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkspaceUpload)
@@ -316,14 +223,12 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.MultipartForm.RemoveAll()
 	files := r.MultipartForm.File["file"]
-	if len(files) == 0 {
-		writeErr(w, 400, "missing upload file (form field file)")
+	if checkCond(w, 400, len(files) == 0, "missing upload file (form field file)") {
 		return
 	}
-	dirRel := s.wsRel(dir.realPath)
-	saved := 0
+	dirRel, saved := s.wsRel(dir.realPath), 0
 	for _, hdr := range files {
-		name := filepath.Base(hdr.Filename) // strip any path component
+		name := filepath.Base(hdr.Filename)
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
@@ -331,13 +236,8 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		if dirRel != "" {
 			destRel = dirRel + "/" + name
 		}
-		dest, okd := s.wsResolveConfined(destRel)
-		if !okd || dest.realPath == dest.realRoot {
-			writeErr(w, 400, "invalid path")
-			return
-		}
-		if err := saveUpload(hdr, dest.realPath); err != nil {
-			writeErr(w, 500, safeFSErr(err))
+		dest, okd := s.wsResolveTarget(w, destRel)
+		if !okd || checkFSErr(w, saveUpload(hdr, dest.realPath)) {
 			return
 		}
 		saved++
@@ -360,11 +260,4 @@ func saveUpload(hdr *multipart.FileHeader, dest string) error {
 	return err
 }
 
-// sanitizeFilename strips characters unsafe for a Content-Disposition filename token.
-func sanitizeFilename(name string) string {
-	name = strings.ReplaceAll(name, "\"", "")
-	name = strings.ReplaceAll(name, "\\", "")
-	name = strings.ReplaceAll(name, "\n", "")
-	name = strings.ReplaceAll(name, "\r", "")
-	return name
-}
+func sanitizeFilename(name string) string { return filenameSanitizer.Replace(name) }

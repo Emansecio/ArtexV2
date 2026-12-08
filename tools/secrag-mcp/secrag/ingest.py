@@ -2216,6 +2216,138 @@ def ingest_portswigger_research(store: KnowledgeStore, src_dir: Path) -> str:
     )
 
 
+_BUGHUNTER_API_SKILLS = {
+    "hunt-graphql",
+    "hunt-grpc",
+    "hunt-shadow-api",
+    "hunt-spa-api",
+    "hunt-fintech-graphql",
+    "hunt-idor",
+}
+_BUGHUNTER_CLOUD_SKILLS = {"hunt-k8s"}
+_BUGHUNTER_WRITEUP_SKILLS = {"triage-validation", "evidence-hygiene", "bb-methodology"}
+
+
+def _bughunter_category(skill_name: str, rel: str) -> str:
+    if skill_name in _BUGHUNTER_API_SKILLS:
+        return "api"
+    if skill_name in _BUGHUNTER_CLOUD_SKILLS:
+        return "cloud"
+    if skill_name in _BUGHUNTER_WRITEUP_SKILLS:
+        return "writeups"
+    if skill_name.startswith("hunt-"):
+        return "web"
+    return infer_category_from_path("bughunter-playbooks", rel)
+
+
+def _ingest_bughunter_dir(store: KnowledgeStore, skills_dir: Path) -> tuple[int, int]:
+    """Ingest eligible hunt-* and methodology/hygiene skills from Claude-BugHunter (CC-BY-4.0)."""
+    if not skills_dir.is_dir():
+        return 0, 0
+
+    added = 0
+    batch_dirty = 0
+    seen: set[str] = set()
+
+    for skill_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+        sname = skill_dir.name
+        if not (sname.startswith("hunt-") or sname in _BUGHUNTER_WRITEUP_SKILLS):
+            continue
+
+        md_files: list[Path] = []
+        main_md = skill_dir / "SKILL.md"
+        if main_md.is_file():
+            md_files.append(main_md)
+        refs_dir = skill_dir / "references"
+        if refs_dir.is_dir():
+            md_files.extend(
+                sorted(
+                    p for p in refs_dir.rglob("*")
+                    if p.is_file() and p.suffix.lower() in {".md", ".markdown"}
+                )
+            )
+
+        for path in md_files:
+            try:
+                sz = path.stat().st_size
+                if sz < 40 or sz > 512_000:
+                    continue
+                raw = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if len(raw.strip()) < 60:
+                continue
+
+            meta, body = strip_frontmatter(raw)
+            if is_non_english_text(body):
+                continue
+
+            rel = path.relative_to(skills_dir).as_posix()
+            seen.add(rel)
+
+            cat = _bughunter_category(sname, rel)
+            url = f"https://github.com/elementalsouls/Claude-BugHunter/blob/main/skills/{rel}"
+            c_hash = versioned_hash(f"bughunter\0{url}\0{cat}\0{raw}")
+            if store.document_unchanged("bughunter-playbooks", rel, c_hash):
+                continue
+
+            base_label = str(meta.get("title") or meta.get("name") or sname).replace("-", " ").replace("_", " ").strip()
+            if base_label.lower().startswith("hunt "):
+                topic = base_label[5:].strip().upper() if len(base_label[5:].strip()) <= 5 else base_label[5:].strip().title()
+                title = f"BugHunter Playbook: {topic}"
+            else:
+                title = f"BugHunter Methodology: {base_label.title()}"
+            if path.parent != skill_dir:
+                ref_stem = path.stem.replace("-", " ").replace("_", " ").strip()
+                title = f"{title} ({ref_stem})"[:200]
+            else:
+                title = title[:200]
+
+            root_bc = f"Claude-BugHunter (CC-BY-4.0) > {title}"
+            sections = chunk_markdown(raw, doc_title=title, root_breadcrumb=root_bc, min_body_chars=60)
+            if not sections:
+                continue
+
+            cves = extract_cves(raw)
+            mitre = extract_mitre_ids(raw)
+            tags = list(dict.fromkeys(["bughunter-playbooks", "cc-by-4.0", "bounty", "playbook", cat, sname, *mitre]))
+
+            store.upsert_document(
+                source="bughunter-playbooks",
+                category=cat,
+                rel_path=rel,
+                title=title,
+                url=url,
+                tags=tags,
+                cves=cves,
+                full_text=body[:120_000],
+                sections_with_chunks=sections,
+                content_hash=c_hash,
+                embed_chunks=True,
+            )
+            added += 1
+            batch_dirty += 1
+            if batch_dirty >= 100:
+                store.conn.commit()
+                batch_dirty = 0
+
+    if batch_dirty:
+        store.conn.commit()
+    pruned = store.prune_missing_source_docs("bughunter-playbooks", seen) if seen else 0
+    return added, pruned
+
+
+def ingest_bughunter_playbooks(store: KnowledgeStore, src_dir: Path) -> str:
+    dest = src_dir / "claude-bughunter"
+    rev = _git_sync("https://github.com/elementalsouls/Claude-BugHunter.git", dest, sparse_paths=["skills"])
+    skills_dir = dest / "skills"
+    if not skills_dir.is_dir():
+        raise RuntimeError(f"bughunter-playbooks: missing skills directory in {dest}")
+    added, pruned = _ingest_bughunter_dir(store, skills_dir)
+    log(f"bughunter-playbooks: indexed {added} new/updated docs, pruned {pruned} (rev {rev})")
+    return rev
+
+
 INCREMENTAL_SOURCES: tuple[str, ...] = (
     "cisa-kev",
     "epss",
@@ -2250,6 +2382,7 @@ SOURCES: list[tuple[str, int, Callable[[KnowledgeStore, Path], str]]] = [
     # Phase 3 — Anti-Duplicate Bug Bounty, Research, Mobile, PoCs & Advisories (100% open, zero-gate)
     ("portswigger-labs", 3, ingest_portswigger_labs),
     ("bounty-methodology", 3, ingest_bounty_methodology),
+    ("bughunter-playbooks", 3, ingest_bughunter_playbooks),
     ("web-research", 3, ingest_web_research),
     ("assetnote-research", 3, ingest_assetnote_research),
     ("api-security", 3, ingest_api_security),
@@ -2396,6 +2529,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512, help="SQLite fetch batch size (default: 512)")
     parser.add_argument("--lock-timeout", type=float, default=0.0, help="Seconds to wait for .ingest.lock (0 = wait indefinitely; exits 3 if busy)")
     parser.add_argument("--compact-full-text", action="store_true", help="Clear redundant documents.full_text for rows that have sections")
+    parser.add_argument("--compact", action="store_true", help="Losslessly compact SQLite storage (zlib compression, deduplication, contentless FTS5, WITHOUT ROWID, VACUUM)")
     parser.add_argument("--vacuum", action="store_true", help="Compact SQLite database (VACUUM + WAL checkpoint) after indexing")
     parser.add_argument("--stats", action="store_true", help="Print current DB stats and exit")
     args = parser.parse_args()
@@ -2425,6 +2559,7 @@ def main() -> None:
         and not args.ensure_schema
         and not args.backfill_packages
         and not args.compact_full_text
+        and not args.compact
         and not args.add_playbook
         and not args.add_playbooks_batch
         and not args.delete_playbook
@@ -2510,6 +2645,12 @@ def _run_main_locked(args: argparse.Namespace, data_dir: Path, read_only: bool, 
                     run_embedding_pass(store, batch_size=args.batch_size, doc_ids=[doc_id])
                 print(json.dumps({"ok": True, **res}), flush=True)
                 return
+            if args.compact and not want_sources and not args.all and not args.incremental and args.phase is None and not args.embed_only and not args.backfill_packages:
+                res = store.compact_storage(vacuum=True)
+                log("Storage compaction complete: " + json.dumps(res))
+                if args.stats:
+                    print(json.dumps(store.stats(), indent=2))
+                return
             if args.compact_full_text:
                 cleared = store.compact_redundant_full_text()
                 log(f"Cleared redundant full_text on {cleared:,} document(s).")
@@ -2579,9 +2720,15 @@ def _run_main_locked(args: argparse.Namespace, data_dir: Path, read_only: bool, 
                 log(f"Pruning cloned source repos at {src_dir}...")
                 shutil.rmtree(src_dir, ignore_errors=True)
 
-            if args.vacuum:
-                log("Compacting SQLite database (VACUUM)...")
-                store.vacuum()
+            if args.compact:
+                log("Compacting SQLite storage (lossless compression + VACUUM)...")
+                res = store.compact_storage(vacuum=True)
+                log("Storage compaction complete: " + json.dumps(res))
+            else:
+                store.maintenance()
+                if args.vacuum:
+                    log("Compacting SQLite database (VACUUM)...")
+                    store.vacuum()
 
             log("Final stats: " + json.dumps({
                 k: v for k, v in store.stats().items() if k not in ("sources", "categories")

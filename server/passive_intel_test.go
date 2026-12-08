@@ -196,3 +196,59 @@ func TestPassiveIntelEndToEndAttributionAndPlannerSurface(t *testing.T) {
 		}
 	}
 }
+
+func TestPassiveIntelActive5xxDBMSErrorFastPath(t *testing.T) {
+	pg := openScratchPGForServerTest(t, "passive_5xx_dbms")
+	task, err := pg.CreateTask("passive-5xx", "verify active 5xx DBMS corroboration", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
+
+	m := &Manager{pg: pg, tasks: map[string]*Task{}}
+	bridge := newPassiveIntelBridge(m)
+	defer bridge.Close()
+
+	tidStr := strconv.FormatInt(task.ID, 10)
+	// 1. Replay with Status 200 and Go panic MUST still produce 0 signals.
+	bridge.Observe(traffic.ObservedExchange{
+		ID:       "ex-200",
+		TaskID:   tidStr,
+		IsReplay: true,
+		Method:   http.MethodGet,
+		Host:     "app.example",
+		URL:      "https://app.example/search?q=test",
+		Status:   http.StatusOK,
+		RespBody: []byte(`goroutine 1 [running]: runtime/debug.Stack()`),
+	})
+
+	// 2. Replay with Status 500 and real PostgreSQL syntax error MUST emit sqli_5xx_corroboration.
+	bridge.Observe(traffic.ObservedExchange{
+		ID:       "ex-500",
+		TaskID:   tidStr,
+		IsReplay: true,
+		Method:   http.MethodGet,
+		Host:     "app.example",
+		URL:      "https://app.example/search?q='",
+		Status:   http.StatusInternalServerError,
+		RespBody: []byte(`ERROR: syntax error at or near "'" (SQLSTATE 42601)`),
+	})
+
+	bridge.Flush()
+	sigs, err := pg.ListTaskPassiveSignals(task.ID, "low", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, s := range sigs {
+		if s.Category == "sqli_5xx_corroboration" && strings.HasPrefix(s.RuleID, "active_5xx_dbms_error_") {
+			found = true
+		}
+		if s.RuleID == "debug_go_panic" {
+			t.Fatalf("unexpected 200 IsReplay signal: %+v", s)
+		}
+	}
+	if !found {
+		t.Fatalf("expected sqli_5xx_corroboration signal from active 500 DBMS error, got %+v", sigs)
+	}
+}

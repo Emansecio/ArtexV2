@@ -73,9 +73,10 @@ func (r *recordRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 204, Body: http.NoBody, Request: req}, nil
 }
 
-// Off stays a strict passthrough, through Transport and Dynamic alike.
+// Off stays a strict passthrough when adaptive egress is disabled, through Transport and Dynamic alike.
 func TestOffIsPassthroughAfterSetProfile(t *testing.T) {
 	keepProfile(t)
+	t.Setenv("ARTEX_EGRESS_ADAPTIVE", "off")
 	t.Setenv("ARTEX_TARGET_USER_AGENT", "artex-test/1")
 	off, ok := ProfileByName("OFF")
 	if !ok || off.Name != "off" || off.UserAgent != "" {
@@ -142,7 +143,7 @@ func TestSnapshotDoesNotReset(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	want := HostNoise{Host: HostKey(srvURL(t, srv.URL)), RPM: 3, PeakRPM: 3, PeakInflight: 1}
+	want := HostNoise{Host: HostKey(srvURL(t, srv.URL)), RPM: 3, PeakRPM: 3, PeakInflight: 1, CurLimit: open.MaxPerHost, MaxLimit: open.MaxPerHost}
 	for range 2 {
 		if s := g.Snapshot(); len(s) != 1 || s[0] != want {
 			t.Fatalf("snapshot = %+v, want [%+v]", s, want)

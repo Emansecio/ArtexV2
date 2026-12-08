@@ -97,9 +97,15 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 			wd = filepath.Join(effectiveDir, wd)
 		}
 		wd = filepath.Clean(wd)
-		fi, err := os.Stat(wd)
-		if err != nil || !fi.IsDir() {
-			return Errorf(fmt.Sprintf("Error: workdir %q does not exist or is not a directory", in.Workdir)), nil
+		if tc != nil && tc.ConfineWorkdir && tc.WorkingDir != "" {
+			if err := validateConfinedWorkdir(tc.WorkingDir, wd, in.Workdir); err != nil {
+				return Errorf("Error: " + err.Error()), nil
+			}
+		} else {
+			fi, err := os.Stat(wd)
+			if err != nil || !fi.IsDir() {
+				return Errorf(fmt.Sprintf("Error: workdir %q does not exist or is not a directory", in.Workdir)), nil
+			}
 		}
 		effectiveDir = wd
 	}
@@ -122,7 +128,14 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 // runBashManaged runs the command through the task manager, supporting explicit
 // background launch and timeout auto-backgrounding.
 func runBashManaged(ctx context.Context, tc *ToolContext, workDir, command string, timeout time.Duration, explicitBG bool) (Result, error) {
-	spec := SpawnSpec{Command: command, Kind: KindBash, WorkingDir: workDir, Description: short(command), Env: tc.Env}
+	spec := SpawnSpec{
+		Command:      command,
+		Kind:         KindBash,
+		WorkingDir:   workDir,
+		Description:  short(command),
+		Env:          tc.Env,
+		ShellWrapper: tc.ShellWrapper,
+	}
 
 	if explicitBG {
 		t, err := tc.Tasks.Spawn(spec)
@@ -145,7 +158,7 @@ func runBashManaged(ctx context.Context, tc *ToolContext, workDir, command strin
 	if finished {
 		info, _ := tc.Tasks.Get(t.ID)
 		tc.Tasks.Forget(t.ID)
-		body := CollapseRepeatedLines(output)
+		body := CompressToolOutput(output)
 		if info.Status == TaskFailed {
 			if strings.TrimSpace(body) == "" {
 				body = "(no output)"
@@ -169,7 +182,7 @@ func runBashManaged(ctx context.Context, tc *ToolContext, workDir, command strin
 	<-t.done
 	out, _ := tc.Tasks.FullOutput(t.ID)
 	tc.Tasks.Forget(t.ID)
-	body := CollapseRepeatedLines(out)
+	body := CompressToolOutput(out)
 	return Errorf(Capture(tc, body+fmt.Sprintf("\n\n[command timed out after %s]", timeout))), nil
 }
 
@@ -179,20 +192,25 @@ func runBashSync(ctx context.Context, tc *ToolContext, workDir, command string, 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
-	cmd.Dir = workDir
+	var wrapper ShellCommandWrapper
+	var env []string
 	if tc != nil {
-		cmd.Env = withEnv(tc.Env)
-	} else {
-		cmd.Env = withEnv(nil)
+		wrapper = tc.ShellWrapper
+		env = tc.Env
 	}
+	prog, args, err := buildShellCmd(wrapper, workDir, command)
+	if err != nil {
+		return Errorf("Error: " + err.Error()), nil
+	}
+	cmd := exec.CommandContext(cctx, prog, args...)
+	cmd.Dir = workDir
+	cmd.Env = withEnv(env)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	err = cmd.Run()
 
-	body := CollapseRepeatedLines(buf.String())
+	body := CompressToolOutput(buf.String())
 	if cctx.Err() == context.DeadlineExceeded {
 		return Errorf(Capture(tc, body+fmt.Sprintf("\n\n[command timed out after %s]", timeout))), nil
 	}
@@ -211,6 +229,33 @@ func runBashSync(ctx context.Context, tc *ToolContext, workDir, command string, 
 		out = "(command produced no output)"
 	}
 	return Text(out), nil
+}
+
+// validateConfinedWorkdir checks that wd stays inside baseDir both lexically
+// and after resolving symlinks.
+func validateConfinedWorkdir(baseDir, wd, rawWorkdir string) error {
+	base := filepath.Clean(baseDir)
+	rel, err := filepath.Rel(base, wd)
+	if err != nil || !filepath.IsLocal(rel) {
+		return fmt.Errorf("workdir %q escapes the task working directory", rawWorkdir)
+	}
+	fi, err := os.Stat(wd)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("workdir %q does not exist or is not a directory", rawWorkdir)
+	}
+	baseReal, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return fmt.Errorf("workdir %q cannot be verified: %v", rawWorkdir, err)
+	}
+	wdReal, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		return fmt.Errorf("workdir %q cannot be verified: %v", rawWorkdir, err)
+	}
+	relReal, err := filepath.Rel(baseReal, wdReal)
+	if err != nil || !filepath.IsLocal(relReal) {
+		return fmt.Errorf("workdir %q resolves outside the task working directory", rawWorkdir)
+	}
+	return nil
 }
 
 // autoBackgroundAllowed reports whether a timed-out command may be moved to the

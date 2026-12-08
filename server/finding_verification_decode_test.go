@@ -251,8 +251,12 @@ func TestDecodeBoundResponseBadGzipIsAnError(t *testing.T) {
 		t.Fatalf("truncated gzip: got %+v, want an error", bb)
 	}
 	store, snap = decodeSnapshot(t, "HTTP 200\nContent-Encoding: br\n", raw)
+	if bb, err := readBoundResponse(store, snap); err == nil {
+		t.Fatalf("bad br: got %+v, want decode error", bb)
+	}
+	store, snap = decodeSnapshot(t, "HTTP 200\nContent-Encoding: lz4\n", raw)
 	if bb, err := readBoundResponse(store, snap); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") {
-		t.Fatalf("br: got %+v err=%v, want unsupported content-encoding", bb, err)
+		t.Fatalf("lz4: got %+v err=%v, want unsupported content-encoding", bb, err)
 	}
 }
 

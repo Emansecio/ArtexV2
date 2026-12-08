@@ -179,6 +179,8 @@ func (l *loop) execOneWithCtx(toolCtx context.Context, use llm.ContentBlock, set
 		MaxOutputChars: l.in.MaxToolOutputChars,
 		Tasks:          l.in.Tasks,
 		Env:            l.in.BashEnv,
+		ConfineWorkdir: l.in.ConfineWorkdir,
+		ShellWrapper:   l.in.ShellWrapper,
 	}
 	// Framing adds bytes after the cap; hold them back from the head budget
 	// (tools that Capture themselves see the same reduced cap).

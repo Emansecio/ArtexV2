@@ -186,18 +186,7 @@ export function useSideQuestions(parent: string | null) {
           void load();
           return;
         }
-        if (event === "cleared") {
-          if (rafId) {
-            window.cancelAnimationFrame(rafId);
-            rafId = 0;
-          }
-          pendingSnapshot = null;
-          pendingDeltas = [];
-          unsub();
-          setItems([]);
-          return;
-        }
-        if (event === "side" || event === "snapshot") {
+        if (event === "side") {
           const item = data as SideExchange;
           if (!item || item.id !== runningID) return;
           pendingSnapshot = item;

@@ -1157,13 +1157,20 @@ func TestR3_SRV01_PauseFreezesDeadlineCoordinatorAndRefreshesTaskDeadline(t *tes
 
 	e.startDeadlineCoordinator(ctx, task)
 
-	// Pause the task before the original 2s deadline and hold it past origDeadline.
+	// Pause the task, then backdate deadline_at into the past and paused_at 5s
+	// back so the coordinator sees an already-expired original deadline while paused.
 	e.Pause(task.ID, agent.AbortPausedByUser)
 	if err := m.ApplyTaskPause(task.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.pg.Exec(`UPDATE tasks SET deadline_at = now() - interval '2 seconds', paused_at = now() - interval '5 seconds' WHERE id = $1`, mustTaskID(t, task.ID)); err != nil {
+		t.Fatal(err)
+	}
+	task.updateLifecycle(func(s *taskLifecycleState) {
+		s.DeadlineAt = time.Now().Add(-2 * time.Second).Unix()
+	})
 
-	time.Sleep(2400 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 
 	if e.isSettling(task.ID) {
 		t.Fatal("deadlineCoordinator entered settleTask while the task was paused")
@@ -1187,7 +1194,7 @@ func TestR3_SRV01_PauseFreezesDeadlineCoordinatorAndRefreshesTaskDeadline(t *tes
 
 	e.Resume(task)
 	// Shortly after resume (still well before the shifted deadline), it must remain running.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	if e.isSettling(task.ID) {
 		t.Fatalf("deadlineCoordinator settled early using stale pre-pause deadline (orig=%d shifted=%d now=%d)",
 			origDeadline, shifted, time.Now().Unix())

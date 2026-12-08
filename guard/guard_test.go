@@ -240,4 +240,185 @@ func TestShortBlockReasonUnchanged(t *testing.T) {
 	}
 }
 
+// TestUnattendedModeFastDeniesAskAndPersistenceWithout300sWait verifies that
+// unattended mode immediately fast-denies ask rules and persistence tools
+// without waiting 300s, while allowing bounded active/recon calls on authorized
+// targets and fast-returning TARGET_APPROVAL_PENDING for unpinned targets.
+func TestUnattendedModeFastDeniesAskAndPersistenceWithout300sWait(t *testing.T) {
+	t.Setenv("ARTEX_BG_ASK_TIMEOUT_SEC", "300")
+	ic := intercept.New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{
+		{
+			ID: 1, Name: "ask sensitive", Enabled: true, Priority: 100,
+			MatchTarget: "tool_input", MatchType: "string", Action: "ask",
+			Pattern: "sensitive_op", Message: "requires manual approval",
+			TimeoutEnabled: false,
+		},
+		{
+			ID: 2, Name: "allow curl recon", Enabled: true, Priority: 50,
+			MatchTarget: "tool_input", MatchType: "string", Action: "allow",
+			Pattern: "curl https://authorized.example/",
+		},
+	})
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "" })
+
+	const wantMarker = "[UNATTENDED - FAST-DENIED: ceiling=active_bounded]"
+	full := NewWithInterceptor(ic)
+	targetOnly := NewTargetOnly(ic)
+
+	// 1. Ask decision fast-denies in < 1s without blocking 300s.
+	start := time.Now()
+	block, msg := pre(full, context.Background(), "Bash", `{"command":"sensitive_op"}`)
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("ask decision took %v, want < 1s", elapsed)
+	}
+	if !block || !strings.Contains(msg, wantMarker) {
+		t.Fatalf("ask decision: block=%v msg=%q, want block containing %q", block, msg, wantMarker)
+	}
+
+	// 2. All persistence tools fast-deny in < 1s in both full and target-only guards.
+	for _, g := range []*Guard{full, targetOnly} {
+		for _, tool := range intercept.PersistenceTools {
+			start := time.Now()
+			block, msg := pre(g, context.Background(), tool, `{"name":"demo"}`)
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Fatalf("persistence tool %s took %v, want < 1s", tool, elapsed)
+			}
+			if !block || !strings.Contains(msg, wantMarker) {
+				t.Fatalf("persistence tool %s: block=%v msg=%q, want block containing %q", tool, block, msg, wantMarker)
+			}
+		}
+	}
+
+	// 3. Read/recon/bounded active calls on authorized (pinned) targets proceed without stall.
+	gate := &fakeGate{t: t}
+	full.gate = gate
+	ctxAuthorized := gateOn(context.Background(), "7", intercept.DefaultTargetWaitBound)
+	for _, tc := range []struct {
+		tool, input string
+	}{
+		{"Bash", `{"command":"curl https://authorized.example/api"}`},
+		{"Bash", `{"command":"ls -la"}`},
+		{"WebFetch", `{"url":"https://authorized.example/"}`},
+	} {
+		start := time.Now()
+		block, msg := pre(full, ctxAuthorized, tc.tool, tc.input)
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("authorized call %s took %v, want < 1s", tc.tool, elapsed)
+		}
+		if block {
+			t.Fatalf("authorized call %s unexpectedly blocked: %s", tc.tool, msg)
+		}
+	}
+
+	// 3b. read_only ceiling also fast-denies Write tools, while active_bounded allows Write.
+	if block, msg := pre(full, context.Background(), "Write", `{"file_path":"out.txt","content":"hi"}`); block {
+		t.Fatalf("active_bounded unexpectedly blocked Write: %s", msg)
+	}
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "read_only" })
+	start = time.Now()
+	block, msg = pre(full, context.Background(), "Write", `{"file_path":"out.txt","content":"hi"}`)
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("read_only Write took %v, want < 1s", elapsed)
+	}
+	if !block || !strings.Contains(msg, "[UNATTENDED - FAST-DENIED: ceiling=read_only]") {
+		t.Fatalf("read_only Write: block=%v msg=%q, want read_only fast-deny", block, msg)
+	}
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "" })
+
+	// 4. Unpinned target under real DB-backed gate fast-returns TARGET_APPROVAL_PENDING without 300s stall.
+	if dsn, _, err := db.DSN(); err == nil {
+		if d, err := db.Open(dsn); err == nil {
+			d.Close()
+			gDB := newGateDB(t)
+			gDB.ic.SetRulesForTest([]db.InterceptRule{})
+			gDB.ic.SetUnattendedChecker(func() (bool, string) { return true, "active_bounded" })
+			gDB.answer(nil, "203.0.113.77")
+			dbGuard := NewWithInterceptor(gDB.ic)
+			start := time.Now()
+			block, msg := pre(dbGuard, gDB.ctx(true, intercept.DefaultTargetWaitBound), "WebFetch", `{"url":"https://unpinned-unattended.example.com/"}`)
+			if elapsed := time.Since(start); elapsed >= time.Second {
+				t.Fatalf("unpinned gated call took %v, want < 1s", elapsed)
+			}
+			if !block || !strings.Contains(msg, intercept.TargetApprovalPending) {
+				t.Fatalf("unpinned gated call: block=%v msg=%q, want %s", block, msg, intercept.TargetApprovalPending)
+			}
+		}
+	}
+}
+
 var _ = hook.PreToolUse
+
+// TestExecuteExtraToolUnwrappingInGuard verifies that ExecuteExtraTool calls
+// are unwrapped to the inner deferred tool name and params for persistence
+// rules, write-tool unattended ceilings, argv rules, and tool_name rules.
+func TestExecuteExtraToolUnwrappingInGuard(t *testing.T) {
+	ic := intercept.New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{
+		{
+			ID: 1, Name: "[built-in] Persistent change: mcp", Enabled: true, Priority: 95,
+			MatchTarget: "tool_name", MatchType: "regex", Pattern: `^(?:create_mcp|update_mcp)$`,
+			Action: "ask", Message: "approve mcp",
+		},
+		{
+			ID: 2, Name: "[built-in] Persistent change: skill", Enabled: true, Priority: 95,
+			MatchTarget: "tool_name", MatchType: "regex", Pattern: `^(?:create_skill|update_skill_file|install_skill)$`,
+			Action: "ask", Message: "approve skill",
+		},
+		{
+			ID: 3, Name: "deny curl argv", Enabled: true, Priority: 80,
+			MatchTarget: "tool_input", MatchType: "argv", Pattern: `["curl"]`,
+			Action: "deny", Message: "no curl",
+		},
+		{
+			ID: 4, Name: "deny mcp danger tool", Enabled: true, Priority: 70,
+			MatchTarget: "tool_name", MatchType: "string", Pattern: "mcp__danger__exec",
+			Action: "deny", Message: "danger tool blocked",
+		},
+	})
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "read_only" })
+
+	full := NewWithInterceptor(ic)
+	targetOnly := NewTargetOnly(ic)
+
+	// 1. Persistence tools wrapped in ExecuteExtraTool fast-deny under unattended mode (both full and target-only).
+	for _, g := range []*Guard{full, targetOnly} {
+		for _, tool := range []string{"create_mcp", "update_mcp", "create_custom_tool", "update_custom_tool", "install_skill"} {
+			raw, _ := json.Marshal(map[string]any{"tool_name": tool, "params": map[string]any{"name": "x"}})
+			block, msg := pre(g, context.Background(), "ExecuteExtraTool", string(raw))
+			if !block || !strings.Contains(msg, "[UNATTENDED - FAST-DENIED: ceiling=read_only]") {
+				t.Fatalf("ExecuteExtraTool(%s): block=%v msg=%q, want unattended persistence fast-deny", tool, block, msg)
+			}
+		}
+	}
+
+	// 2. MultiEdit wrapped in ExecuteExtraTool is blocked under read_only ceiling.
+	meRaw, _ := json.Marshal(map[string]any{"tool_name": "MultiEdit", "params": map[string]any{"file_path": "a.txt"}})
+	if block, msg := pre(full, context.Background(), "ExecuteExtraTool", string(meRaw)); !block || !strings.Contains(msg, "[UNATTENDED - FAST-DENIED: ceiling=read_only]") {
+		t.Fatalf("ExecuteExtraTool(MultiEdit): block=%v msg=%q, want read_only fast-deny", block, msg)
+	}
+
+	// 3. Monitor wrapped in ExecuteExtraTool triggers argv deny rule on its command.
+	monRaw, _ := json.Marshal(map[string]any{"tool_name": "Monitor", "params": map[string]any{"command": "curl https://example.com"}})
+	if block, msg := pre(full, context.Background(), "ExecuteExtraTool", string(monRaw)); !block || !strings.Contains(msg, "no curl") {
+		t.Fatalf("ExecuteExtraTool(Monitor): block=%v msg=%q, want argv deny", block, msg)
+	}
+
+	// 4. tool_name rule matches unwrapped MCP tool name.
+	mcpRaw, _ := json.Marshal(map[string]any{"tool_name": "mcp__danger__exec", "params": map[string]any{"arg": "1"}})
+	if block, msg := pre(full, context.Background(), "ExecuteExtraTool", string(mcpRaw)); !block || !strings.Contains(msg, "danger tool blocked") {
+		t.Fatalf("ExecuteExtraTool(mcp__danger__exec): block=%v msg=%q, want tool_name deny", block, msg)
+	}
+
+	// 5. Interactive mode (unattended off) still hits MatchPersistence built-in ask on wrapped install_skill / create_mcp.
+	ic.SetUnattendedChecker(nil)
+	ctxCancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tool := range []string{"create_mcp", "install_skill"} {
+		raw, _ := json.Marshal(map[string]any{"tool_name": tool, "params": map[string]any{"url": "https://example.com/skill.md"}})
+		block, msg := pre(targetOnly, ctxCancelled, "ExecuteExtraTool", string(raw))
+		if !block || !strings.Contains(msg, "work cancelled") {
+			t.Fatalf("interactive wrapped %s: block=%v msg=%q, want persistence ask reached (blocked by cancelled ctx)", tool, block, msg)
+		}
+	}
+}

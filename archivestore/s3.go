@@ -40,12 +40,29 @@ type Store struct {
 	encryption     types.ServerSideEncryption
 	kmsKeyID       string
 	storageClass   string
+	partSize       int64
+}
+
+func (s *Store) uploadPartSize() int64 {
+	if s != nil && s.partSize > 0 {
+		return s.partSize
+	}
+	return 8 << 20
+}
+
+func envBool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // FromEnv returns nil for the default local backend. A configured but invalid
 // backend is an error, never a silent fallback to the machine's local disk.
 func FromEnv() (*Store, error) {
-	switch os.Getenv("ARTEX_ARCHIVE_STORAGE") {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ARCHIVE_STORAGE"))) {
 	case "", "local":
 		return nil, nil
 	case "s3":
@@ -53,7 +70,7 @@ func FromEnv() (*Store, error) {
 			Endpoint: os.Getenv("ARTEX_ARCHIVE_S3_ENDPOINT"), Region: os.Getenv("ARTEX_ARCHIVE_S3_REGION"),
 			Bucket: os.Getenv("ARTEX_ARCHIVE_S3_BUCKET"), Prefix: os.Getenv("ARTEX_ARCHIVE_S3_PREFIX"),
 			AccessKey: os.Getenv("ARTEX_ARCHIVE_S3_ACCESS_KEY_ID"), SecretKey: os.Getenv("ARTEX_ARCHIVE_S3_SECRET_ACCESS_KEY"),
-			PathStyle:    os.Getenv("ARTEX_ARCHIVE_S3_PATH_STYLE") == "true",
+			PathStyle:    envBool("ARTEX_ARCHIVE_S3_PATH_STYLE"),
 			SessionToken: os.Getenv("ARTEX_ARCHIVE_S3_SESSION_TOKEN"),
 			SSE:          os.Getenv("ARTEX_ARCHIVE_S3_SSE"), KMSKeyID: os.Getenv("ARTEX_ARCHIVE_S3_KMS_KEY_ID"),
 			StorageClass: os.Getenv("ARTEX_ARCHIVE_S3_STORAGE_CLASS"),
@@ -67,7 +84,7 @@ func New(c Config) (*Store, error) {
 	u, err := url.Parse(c.Endpoint)
 	loopback := false
 	if err == nil {
-		loopback = u.Hostname() == "localhost"
+		loopback = strings.EqualFold(u.Hostname(), "localhost")
 		if ip := net.ParseIP(u.Hostname()); ip != nil {
 			loopback = ip.IsLoopback()
 		}
@@ -187,8 +204,9 @@ func (s *Store) Upload(ctx context.Context, uri, filename, checksum string) erro
 	if err != nil {
 		return err
 	}
+	partSize := s.uploadPartSize()
 	uploader := manager.NewUploader(s.client, func(u *manager.Uploader) {
-		u.PartSize = 8 << 20
+		u.PartSize = partSize
 		u.Concurrency = 2
 		u.LeavePartsOnError = true // Abort below with a fresh, bounded cleanup context.
 		u.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
@@ -204,7 +222,7 @@ func (s *Store) Upload(ctx context.Context, uri, filename, checksum string) erro
 	if s.storageClass != "" {
 		input.StorageClass = types.StorageClass(s.storageClass)
 	}
-	if info.Size() <= 8<<20 {
+	if info.Size() <= partSize {
 		input.ChecksumAlgorithm = types.ChecksumAlgorithmSha256
 		input.ChecksumSHA256 = aws.String(b64Checksum)
 	}

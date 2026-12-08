@@ -6,47 +6,30 @@ import (
 )
 
 const (
-	// maxObserverReqBody bounds the request body slice handed to passive analyzers.
-	maxObserverReqBody = 512 * 1024
-	// maxObserverRespBody bounds the response body slice handed to passive analyzers
-	// (matching the 4 MiB JS/SourceMap/OpenAPI budget).
+	maxObserverReqBody  = 512 * 1024
 	maxObserverRespBody = 4 * 1024 * 1024
 )
 
-// ObservedExchange is an immutable snapshot of a committed HTTP exchange handed
-// off asynchronously to passive analyzers after SQLite persistence completes.
 type ObservedExchange struct {
-	ID          string
-	TS          int64
-	Host        string
-	Method      string
-	URLTemplate string
-	URL         string
-	Status      int
-	ContentType string
-	TaskID      string
-	IsReplay    bool
-	ReqHeader   http.Header
-	ReqBody     []byte
-	RespHeader  http.Header
-	RespBody    []byte
+	ID, Host, Method, URLTemplate, URL, ContentType, TaskID, SourceTool string
+	TS                                                                  int64
+	Status                                                              int
+	IsReplay                                                            bool
+	ReqHeader, RespHeader                                               http.Header
+	ReqBody, RespBody                                                   []byte
 }
 
-// ExchangeObserver receives immutable snapshots of newly committed exchanges.
-// Implementations must return immediately (e.g. non-blocking send to a bounded queue).
 type ExchangeObserver func(ObservedExchange)
 
-// SetObserver registers (or clears when fn is nil) the passive exchange observer.
 func (t *Traffic) SetObserver(fn ExchangeObserver) {
 	if t == nil {
 		return
 	}
 	if fn == nil {
 		t.observer.Store(nil)
-		return
+	} else {
+		t.observer.Store(&fn)
 	}
-	f := fn
-	t.observer.Store(&f)
 }
 
 func (t *Traffic) hasObserver() bool {
@@ -58,26 +41,18 @@ func (t *Traffic) hasObserver() bool {
 }
 
 func (t *Traffic) emitObserved(ex ObservedExchange) {
-	if t == nil {
-		return
+	if t != nil {
+		if ptr := t.observer.Load(); ptr != nil && *ptr != nil {
+			(*ptr)(ex)
+		}
 	}
-	ptr := t.observer.Load()
-	if ptr == nil || *ptr == nil {
-		return
-	}
-	(*ptr)(ex)
 }
 
 func boundedBodyCopy(b []byte, limit int) []byte {
 	if len(b) == 0 || limit <= 0 {
 		return nil
 	}
-	if len(b) > limit {
-		b = b[:limit]
-	}
-	out := make([]byte, len(b))
-	copy(out, b)
-	return out
+	return append([]byte(nil), b[:min(len(b), limit)]...)
 }
 
 func sanitizeTaskIDAttr(taskID string) string {
@@ -91,11 +66,4 @@ func sanitizeTaskIDAttr(taskID string) string {
 		}
 	}
 	return taskID
-}
-
-func boolToSQLiteInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }

@@ -197,6 +197,7 @@ func simSession(t *testing.T, window int) *Session {
 // The point of the whole system: a conversation far longer than the window runs
 // to completion without the context growing without bound.
 func TestLongSessionStaysBounded(t *testing.T) {
+	t.Parallel()
 	window := 40000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1)
@@ -239,6 +240,7 @@ func TestLongSessionStaysBounded(t *testing.T) {
 // tier-1 blocks; what must not happen is the summaries themselves becoming the
 // thing filling the window.
 func TestLongSessionSummariesDoNotDominate(t *testing.T) {
+	t.Parallel()
 	window := 40000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1)

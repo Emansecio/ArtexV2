@@ -154,26 +154,26 @@ func TestHTMLMinerRequestPayloadCorrelation(t *testing.T) {
 
 	// 3. Normal form submission carrying only _csrf plumbing token -> MUST NOT correlate.
 	eng.Observe(traffic.ObservedExchange{
-		ID:          "req-csrf-only",
-		TaskID:      "7",
-		Host:        "shop.example",
-		Method:      "POST",
-		URL:         "https://shop.example/logout",
-		Status:      302,
-		ReqHeader:   http.Header{"Content-Type": []string{"application/x-www-form-urlencoded"}},
-		ReqBody:     []byte(`_csrf=csrf-secret&confirm=1`),
+		ID:        "req-csrf-only",
+		TaskID:    "7",
+		Host:      "shop.example",
+		Method:    "POST",
+		URL:       "https://shop.example/logout",
+		Status:    302,
+		ReqHeader: http.Header{"Content-Type": []string{"application/x-www-form-urlencoded"}},
+		ReqBody:   []byte(`_csrf=csrf-secret&confirm=1`),
 	})
 
 	// 4. Same key submitted to a different host -> MUST NOT correlate.
 	eng.Observe(traffic.ObservedExchange{
-		ID:          "req-other-host",
-		TaskID:      "7",
-		Host:        "other.example",
-		Method:      "POST",
-		URL:         "https://other.example/api/checkout",
-		Status:      200,
-		ReqHeader:   http.Header{"Content-Type": []string{"application/json"}},
-		ReqBody:     []byte(`{"unit_price":1}`),
+		ID:        "req-other-host",
+		TaskID:    "7",
+		Host:      "other.example",
+		Method:    "POST",
+		URL:       "https://other.example/api/checkout",
+		Status:    200,
+		ReqHeader: http.Header{"Content-Type": []string{"application/json"}},
+		ReqBody:   []byte(`{"unit_price":1}`),
 	})
 
 	// 5. Multipart form-data carrying readonly field discount_code -> MUST correlate.

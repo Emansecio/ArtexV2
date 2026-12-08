@@ -2,21 +2,23 @@
 
 import * as React from "react";
 
-import { AtSignIcon, ChevronRightIcon, Loader2Icon, XIcon } from "lucide-react";
+import { AtSignIcon, ChevronRightIcon, FolderIcon, Loader2Icon, XIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { InputGroupTextarea } from "@/components/ui/input-group";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import {
   activeMention,
   type ChatMention,
+  folderMentionCategory,
   mentionKinds,
   mentionSearch,
   mentionToken,
   selectedMentions,
 } from "@/lib/chat-mentions";
+import type { FsCompleteItem } from "@/lib/types";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
@@ -24,9 +26,23 @@ type Props = Omit<React.ComponentProps<"textarea">, "value" | "onChange" | "ref"
   value: string;
   onValueChange: (value: string) => void;
   inputGroup?: boolean;
+  enableFolderMentions?: boolean;
+  onSelectFolder?: (path: string) => void;
+  popoverSide?: "top" | "bottom";
 };
 
-export function MentionTextarea({ value, onValueChange, onKeyDown, className, inputGroup, disabled, ...props }: Props) {
+export function MentionTextarea({
+  value,
+  onValueChange,
+  onKeyDown,
+  className,
+  inputGroup,
+  disabled,
+  enableFolderMentions = false,
+  onSelectFolder,
+  popoverSide = "top",
+  ...props
+}: Props) {
   const textarea = React.useRef<HTMLTextAreaElement>(null);
   const composing = React.useRef(false);
   const pendingKeyboardIndex = React.useRef<number | null>(null);
@@ -36,6 +52,8 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
   const [result, setResult] = React.useState<{
     key: string;
     items: ChatMention[];
+    folderItems?: FsCompleteItem[];
+    fsDisabled?: boolean;
     next_cursor?: string;
     error?: string;
     loadingMore?: boolean;
@@ -44,17 +62,20 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
   const request = React.useRef<{ key: string; controller: AbortController; loadingMore: boolean } | null>(null);
   const listId = React.useId();
   const active = cursor === null ? null : activeMention(value, cursor);
-  const search = mentionSearch(active?.query ?? "");
+  const search = mentionSearch(active?.query ?? "", { enableFolderMentions });
   const open = !!active && !dismissed && !disabled;
   const categories = search.categories;
+  const isFolderSearch = search.kind === folderMentionCategory.kind;
   const requestKey = open && !categories.length ? `${search.kind}:${search.query}` : "";
   const loading = !!requestKey && result?.key !== requestKey;
   const items = result?.key === requestKey ? result.items : [];
+  const folderItems = result?.key === requestKey ? (result.folderItems ?? []) : [];
+  const fsDisabled = result?.key === requestKey && !!result.fsDisabled;
   const error = result?.key === requestKey ? result.error : undefined;
   const nextCursor = result?.key === requestKey ? result.next_cursor : undefined;
   const loadingMore = result?.key === requestKey && result.loadingMore;
   const pageError = result?.key === requestKey ? result.pageError : undefined;
-  const count = categories.length || items.length;
+  const count = categories.length || (isFolderSearch ? folderItems.length : items.length);
   const selected = selectedMentions(value);
 
   React.useEffect(() => {
@@ -63,6 +84,29 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
     const controller = new AbortController();
     request.current = { key: requestKey, controller, loadingMore: false };
     const timer = setTimeout(() => {
+      if (isFolderSearch) {
+        api.fsComplete(search.query, 30, controller.signal).then(
+          (resp) => {
+            if (!controller.signal.aborted) {
+              setResult({
+                key: requestKey,
+                items: [],
+                folderItems: resp.items.filter((item) => item.is_dir),
+                fsDisabled: !resp.enabled,
+              });
+            }
+          },
+          (err: Error) => {
+            if (controller.signal.aborted) return;
+            if (err instanceof ApiError && err.status === 403) {
+              setResult({ key: requestKey, items: [], folderItems: [], fsDisabled: true });
+            } else {
+              setResult({ key: requestKey, items: [], folderItems: [], error: err.message });
+            }
+          },
+        );
+        return;
+      }
       api.chatMentions(search.kind, search.query, controller.signal).then(
         (page) => {
           if (!controller.signal.aborted) setResult({ key: requestKey, ...page });
@@ -76,7 +120,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
       clearTimeout(timer);
       controller.abort();
     };
-  }, [requestKey, search.kind, search.query]);
+  }, [isFolderSearch, requestKey, search.kind, search.query]);
 
   function loadMore() {
     const session = request.current;
@@ -147,7 +191,11 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
 
   function choose(index: number) {
     if (categories[index]) replaceActive(`@${categories[index].label} `, false);
-    else if (items[index]) replaceActive(`${mentionToken(items[index])} `, true);
+    else if (isFolderSearch && folderItems[index]) {
+      const folder = folderItems[index];
+      onSelectFolder?.(folder.path);
+      replaceActive(`${folder.name} `, true);
+    } else if (items[index]) replaceActive(`${mentionToken(items[index])} `, true);
   }
 
   function keyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -180,6 +228,15 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
       }
     }
     onKeyDown?.(event);
+  }
+
+  let searchHeaderLabel = t("Search {kind}", {
+    kind: mentionKinds.find((kind) => kind.kind === search.kind)?.label ?? t("all records"),
+  });
+  if (categories.length) {
+    searchHeaderLabel = t("Choose a reference type");
+  } else if (isFolderSearch) {
+    searchHeaderLabel = t("Choose a reference folder");
   }
 
   const Control = inputGroup ? InputGroupTextarea : Textarea;
@@ -223,7 +280,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
           </div>
         </PopoverAnchor>
         <PopoverContent
-          side="top"
+          side={popoverSide}
           align="start"
           className="w-[min(28rem,calc(100vw-2rem))] gap-1 p-1.5"
           onOpenAutoFocus={(event) => event.preventDefault()}
@@ -234,13 +291,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
           aria-label={t("Choose a reference record")}
         >
           <div className="flex items-center justify-between px-2 py-1 text-muted-foreground text-xs">
-            <span>
-              {categories.length
-                ? t("Choose a reference type")
-                : t("Search {kind}", {
-                    kind: mentionKinds.find((kind) => kind.kind === search.kind)?.label ?? t("all records"),
-                  })}
-            </span>
+            <span>{searchHeaderLabel}</span>
             <span>{t("↑↓ Select · Enter Confirm · Esc Close")}</span>
           </div>
           <div
@@ -249,6 +300,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
             aria-label={t("Reference candidates")}
             className="max-h-60 overflow-y-auto"
             onScroll={(event) => {
+              if (isFolderSearch) return;
               const list = event.currentTarget;
               if (list.scrollHeight - list.scrollTop - list.clientHeight < 64) loadMore();
             }}
@@ -267,7 +319,11 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => choose(index)}
               >
-                <AtSignIcon className="size-4 text-muted-foreground" />
+                {kind.kind === folderMentionCategory.kind ? (
+                  <FolderIcon className="size-4 text-muted-foreground" />
+                ) : (
+                  <AtSignIcon className="size-4 text-muted-foreground" />
+                )}
                 <span>{kind.label}</span>
                 <ChevronRightIcon className="ml-auto size-4 text-muted-foreground" />
               </button>
@@ -283,35 +339,78 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 {t("Search failed: {error}. Please retype and try again.", { error })}
               </div>
             )}
-            {!categories.length && !loading && !error && !items.length && (
+            {!categories.length && !loading && !error && isFolderSearch && fsDisabled && (
+              <div role="status" className="p-3 text-muted-foreground text-sm">
+                {t("Folder completion is disabled for remote connections without configured roots.")}
+              </div>
+            )}
+            {!categories.length && !loading && !error && isFolderSearch && !fsDisabled && !folderItems.length && (
+              <div role="status" className="p-3 text-muted-foreground text-sm">
+                {t("No matching folders; type a path like ~/Projects or /path/to/dir")}
+              </div>
+            )}
+            {!categories.length && !loading && !error && !isFolderSearch && !items.length && (
               <div role="status" className="p-3 text-muted-foreground text-sm">
                 {t("No matching records; try a different name, address, or ID")}
               </div>
             )}
-            {items.map((item, index) => (
-              <button
-                key={`${item.kind}:${item.id}`}
-                id={`${listId}-${index}`}
-                type="button"
-                role="option"
-                aria-selected={activeIndex === index}
-                className={cn(
-                  "flex w-full flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-accent",
-                  activeIndex === index && "bg-accent",
-                )}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => choose(index)}
-              >
-                <span className="flex w-full items-center gap-2">
-                  <Badge variant="outline">{mentionKinds.find((kind) => kind.kind === item.kind)?.label}</Badge>
-                  <span className="truncate text-sm">{item.label}</span>
-                  <span className="ml-auto shrink-0 text-muted-foreground text-xs">#{item.id}</span>
-                </span>
-                <span className="w-full truncate text-muted-foreground text-xs">{item.description}</span>
-              </button>
-            ))}
+            {isFolderSearch &&
+              folderItems.map((folder, index) => (
+                <button
+                  key={folder.path}
+                  id={`${listId}-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={activeIndex === index}
+                  className={cn(
+                    "flex w-full flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-accent",
+                    activeIndex === index && "bg-accent",
+                  )}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(index)}
+                >
+                  <span className="flex w-full items-center gap-2">
+                    <FolderIcon className="size-4 shrink-0 text-amber-500" />
+                    <span className="truncate text-sm font-medium">{folder.name}</span>
+                    <span className="ml-auto shrink-0 rounded bg-muted px-1 text-[10px] font-medium uppercase text-muted-foreground">
+                      RO
+                    </span>
+                  </span>
+                  <span className="w-full truncate text-muted-foreground text-xs">{folder.path}</span>
+                </button>
+              ))}
+            {!isFolderSearch &&
+              items.map((item, index) => (
+                <button
+                  key={`${item.kind}:${item.id}`}
+                  id={`${listId}-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={activeIndex === index}
+                  className={cn(
+                    "flex w-full flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-accent",
+                    activeIndex === index && "bg-accent",
+                  )}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(index)}
+                >
+                  <span className="flex w-full items-center gap-2">
+                    <Badge variant="outline">{mentionKinds.find((kind) => kind.kind === item.kind)?.label}</Badge>
+                    <span className="truncate text-sm">{item.label}</span>
+                    <span className="ml-auto shrink-0 text-muted-foreground text-xs">#{item.id}</span>
+                  </span>
+                  <span className="w-full truncate text-muted-foreground text-xs">{item.description}</span>
+                </button>
+              ))}
           </div>
-          {!categories.length && (
+          {!categories.length && isFolderSearch && (
+            <p className="px-2 py-1 text-muted-foreground text-xs">
+              {folderItems.length > 0
+                ? t("All {count} shown", { count: folderItems.length })
+                : t("Type a directory prefix such as ~/ or /Users/ to browse")}
+            </p>
+          )}
+          {!categories.length && !isFolderSearch && (
             <p className="px-2 py-1 text-muted-foreground text-xs">
               {loadingMore && <span role="status">{t("Loading more…")}</span>}
               {!loadingMore && nextCursor && (

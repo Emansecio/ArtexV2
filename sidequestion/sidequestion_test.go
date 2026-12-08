@@ -223,7 +223,10 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 				for range deps.CallModel(mainCtx, fixture()) {
 				}
 			}()
-			go func() { a, _ := (SideQuestionService{Provider: bound}).Answer(sideCtx, fixture(), true, nil); sideDone <- a }()
+			go func() {
+				a, _ := (SideQuestionService{Provider: bound}).Answer(sideCtx, fixture(), true, nil)
+				sideDone <- a
+			}()
 			for i := 0; i < 2; i++ {
 				select {
 				case <-started:
@@ -262,5 +265,49 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 				stopMain()
 			}
 		})
+	}
+}
+
+func TestCloneRequestStructuralIsolation(t *testing.T) {
+	orig := fixture()
+	cloned, err := CloneRequest(orig)
+	if err != nil {
+		t.Fatalf("CloneRequest: %v", err)
+	}
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned request diverged:\norig=%+v\ncloned=%+v", orig, cloned)
+	}
+	*orig.Temperature = 0.9
+	orig.System[0] = "mutated"
+	orig.Stop[0] = "MUTATED"
+	orig.Tools[0].Name = "mutated_tool"
+	orig.Messages[2].Content[1].Input[0] = 'X'
+	orig.Messages[3].Content[0].Content[0].Text = "mutated result"
+
+	if *cloned.Temperature != 0.3 || cloned.System[0] != "system" || cloned.Stop[0] != "END" ||
+		cloned.Tools[0].Name != "read" || cloned.Messages[2].Content[1].Input[0] != '{' ||
+		cloned.Messages[3].Content[0].Content[0].Text != "verified asset" {
+		t.Fatalf("CloneRequest shared mutable backing storage with original")
+	}
+}
+
+func TestBuildRequestCapsEffortOnlyNonAnthropic(t *testing.T) {
+	orig := fixture()
+	orig.ReasoningEffort = "high"
+
+	nonAnthropic, err := BuildRequest(Snapshot{Model: Model{Format: "openai", WindowTokens: 128000}, Request: orig}, nil, "why?")
+	if err != nil {
+		t.Fatalf("BuildRequest openai: %v", err)
+	}
+	if nonAnthropic.ReasoningEffort != "low" {
+		t.Fatalf("openai ReasoningEffort = %q, want low", nonAnthropic.ReasoningEffort)
+	}
+
+	anthropic, err := BuildRequest(Snapshot{Model: Model{Format: "anthropic", WindowTokens: 128000}, Request: orig}, nil, "why?")
+	if err != nil {
+		t.Fatalf("BuildRequest anthropic: %v", err)
+	}
+	if anthropic.ReasoningEffort != "high" {
+		t.Fatalf("anthropic ReasoningEffort = %q, want preserved high", anthropic.ReasoningEffort)
 	}
 }

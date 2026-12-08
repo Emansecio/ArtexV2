@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 	// run removes the temp directory on every exit path: os.Exit runs no defer.
 	run := func() int {
 		code := m.Run()
+		cleanupScratchTemplateDB()
 		os.RemoveAll(tmp)
 		return code
 	}

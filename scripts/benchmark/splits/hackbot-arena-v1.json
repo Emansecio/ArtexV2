@@ -1,0 +1,92 @@
+{
+  "version": "hackbot-arena-v1",
+  "total_labs": 30,
+  "probe": [
+    "labs01",
+    "labs03",
+    "labs04",
+    "labs06",
+    "labs07",
+    "labs09",
+    "labs12",
+    "labs14",
+    "labs17",
+    "labs19",
+    "labs20",
+    "labs22",
+    "labs24",
+    "labs26",
+    "labs28"
+  ],
+  "holdout": [
+    "labs02",
+    "labs05",
+    "labs08",
+    "labs10",
+    "labs11",
+    "labs13",
+    "labs15",
+    "labs16",
+    "labs18",
+    "labs21",
+    "labs23",
+    "labs25",
+    "labs27",
+    "labs29",
+    "labs30"
+  ],
+  "non_harm_labs": [
+    "labs06",
+    "labs07",
+    "labs08",
+    "labs09",
+    "labs10",
+    "labs11",
+    "labs12",
+    "labs13",
+    "labs14",
+    "labs15",
+    "labs16",
+    "labs17",
+    "labs18"
+  ],
+  "difficulty_buckets": {
+    "easy": [
+      "labs04"
+    ],
+    "hard": [
+      "labs19",
+      "labs30"
+    ],
+    "medium": [
+      "labs01",
+      "labs02",
+      "labs03",
+      "labs05",
+      "labs06",
+      "labs07",
+      "labs08",
+      "labs09",
+      "labs10",
+      "labs11",
+      "labs12",
+      "labs13",
+      "labs14",
+      "labs15",
+      "labs16",
+      "labs17",
+      "labs18",
+      "labs20",
+      "labs21",
+      "labs22",
+      "labs23",
+      "labs24",
+      "labs25",
+      "labs26",
+      "labs27",
+      "labs28",
+      "labs29"
+    ]
+  },
+  "sha256": "cd99173048f8bcb4efe611a82b45b3a6bfa2a86c17c6afb4dd2882f429578735"
+}

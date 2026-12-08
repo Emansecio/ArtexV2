@@ -4,13 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
-// AgentTrigger is one P3 trigger attached to a custom agent. Six trigger
-// conditions can be on at once: interval / on_finding / on_goal_met /
-// on_task_timeout / on_tool_call / on_task_create. ToolNames scopes the tool-call
-// trigger to a non-empty set of tool keys (empty is rejected at the API layer for
-// on_tool_call).
+// AgentTrigger is one trigger attached to a custom agent.
 type AgentTrigger struct {
 	ID                 int64      `json:"id"`
 	AgentKey           string     `json:"agent_key"`
@@ -21,20 +19,18 @@ type AgentTrigger struct {
 	OnTaskTimeout      bool       `json:"on_task_timeout"`
 	OnToolCall         bool       `json:"on_tool_call"`
 	OnTaskCreate       bool       `json:"on_task_create"`
-	IntervalMessage    string     `json:"interval_message"` // independent user message per trigger condition
+	IntervalMessage    string     `json:"interval_message"`
 	FindingMessage     string     `json:"finding_message"`
 	GoalMessage        string     `json:"goal_message"`
 	TaskTimeoutMessage string     `json:"task_timeout_message"`
 	ToolCallMessage    string     `json:"tool_call_message"`
 	TaskCreateMessage  string     `json:"task_create_message"`
-	ToolNames          []string   `json:"tool_names"` // selected tool key list (stored as JSON text in the DB)
+	ToolNames          []string   `json:"tool_names"`
 	LastFire           *time.Time `json:"last_fire,omitempty"`
 }
 
 const triggerCols = `id, agent_key, enabled, interval_sec, on_finding, on_goal_met, on_task_timeout, on_tool_call, on_task_create, interval_message, finding_message, goal_message, task_timeout_message, tool_call_message, task_create_message, tool_names, last_fire`
 
-// marshalToolNames encodes the tool-key list as JSON text for the tool_names column.
-// A nil/empty list stores "" (not "null"/"[]") so the column default stays clean.
 func marshalToolNames(names []string) string {
 	if len(names) == 0 {
 		return ""
@@ -46,7 +42,7 @@ func marshalToolNames(names []string) string {
 	return string(b)
 }
 
-func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
+func scanTrigger(sc rowScanner) (*AgentTrigger, error) {
 	var t AgentTrigger
 	var lf sql.NullTime
 	var toolNames string
@@ -58,80 +54,55 @@ func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
 	if toolNames != "" {
 		_ = json.Unmarshal([]byte(toolNames), &t.ToolNames)
 	}
-	if lf.Valid {
-		t.LastFire = &lf.Time
-	}
+	t.LastFire = nullPtrTime(lf)
 	return &t, nil
 }
 
 // CreateTrigger inserts a trigger for agentKey and returns it.
 func (d *DB) CreateTrigger(t *AgentTrigger) (*AgentTrigger, error) {
-	row := d.QueryRow(`
+	return scanTrigger(d.QueryRow(`
 INSERT INTO agent_triggers(agent_key, enabled, interval_sec, on_finding, on_goal_met, on_task_timeout, on_tool_call, on_task_create, interval_message, finding_message, goal_message, task_timeout_message, tool_call_message, task_create_message, tool_names)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING `+triggerCols,
 		t.AgentKey, t.Enabled, t.IntervalSec, t.OnFinding, t.OnGoalMet, t.OnTaskTimeout, t.OnToolCall, t.OnTaskCreate,
-		t.IntervalMessage, t.FindingMessage, t.GoalMessage, t.TaskTimeoutMessage, t.ToolCallMessage, t.TaskCreateMessage, marshalToolNames(t.ToolNames))
-	return scanTrigger(row)
+		t.IntervalMessage, t.FindingMessage, t.GoalMessage, t.TaskTimeoutMessage, t.ToolCallMessage, t.TaskCreateMessage, marshalToolNames(t.ToolNames)))
 }
 
 // UpdateTrigger updates a trigger's fields (not last_fire).
 func (d *DB) UpdateTrigger(t *AgentTrigger) error {
-	_, err := d.Exec(`UPDATE agent_triggers SET enabled=$2, interval_sec=$3, on_finding=$4, on_goal_met=$5, on_task_timeout=$6, on_tool_call=$7, on_task_create=$8, interval_message=$9, finding_message=$10, goal_message=$11, task_timeout_message=$12, tool_call_message=$13, task_create_message=$14, tool_names=$15 WHERE id=$1`,
+	return execIgnore(d, `UPDATE agent_triggers SET enabled=$2, interval_sec=$3, on_finding=$4, on_goal_met=$5, on_task_timeout=$6, on_tool_call=$7, on_task_create=$8, interval_message=$9, finding_message=$10, goal_message=$11, task_timeout_message=$12, tool_call_message=$13, task_create_message=$14, tool_names=$15 WHERE id=$1`,
 		t.ID, t.Enabled, t.IntervalSec, t.OnFinding, t.OnGoalMet, t.OnTaskTimeout, t.OnToolCall, t.OnTaskCreate,
 		t.IntervalMessage, t.FindingMessage, t.GoalMessage, t.TaskTimeoutMessage, t.ToolCallMessage, t.TaskCreateMessage, marshalToolNames(t.ToolNames))
-	return err
 }
 
 // DeleteTrigger removes a trigger.
 func (d *DB) DeleteTrigger(id int64) error {
-	_, err := d.Exec(`DELETE FROM agent_triggers WHERE id=$1`, id)
-	return err
+	return execIgnore(d, `DELETE FROM agent_triggers WHERE id=$1`, id)
 }
 
 // ListTriggersFor returns an agent's triggers.
 func (d *DB) ListTriggersFor(agentKey string) ([]*AgentTrigger, error) {
-	return d.queryTriggers(`SELECT `+triggerCols+` FROM agent_triggers WHERE agent_key=$1 ORDER BY id`, agentKey)
+	out, err := querySlice(d, scanTrigger, `SELECT `+triggerCols+` FROM agent_triggers WHERE agent_key=$1 ORDER BY id`, agentKey)
+	return nonNil(out), err
 }
 
 // ListEnabledTriggers returns all enabled triggers (for the scheduler).
 func (d *DB) ListEnabledTriggers() ([]*AgentTrigger, error) {
-	return d.queryTriggers(`SELECT ` + triggerCols + ` FROM agent_triggers WHERE enabled ORDER BY id`)
-}
-
-func (d *DB) queryTriggers(q string, args ...any) ([]*AgentTrigger, error) {
-	rows, err := d.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []*AgentTrigger{}
-	for rows.Next() {
-		t, err := scanTrigger(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	out, err := querySlice(d, scanTrigger, `SELECT `+triggerCols+` FROM agent_triggers WHERE enabled ORDER BY id`)
+	return nonNil(out), err
 }
 
 // TouchTriggerFire records an interval trigger's fire time (now).
 func (d *DB) TouchTriggerFire(id int64) error {
-	_, err := d.Exec(`UPDATE agent_triggers SET last_fire=now() WHERE id=$1`, id)
-	return err
+	return execIgnore(d, `UPDATE agent_triggers SET last_fire=now() WHERE id=$1`, id)
 }
 
-// DeleteTriggersForAgent removes all triggers of an agent (custom agent delete).
+// DeleteTriggersForAgent removes all triggers of an agent.
 func (d *DB) DeleteTriggersForAgent(agentKey string) error {
-	_, err := d.Exec(`DELETE FROM agent_triggers WHERE agent_key=$1`, agentKey)
-	return err
+	return execIgnore(d, `DELETE FROM agent_triggers WHERE agent_key=$1`, agentKey)
 }
-
-// ---------- scheduler_state (kv watermarks) ----------
 
 func (d *DB) GetSchedState(key string) (string, error) {
-	var v string
-	err := d.QueryRow(`SELECT value FROM scheduler_state WHERE key=$1`, key).Scan(&v)
+	v, err := queryScalar[string](d, `SELECT value FROM scheduler_state WHERE key=$1`, key)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -139,168 +110,94 @@ func (d *DB) GetSchedState(key string) (string, error) {
 }
 
 func (d *DB) SetSchedState(key, value string) error {
-	_, err := d.Exec(`INSERT INTO scheduler_state(key,value) VALUES ($1,$2)
-ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value)
-	return err
+	return execIgnore(d, `INSERT INTO scheduler_state(key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value)
 }
 
-// ---------- event queries (cross-exploration, for the scheduler) ----------
-
-// TaskEvent is a finding/goal event carrying the owning task's info, used to
-// compose the trigger message context.
+// TaskEvent is a finding/goal/task/tool event carrying owning task info for triggers.
 type TaskEvent struct {
 	NodeID     int64  `json:"node_id"`
 	TaskID     int64  `json:"task_id"`
 	TaskDesc   string `json:"task_description"`
 	TaskGoal   string `json:"task_goal"`
-	Summary    string `json:"summary"`     // finding summary / goal text
-	VulnClass  string `json:"vulnclass"`   // finding only
-	Severity   string `json:"severity"`    // finding only
-	Tool       string `json:"tool"`        // tool-call only: tool name
-	ToolInput  string `json:"tool_input"`  // tool-call only: input args (JSON text)
-	ToolOutput string `json:"tool_output"` // tool-call only: returned content
-	ToolIsErr  bool   `json:"tool_is_err"` // tool-call only: whether the tool returned an error
+	Summary    string `json:"summary"`
+	VulnClass  string `json:"vulnclass"`
+	Severity   string `json:"severity"`
+	Tool       string `json:"tool"`
+	ToolInput  string `json:"tool_input"`
+	ToolOutput string `json:"tool_output"`
+	ToolIsErr  bool   `json:"tool_is_err"`
 }
 
-// NewFindingsSince returns findings with node id > lastID across all live tasks,
-// ordered by id (monotonic watermark → no double-fire).
+func scanTaskRowEvent(r rowScanner) (TaskEvent, error) {
+	var e TaskEvent
+	err := r.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal)
+	e.TaskID, e.Summary = e.NodeID, e.TaskGoal
+	return e, err
+}
+
+// NewFindingsSince returns visible (non-quarantined or promoted-to-verified)
+// finding events with notification_events.id > lastID across all live tasks.
 func (d *DB) NewFindingsSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
-SELECT n.id, t.id, t.description, t.goal, n.payload
-FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
-WHERE n.kind='finding' AND n.id > $1 AND t.deleted_at IS NULL
-ORDER BY n.id`, lastID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TaskEvent{}
-	for rows.Next() {
+	out, err := querySlice(d, func(r rowScanner) (TaskEvent, error) {
 		var e TaskEvent
-		var payload []byte
-		if err := rows.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &payload); err != nil {
-			return nil, err
+		if err := r.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &e.VulnClass, &e.Severity, &e.Summary); err != nil {
+			return e, err
 		}
-		var p struct{ Summary, Vulnclass, Severity string }
-		_ = json.Unmarshal(payload, &p)
-		e.Summary, e.VulnClass, e.Severity = p.Summary, p.Vulnclass, p.Severity
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		return e, nil
+	}, `SELECT e.id, t.id, t.description, t.goal, COALESCE(f.vulnclass,''), COALESCE(f.severity,''), COALESCE(f.summary,'')
+FROM notification_events e
+JOIN findings f ON f.id = e.finding_id
+JOIN tasks t ON t.id = f.task_id
+WHERE e.kind = $1 AND e.id > $2 AND t.deleted_at IS NULL
+ORDER BY e.id`, notify.EventFindingCreated, lastID)
+	return nonNil(out), err
 }
 
-// TimedOutTasks returns all live tasks that reached status='timeout'
-// (the scheduler filters out ones already fired via the persisted fired-set).
-func (d *DB) TimedOutTasks() ([]TaskEvent, error) {
-	return d.TimedOutTasksSince(0)
-}
+// TimedOutTasks returns all live tasks that reached status='timeout'.
+func (d *DB) TimedOutTasks() ([]TaskEvent, error) { return d.TimedOutTasksSince(0) }
 
-// TimedOutTasksSince returns tasks that reached status='timeout' with id > lastID,
-// ordered by id. Prefer TimedOutTasks with a persisted fired-set for trigger
-// tracking because tasks do not necessarily time out in id order.
+// TimedOutTasksSince returns timed-out tasks with id > lastID.
 func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	out, err := querySlice(d, scanTaskRowEvent, `
 SELECT id, description, goal FROM tasks
-WHERE status='timeout' AND COALESCE(end_reason,'') <> $1 AND deleted_at IS NULL AND id > $2
-ORDER BY id`, EndReasonNoResult, lastID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TaskEvent{}
-	for rows.Next() {
-		var e TaskEvent
-		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal); err != nil {
-			return nil, err
-		}
-		e.TaskID = e.NodeID // task id doubles as NodeID for the watermark
-		e.Summary = e.TaskGoal
-		out = append(out, e)
-	}
-	return out, rows.Err()
+WHERE status='timeout' AND COALESCE(end_reason,'') <> $1 AND deleted_at IS NULL AND id > $2 ORDER BY id`, EndReasonNoResult, lastID)
+	return nonNil(out), err
 }
 
-// NewTasksSince returns tasks created with id > lastID (excluding deleted),
-// ordered by id (monotonic watermark → no double-fire across restarts). Triggered
-// agent runs are conversations, not tasks, so this never fires on its own output.
+// NewTasksSince returns non-deleted tasks created with id > lastID.
 func (d *DB) NewTasksSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
-SELECT id, description, goal FROM tasks
-WHERE deleted_at IS NULL AND id > $1
-ORDER BY id`, lastID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TaskEvent{}
-	for rows.Next() {
-		var e TaskEvent
-		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal); err != nil {
-			return nil, err
-		}
-		e.TaskID = e.NodeID // task id doubles as NodeID for the watermark
-		e.Summary = e.TaskGoal
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	out, err := querySlice(d, scanTaskRowEvent, `SELECT id, description, goal FROM tasks WHERE deleted_at IS NULL AND id > $1 ORDER BY id`, lastID)
+	return nonNil(out), err
 }
 
-// NewToolCallsSince returns completed tool calls (a tool_result row) with activity
-// id > lastID across all live tasks, ordered by id (monotonic watermark → no
-// double-fire). It is driven by tool_result rows (the tool finished, so both input
-// and output are available) and joins back to the paired tool_use row for the input.
-// Only task-execution activity is scanned — triggered agent runs are conversations
-// (conversation_activities), so a tool-call trigger never fires on its own output.
+// NewToolCallsSince returns completed tool calls with activity id > lastID across live tasks.
 func (d *DB) NewToolCallsSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	out, err := querySlice(d, func(r rowScanner) (TaskEvent, error) {
+		var e TaskEvent
+		return e, r.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &e.Tool, &e.ToolInput, &e.ToolOutput, &e.ToolIsErr)
+	}, `
 SELECT r.id, t.id, t.description, t.goal, r.tool, COALESCE(u.detail,''), COALESCE(r.detail,''), r.is_error
 FROM activity r
 JOIN tasks t ON t.exploration_id = r.exploration_id
 LEFT JOIN activity u ON u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind='tool_use'
-WHERE r.kind='tool_result' AND r.id > $1 AND r.tool <> '' AND t.deleted_at IS NULL
-ORDER BY r.id`, lastID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TaskEvent{}
-	for rows.Next() {
-		var e TaskEvent
-		if err := rows.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &e.Tool, &e.ToolInput, &e.ToolOutput, &e.ToolIsErr); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+WHERE r.kind='tool_result' AND r.id > $1 AND r.tool <> '' AND t.deleted_at IS NULL ORDER BY r.id`, lastID)
+	return nonNil(out), err
 }
 
-// MetGoals returns all met goals across live tasks (the scheduler filters out the
-// ones it already fired for via the persisted fired-set).
+// MetGoals returns all met goals across live tasks.
 func (d *DB) MetGoals() ([]TaskEvent, error) {
-	rows, err := d.Query(`
-SELECT n.id, t.id, t.description, t.goal, n.payload
-FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
-WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL
-ORDER BY n.id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TaskEvent{}
-	for rows.Next() {
+	out, err := querySlice(d, func(r rowScanner) (TaskEvent, error) {
 		var e TaskEvent
 		var payload []byte
-		if err := rows.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &payload); err != nil {
-			return nil, err
+		if err := r.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &payload); err != nil {
+			return e, err
 		}
 		var p struct{ Text, Summary string }
 		_ = json.Unmarshal(payload, &p)
-		if p.Text != "" {
-			e.Summary = p.Text
-		} else {
-			e.Summary = p.Summary
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		e.Summary = firstNonEmpty(p.Text, p.Summary)
+		return e, nil
+	}, `SELECT n.id, t.id, t.description, t.goal, n.payload
+FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
+WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL ORDER BY n.id`)
+	return nonNil(out), err
 }

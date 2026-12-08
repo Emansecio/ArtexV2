@@ -31,6 +31,7 @@ type State struct {
 	Fails             int           // consecutive failures; reset by a success
 	Trips             int           // total trips, indexes the backoff ladder
 	OpenUntil         time.Time     // zero / past = closed (usable)
+	retryAfterOpen    bool          // true when OpenUntil came solely from a soft Retry-After (not a ladder trip)
 	TTFT              time.Duration // EWMA time-to-first-token (0 = unmeasured)
 	ttftRing          [32]time.Duration
 	ttftCount         int
@@ -202,6 +203,17 @@ func (r *Registry) AcquireUsable(id int64) (usable bool, isProbe bool) {
 }
 
 func (r *Registry) acquireUsableToken(id int64) (usable bool, probeToken uint64) {
+	return r.tryAcquireForAttempt(id, false)
+}
+
+// tryAcquireForAttempt decides whether a caller may send a request to profile id.
+//   - Closed/healthy profile: returns (true, 0).
+//   - Open (cooling-off) profile: returns (false, 0) unless allowOpenFallback is
+//     true and no half-open probe is active, in which case it returns (true, 0).
+//   - Half-open (expired cooldown with Trips > 0 or non-zero OpenUntil): enforces
+//     single-flight probing even when allowOpenFallback is true — only ONE caller
+//     receives (true, non-zero token); concurrent callers receive (false, 0).
+func (r *Registry) tryAcquireForAttempt(id int64, allowOpenFallback bool) (usable bool, probeToken uint64) {
 	if id == 0 {
 		return true, 0
 	}
@@ -212,6 +224,9 @@ func (r *Registry) acquireUsableToken(id int64) (usable bool, probeToken uint64)
 		return true, 0
 	}
 	if time.Now().Before(st.OpenUntil) {
+		if allowOpenFallback && r.probing[id] == 0 {
+			return true, 0
+		}
 		return false, 0
 	}
 	// Expired breaker window (or half-open state): allow only a single probe in flight.
@@ -308,8 +323,14 @@ func (r *Registry) TTFT(id int64) time.Duration {
 // Pass records a successful call: clears the failure counters so a profile that
 // recovers is fully trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
+	r.passWithToken(id, 0)
+}
+
+func (r *Registry) passWithToken(id int64, token uint64) {
 	r.mu.Lock()
-	delete(r.probing, id)
+	if token != 0 && r.probing[id] == token {
+		delete(r.probing, id)
+	}
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
 		r.mu.Unlock()
@@ -322,6 +343,7 @@ func (r *Registry) Pass(id int64) {
 		st.Fails = 0
 		st.Trips = 0
 		st.OpenUntil = time.Time{}
+		st.retryAfterOpen = false
 		st.LastError = ""
 		if r.forget != nil {
 			r.forget(id)
@@ -352,8 +374,13 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 
 // TripWithCooldown behaves like Trip, and when minCooldown > 0 (e.g. from an
 // upstream Retry-After header) opens the breaker immediately for at least
-// minCooldown even on a single transient failure.
+// minCooldown even on a single transient failure, without prematurely promoting
+// Trips onto the 1m/5m/30m ladder.
 func (r *Registry) TripWithCooldown(id int64, errMsg string, hard bool, minCooldown time.Duration) (tripped bool) {
+	return r.tripWithCooldownToken(id, errMsg, hard, minCooldown, 0)
+}
+
+func (r *Registry) tripWithCooldownToken(id int64, errMsg string, hard bool, minCooldown time.Duration, token uint64) (tripped bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -362,24 +389,54 @@ func (r *Registry) TripWithCooldown(id int64, errMsg string, hard bool, minCoold
 		st = &State{}
 		r.m[id] = st
 	}
-	wasHalfOpen := r.probing[id] != 0 || (st.Trips > 0 && !st.OpenUntil.IsZero() && !now.Before(st.OpenUntil))
-	delete(r.probing, id)
+	ownedProbe := token != 0 && r.probing[id] == token
+	if ownedProbe {
+		delete(r.probing, id)
+	}
+	wasLadderHalfOpen := st.Trips > 0 && !st.retryAfterOpen && (ownedProbe || (!st.OpenUntil.IsZero() && !now.Before(st.OpenUntil)))
 	st.Fails++
 	st.LastError = errMsg
 	st.LastAt = now
 	softTrip := r.tripAfter()
-	if hard || minCooldown > 0 || (softTrip > 0 && (wasHalfOpen || st.Fails >= softTrip)) {
+	if hard {
 		st.Trips++
 		cool := r.coolFor(st.Trips)
 		if minCooldown > cool {
 			cool = minCooldown
-		} else if minCooldown > 0 && !hard && !wasHalfOpen && (softTrip <= 0 || st.Fails < softTrip) {
-			// Respect Retry-After directly without inflating the 30m ladder on a single 429.
-			cool = minCooldown
 		}
 		st.OpenUntil = now.Add(cool)
+		st.retryAfterOpen = false
 		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
 		tripped = true
+	} else if softTrip > 0 {
+		if wasLadderHalfOpen || st.Fails >= softTrip {
+			st.Trips++
+			cool := r.coolFor(st.Trips)
+			if minCooldown > cool {
+				cool = minCooldown
+			}
+			st.OpenUntil = now.Add(cool)
+			st.retryAfterOpen = false
+			st.Fails = 0 // counted into this trip; start fresh for the half-open probe
+			tripped = true
+		} else if minCooldown > 0 {
+			// Respect Retry-After directly without promoting Trips onto the
+			// 1m/5m/30m ladder; st.Fails keeps accumulating so softTrip
+			// consecutive failures still graduate to ladder rung 1 (1m).
+			until := now.Add(minCooldown)
+			if until.After(st.OpenUntil) {
+				st.OpenUntil = until
+			}
+			st.retryAfterOpen = true
+			tripped = true
+		} else if r.probing[id] == 0 && st.retryAfterOpen && !now.Before(st.OpenUntil) {
+			// Expired Retry-After window followed by a non-tripping transient
+			// failure (with no other active probe in flight): clear the stale
+			// OpenUntil so subsequent callers do not stay in half-open
+			// single-flight mode while Fails < softTrip.
+			st.OpenUntil = time.Time{}
+			st.retryAfterOpen = false
+		}
 	}
 	if r.persist != nil {
 		r.persist(id, *st)
@@ -410,16 +467,20 @@ func (r *Registry) TripWithCooldown(id int64, errMsg string, hard bool, minCoold
 const maxRetryAfterCooldown = 30 * time.Minute
 
 func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed bool, err error) (tripped bool, errMsg string) {
+	return r.recordCallWithToken(ctx, id, stream, committed, err, 0)
+}
+
+func (r *Registry) recordCallWithToken(ctx context.Context, id int64, stream, committed bool, err error, token uint64) (tripped bool, errMsg string) {
 	if id == 0 {
 		return false, ""
 	}
 	if err == nil {
-		r.Pass(id)
+		r.passWithToken(id, token)
 		return false, ""
 	}
 	if !shouldFailover(ctx, err) {
 		if !stream && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			r.Pass(id)
+			r.passWithToken(id, token)
 		}
 		return false, ""
 	}
@@ -431,7 +492,7 @@ func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed b
 	if minCool > maxRetryAfterCooldown {
 		minCool = maxRetryAfterCooldown
 	}
-	return r.TripWithCooldown(id, msg, isHardFailure(err), minCool), msg
+	return r.tripWithCooldownToken(id, msg, isHardFailure(err), minCool, token), msg
 }
 
 // Reset clears one profile's state — the UI's "Recover now" action.
@@ -474,6 +535,13 @@ func (r *Registry) safeguardSessionTTLLocked() time.Duration {
 
 func safeguardModelKey(format, model string) string {
 	return format + "\x00" + model
+}
+
+// ModelFamily returns a normalized model-family key for format and model,
+// grouping provider tiers consistently (e.g. "claude-opus", "claude-sonnet",
+// "claude-haiku") or falling back to "format\x00model".
+func ModelFamily(format, model string) string {
+	return safeguardModelFamily(format, model)
 }
 
 // safeguardModelFamily returns a normalized model-family key used to jump to a

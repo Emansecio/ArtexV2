@@ -375,6 +375,7 @@ func TestMergedRequestSettledWhenCreatorLeaves(t *testing.T) {
 func TestTimeoutNeverPins(t *testing.T) {
 	d := targetTestDB(t)
 	ic := New(d)
+	ic.SetAskTimeoutUnitForTest(30 * time.Millisecond)
 	scope := taskScope(t, d, ic, time.Minute)
 	ask := askRule(t, d, true, 1, "allow")
 	res := result(t, request(context.Background(), ic, scope, &ask, target("app.example.com", 443, "203.0.113.7")))

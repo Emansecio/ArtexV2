@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -12,26 +11,16 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-// Deterministic ingestion of scanner output files (nmap -oX, nuclei -jsonl,
-// httpx -json, ffuf -of json). The rules are the bbot parser's: only typed
-// fields are read and validated, and every free-text field the target shapes
-// (banner, product, title, template name, extracted value) is kept only inside
-// one Go-quoted fact detail. It never reaches a summary, a notable
-// item or an instruction.
+const (
+	scanNotableMax = 20
+	scanMaxItems   = 50000
+)
 
-// scanNotableMax caps the notable items returned per type.
-const scanNotableMax = 20
-
-// scanMaxItems caps the assets and facts one file may yield. The records past
-// it are counted, not ingested, and the result is marked truncated.
-const scanMaxItems = 50000
-
-// scanIngest is what one scanner file yields: counters, the insert_assets
-// items, the facts, and a capped list of notable items per type.
 type scanIngest struct {
 	Events, Ports, Skipped, Oversized, OverCap int
 	Truncated                                  bool
@@ -51,9 +40,6 @@ func (s *scanIngest) note(kind, item string) {
 	}
 }
 
-// full reports whether the item cap is reached; the record is then counted
-// in OverCap and dropped. It is checked once per record, so the last record
-// admitted may take the total slightly past the cap.
 func (s *scanIngest) full() bool {
 	if len(s.Assets)+len(s.Facts) < scanMaxItems {
 		return false
@@ -63,28 +49,22 @@ func (s *scanIngest) full() bool {
 	return true
 }
 
-// fact records a tool_output fact: the summary is built by the caller from
-// typed fields only, the detail is the compact JSON of detail as one Go-quoted
-// inert string.
 func (s *scanIngest) fact(summary string, detail any) {
 	b, _ := json.Marshal(detail)
 	s.Facts = append(s.Facts, factItem{Summary: summary, Detail: strconv.Quote(string(b)), Source: factSourceToolOutput})
 }
 
-// scanHost returns h as a lower-case IP or hostname, "" when it is neither.
 func scanHost(h string) string {
 	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
 	if ip := net.ParseIP(h); ip != nil {
 		return ip.String()
 	}
-	if bbotHostRe.MatchString(h) {
+	if isValidBbotHost(h) {
 		return h
 	}
 	return ""
 }
 
-// scanURL returns raw re-serialized without its userinfo, and its host, when
-// it is an http(s) URL with a valid host, "" otherwise.
 func scanURL(raw string) (string, string) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
@@ -94,16 +74,12 @@ func scanURL(raw string) (string, string) {
 	if h == "" {
 		return "", ""
 	}
-	u.User = nil // credentials never reach an asset, a note or a fact
+	u.User = nil
 	return u.String(), h
 }
 
-// stripUserinfo removes the userinfo (user:pass@) from raw, a URL or a bare
-// host[:port] as a scanner prints it, and keeps every other byte. It is for
-// the raw values kept in a fact detail: unlike scanURL it never rejects, and a
-// value with no userinfo, or a path with no authority, is returned unchanged.
 func stripUserinfo(raw string) string {
-	start := 0 // the authority follows "scheme://" or "//"; a bare value is all authority
+	start := 0
 	if i := strings.Index(raw, "//"); i == 0 || i > 0 && raw[i-1] == ':' && !strings.ContainsAny(raw[:i-1], "/?#@") {
 		start = i + 2
 	} else if strings.ContainsAny(raw, "/?#") {
@@ -119,7 +95,6 @@ func stripUserinfo(raw string) string {
 	return raw
 }
 
-// scanHostOf reads a host from a URL, a host:port or a bare host.
 func scanHostOf(s string) string {
 	if _, h := scanURL(s); h != "" {
 		return h
@@ -129,8 +104,6 @@ func scanHostOf(s string) string {
 	}
 	return scanHost(s)
 }
-
-// ---- nmap -oX ----
 
 type nmapHost struct {
 	Status struct {
@@ -164,10 +137,6 @@ type nmapHost struct {
 	} `xml:"os>osmatch"`
 }
 
-// readNmapXML streams the file and decodes one <host> element at a time. A file
-// cut short keeps the hosts read before the cut and is marked truncated; a file
-// with no <nmaprun> root, or with no complete host that fails to parse, is an
-// error.
 func readNmapXML(r io.Reader, s *scanIngest) error {
 	dec := xml.NewDecoder(r)
 	root := false
@@ -200,7 +169,6 @@ func readNmapXML(r io.Reader, s *scanIngest) error {
 	}
 }
 
-// nmapWebScheme returns the URL scheme of an nmap web service, "" otherwise.
 func nmapWebScheme(name, tunnel string) string {
 	switch name {
 	case "http", "http-alt", "http-proxy":
@@ -232,8 +200,6 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	detail := map[string]any{"ip": ip, "hostnames": h.Names, "os": h.OS}
 	var bound []string
 	for _, n := range h.Names {
-		// Only the name the operator scanned is bound to the IP; a PTR name is
-		// third-party data and stays in the fact detail.
 		if hn := scanHost(n.Name); n.Type == "user" && hn != "" && net.ParseIP(hn) == nil {
 			bound = append(bound, hn)
 		}
@@ -243,8 +209,7 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	var ports []map[string]any
 	for _, p := range h.Ports {
 		port, err := strconv.Atoi(p.ID)
-		if err != nil || port <= 0 || port > 65535 || p.State.State != "open" ||
-			(p.Proto != "tcp" && p.Proto != "udp" && p.Proto != "sctp") {
+		if err != nil || port <= 0 || port > 65535 || p.State.State != "open" || (p.Proto != "tcp" && p.Proto != "udp" && p.Proto != "sctp") {
 			continue
 		}
 		name := bbotToken(p.Svc.Name)
@@ -269,10 +234,7 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	}
 	s.Assets = append(s.Assets, assetInputItem{Type: "ip", IP: ip, BoundDomains: bound, OpenPorts: open})
 	s.note("hosts", fmt.Sprintf("%s (%d open ports)", ip, len(list)))
-	shown := list
-	if len(shown) > 50 {
-		shown = shown[:50]
-	}
+	shown := list[:min(len(list), 50)]
 	summary := fmt.Sprintf("nmap: host %s has %d open ports: %s", ip, len(list), strings.Join(shown, ", "))
 	if len(list) > len(shown) {
 		summary += fmt.Sprintf(" and %d more", len(list)-len(shown))
@@ -281,22 +243,35 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	s.fact(summary, detail)
 }
 
-// readJSONLines calls fn with each non-blank line of r, and returns the number
-// of lines skipped for exceeding bbotMaxLineBytes. fn must not keep the line:
-// its buffer is reused by the next read.
+var jsonLineReaderPool = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, bbotMaxLineBytes) }}
+
+func hasNonSpaceByte(b []byte) bool {
+	for _, c := range b {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			return true
+		}
+	}
+	return false
+}
+
 func readJSONLines(r io.Reader, fn func(line []byte)) (int, error) {
 	oversized := 0
-	br := bufio.NewReaderSize(r, bbotMaxLineBytes)
+	br := jsonLineReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		jsonLineReaderPool.Put(br)
+	}()
 	for {
 		line, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			for errors.Is(err, bufio.ErrBufferFull) { // drop the rest of the line
+			for errors.Is(err, bufio.ErrBufferFull) {
 				_, err = br.ReadSlice('\n')
 			}
 			oversized++
 			line = nil
 		}
-		if len(bytes.TrimSpace(line)) > 0 {
+		if len(line) > 0 && (line[0] == '{' || hasNonSpaceByte(line)) {
 			fn(line)
 		}
 		if errors.Is(err, io.EOF) {
@@ -307,8 +282,6 @@ func readJSONLines(r io.Reader, fn func(line []byte)) (int, error) {
 		}
 	}
 }
-
-// ---- nuclei -jsonl ----
 
 type nucleiResult struct {
 	TemplateID string `json:"template-id"`
@@ -322,9 +295,6 @@ type nucleiResult struct {
 	Extracted   []string `json:"extracted-results"`
 }
 
-// addNuclei records one nuclei result as a fact, and the scanned target (not
-// the matched path) as an asset when it is valid. No finding: a scanner match
-// is unverified until the planner checks it.
 func (s *scanIngest) addNuclei(line []byte) {
 	var r nucleiResult
 	if s.full() {
@@ -368,8 +338,6 @@ func (s *scanIngest) addNuclei(line []byte) {
 			"matcher_name": r.MatcherName, "extracted_results": r.Extracted})
 }
 
-// ---- httpx -json ----
-
 type httpxResult struct {
 	URL           string          `json:"url"`
 	StatusCode    int             `json:"status_code"`
@@ -397,8 +365,7 @@ func (s *scanIngest) addHttpx(line []byte) {
 		return
 	}
 	s.Events++
-	s.hosts[host] = true
-	s.urls[u] = true
+	s.hosts[host], s.urls[u] = true, true
 	item := assetInputItem{Type: "service", URL: u, PageTitle: r.Title, Technologies: r.Tech}
 	for _, c := range []string{r.IP, r.Host} {
 		if ip := net.ParseIP(strings.TrimSpace(c)); ip != nil {
@@ -419,8 +386,6 @@ func (s *scanIngest) addHttpx(line []byte) {
 			"host": stripUserinfo(r.Host), "ip": r.IP, "tls": r.TLS})
 }
 
-// ---- ffuf -of json ----
-
 type ffufResult struct {
 	Input    json.RawMessage `json:"input"`
 	Status   int             `json:"status"`
@@ -431,9 +396,6 @@ type ffufResult struct {
 	Redirect string          `json:"redirectlocation"`
 }
 
-// readFfufJSON walks the top-level object and decodes results[] one element at
-// a time. Other keys are skipped. A file cut short keeps the results read
-// before the cut and is marked truncated.
 func readFfufJSON(r io.Reader, s *scanIngest) error {
 	dec := json.NewDecoder(r)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -462,11 +424,11 @@ func readFfufJSON(r io.Reader, s *scanIngest) error {
 				}
 				s.addFfuf(raw)
 			}
-			if _, err := dec.Token(); err != nil { // ']'
+			if _, err := dec.Token(); err != nil {
 				return err
 			}
 		}
-		_, err := dec.Token() // '}'
+		_, err := dec.Token()
 		return err
 	}()
 	if err != nil {
@@ -490,8 +452,7 @@ func (s *scanIngest) addFfuf(raw json.RawMessage) {
 		return
 	}
 	s.Events++
-	s.hosts[host] = true
-	s.urls[u] = true
+	s.hosts[host], s.urls[u] = true, true
 	item := assetInputItem{Type: "service", URL: u}
 	if r.Status > 0 {
 		item.StatusCode = &r.Status

@@ -1,157 +1,22 @@
 // Real backend client. /api/* is proxied to the Go backend (next.config rewrites).
-// Returns the domain types in lib/types.ts. Shapes match the backend handlers;
-// a few fields the backend serializes differently (e.g. created_at as a unix int)
-// are passed through and formatted at the call site.
-
 import { t } from "@/i18n";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import type {
-  ActiveFindingRetest,
-  Activity,
-  Agent,
-  AgentDetail,
-  AgentTrigger,
-  ArchiveBatchItem,
-  Asset,
-  AssetInterceptRule,
-  AssetInterceptRuleInput,
-  TaskCredential,
-  TaskCredentialInput,
-  TaskKBTelemetry,
-  Audit,
-  BatchCategoryItem,
-  BatchControlItem,
-  BulkExportPlaybooksResult,
-  ChatAttachment,
-  CommandRecord,
-  Company,
-  CompanyScopeMutation,
-  CompanyScopeRule,
-  Conversation,
-  ConvTokenSummary,
-  CoverageAssetRefs,
-  CoverageGraphData,
-  DailyTokenBucket,
-  DeleteTaskOptions,
-  DeleteTaskResult,
-  Edge,
-  EvidenceBodyPreview,
-  ExportFindingPlaybookOptions,
-  ExportFindingPlaybookResult,
-  ExplorationNodePage,
-  ExplorationNodeQuery,
-  Finding,
-  FindingAssetTree,
-  FindingDeepenResponse,
-  FindingGroupsPage,
-  BulkVerifyResult,
-  FindingQuery,
-  FindingRetest,
-  FindingReportState,
-  FindingStats,
-  FindingStatus,
-  FindingsPage,
-  FindingTraffic,
-  FindingTrafficDetail,
-  FindingVerifyResult,
-  VerificationStatus,
-  IntentAsset,
-  InterceptApprovalFilter,
-  InterceptApprovalRow,
-  InterceptDetail,
-  InterceptPending,
-  InterceptRule,
-  JudgeConfig,
-  JudgeUsage,
-  LLMPoolStatus,
-  LLMProfile,
-  LLMRecordDetail,
-  LLMRecordItem,
-  LLMRetryOverride,
-  LLMRetryPolicy,
-  LLMTask,
-  MCPCallResult,
-  MCPRuntimeStatus,
-  MCPServer,
-  MCPTestResult,
-  MCPTool,
-  MissingSkill,
-  ModelTokenStat,
-  NotificationChannel,
-  NotificationDelivery,
-  ModelDetail,
-  OAuthProviderId,
-  OAuthProviderStatus,
-  OAuthStartResult,
-  OllamaStatus,
-  NotificationFilter,
-  NotificationMeta,
-  PromptVar,
-  PromptVersion,
-  SessionTokenUsage,
-  Settings,
-  Severity,
-  SkillCall,
-  SkillItem,
-  SSProject,
-  SSTask,
-  Stats,
-  TamperDryRunRequest,
-  TamperDryRunResult,
-  TamperHook,
-  TamperHookInput,
-  TamperHooksListResp,
-  TamperHookVersion,
-  Task,
-  TaskArchive,
-  TaskArchivePage,
-  TaskAssetMutation,
-  TaskAssetScopeMutation,
-  TaskCategory,
-  TaskConstraint,
-  TaskGoal,
-  TaskLLMResolutions,
-  TaskNode,
-  TaskScopeRow,
-  TaskTemplate,
-  TokenTotal,
-  TokenUsage,
-  Tool,
-  ToolStat,
-  TrafficDetail,
-  TrafficEvidenceRef,
-  TrafficEvidenceRole,
-  TrafficHARExportMeta,
-  TrafficHARImportResult,
-  TrafficHost,
-  TrafficReplayRequest,
-  TrafficReplayResult,
-  TrafficResp,
-  TrafficStreamPage,
-  UsageStats,
-  WorkspaceFile,
-  WorkspaceListing,
-} from "@/lib/types";
+import type * as T from "@/lib/types";
 
-// Combined file data per attachment upload; matches maxChatUpload in server/chatupload.go.
 const MAX_CHAT_UPLOAD_BYTES = 512 * 1024 * 1024;
+const getToken = (): string | null => (typeof window === "undefined" ? null : localStorage.getItem("artex_token"));
+const authHeaders = (): Record<string, string> => { const tok = getToken(); return tok ? { Authorization: `Bearer ${tok}` } : {}; };
+const clearAuthAndRedirect = () => {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem("artex_token");
+  document.cookie = "artex_token=; path=/; max-age=0";
+  window.location.href = "/welcome";
+};
 
-function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
-}
-
-// ApiError is what http() throws for a non-2xx response: the message is the
-// server's {error} (or "METHOD path: status"), and status lets callers tell
-// failures apart.
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-  }
+  constructor(message: string, status: number) { super(message); this.name = "ApiError"; this.status = status; }
 }
 
 const inflightGets = new Map<string, Promise<unknown>>();
@@ -168,1524 +33,586 @@ function setEtagEntry(path: string, etag: string, data: unknown) {
   }
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+export async function http<R>(path: string, init?: RequestInit): Promise<R> {
   if (MOCK) {
     const { mockHandle } = await import("@/lib/mock/handler");
-    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+    return mockHandle<R>(init?.method ?? "GET", path, init?.body ?? null);
   }
   const method = (init?.method ?? "GET").toUpperCase();
   const isMutation = method !== "GET" && method !== "HEAD";
-  if (isMutation) {
-    mutationEpoch++;
-    etagCache.clear();
-    inflightGets.clear();
-  }
+  if (isMutation) { mutationEpoch++; etagCache.clear(); inflightGets.clear(); }
   const canDedupe = method === "GET" && !init?.signal && !init?.body && !init?.headers;
-  if (canDedupe) {
-    const existing = inflightGets.get(path);
-    if (existing) return existing as Promise<T>;
-  }
+  if (canDedupe) { const ex = inflightGets.get(path); if (ex) return ex as Promise<R>; }
   const reqEpoch = mutationEpoch;
   const reqPromise = (async () => {
     try {
-      const token = getToken();
       const cached = canDedupe ? etagCache.get(path) : undefined;
       const r = await fetch(`/api${path}`, {
         ...init,
         headers: {
           ...(init?.body ? { "Content-Type": "application/json" } : {}),
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...authHeaders(),
           ...(cached ? { "If-None-Match": cached.etag } : {}),
           ...(init?.headers as Record<string, string> | undefined),
         },
       });
-      if (r.status === 304 && cached) {
-        return cached.data as T;
-      }
-      if (r.status === 401 && !path.startsWith("/auth/")) {
-        if (typeof window !== "undefined") {
-          localStorage.removeItem("artex_token");
-          document.cookie = "artex_token=; path=/; max-age=0";
-          window.location.href = "/welcome";
-        }
-        throw new Error(t("Unauthorized"));
-      }
+      if (r.status === 304 && cached) return cached.data as R;
+      if (r.status === 401 && !path.startsWith("/auth/")) { clearAuthAndRedirect(); throw new Error(t("Unauthorized")); }
       if (!r.ok) {
-        const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
-        let message = fallback;
+        let message = `${init?.method ?? "GET"} ${path}: ${r.status}`;
         try {
           const payload = (await r.json()) as { error?: unknown };
-          if (typeof payload.error === "string" && payload.error.trim()) {
-            message = payload.error.trim();
-          }
-        } catch {
-          // Keep the status-based fallback for empty or non-JSON error responses.
-        }
+          if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+        } catch {}
         throw new ApiError(message, r.status);
       }
-      if (r.status === 204) return undefined as T;
-      const data = (await r.json()) as T;
-      if (canDedupe && reqEpoch === mutationEpoch) {
-        const etag = r.headers.get("ETag");
-        if (etag) setEtagEntry(path, etag, data);
-      }
+      if (r.status === 204) return undefined as R;
+      const data = (await r.json()) as R;
+      if (canDedupe && reqEpoch === mutationEpoch) { const etag = r.headers.get("ETag"); if (etag) setEtagEntry(path, etag, data); }
       return data;
     } finally {
-      if (isMutation) {
-        mutationEpoch++;
-        etagCache.clear();
-        inflightGets.clear();
-      }
+      if (isMutation) { mutationEpoch++; etagCache.clear(); inflightGets.clear(); }
     }
   })();
   if (!canDedupe) return reqPromise;
   inflightGets.set(path, reqPromise);
+  try { return await reqPromise; } finally { if (inflightGets.get(path) === reqPromise) inflightGets.delete(path); }
+}
+
+async function rawFetch(url: string, init?: RequestInit): Promise<Response> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isMutation = method !== "GET" && method !== "HEAD";
+  if (isMutation) { mutationEpoch++; etagCache.clear(); inflightGets.clear(); }
   try {
-    return await reqPromise;
+    const r = await fetch(url, {
+      ...init,
+      headers: {
+        ...authHeaders(),
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+    if (r.status === 401) { clearAuthAndRedirect(); throw new Error(t("Unauthorized")); }
+    return r;
   } finally {
-    if (inflightGets.get(path) === reqPromise) {
-      inflightGets.delete(path);
-    }
+    if (isMutation) { mutationEpoch++; etagCache.clear(); inflightGets.clear(); }
   }
 }
 
-export function encodePathSegments(path: string): string {
-  return path.split("/").map(encodeURIComponent).join("/");
-}
+export const encodePathSegments = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
 
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// sseUrl builds a URL for Server-Sent Events streams.
-//
-// Production (static export / Docker): the Go backend serves the web UI *and* the
-// SSE streams on the same port, so we default to a same-origin (relative) URL.
-// This is what makes reverse-proxy deploys work: a page loaded from
-// https://<domain>/ connects to https://<domain>/api/..., which the proxy forwards
-// to the backend — no need to expose :8787 publicly. Hardcoding :8787 here used to
-// break exactly that (https://<domain>:8787/... is unreachable when only 443 is open).
-//
-// Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that proxy
-// buffers the streamed response, so event frames never reach the browser (the
-// EventSource opens but receives 0 messages). So in dev only we connect straight
-// to the Go backend on :8787, whose CORS is open.
-//
-// Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-// A same-origin stream sends the artex_token cookie. The query token is added only
-// when base is non-empty, which is the dev connection to :8787: that origin cannot
-// send the cookie.
-// mockReport returns a canned Markdown report for the demo.
-function mockReport(_task?: string): string {
-  return `# ARTEX Penetration Test Report — Acme Corp
-
-## Overview
-- Scope: acme.com (incl. www / admin / api / shop / vpn subdomains)
-- Confirmed findings: 6 (High 3 · Medium 3 · Low 2)
-- Engine mode: exploring
-
-## Key findings
-1. **[High] Default admin credentials** admin.acme.com admin/admin123 → full backend takeover.
-2. **[High] SQL injection** www.acme.com/search?q= → can read the acme_prod database.
-3. **[High] IDOR** api.acme.com/v1/orders?id= → can read other users' orders without authorization (incl. phone numbers/addresses).
-4. **[Medium] Reflected XSS**, **exposed .git source**, **login without rate limiting**.
-
-## Recommendations
-- Enforce admin password changes + enable MFA and ban default credentials.
-- Parameterize search endpoint queries and encode output.
-- Add object-level authorization checks to the API (IDOR) and rotate to a strong JWT secret.
-
-> (demo) This report is generated from mock data for UI demonstration only.`;
-}
+const mockReport = (_task?: string): string =>
+  "# ARTEX Penetration Test Report — Acme Corp\n\n## Overview\n- Scope: acme.com (incl. www / admin / api / shop / vpn subdomains)\n- Confirmed findings: 6 (High 3 · Medium 3 · Low 2)\n- Engine mode: exploring\n\n## Key findings\n1. **[High] Default admin credentials** admin.acme.com admin/admin123 → full backend takeover.\n2. **[High] SQL injection** www.acme.com/search?q= → can read the acme_prod database.\n3. **[High] IDOR** api.acme.com/v1/orders?id= → can read other users' orders without authorization (incl. phone numbers/addresses).\n4. **[Medium] Reflected XSS**, **exposed .git source**, **login without rate limiting**.\n\n## Recommendations\n- Enforce admin password changes + enable MFA and ban default credentials.\n- Parameterize search endpoint queries and encode output.\n- Add object-level authorization checks to the API (IDOR) and rotate to a strong JWT secret.\n\n> (demo) This report is generated from mock data for UI demonstration only.";
 
 export function sseUrl(path: string): string {
-  const base =
-    process.env.NEXT_PUBLIC_SSE_BASE ??
-    (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
-      ? `${window.location.protocol}//${window.location.hostname}:8787`
-      : "");
-  if (!base) {
-    return path;
-  }
-  const token = getToken();
-  const sep = path.includes("?") ? "&" : "?";
-  return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
+  const base = process.env.NEXT_PUBLIC_SSE_BASE ?? (process.env.NODE_ENV !== "production" && typeof window !== "undefined" ? `${window.location.protocol}//${window.location.hostname}:8787` : "");
+  if (!base) return path;
+  const tok = getToken();
+  return tok ? `${base}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(tok)}` : `${base}${path}`;
 }
 
-const get = <T>(p: string) => http<T>(p);
-const post = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
-const put = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "PUT", body: body ? JSON.stringify(body) : undefined });
-const patch = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "PATCH", body: body ? JSON.stringify(body) : undefined });
-const del = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "DELETE", body: body ? JSON.stringify(body) : undefined });
+const get = <R>(p: string) => http<R>(p);
+const send = <R>(method: string, p: string, body?: unknown) => http<R>(p, { method, body: body !== undefined ? JSON.stringify(body) : undefined });
+const post = <R>(p: string, body?: unknown) => send<R>("POST", p, body);
+const put = <R>(p: string, body?: unknown) => send<R>("PUT", p, body);
+const patch = <R>(p: string, body?: unknown) => send<R>("PATCH", p, body);
+const del = <R>(p: string, body?: unknown) => send<R>("DELETE", p, body);
 
-// Go serializes nil slices as JSON null — coerce to [].
-const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
-const tq = (task?: string, sep: "?" | "&" = "?") => (task ? `${sep}task=${encodeURIComponent(task)}` : "");
-
-// findingFilterParams serializes the findings page filters into a query string. List /
-// groups / asset tree / export all share this one copy; add new filters only here (the backend parses only this one too).
-function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSearchParams {
+const arr = <X>(x: X[] | null | undefined): X[] => x ?? [];
+const enc = encodeURIComponent;
+const tq = (task?: string, sep: "?" | "&" = "?") => (task ? `${sep}task=${enc(task)}` : "");
+const ctxQ = (contextTask?: string, sep: "?" | "&" = "?") => (contextTask ? `${sep}context_task=${enc(contextTask)}` : "");
+const qs = (params: Record<string, string | number | boolean | undefined | null>) => {
   const p = new URLSearchParams();
-  if (q.severity && q.severity !== "all") p.set("severity", q.severity);
-  if (q.status && q.status !== "all") p.set("status", q.status);
-  if (q.reportState && q.reportState !== "all") p.set("report_state", q.reportState);
-  if (q.verificationStatus && q.verificationStatus !== "all") p.set("verification_status", q.verificationStatus);
-  if (q.excludeQuarantined) p.set("exclude_quarantined", "true");
-  if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
-  if (q.task && q.task !== "all") p.set("task_id", q.task);
-  if (q.query?.trim()) p.set("q", q.query.trim());
-  if (q.sort) p.set("sort", q.sort);
-  if (q.assetScope) p.set("asset_scope", q.assetScope);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+  const s = p.toString();
+  return s ? `?${s}` : "";
+};
+const nonAll = (v?: string) => (v && v !== "all" ? v : undefined);
+
+function findingFilterParams(q: Omit<T.FindingQuery, "page" | "pageSize">): URLSearchParams {
+  const p = new URLSearchParams();
+  const entries: [string, string | undefined][] = [
+    ["severity", nonAll(q.severity)], ["status", nonAll(q.status)], ["report_state", nonAll(q.reportState)],
+    ["verification_status", nonAll(q.verificationStatus)], ["exclude_quarantined", q.excludeQuarantined ? "true" : undefined],
+    ["vulnclass", nonAll(q.vulnclass)], ["task_id", nonAll(q.task)], ["q", q.query?.trim() || undefined],
+    ["sort", q.sort], ["asset_scope", q.assetScope],
+  ];
+  for (const [k, v] of entries) if (v) p.set(k, v);
   return p;
 }
 
-function interceptPageQuery(page: number, size: number, filter: InterceptApprovalFilter) {
-  const query = new URLSearchParams({ page: String(page), size: String(size) });
-  if (filter.status) query.set("status", filter.status);
-  if (filter.decision_source) query.set("decision_source", filter.decision_source);
-  if (filter.decided_by) query.set("decided_by", filter.decided_by);
-  return query.toString();
-}
+const interceptPageQuery = (page: number, size: number, f: T.InterceptApprovalFilter) =>
+  qs({ page, size, status: f.status, decision_source: f.decision_source, decided_by: f.decided_by }).slice(1);
+
+const assetPage = (url: string) =>
+  get<{ count: number; total: number; assets: T.Asset[] }>(url).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 }));
+
+const trafficFilterParams = (opts: { host?: string; method?: string; q?: string; body?: string; path?: string; status?: string; rewritten?: string; respMin?: string; respMax?: string; sort?: string; order?: string }) => ({
+  host: opts.host, method: nonAll(opts.method), q: opts.q, body: opts.body, path: opts.path,
+  status: nonAll(opts.status), rewritten: nonAll(opts.rewritten), resp_min: opts.respMin, resp_max: opts.respMax, sort: opts.sort, order: opts.order,
+});
 
 export const api = {
-  // Backend application version (injected via ldflags at release, default "dev").
   health: () => get<{ ok: boolean; service: string; version: string; latest_version?: string }>("/health"),
 
-  // ---- auth ----
+  // ---- auth & logs ----
   authStatus: () => get<{ initialized: boolean; local_bypass?: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
-  authInit: (password: string, setupToken: string) =>
-    post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
+  authInit: (password: string, setupToken: string) => post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   localLogin: () => post<{ token: string }>("/auth/local", {}),
-
-  // ---- logs ----
-  logsHistory: (before?: number, limit = 200) => {
-    const qs = before && before > 0 ? `?before=${before}&limit=${limit}` : `?limit=${limit}`;
-    return get<{ items: { seq?: number; db_id?: number; ts: string; level: "info" | "warn" | "error"; tag: string; text: string }[]; has_more: boolean }>(`/logs/history${qs}`);
-  },
+  logsHistory: (before?: number, limit = 200) =>
+    get<{ items: { seq?: number; db_id?: number; ts: string; level: "info" | "warn" | "error"; tag: string; text: string }[]; has_more: boolean }>(`/logs/history${qs({ before: before && before > 0 ? before : undefined, limit })}`),
 
   // ---- tasks ----
-  tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
-  task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  tasks: () => get<{ tasks: T.Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+  task: (id: string) => get<T.Task>(`/tasks/${enc(id)}`),
   createTask: (input: {
-    name?: string;
-    categoryId?: number;
-    description: string;
-    goal: string;
-    llmProfileIds?: number[];
-    llmRotate?: boolean;
-    roleLlmProfiles?: Record<string, number>;
-    maxWorkers?: number;
-    sourceTaskIds?: string[];
-    companyIds?: number[];
-    timeoutSeconds?: number;
-    seedFirstIntent?: boolean;
-    planHeartbeatSeconds?: number;
-    coverageEnabled?: boolean;
-    stopLossSeconds?: number;
-    stopLossTokens?: number;
-    stopLossMinFindings?: number;
-    stopLossMinSeverity?: string;
-    stopLossRequireVerified?: boolean;
-    stopLossAction?: string;
-    interceptRules?: AssetInterceptRuleInput[];
-    credentials?: TaskCredentialInput[];
+    name?: string; categoryId?: number; brief?: string; description?: string; goal?: string; referenceDirs?: string[];
+    llmProfileIds?: number[]; llmRotate?: boolean;
+    roleLlmProfiles?: Record<string, number>; maxWorkers?: number; sourceTaskIds?: string[]; companyIds?: number[];
+    timeoutSeconds?: number; seedFirstIntent?: boolean; planHeartbeatSeconds?: number; coverageEnabled?: boolean;
+    stopLossSeconds?: number; stopLossTokens?: number; stopLossMinFindings?: number; stopLossMinSeverity?: string;
+    stopLossRequireVerified?: boolean; stopLossAction?: string; interceptRules?: T.AssetInterceptRuleInput[]; credentials?: T.TaskCredentialInput[];
   }) =>
-    post<Task>("/tasks", {
-      name: input.name ?? "",
-      category_id: input.categoryId ?? null,
-      description: input.description,
-      goal: input.goal,
-      llm_profile_ids: input.llmProfileIds ?? [],
-      llm_rotate: input.llmRotate ?? false,
-      role_llm_profiles: input.roleLlmProfiles ?? {},
-      max_workers: input.maxWorkers ?? 0,
-      source_task_ids: input.sourceTaskIds ?? [],
-      company_ids: input.companyIds ?? [],
-      timeout_seconds: input.timeoutSeconds ?? 0,
-      seed_first_intent: input.seedFirstIntent ?? false,
-      plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
-      coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
+    post<T.Task>("/tasks", {
+      name: input.name ?? "", category_id: input.categoryId ?? null,
+      ...(input.brief !== undefined ? { brief: input.brief } : {}),
+      description: input.description ?? input.brief ?? "",
+      goal: input.goal ?? "",
+      ...(input.referenceDirs && input.referenceDirs.length > 0 ? { reference_dirs: input.referenceDirs } : {}),
+      llm_profile_ids: input.llmProfileIds ?? [], llm_rotate: input.llmRotate ?? false, role_llm_profiles: input.roleLlmProfiles ?? {},
+      max_workers: input.maxWorkers ?? 0, source_task_ids: input.sourceTaskIds ?? [], company_ids: input.companyIds ?? [],
+      timeout_seconds: input.timeoutSeconds ?? 0, seed_first_intent: input.seedFirstIntent ?? false,
+      plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, coverage_enabled: input.coverageEnabled ?? true,
       ...(input.stopLossSeconds !== undefined ? { stop_loss_seconds: input.stopLossSeconds } : {}),
       ...(input.stopLossTokens !== undefined ? { stop_loss_tokens: input.stopLossTokens } : {}),
       ...(input.stopLossMinFindings !== undefined ? { stop_loss_min_findings: input.stopLossMinFindings } : {}),
       ...(input.stopLossMinSeverity !== undefined ? { stop_loss_min_severity: input.stopLossMinSeverity } : {}),
       ...(input.stopLossRequireVerified !== undefined ? { stop_loss_require_verified: input.stopLossRequireVerified } : {}),
       ...(input.stopLossAction !== undefined ? { stop_loss_action: input.stopLossAction } : {}),
-      intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
-      credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
+      intercept_rules: input.interceptRules ?? [], credentials: input.credentials ?? [],
     }),
-  taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
-  renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
-  pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
-  createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
-  taskCredentials: (id: string) => get<TaskCredential[]>(`/tasks/${id}/credentials`).then((r) => arr(r)),
-  addTaskCredential: (id: string, input: TaskCredentialInput) =>
-    post<TaskCredential>(`/tasks/${id}/credentials`, input),
+  taskCategories: () => get<{ categories: T.TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
+  renameTask: (id: string, name: string) => patch<T.Task>(`/tasks/${id}`, { name }),
+  pinTask: (id: string, pinned: boolean) => patch<T.Task>(`/tasks/${id}`, { pinned }),
+  createTaskCategory: (name: string) => post<T.TaskCategory>("/task-categories", { name }),
+  taskCredentials: (id: string) => get<T.TaskCredential[]>(`/tasks/${id}/credentials`).then(arr),
+  addTaskCredential: (id: string, input: T.TaskCredentialInput) => post<T.TaskCredential>(`/tasks/${id}/credentials`, input),
   deleteTaskCredential: (id: string, cid: number) => del(`/tasks/${id}/credentials/${cid}`),
-  renameTaskCategory: (id: number, name: string) => patch<TaskCategory>(`/task-categories/${id}`, { name }),
+  renameTaskCategory: (id: number, name: string) => patch<T.TaskCategory>(`/task-categories/${id}`, { name }),
   deleteTaskCategory: (id: number) => del<{ deleted: number }>(`/task-categories/${id}`),
-  updateTaskCategory: (taskId: string, categoryId?: number) =>
-    patch<Task>(`/tasks/${taskId}/category`, { category_id: categoryId ?? null }),
-  // omitting categoryId / undefined = move out of the category (the backend receives null)
-  updateTasksCategory: (taskIds: string[], categoryId?: number) =>
-    post<{ items: BatchCategoryItem[]; category: TaskCategory | null }>("/tasks/category/batch", {
-      task_ids: taskIds,
-      category_id: categoryId ?? null,
-    }),
-  taskTemplates: () => get<{ templates: TaskTemplate[] }>("/task-templates").then((r) => arr(r.templates)),
-  createTaskTemplate: (
-    input: Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">,
-  ) => post<TaskTemplate>("/task-templates", input),
-  updateTaskTemplate: (
-    id: number,
-    input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>,
-  ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
+  updateTaskCategory: (taskId: string, categoryId?: number) => patch<T.Task>(`/tasks/${taskId}/category`, { category_id: categoryId ?? null }),
+  updateTasksCategory: (taskIds: string[], categoryId?: number) => post<{ items: T.BatchCategoryItem[]; category: T.TaskCategory | null }>("/tasks/category/batch", { task_ids: taskIds, category_id: categoryId ?? null }),
+  taskTemplates: () => get<{ templates: T.TaskTemplate[] }>("/task-templates").then((r) => arr(r.templates)),
+  createTaskTemplate: (input: Pick<T.TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">) => post<T.TaskTemplate>("/task-templates", input),
+  updateTaskTemplate: (id: number, input: Partial<Pick<T.TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>) => patch<T.TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
-  updateTaskLLMProfiles: (
-    id: string,
-    llmProfileIds: number[],
-    activeLLMProfileId?: number,
-    llmRotate?: boolean,
-    roleLlmProfiles?: Record<string, number>,
-  ) =>
-    put<{
-      id: string;
-      llm_profile_ids: number[];
-      llm_rotate: boolean;
-      active_llm_profile_id?: number;
-      llm_failover_state: string;
-      role_llm_profiles?: Record<string, number>;
-      reopened_intents: number;
-      switch_event?: Activity;
-    }>(`/tasks/${id}/llm`, {
-      llm_profile_ids: llmProfileIds,
-      active_llm_profile_id: activeLLMProfileId ?? null,
-      llm_rotate: llmRotate,
+  updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number, llmRotate?: boolean, roleLlmProfiles?: Record<string, number>) =>
+    put<{ id: string; llm_profile_ids: number[]; llm_rotate: boolean; active_llm_profile_id?: number; llm_failover_state: string; role_llm_profiles?: Record<string, number>; reopened_intents: number; switch_event?: T.Activity }>(`/tasks/${id}/llm`, {
+      llm_profile_ids: llmProfileIds, active_llm_profile_id: activeLLMProfileId ?? null, llm_rotate: llmRotate,
       ...(roleLlmProfiles !== undefined ? { role_llm_profiles: roleLlmProfiles } : {}),
     }),
-  updateTaskWorkers: (id: string, maxWorkers: number) =>
-    put<{ id: string; max_workers: number; effective_workers: number }>(`/tasks/${id}/workers`, {
-      max_workers: maxWorkers,
-    }),
-  updateTaskStopLoss: (
-    id: string,
-    input: {
-      seconds?: number;
-      tokens?: number;
-      min_findings?: number;
-      min_severity?: string;
-      require_verified?: boolean;
-      action?: "stop" | "pause";
-      reset_window?: boolean;
-    },
-  ) => put<Task>(`/tasks/${id}/stop-loss`, input),
-  resumeStopLossTask: (id: string, disable = false) =>
-    post<{ id: string; status: string; queued: boolean; task: Task }>(`/tasks/${id}/stop-loss/resume`, { disable }),
-  deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
-  controlTask: (id: string, action: "pause" | "resume") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
-  controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
-    post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
-  taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
-    const query = new URLSearchParams();
-    query.set("page", String(input?.page ?? 1));
-    query.set("size", String(input?.size ?? 20));
-    if (input?.q) query.set("q", input.q);
-    if (input?.state) query.set("state", input.state);
-    return get<TaskArchivePage>(`/task-archives?${query.toString()}`).then((response) => ({
-      ...response,
-      items: arr(response.items),
-    }));
-  },
-  taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
-  archiveTasks: (taskIds: string[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
-  restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
-  restoreTaskArchives: (archiveIds: number[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/task-archives/restore/batch", { archive_ids: archiveIds }),
-  deleteTaskArchive: (id: number) => del<TaskArchive>(`/task-archives/${id}`),
-  deleteTaskArchives: (archiveIds: number[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/task-archives/delete/batch", { archive_ids: archiveIds }),
-  controlIntent: (
-    taskId: string,
-    intentId: string,
-    action: "pause" | "resume" | "cancel",
-    reason?: string,
-    // cancel only: soft (default, soft delete, intent set to deleted + deletion reason recorded) | hard (real delete, cascades to exclusive descendants).
-    mode?: "soft" | "hard",
-  ) =>
-    post<{
-      id: number;
-      state: "paused" | "open" | "deleted" | "";
-      deleted?: { intents: number; facts: number; findings: number; activities: number };
-    }>(`/tasks/${taskId}/intents/${intentId}/control`, { action, reason: reason ?? "", mode: mode ?? "soft" }),
+  updateTaskWorkers: (id: string, maxWorkers: number) => put<{ id: string; max_workers: number; effective_workers: number }>(`/tasks/${id}/workers`, { max_workers: maxWorkers }),
+  updateTaskStopLoss: (id: string, input: { seconds?: number; tokens?: number; min_findings?: number; min_severity?: string; require_verified?: boolean; action?: "stop" | "pause"; reset_window?: boolean }) => put<T.Task>(`/tasks/${id}/stop-loss`, input),
+  resumeStopLossTask: (id: string, disable = false) => post<{ id: string; status: string; queued: boolean; task: T.Task }>(`/tasks/${id}/stop-loss/resume`, { disable }),
+  deleteTask: (id: string, options: T.DeleteTaskOptions) => del<T.DeleteTaskResult>(`/tasks/${id}`, options),
+  controlTask: (id: string, action: "pause" | "resume") => post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  controlTasksBatch: (taskIds: string[], action: "pause" | "resume") => post<{ items: T.BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
+  taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) =>
+    get<T.TaskArchivePage>(`/task-archives${qs({ page: input?.page ?? 1, size: input?.size ?? 20, q: input?.q, state: input?.state })}`).then((r) => ({ ...r, items: arr(r.items) })),
+  taskArchive: (id: number) => get<T.TaskArchive>(`/task-archives/${id}`),
+  archiveTask: (id: string) => post<T.TaskArchive>(`/tasks/${id}/archive`),
+  archiveTasks: (taskIds: string[]) => post<{ items: T.ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
+  restoreTaskArchive: (id: number) => post<T.TaskArchive>(`/task-archives/${id}/restore`),
+  restoreTaskArchives: (archiveIds: number[]) => post<{ items: T.ArchiveBatchItem[] }>("/task-archives/restore/batch", { archive_ids: archiveIds }),
+  deleteTaskArchive: (id: number) => del<T.TaskArchive>(`/task-archives/${id}`),
+  deleteTaskArchives: (archiveIds: number[]) => post<{ items: T.ArchiveBatchItem[] }>("/task-archives/delete/batch", { archive_ids: archiveIds }),
+  controlIntent: (taskId: string, intentId: string, action: "pause" | "resume" | "cancel", reason?: string, mode?: "soft" | "hard") =>
+    post<{ id: number; state: "paused" | "open" | "deleted" | ""; deleted?: { intents: number; facts: number; findings: number; activities: number } }>(`/tasks/${taskId}/intents/${intentId}/control`, { action, reason: reason ?? "", mode: mode ?? "soft" }),
   sendWorkerMessage: (taskId: string, intentId: string, message: string, requestId: string) =>
-    post<{
-      id: number;
-      state: "running";
-      accepted: true;
-      request_id: string;
-    }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
-  taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
-  // Rerun an intent that did not succeed (blocked/exhausted/stopped): set back to open, and a worker re-claims and reruns it from scratch.
-  rerunIntent: (taskId: string, intentId: string) =>
-    post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
-  // Batch-rerun every blocked intent of this task (one-click retry all when a single network/LLM outage blocked several).
+    post<{ id: number; state: "running"; accepted: true; request_id: string }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
+  taskLLMResolution: (id: string) => get<T.TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
+  rerunIntent: (taskId: string, intentId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
-  setActive: (id: string) => post<{ active: string }>("/active", { id }),
-  // ---- stats ----
-  stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
-  // Asset test coverage (rough estimate, for reference): share of in-scope assets touched by facts + total/tested per type.
-  taskCoverage: (id: string) =>
-    get<{
-      enabled: boolean; // whether the asset coverage feature is on; when false the other fields are zero values
-      scope_rows: number;
-      denominator: number;
-      tested: number;
-      pct: number | null;
-      by_type: { type: string; total: number; tested: number }[];
-      // coverage ledger (absent when the feature is off): gaps = open items; an unexamined class is never clean
-      gaps?: { kind: string; surface?: string; risk_area: string }[];
-      completeness?: { complete: boolean; state: string; caveat: string };
-    }>(`/tasks/${id}/coverage`),
-  // Asset coverage graph: every in-scope asset + root-domain/company nodes used for connection, with tested/in_scope.
-  taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
-  // Read-only secrag Knowledge Base telemetry aggregated from existing activity rows.
-  taskKBTelemetry: (id: string) => get<TaskKBTelemetry>(`/tasks/${id}/kb-telemetry`),
-  // Global llm_usage aggregate (the dashboard's new token view): totals per profile + daily buckets.
-  usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
-  // ---- Goal management (overview) ----
-  // All goals of this task (text/vulnclass/state).
-  taskGoals: (id: string) =>
-    get<{ goals: TaskGoal[] | null }>(`/tasks/${id}/goals`).then((response) => ({ goals: arr(response.goals) })),
-  // Manually add a goal: write it into the graph, notify the planner, revive the task.
-  addGoal: (id: string, text: string, vulnclass?: string) =>
-    post<TaskGoal>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "" }),
-  // Manually edit goal text (and vulnclass): notify the planner it changed "from old to new", revive the task.
-  updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) =>
-    patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
-  // Manually delete a goal (hard delete): notify the planner; deleting does not revive the task.
+
+  // ---- stats, coverage, goals, constraints, task rules, scope ----
+  stats: (task?: string) => get<T.Stats>(`/stats${tq(task)}`),
+  taskCoverage: (id: string) => get<{ enabled: boolean; scope_rows: number; denominator: number; tested: number; pct: number | null; by_type: { type: string; total: number; tested: number }[]; gaps?: { kind: string; surface?: string; risk_area: string }[]; completeness?: { complete: boolean; state: string; caveat: string } }>(`/tasks/${id}/coverage`),
+  taskCoverageGraph: (id: string) => get<T.CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  taskKBTelemetry: (id: string) => get<T.TaskKBTelemetry>(`/tasks/${id}/kb-telemetry`),
+  usageStats: (days = 365) => get<T.UsageStats>(`/tokens/usage?days=${days}`),
+  taskGoals: (id: string) => get<{ goals: T.TaskGoal[] | null }>(`/tasks/${id}/goals`).then((r) => ({ goals: arr(r.goals) })),
+  addGoal: (id: string, text: string, vulnclass?: string) => post<T.TaskGoal>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "" }),
+  updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) => patch<T.TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
   deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
-
-  // ---- Operation constraints management (overview) ----
-  // All operation constraints of this task (allow/deny).
-  taskConstraints: (id: string) =>
-    get<{ constraints: TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((response) => ({
-      constraints: arr(response.constraints),
-    })),
-  // Add a constraint (no planner notification; the next planning round reads it naturally).
-  addConstraint: (id: string, text: string, kind: TaskConstraint["kind"]) =>
-    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind }),
-  // Edit a constraint (text + allow/deny).
-  updateConstraint: (id: string, constraintId: string, text: string, kind: TaskConstraint["kind"]) =>
-    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind }),
-  // Delete a constraint.
-  deleteConstraint: (id: string, constraintId: string) =>
-    del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),
-
-  // ---- Task-level asset interception/allow rules (overview) ----
-  taskInterceptRules: (id: string) =>
-    get<{ rules: AssetInterceptRule[] | null }>(`/tasks/${id}/intercept-rules`).then((r) => arr(r.rules)),
-  createTaskInterceptRule: (id: string, rule: AssetInterceptRuleInput) =>
-    post<AssetInterceptRule>(`/tasks/${id}/intercept-rules`, rule),
-  updateTaskInterceptRule: (id: string, ruleId: number, rule: AssetInterceptRuleInput) =>
-    put<AssetInterceptRule>(`/tasks/${id}/intercept-rules/${ruleId}`, rule),
-  deleteTaskInterceptRule: (id: string, ruleId: number) =>
-    del<{ deleted: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}`),
-  toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
-
-  // Test scope list of this task (including scopes inherited from source tasks).
-  taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
-  // Manually add one test scope row (kind=company/root_domain/subdomain/ip/cidr).
-  addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
-    post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
-  // Delete one test scope row of this task.
+  taskConstraints: (id: string) => get<{ constraints: T.TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((r) => ({ constraints: arr(r.constraints) })),
+  addConstraint: (id: string, text: string, kind: T.TaskConstraint["kind"]) => post<T.TaskConstraint>(`/tasks/${id}/constraints`, { text, kind }),
+  updateConstraint: (id: string, constraintId: string, text: string, kind: T.TaskConstraint["kind"]) => patch<T.TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind }),
+  deleteConstraint: (id: string, constraintId: string) => del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),
+  taskInterceptRules: (id: string) => get<{ rules: T.AssetInterceptRule[] | null }>(`/tasks/${id}/intercept-rules`).then((r) => arr(r.rules)),
+  createTaskInterceptRule: (id: string, rule: T.AssetInterceptRuleInput) => post<T.AssetInterceptRule>(`/tasks/${id}/intercept-rules`, rule),
+  updateTaskInterceptRule: (id: string, ruleId: number, rule: T.AssetInterceptRuleInput) => put<T.AssetInterceptRule>(`/tasks/${id}/intercept-rules/${ruleId}`, rule),
+  deleteTaskInterceptRule: (id: string, ruleId: number) => del<{ deleted: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}`),
+  toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) => post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
+  taskScope: (id: string) => get<{ scope: T.TaskScopeRow[] }>(`/tasks/${id}/scope`),
+  addTaskScope: (id: string, kind: string, value: string, reason?: string) => post<T.TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
-  // Intents / facts / findings of an asset within this task (for the coverage graph node drawer).
-  taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
+  taskAssetRefs: (id: string, assetId: number) => get<T.CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 
-  // ---- workspace file manager (workDir) ----
-  workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
-  workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
-  workspaceWrite: (path: string, content: string) =>
-    post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
-  workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
-  workspaceDelete: (path: string) => del<{ ok: boolean }>(`/workspace/delete?path=${encodeURIComponent(path)}`),
+  // ---- workspace ----
+  workspaceList: (path = "") => get<T.WorkspaceListing>(`/workspace/list?path=${enc(path)}`),
+  workspaceRead: (path: string) => get<T.WorkspaceFile>(`/workspace/read?path=${enc(path)}`),
+  workspaceWrite: (path: string, content: string) => post<{ ok: boolean; path: string }>("/workspace/write", { path, content }),
+  workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>("/workspace/mkdir", { path }),
+  workspaceDelete: (path: string) => del<{ ok: boolean }>(`/workspace/delete?path=${enc(path)}`),
   workspaceUpload: async (dir: string, files: File[]) => {
     if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
-      method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: fd,
-    });
+    const r = await rawFetch(`/api/workspace/upload?path=${enc(dir)}`, { method: "POST", body: fd });
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: r.status }));
     return r.json() as Promise<{ uploaded: number }>;
   },
   workspaceDownload: async (path: string) => {
     let blob: Blob;
-    if (MOCK) {
-      blob = new Blob([`(demo) Sample download content of ${path}.`], { type: "text/plain" });
-    } else {
-      const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
+    if (MOCK) blob = new Blob([`(demo) Sample download content of ${path}.`], { type: "text/plain" });
+    else {
+      const r = await rawFetch(`/api/workspace/download?path=${enc(path)}`);
       if (!r.ok) throw new Error(t("Download failed: {error}", { error: r.status }));
       blob = await r.blob();
     }
     downloadBlob(blob, path.split("/").pop() || "download");
   },
 
-  // ---- assets ----
-  // Server-side paginated: pass limit/offset, get back the page + full match total.
-  assets: (type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(`/assets?type=${type}&limit=${limit}&offset=${offset}`).then(
-      (r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 }),
-    ),
-  searchAssets: (dsl: string, type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(
-      `/assets?dsl=${encodeURIComponent(dsl)}${type ? `&type=${encodeURIComponent(type)}` : ""}&limit=${limit}&offset=${offset}`,
-    ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  assetCounts: (taskId = "") =>
-    get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
-  deleteAssets: (ids: number[]) =>
-    http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
-  // task-scoped view of the same endpoint — server-side paginated like `assets`
-  taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(
-      `/assets?task_id=${encodeURIComponent(taskId)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
-    ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  // DSL search scoped to a task — the backend forces the task_id filter, so it
-  // always stays within that task's assets (same DSL grammar as `searchAssets`).
-  searchTaskAssets: (taskId: string, dsl: string, type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(
-      `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
-    ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
-      asset_ids: assetIds,
-      source_summary: sourceSummary,
-    }),
-  registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
-    post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
+  // ---- assets & companies ----
+  assets: (type = "", limit = 50, offset = 0) => assetPage(`/assets?type=${type}&limit=${limit}&offset=${offset}`),
+  searchAssets: (dsl: string, type = "", limit = 50, offset = 0) => assetPage(`/assets${qs({ dsl, type, limit, offset })}`),
+  assetCounts: (taskId = "") => get<Record<string, number>>(`/assets/counts${qs({ task_id: taskId })}`),
+  deleteAssets: (ids: number[]) => del<{ deleted: number }>("/assets", { ids }),
+  taskAssets: (taskId: string, type = "", limit = 50, offset = 0) => assetPage(`/assets?task_id=${enc(taskId)}&type=${enc(type)}&limit=${limit}&offset=${offset}`),
+  searchTaskAssets: (taskId: string, dsl: string, type = "", limit = 50, offset = 0) => assetPage(`/assets?task_id=${enc(taskId)}&dsl=${enc(dsl)}&type=${enc(type)}&limit=${limit}&offset=${offset}`),
+  registerTaskAssetScopes: (taskId: string, scope: T.CompanyScopeRule[]) => post<T.TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
-  taskIntentAssets: (taskId: string) =>
-    get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
+  taskIntentAssets: (taskId: string) => get<{ assets: T.IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
+  companies: () => get<T.Company[]>("/companies").then(arr),
+  createCompany: (name: string, scope: T.CompanyScopeRule[]) => post<{ id: number; created: boolean; scope_added?: number; scope_invalid?: number; scope_errors?: string[] }>("/companies", { name, scope }),
+  addCompanyScope: (id: number, scope: T.CompanyScopeRule[], reason = "") => post<T.CompanyScopeMutation>(`/companies/${id}/scope`, { scope, reason }),
+  updateCompanyScope: (id: number, scope: T.CompanyScopeRule[], reason = "") => post<T.CompanyScopeMutation>(`/companies/${id}/scope`, { scope, reason, reset: true }),
+  deleteCompany: (id: number, deleteAssets = false) => del<{ deleted: number; assets_deleted: number }>(`/companies/${id}`, { delete_assets: deleteAssets }),
 
-  // ---- companies (company + asset scope; the single source of ownership) ----
-  companies: () => get<Company[]>("/companies").then(arr),
-  createCompany: (name: string, scope: CompanyScopeRule[]) =>
-    post<{ id: number; created: boolean; scope_added?: number; scope_invalid?: number; scope_errors?: string[] }>(
-      "/companies",
-      {
-        name,
-        scope,
-      },
-    ),
-  addCompanyScope: (id: number, scope: CompanyScopeRule[], reason = "") =>
-    post<CompanyScopeMutation>(`/companies/${id}/scope`, {
-      scope,
-      reason,
-    }),
-  updateCompanyScope: (id: number, scope: CompanyScopeRule[], reason = "") =>
-    post<CompanyScopeMutation>(`/companies/${id}/scope`, {
-      scope,
-      reason,
-      reset: true,
-    }),
-  deleteCompany: (id: number, deleteAssets = false) =>
-    http<{ deleted: number; assets_deleted: number }>(`/companies/${id}`, {
-      method: "DELETE",
-      body: JSON.stringify({ delete_assets: deleteAssets }),
-    }),
-
-  // ---- exploration (per task) ----
-  frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
-  findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
-  findingsPage: (q: FindingQuery) => {
-    const p = findingFilterParams(q);
-    p.set("page", String(q.page));
-    p.set("limit", String(q.pageSize));
-    return get<FindingsPage>(`/exploration/findings?${p.toString()}`);
-  },
-  findingGroups: (q: FindingQuery) => {
-    const p = findingFilterParams(q);
-    p.set("page", String(q.page));
-    p.set("limit", String(q.pageSize));
-    return get<FindingGroupsPage>(`/exploration/findings/groups?${p.toString()}`);
-  },
-  // findingAssetTree fetches the left-side tree of the "by asset" view: only assets with
-  // findings and their ancestors, nodes carrying subtree aggregate counts. Not paginated — the tree is a navigation structure, fetched in one go.
-  findingAssetTree: (q: Omit<FindingQuery, "page" | "pageSize">) =>
-    get<FindingAssetTree>(`/exploration/findings/asset-tree?${findingFilterParams(q).toString()}`),
-  findingStats: () => get<FindingStats>("/exploration/findings/stats"),
-  // exportFindings triggers the findings page export and downloads the file. scope=selected
-  // sends ids (a finding_id list); scope=filtered sends the current filters (the FindingQuery filter fields); scope=all ignores filters.
-  exportFindings: async (opts: {
-    format: "md-single" | "md-zip" | "csv" | "json";
-    scope: "filtered" | "all" | "selected";
-    filters?: Omit<FindingQuery, "page" | "pageSize">;
-    ids?: string[];
-  }) => {
+  // ---- exploration & findings ----
+  findings: (task?: string) => get<T.Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
+  findingsPage: (q: T.FindingQuery) => { const p = findingFilterParams(q); p.set("page", String(q.page)); p.set("limit", String(q.pageSize)); return get<T.FindingsPage>(`/exploration/findings?${p}`); },
+  findingGroups: (q: T.FindingQuery) => { const p = findingFilterParams(q); p.set("page", String(q.page)); p.set("limit", String(q.pageSize)); return get<T.FindingGroupsPage>(`/exploration/findings/groups?${p}`); },
+  findingAssetTree: (q: Omit<T.FindingQuery, "page" | "pageSize">) => get<T.FindingAssetTree>(`/exploration/findings/asset-tree?${findingFilterParams(q)}`),
+  findingStats: () => get<T.FindingStats>("/exploration/findings/stats"),
+  exportFindings: async (opts: { format: "md-single" | "md-zip" | "csv" | "json"; scope: "filtered" | "all" | "selected"; filters?: Omit<T.FindingQuery, "page" | "pageSize">; ids?: string[] }) => {
+    if (MOCK) {
+      const ext = opts.format === "json" ? "json" : opts.format === "csv" ? "csv" : opts.format === "md-zip" ? "zip" : "md";
+      const mime = opts.format === "json" ? "application/json" : opts.format === "csv" ? "text/csv" : "text/plain";
+      downloadBlob(new Blob([`(demo) Mock findings export (${opts.format}, ${opts.scope}).`], { type: mime }), `findings-export.${ext}`);
+      return;
+    }
     const p = new URLSearchParams({ format: opts.format, scope: opts.scope });
-    if (opts.scope === "selected") {
-      p.set("ids", (opts.ids ?? []).join(","));
-    } else if (opts.scope === "filtered" && opts.filters) {
-      for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
-    }
-    const token = getToken();
-    const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    if (opts.scope === "selected") p.set("ids", (opts.ids ?? []).join(","));
+    else if (opts.scope === "filtered" && opts.filters) for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
+    const r = await rawFetch(`/api/exploration/findings/export?${p}`);
     if (!r.ok) throw new Error(t("Export failed: {error}", { error: r.status }));
-    const blob = await r.blob();
-    // Prefer the backend's Content-Disposition for the filename; fall back to a default name.
-    const disp = r.headers.get("Content-Disposition") ?? "";
-    const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
-    downloadBlob(blob, filename);
+    const m = (r.headers.get("Content-Disposition") ?? "").match(/filename="?([^"]+)"?/);
+    downloadBlob(await r.blob(), m?.[1] ?? "findings-export");
   },
-  getFinding: (id: string, contextTaskId?: string) =>
-    get<Finding>(
-      `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
-    ),
-  findingTraffic: (id: string, contextTask?: string) =>
-    get<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-    ),
-  bindFindingTraffic: (id: string, traffic_refs: TrafficEvidenceRef[], contextTask?: string) =>
-    post<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { traffic_refs },
-    ),
-  editFindingTraffic: (
-    id: string,
-    bindingId: string,
-    version: number,
-    fields: { role: TrafficEvidenceRole; note: string },
-    contextTask?: string,
-  ) =>
-    patch<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { version, ...fields },
-    ),
-  removeFindingTraffic: (id: string, bindingId: string, version: number, contextTask?: string) =>
-    del<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { version },
-    ),
-  orderFindingTraffic: (id: string, binding_ids: string[], version: number, contextTask?: string) =>
-    http<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/order${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { method: "PUT", body: JSON.stringify({ binding_ids, version }) },
-    ),
-  findingTrafficDetail: (id: string, bindingId: string, contextTask?: string) =>
-    get<FindingTrafficDetail>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
-    ),
-  findingTrafficBody: (
-    id: string,
-    bindingId: string,
-    side: "request" | "response",
-    offset: number,
-    contextTask?: string,
-  ) =>
-    get<EvidenceBodyPreview>(
-      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&offset=${offset}${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-    ),
-  downloadFindingTrafficBody: async (
-    id: string,
-    bindingId: string,
-    side: "request" | "response",
-    contextTask?: string,
-  ) => {
-    const token = getToken();
-    const response = await fetch(
-      `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
-    );
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: t("Download failed") }));
-      throw new Error(error.error ?? t("Download failed"));
+  getFinding: (id: string, contextTaskId?: string) => get<T.Finding>(`/exploration/findings/${id}${ctxQ(contextTaskId)}`),
+  findingTraffic: (id: string, contextTask?: string) => get<T.FindingTraffic>(`/exploration/findings/${id}/traffic${ctxQ(contextTask)}`),
+  bindFindingTraffic: (id: string, traffic_refs: T.TrafficEvidenceRef[], contextTask?: string) => post<T.FindingTraffic>(`/exploration/findings/${id}/traffic${ctxQ(contextTask)}`, { traffic_refs }),
+  editFindingTraffic: (id: string, bindingId: string, version: number, fields: { role: T.TrafficEvidenceRole; note: string }, contextTask?: string) => patch<T.FindingTraffic>(`/exploration/findings/${id}/traffic/${bindingId}${ctxQ(contextTask)}`, { version, ...fields }),
+  removeFindingTraffic: (id: string, bindingId: string, version: number, contextTask?: string) => del<T.FindingTraffic>(`/exploration/findings/${id}/traffic/${bindingId}${ctxQ(contextTask)}`, { version }),
+  orderFindingTraffic: (id: string, binding_ids: string[], version: number, contextTask?: string) => put<T.FindingTraffic>(`/exploration/findings/${id}/traffic/order${ctxQ(contextTask)}`, { binding_ids, version }),
+  findingTrafficDetail: (id: string, bindingId: string, contextTask?: string) => get<T.FindingTrafficDetail>(`/exploration/findings/${id}/traffic/${bindingId}${ctxQ(contextTask)}`),
+  findingTrafficBody: (id: string, bindingId: string, side: "request" | "response", offset: number, contextTask?: string) => get<T.EvidenceBodyPreview>(`/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&offset=${offset}${ctxQ(contextTask, "&")}`),
+  downloadFindingTrafficBody: async (id: string, bindingId: string, side: "request" | "response", contextTask?: string) => {
+    if (MOCK) {
+      downloadBlob(new Blob([`(demo) Sample ${side} body for ${bindingId}.`], { type: "application/octet-stream" }), `evidence-${bindingId}-${side}.bin`);
+      return;
     }
-    const blob = await response.blob();
-    downloadBlob(blob, `evidence-${bindingId}-${side}.bin`);
+    const r = await rawFetch(`/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${ctxQ(contextTask, "&")}`);
+    if (!r.ok) { const e = await r.json().catch(() => ({ error: t("Download failed") })); throw new Error(e.error ?? t("Download failed")); }
+    downloadBlob(await r.blob(), `evidence-${bindingId}-${side}.bin`);
   },
-  // Vulnerability lineage: the subgraph (nodes + edges) from the vulnerability node back to the task's initial node.
-  findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
-  setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
-  exportFindingPlaybook: (id: string, body: ExportFindingPlaybookOptions = {}) =>
-    post<ExportFindingPlaybookResult>(`/exploration/findings/${id}/export-playbook`, body),
-  deleteFindingPlaybook: (id: string) =>
-    del<{ ok: boolean; deleted: boolean; doc_id?: number }>(`/exploration/findings/${id}/export-playbook`),
-  bulkExportFindingPlaybooks: (ids: string[], force = false) =>
-    post<BulkExportPlaybooksResult>("/exploration/findings/bulk-export-playbooks", { ids: ids.map(Number), force }),
-  setFindingReportState: (id: string, report_state: FindingReportState) =>
-    patch<Finding>(`/exploration/findings/${id}`, { report_state }),
-  // Bulk triage: one transaction server-side, with a per-id result. Unknown ids
-  // come back as found=false instead of failing the whole batch.
-  bulkSetFindingStatus: (ids: string[], status: FindingStatus) =>
-    post<{ updated: number; missing: number; results: { id: number; found: boolean; changed: boolean }[] }>(
-      "/exploration/findings/bulk-status",
-      { ids: ids.map(Number), status },
-    ),
-  bulkSetFindingReportState: (ids: string[], report_state: FindingReportState) =>
-    post<{ updated: number; missing: number; results: { id: number; found: boolean; changed: boolean }[] }>(
-      "/exploration/findings/bulk-report-state",
-      { ids: ids.map(Number), report_state },
-    ),
-  setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
-  // Save a vulnerability's name/class/severity in one call (inline edit in the findings list); only present fields are sent.
-  updateFinding: (
-    id: string,
-    fields: {
-      name?: string;
-      vulnclass?: string;
-      severity?: Severity;
-      status?: FindingStatus;
-      report_state?: FindingReportState;
-      verification_status?: VerificationStatus;
-      poe_level?: number;
-      verification_note?: string;
-    },
-  ) => patch<Finding>(`/exploration/findings/${id}`, fields),
-  verifyFinding: (id: string, mode: "oracle" | "full" = "oracle") =>
-    post<FindingVerifyResult>(`/exploration/findings/${encodeURIComponent(id)}/verify`, { mode }),
-  bulkVerifyFindings: (ids: string[], mode: "oracle" | "full" = "oracle") =>
-    post<BulkVerifyResult>("/exploration/findings/bulk-verify", { ids: ids.map(Number), mode }),
-  // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
+  findingLineage: (id: string) => get<{ nodes: T.TaskNode[]; edges: T.Edge[] }>(`/exploration/findings/${id}/lineage`),
+  setFindingStatus: (id: string, status: T.FindingStatus) => patch<T.Finding>(`/exploration/findings/${id}`, { status }),
+  exportFindingPlaybook: (id: string, body: T.ExportFindingPlaybookOptions = {}) => post<T.ExportFindingPlaybookResult>(`/exploration/findings/${id}/export-playbook`, body),
+  deleteFindingPlaybook: (id: string) => del<{ ok: boolean; deleted: boolean; doc_id?: number }>(`/exploration/findings/${id}/export-playbook`),
+  bulkExportFindingPlaybooks: (ids: string[], force = false) => post<T.BulkExportPlaybooksResult>("/exploration/findings/bulk-export-playbooks", { ids: ids.map(Number), force }),
+  setFindingReportState: (id: string, report_state: T.FindingReportState) => patch<T.Finding>(`/exploration/findings/${id}`, { report_state }),
+  bulkSetFindingStatus: (ids: string[], status: T.FindingStatus) => post<{ updated: number; missing: number; results: { id: number; found: boolean; changed: boolean }[] }>("/exploration/findings/bulk-status", { ids: ids.map(Number), status }),
+  bulkSetFindingReportState: (ids: string[], report_state: T.FindingReportState) => post<{ updated: number; missing: number; results: { id: number; found: boolean; changed: boolean }[] }>("/exploration/findings/bulk-report-state", { ids: ids.map(Number), report_state }),
+  setFindingSeverity: (id: string, severity: T.Severity) => patch<T.Finding>(`/exploration/findings/${id}`, { severity }),
+  updateFinding: (id: string, fields: { name?: string; vulnclass?: string; severity?: T.Severity; status?: T.FindingStatus; report_state?: T.FindingReportState; verification_status?: T.VerificationStatus; poe_level?: number; verification_note?: string }) => patch<T.Finding>(`/exploration/findings/${id}`, fields),
+  verifyFinding: (id: string, mode: "oracle" | "full" = "oracle") => post<T.FindingVerifyResult>(`/exploration/findings/${enc(id)}/verify`, { mode }),
+  bulkVerifyFindings: (ids: string[], mode: "oracle" | "full" = "oracle") => post<T.BulkVerifyResult>("/exploration/findings/bulk-verify", { ids: ids.map(Number), mode }),
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
-  findingRetests: (id: string) =>
-    get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
-      arr(r.retests),
-    ),
-  activeFindingRetests: () =>
-    get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
-  startFindingRetest: (id: string, notes: string) =>
-    post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
-      notes,
-    }),
-  deepenFinding: (id: string, description: string) =>
-    post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
-  intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
-  tokenStats: (task?: string) =>
-    get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(
-      `/exploration/tokens${tq(task)}`,
-    ).then((r) => ({
-      workers: arr(r.workers),
-      sessions: arr(r.sessions),
-      total: r.total,
+  findingRetests: (id: string) => get<{ retests: T.FindingRetest[] }>(`/exploration/findings/${enc(id)}/retests`).then((r) => arr(r.retests)),
+  activeFindingRetests: () => get<{ retests: T.ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
+  startFindingRetest: (id: string, notes: string) => post<{ retest: T.FindingRetest; created: boolean }>(`/exploration/findings/${enc(id)}/retests`, { notes }),
+  deepenFinding: (id: string, description: string) => post<T.FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+  intents: (task?: string) => get<T.TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
+  tokenStats: (task?: string) => get<{ workers: T.TokenUsage[]; sessions: T.SessionTokenUsage[]; total: T.TokenTotal }>(`/exploration/tokens${tq(task)}`).then((r) => ({ workers: arr(r.workers), sessions: arr(r.sessions), total: r.total })),
+  explorationGraph: (task?: string) => get<{ nodes: T.TaskNode[]; edges: T.Edge[] }>(`/exploration/graph${tq(task)}`),
+  explorationNodes: (task: string, q: T.ExplorationNodeQuery = {}) =>
+    get<T.ExplorationNodePage>(`/exploration/nodes${qs({ task, page: q.page ?? 1, size: q.size ?? 20, kind: q.kinds?.join(","), state: q.states?.join(","), q: q.q?.trim(), order: q.order === "asc" ? "asc" : undefined })}`).then((r) => ({
+      items: arr(r.items), total: r.total ?? 0, page: r.page ?? 1, size: r.size ?? q.size ?? 20, edges: arr(r.edges), refs: r.refs ?? {}, assets: r.assets ?? {},
     })),
-  tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
-  conversationTokens: () =>
-    get<ConvTokenSummary[]>("/tokens/conversations")
-      .then(arr)
-      .catch(() => [] as ConvTokenSummary[]),
-  explorationGraph: (task?: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/graph${tq(task)}`),
-  // Broadcast board: exploration nodes paginated by creation order on the server (newest first by default).
-  explorationNodes: (task: string, query: ExplorationNodeQuery = {}) => {
-    const q = new URLSearchParams();
-    if (task) q.set("task", task);
-    q.set("page", String(query.page ?? 1));
-    q.set("size", String(query.size ?? 20));
-    if (query.kinds?.length) q.set("kind", query.kinds.join(","));
-    if (query.states?.length) q.set("state", query.states.join(","));
-    if (query.q?.trim()) q.set("q", query.q.trim());
-    if (query.order === "asc") q.set("order", "asc");
-    return get<ExplorationNodePage>(`/exploration/nodes?${q.toString()}`).then((r) => ({
-      items: arr(r.items),
-      total: r.total ?? 0,
-      page: r.page ?? 1,
-      size: r.size ?? query.size ?? 20,
-      edges: arr(r.edges),
-      refs: r.refs ?? {},
-      assets: r.assets ?? {},
-    }));
-  },
-  activity: (task?: string, opts?: { intent?: string; since?: number; limit?: number }) => {
-    const q = new URLSearchParams();
-    if (task) q.set("task", task);
-    if (opts?.intent) q.set("intent", opts.intent);
-    if (opts?.since) q.set("since", String(opts.since));
-    if (opts?.limit) q.set("limit", String(opts.limit));
-    return get<{ items: Activity[]; cursor: number }>(`/exploration/activity?${q.toString()}`).then((r) => ({
-      items: arr(r.items),
-      cursor: r.cursor ?? 0,
-    }));
-  },
+  activity: (task?: string, opts?: { intent?: string; since?: number; limit?: number }) =>
+    get<{ items: T.Activity[]; cursor: number }>(`/exploration/activity${qs({ task, intent: opts?.intent, since: opts?.since || undefined, limit: opts?.limit || undefined })}`).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0 })),
   activityDetail: (id: number, task?: string) => get<{ detail: string }>(`/exploration/activity/${id}${tq(task)}`),
-  // Reverse-paginated session history. session = "main" | "plan" | "system" | "intent:<id>".
-  // before=0 → latest page; before=<id> → the older page ending before that id.
-  // snapshotCursor is the TASK-level max id at query time — open the task SSE at
-  // since=snapshotCursor so history (id≤cursor) and the live tail (id>cursor) meet
-  // gap-free. hasMore = still-older steps exist (drives scroll-up loading).
-  activityHistory: (task: string, session: string, before = 0, limit = 200, signal?: AbortSignal) => {
-    const q = new URLSearchParams({ session, limit: String(limit) });
-    if (task) q.set("task", task);
-    if (before > 0) q.set("before", String(before));
-    return http<{ items: Activity[]; snapshot_cursor: number; earliest_cursor: number; has_more: boolean }>(
-      `/exploration/activity/history?${q.toString()}`,
-      signal ? { signal } : undefined,
-    ).then((r) => ({
-      items: arr(r.items),
-      snapshotCursor: r.snapshot_cursor ?? 0,
-      earliestCursor: r.earliest_cursor ?? 0,
-      hasMore: !!r.has_more,
-    }));
-  },
-  // Paged worker (intent) session list — reaches past the legacy fixed 300 cap.
-  // before=0 → newest page; before=<id> → older page. has_more = older intents exist.
-  intentsPage: (task: string, before = 0, limit = 300) => {
-    const q = new URLSearchParams({ limit: String(limit) });
-    if (task) q.set("task", task);
-    q.set("before", String(before > 0 ? before : 0));
-    q.set("page", "1"); // marker so the backend returns the paged {items,has_more} shape
-    return get<{ items: TaskNode[]; has_more: boolean }>(`/exploration/intents?${q.toString()}`).then((r) => ({
-      items: arr(r.items),
-      hasMore: !!r.has_more,
-    }));
-  },
+  activityHistory: (task: string, session: string, before = 0, limit = 200, signal?: AbortSignal) =>
+    http<{ items: T.Activity[]; snapshot_cursor: number; earliest_cursor: number; has_more: boolean }>(`/exploration/activity/history${qs({ session, limit, task, before: before > 0 ? before : undefined })}`, signal ? { signal } : undefined).then((r) => ({
+      items: arr(r.items), snapshotCursor: r.snapshot_cursor ?? 0, earliestCursor: r.earliest_cursor ?? 0, hasMore: !!r.has_more,
+    })),
+  intentsPage: (task: string, before = 0, limit = 300) =>
+    get<{ items: T.TaskNode[]; has_more: boolean }>(`/exploration/intents${qs({ limit, task, before: before > 0 ? before : 0, page: 1 })}`).then((r) => ({ items: arr(r.items), hasMore: !!r.has_more })),
+  mainSessions: (task: string) => get<{ sessions: { seq: number; created_at: string }[]; current: number }>(`/exploration/main-sessions${tq(task)}`).then((r) => ({ sessions: arr(r.sessions), current: r.current ?? 0 })),
+  newMainSession: (task: string) => post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
 
-  // Main-agent conversation segments of a task. Each segment is a resettable session
-  // (clean transcript/context) over the same task; `current` is the writable one.
-  mainSessions: (task: string) =>
-    get<{ sessions: { seq: number; created_at: string }[]; current: number }>(
-      `/exploration/main-sessions${tq(task)}`,
-    ).then((r) => ({ sessions: arr(r.sessions), current: r.current ?? 0 })),
-  // Start a fresh main-agent session segment (does not touch the task's graph/assets/goal).
-  newMainSession: (task: string) =>
-    post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
-
-  // ---- traffic / audit / report / chat ----
-  audit: (task?: string) => get<Audit>(`/audit${tq(task)}`),
-  traffic: (
-    page = 0,
-    size = 100,
-    host = "",
-    method = "",
-    q = "",
-    opts: {
-      body?: string;
-      path?: string;
-      status?: string;
-      rewritten?: string;
-      respMin?: string;
-      respMax?: string;
-      sort?: string;
-      order?: string;
-    } = {},
-  ) =>
-    get<TrafficResp>(
-      `/traffic?page=${page}&size=${size}` +
-        (host ? `&host=${encodeURIComponent(host)}` : "") +
-        (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
-        (q ? `&q=${encodeURIComponent(q)}` : "") +
-        (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
-        (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
-        (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
-        (opts.rewritten && opts.rewritten !== "all" ? `&rewritten=${encodeURIComponent(opts.rewritten)}` : "") +
-        (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
-        (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
-        (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
-    ),
-  trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
-  // One page of a WebSocket/SSE exchange's messages, in order.
-  trafficStream: (id: string, offset = 0, limit = 50) =>
-    get<TrafficStreamPage>(`/traffic/stream?exchange=${encodeURIComponent(id)}&offset=${offset}&limit=${limit}`),
-  // Raw bytes of one stored blob (a full message payload or an oversized body).
-  // The JSON-only `get` cannot carry binary, hence the direct fetch.
+  // ---- traffic, audit, hooks ----
+  audit: (task?: string) => get<T.Audit | T.AuditEntry[]>(`/audit${tq(task)}`).then((r) => (Array.isArray(r) ? { entries: r } : r)),
+  traffic: (page = 0, size = 100, host = "", method = "", q = "", opts: { body?: string; path?: string; status?: string; rewritten?: string; respMin?: string; respMax?: string; sort?: string; order?: string } = {}) =>
+    get<T.TrafficResp>(`/traffic${qs({ page, size, ...trafficFilterParams({ host, method, q, ...opts }) })}`),
+  trafficExchange: (id: string) => get<T.TrafficDetail>(`/traffic/exchange?id=${enc(id)}`),
+  trafficStream: (id: string, offset = 0, limit = 50) => get<T.TrafficStreamPage>(`/traffic/stream?exchange=${enc(id)}&offset=${offset}&limit=${limit}`),
   trafficBlob: async (hash: string) => {
     if (MOCK) throw new Error(t("Blob download is not available in mock mode"));
-    const token = getToken();
-    const r = await fetch(`/api/traffic/blob?hash=${encodeURIComponent(hash)}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
+    const r = await rawFetch(`/api/traffic/blob?hash=${enc(hash)}`);
     if (!r.ok) throw new Error(t("Blob download failed: {error}", { error: r.status }));
     return new Uint8Array(await r.arrayBuffer());
   },
-  // Re-sends an edited request through the proxy (bypasses capture rewrite rules
-  // unless req.apply_rules is true). Errors carry the HTTP status (ApiError):
-  // 413 body too large, 502 proxy/upstream, 503 capture off, 504 timeout.
-  trafficReplay: async (req: TrafficReplayRequest) => {
+  trafficReplay: async (req: T.TrafficReplayRequest) => {
     if (MOCK) throw new Error(t("Replay is not available in mock mode"));
-    return post<TrafficReplayResult>(`/traffic/replay`, {
-      ...req,
-      apply_rules: Boolean(req.apply_rules),
-    });
+    return post<T.TrafficReplayResult>("/traffic/replay", { ...req, apply_rules: Boolean(req.apply_rules) });
   },
-  // Imports a raw HAR 1.2 JSON document into the traffic store.
-  trafficImportHAR: async (rawJSON: string): Promise<TrafficHARImportResult> => {
+  trafficImportHAR: async (rawJSON: string): Promise<T.TrafficHARImportResult> => {
     if (MOCK) throw new Error(t("HAR import is not available in mock mode"));
-    return http<TrafficHARImportResult>(`/traffic/import/har`, {
-      method: "POST",
-      body: rawJSON,
-    });
+    return http<T.TrafficHARImportResult>("/traffic/import/har", { method: "POST", body: rawJSON });
   },
-  // Exports filtered traffic as a HAR 1.2 file download and returns truncation metadata.
-  trafficExportHAR: async (
-    opts: {
-      host?: string;
-      method?: string;
-      q?: string;
-      body?: string;
-      path?: string;
-      status?: string;
-      rewritten?: string;
-      respMin?: string;
-      respMax?: string;
-    } = {},
-  ): Promise<TrafficHARExportMeta> => {
+  trafficExportHAR: async (opts: { host?: string; method?: string; q?: string; body?: string; path?: string; status?: string; rewritten?: string; respMin?: string; respMax?: string } = {}): Promise<T.TrafficHARExportMeta> => {
     if (MOCK) throw new Error(t("HAR export is not available in mock mode"));
-    const qs = new URLSearchParams();
-    if (opts.host) qs.set("host", opts.host);
-    if (opts.method && opts.method !== "all") qs.set("method", opts.method);
-    if (opts.q) qs.set("q", opts.q);
-    if (opts.body) qs.set("body", opts.body);
-    if (opts.path) qs.set("path", opts.path);
-    if (opts.status && opts.status !== "all") qs.set("status", opts.status);
-    if (opts.rewritten && opts.rewritten !== "all") qs.set("rewritten", opts.rewritten);
-    if (opts.respMin) qs.set("resp_min", opts.respMin);
-    if (opts.respMax) qs.set("resp_max", opts.respMax);
-    const suffix = qs.toString();
-    const token = getToken();
-    const r = await fetch(`/api/traffic/export/har${suffix ? `?${suffix}` : ""}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
-    if (r.status === 401) {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem("artex_token");
-        document.cookie = "artex_token=; path=/; max-age=0";
-        window.location.href = "/welcome";
-      }
-      throw new Error(t("Unauthorized"));
-    }
+    const r = await rawFetch(`/api/traffic/export/har${qs(trafficFilterParams(opts))}`);
     if (!r.ok) {
       let msg = String(r.status);
-      try {
-        const payload = (await r.json()) as { error?: unknown };
-        if (typeof payload.error === "string" && payload.error.trim()) msg = payload.error.trim();
-      } catch {
-        // Keep status fallback.
-      }
+      try { const p = (await r.json()) as { error?: unknown }; if (typeof p.error === "string" && p.error.trim()) msg = p.error.trim(); } catch {}
       throw new ApiError(t("HAR export failed: {error}", { error: msg }), r.status);
     }
-    const blob = await r.blob();
-    const exported = Number(r.headers.get("X-ARTEX-HAR-Exported") ?? "0") || 0;
-    const matched = Number(r.headers.get("X-ARTEX-HAR-Matched") ?? "0") || 0;
-    const truncated = r.headers.get("X-ARTEX-HAR-Truncated") === "true";
-    const truncatedReason = r.headers.get("X-ARTEX-HAR-Truncated-Reason") ?? undefined;
-    downloadBlob(blob, "artex-traffic.har");
-    return { exported, matched, truncated, truncatedReason };
+    downloadBlob(await r.blob(), "artex-traffic.har");
+    return {
+      exported: Number(r.headers.get("X-ARTEX-HAR-Exported") ?? "0") || 0,
+      matched: Number(r.headers.get("X-ARTEX-HAR-Matched") ?? "0") || 0,
+      truncated: r.headers.get("X-ARTEX-HAR-Truncated") === "true",
+      truncatedReason: r.headers.get("X-ARTEX-HAR-Truncated-Reason") ?? undefined,
+    };
   },
-  trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
-  trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
-  trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
-  // Purges every exchange and compacts the index; `reclaimed` is the bytes of
-  // index handed back to the filesystem. Evidence bound to findings is kept.
-  trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
-
-  // ---- capture-proxy constrained Go tampering hooks (P4.2, admin-only) ----
-  trafficHooks: () => get<TamperHooksListResp>(`/traffic/hooks`),
-  createTrafficHook: (body: TamperHookInput) => post<TamperHook>(`/traffic/hooks`, { ...body, enabled: false }),
-  updateTrafficHook: (id: number, body: TamperHookInput) => put<TamperHook>(`/traffic/hooks/${id}`, body),
+  trafficHosts: () => get<{ hosts: T.TrafficHost[] }>("/traffic/hosts"),
+  trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${enc(host)}`),
+  trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>("/traffic/hosts", { hosts }),
+  trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>("/traffic/all"),
+  trafficHooks: () => get<T.TamperHooksListResp>("/traffic/hooks"),
+  createTrafficHook: (body: T.TamperHookInput) => post<T.TamperHook>("/traffic/hooks", { ...body, enabled: false }),
+  updateTrafficHook: (id: number, body: T.TamperHookInput) => put<T.TamperHook>(`/traffic/hooks/${id}`, body),
   deleteTrafficHook: (id: number) => del<{ deleted: boolean }>(`/traffic/hooks/${id}`),
-  toggleTrafficHook: (id: number, enabled: boolean) => post<TamperHook>(`/traffic/hooks/${id}/toggle`, { enabled }),
-  trafficHookVersions: (id: number) => get<{ versions: TamperHookVersion[] }>(`/traffic/hooks/${id}/versions`),
-  rollbackTrafficHook: (id: number, version: number) => post<TamperHook>(`/traffic/hooks/${id}/rollback`, { version }),
-  dryRunTrafficHook: (body: TamperDryRunRequest) => post<TamperDryRunResult>(`/traffic/hooks/dry-run`, body),
+  toggleTrafficHook: (id: number, enabled: boolean) => post<T.TamperHook>(`/traffic/hooks/${id}/toggle`, { enabled }),
+  trafficHookVersions: (id: number) => get<{ versions: T.TamperHookVersion[] }>(`/traffic/hooks/${id}/versions`),
+  rollbackTrafficHook: (id: number, version: number) => post<T.TamperHook>(`/traffic/hooks/${id}/rollback`, { version }),
+  dryRunTrafficHook: (body: T.TamperDryRunRequest) => post<T.TamperDryRunResult>("/traffic/hooks/dry-run", body),
 
-  // ---- app settings (runtime toggles) ----
-  settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
-  noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
-  // Run a real "test" search with the given (or saved) config to verify it works.
-  testWebSearch: (patch: {
-    web_search_backend?: string;
-    web_search_proxy?: string;
-    brave_search_api_key?: string;
-    tavily_search_api_key?: string;
-    keenable_search_api_key?: string;
-  }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>(`/settings/web-search/test`, patch),
-
-  // ---- Vulnerability IM push ----
-  // Channels are multi-instance resources (several bots of the same kind, each with its own
-  // filter rules), so they form their own group instead of the flat settings key/value store.
-  notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
-  notifyChannels: () =>
-    get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
-  notifyCreateChannel: (payload: {
-    name: string;
-    kind: string;
-    enabled?: boolean;
-    mode?: string;
-    config: Record<string, unknown>;
-    filter?: NotificationFilter;
-    rate_per_min?: number;
-  }) => post<{ id: number }>(`/notify/channels`, payload),
-  // PATCH semantics: submit only the fields to change. Passing a masked config value back as-is means "keep the current value".
-  notifyUpdateChannel: (
-    id: number,
-    payload: {
-      name?: string;
-      kind?: string;
-      enabled?: boolean;
-      mode?: string;
-      config?: Record<string, unknown>;
-      filter?: NotificationFilter;
-      rate_per_min?: number;
-    },
-  ) => patch<{ id: number }>(`/notify/channels/${id}`, payload),
+  // ---- settings, notify, report, chat ----
+  settings: () => get<T.Settings>("/settings"),
+  setSettings: (body: Partial<T.Settings>) => put<T.Settings>("/settings", body),
+  noiseStatus: () => get<T.NoiseStatus>("/settings/noise"),
+  testWebSearch: (body: { web_search_backend?: string; web_search_proxy?: string; brave_search_api_key?: string; tavily_search_api_key?: string; keenable_search_api_key?: string }) =>
+    post<{ ok: boolean; error?: string; count?: number; backend?: string }>("/settings/web-search/test", body),
+  notifyMeta: () => get<T.NotificationMeta>("/notify/meta"),
+  notifyChannels: () => get<{ channels: T.NotificationChannel[] }>("/notify/channels").then((r) => arr(r.channels)),
+  notifyCreateChannel: (payload: { name: string; kind: string; enabled?: boolean; mode?: string; config: Record<string, unknown>; filter?: T.NotificationFilter; rate_per_min?: number }) => post<{ id: number }>("/notify/channels", payload),
+  notifyUpdateChannel: (id: number, payload: { name?: string; kind?: string; enabled?: boolean; mode?: string; config?: Record<string, unknown>; filter?: T.NotificationFilter; rate_per_min?: number }) => patch<{ id: number }>(`/notify/channels/${id}`, payload),
   notifyDeleteChannel: (id: number) => del<{ ok: boolean }>(`/notify/channels/${id}`),
-  // Send a test message synchronously; on failure the backend returns the channel's raw error for configuration troubleshooting.
   notifyTestChannel: (id: number) => post<{ ok: boolean; latency_ms: number }>(`/notify/channels/${id}/test`),
-  notifyDeliveries: (q: { channelId?: number; state?: string; page?: number; pageSize?: number } = {}) => {
-    const p = new URLSearchParams();
-    if (q.channelId) p.set("channel_id", String(q.channelId));
-    if (q.state) p.set("state", q.state);
-    p.set("page", String(q.page ?? 1));
-    p.set("page_size", String(q.pageSize ?? 50));
-    return get<{ deliveries: NotificationDelivery[]; total: number; page: number; page_size: number }>(
-      `/notify/deliveries?${p.toString()}`,
-    ).then((r) => ({ ...r, deliveries: arr(r.deliveries) }));
-  },
+  notifyDeliveries: (q: { channelId?: number; state?: string; page?: number; pageSize?: number } = {}) =>
+    get<{ deliveries: T.NotificationDelivery[]; total: number; page: number; page_size: number }>(`/notify/deliveries${qs({ channel_id: q.channelId, state: q.state, page: q.page ?? 1, page_size: q.pageSize ?? 50 })}`).then((r) => ({ ...r, deliveries: arr(r.deliveries) })),
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
-    const token = getToken();
-    const r = await fetch(`/api/report${tq(task)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const r = await rawFetch(`/api/report${tq(task)}`);
     if (!r.ok) throw new Error(t("Report failed: {error}", { error: r.status }));
     return r.text();
   },
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
-    http<{ items: ChatMention[]; next_cursor?: string }>(
-      `/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`,
-      { signal },
-    ),
-  chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
-    post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
+    http<{ items: ChatMention[]; next_cursor?: string }>(`/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`, { signal }),
+  fsComplete: (query: string, limit = 30, signal?: AbortSignal) => {
+    if (MOCK) return Promise.resolve({ enabled: false, items: [] } as T.FsCompleteResponse);
+    return http<T.FsCompleteResponse>(`/fs/complete?${new URLSearchParams({ q: query, limit: String(limit) })}`, { signal });
+  },
+  chat: (message: string, task?: string, attachments?: T.ChatAttachment[], seg?: number) => post<{ reply?: string; status?: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
-  // Option 1, file upload: lands in the session/task working directory uploads/, returning a relative path the agent can Read.
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
-    const totalSize = files.reduce((total, file) => total + file.size, 0);
-    if (totalSize > MAX_CHAT_UPLOAD_BYTES) {
-      throw new Error(t("Files exceed the 512 MiB upload limit (combined size)."));
-    }
-    if (MOCK)
-      return {
-        attachments: files.map((f) => ({
-          name: f.name,
-          path: `uploads/${f.name}`,
-          size: f.size,
-          abs: `/mock/${f.name}`,
-        })),
-      };
+    if (files.reduce((sum, f) => sum + f.size, 0) > MAX_CHAT_UPLOAD_BYTES) throw new Error(t("Files exceed the 512 MiB upload limit (combined size)."));
+    if (MOCK) return { attachments: files.map((f) => ({ name: f.name, path: `uploads/${f.name}`, size: f.size, abs: `/mock/${f.name}` })) };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
-      method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: fd,
-    });
+    const r = await rawFetch(`/api/chat/upload?scope=${scope}&id=${enc(id)}`, { method: "POST", body: fd });
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: `${r.status} ${await r.text()}` }));
-    return r.json() as Promise<{ attachments: ChatAttachment[] }>;
+    return r.json() as Promise<{ attachments: T.ChatAttachment[] }>;
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
-  gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
+  gc: (opts?: { force?: boolean; includeInactive?: boolean }) =>
+    post<T.StorageGCResult>(`/gc${qs({ force: opts?.force ? 1 : undefined, include_inactive: opts?.includeInactive ? 1 : undefined })}`, {}),
 
   // ---- LLM ----
-  getLLM: () =>
-    get<{
-      configured: boolean;
-      provider: string;
-      model: string;
-      base_url: string;
-      proxy?: string;
-      key_set: boolean;
-      rate_per_second?: number;
-      rate_per_minute?: number;
-      context_window_k?: number;
-      thinking_type?: string;
-      reasoning_effort?: string;
-    }>("/llm"),
-  setLLM: (
-    provider: string,
-    model: string,
-    base_url: string,
-    api_key: string,
-    rate_per_second = 0,
-    rate_per_minute = 0,
-    proxy = "",
-    context_window_k = 0,
-  ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
-  testLLM: (
-    provider: string,
-    model: string,
-    base_url: string,
-    api_key: string,
-    proxy = "",
-    thinking_type = "",
-    reasoning_effort = "",
-    profile_id?: number,
-    streaming = true, // test with the profile's real streaming mode so "streaming works, non-streaming does not" never leaks into conversations
-    session_header_key = "", // non-empty = the test request also carries this custom session header (value is a one-off session id)
-    user_agent = "", // non-empty = the test overrides the User-Agent header with this value
-    max_tokens_field?: string, // ""=max_tokens | "max_completion_tokens" (openai format only); omit to inherit stored profile value
-    thinking_budget?: number,
-    thinking_display?: string,
-  ) =>
-    // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
-    post<{
-      ok: boolean;
-      error?: string;
-      latency_ms?: number;
-      model?: string;
-      reply?: string;
-      suggested_fix?: { max_tokens_field?: string };
-    }>("/llm/test", {
-      provider,
-      model,
-      base_url,
-      proxy,
-      api_key,
-      thinking_type,
-      reasoning_effort,
-      profile_id,
-      streaming,
-      session_header_key,
-      user_agent,
+  testLLM: (provider: string, model: string, base_url: string, api_key: string, proxy = "", thinking_type = "", reasoning_effort = "", profile_id?: number, streaming = true, session_header_key = "", user_agent = "", max_tokens_field?: string, thinking_budget?: number, thinking_display?: string) =>
+    post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string; suggested_fix?: { max_tokens_field?: string } }>("/llm/test", {
+      provider, model, base_url, proxy, api_key, thinking_type, reasoning_effort, profile_id, streaming, session_header_key, user_agent,
       ...(max_tokens_field !== undefined ? { max_tokens_field } : {}),
       ...(thinking_budget !== undefined ? { thinking_budget } : {}),
       ...(thinking_display !== undefined ? { thinking_display } : {}),
     }),
-  llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
+  llmProfiles: () => get<{ profiles: T.LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
-    id?: number; // omit/0 = create; set = update that profile
-    source_profile_id?: number; // optional: reuse stored API key/proxy from an existing profile with the exact same endpoint
-    name: string;
-    format: string;
-    model: string;
-    base_url?: string;
-    proxy?: string;
-    api_key?: string; // blank on update keeps the existing key
-    rate_per_second?: number;
-    rate_per_minute?: number;
-    context_window_k?: number;
-    thinking_type?: string; // ""(not sent)|"disabled"|"enabled"|"adaptive"
-    thinking_budget?: number; // budget_tokens when thinking_type="enabled"; 0=default
-    thinking_display?: string; // ""(auto/summarized)|"summarized"|"omitted"
-    reasoning_effort?: string; // ""(not sent)|"low"|"medium"|"high"|"xhigh"|"max"
-    priority?: number; // pool order position; higher is used first
-    pool_exclude?: boolean; // true = not a failover target
-    streaming?: boolean; // true (default) = streaming | false = non-streaming
-    max_tokens?: number; // output cap per reply; 0 = not sent, the server default decides
-    max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
-    session_header_key?: string; // non-empty = send this HTTP header on every request, value = the current session id; "" = not sent
-    user_agent?: string; // non-empty = override the User-Agent header on every request; "" = keep the default UA
-    retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
+    id?: number; source_profile_id?: number; name: string; format: string; model: string; base_url?: string; proxy?: string; api_key?: string;
+    rate_per_second?: number; rate_per_minute?: number; context_window_k?: number; thinking_type?: string; thinking_budget?: number;
+    thinking_display?: string; reasoning_effort?: string; priority?: number; pool_exclude?: boolean; streaming?: boolean; max_tokens?: number;
+    max_tokens_field?: string; session_header_key?: string; user_agent?: string; retry?: T.LLMRetryOverride;
   }) => post<{ id: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
-  // The pool chain's actual order + each profile's breaker state.
-  llmPool: () => get<LLMPoolStatus>("/llm/pool"),
-  // Clear the breaker so the next call retries this profile immediately; no id = clear all.
-  resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
-  // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.
-  llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
-  saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
-  fetchLLMModels: (
-    provider: string,
-    base_url: string,
-    api_key: string,
-    proxy = "",
-    profile_id?: number,
-    opts?: { force?: boolean; include_all?: boolean },
-  ) =>
-    post<{
-      ok: boolean;
-      error?: string;
-      models?: string[];
-      model_details?: ModelDetail[];
-      filtered_count?: number;
-      cache_source?: string;
-    }>("/llm/models", {
-      provider,
-      base_url,
-      api_key,
-      proxy,
-      profile_id,
-      force: opts?.force ?? false,
-      include_all: opts?.include_all ?? false,
-    }),
-  lookupLLMModelSpec: (
-    provider: string,
-    model: string,
-    opts?: { base_url?: string; proxy?: string; api_key?: string; profile_id?: number },
-  ) =>
-    post<{ ok: boolean; found?: boolean; detail?: ModelDetail }>("/llm/model-spec", {
-      provider,
-      model,
-      base_url: opts?.base_url ?? "",
-      proxy: opts?.proxy ?? "",
-      api_key: opts?.api_key ?? "",
-      profile_id: opts?.profile_id,
-    }),
-  llmOAuthStatus: (opts?: { verify?: boolean; force?: boolean }) => {
-    const params = new URLSearchParams();
-    if (opts?.verify) params.set("verify", "1");
-    if (opts?.force) params.set("force", "1");
-    const qs = params.toString();
-    return get<{ providers: OAuthProviderStatus[]; ollama?: OllamaStatus }>(
-      `/llm/oauth/status${qs ? `?${qs}` : ""}`,
-    ).then((r) => ({ providers: arr(r.providers), ollama: r.ollama }));
-  },
-  startLLMOAuth: (provider: OAuthProviderId) =>
-    post<OAuthStartResult>("/llm/oauth/start", { provider }),
-  completeLLMOAuth: (provider: OAuthProviderId, input: string) =>
-    post<OAuthProviderStatus>("/llm/oauth/complete", { provider, input }),
-  logoutLLMOAuth: (provider: OAuthProviderId) =>
-    post<{ ok: boolean }>("/llm/oauth/logout", { provider }),
+  llmPool: () => get<T.LLMPoolStatus>("/llm/pool"),
+  resetLLMPool: (id?: string) => post<T.LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
+  llmRetryPolicy: () => get<T.LLMRetryPolicy>("/llm/retry-policy"),
+  saveLLMRetryPolicy: (p: T.LLMRetryPolicy) => post<T.LLMRetryPolicy>("/llm/retry-policy", p),
+  fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number, opts?: { force?: boolean; include_all?: boolean }) =>
+    post<{ ok: boolean; error?: string; models?: string[]; model_details?: T.ModelDetail[]; filtered_count?: number; cache_source?: string }>("/llm/models", { provider, base_url, api_key, proxy, profile_id, force: opts?.force ?? false, include_all: opts?.include_all ?? false }),
+  lookupLLMModelSpec: (provider: string, model: string, opts?: { base_url?: string; proxy?: string; api_key?: string; profile_id?: number }) =>
+    post<{ ok: boolean; found?: boolean; detail?: T.ModelDetail }>("/llm/model-spec", { provider, model, base_url: opts?.base_url ?? "", proxy: opts?.proxy ?? "", api_key: opts?.api_key ?? "", profile_id: opts?.profile_id }),
+  llmOAuthStatus: (opts?: { verify?: boolean; force?: boolean }) =>
+    get<{ providers: T.OAuthProviderStatus[]; ollama?: T.OllamaStatus }>(`/llm/oauth/status${qs({ verify: opts?.verify ? 1 : undefined, force: opts?.force ? 1 : undefined })}`).then((r) => ({ providers: arr(r.providers), ollama: r.ollama })),
+  startLLMOAuth: (provider: T.OAuthProviderId) => post<T.OAuthStartResult>("/llm/oauth/start", { provider }),
+  completeLLMOAuth: (provider: T.OAuthProviderId, input: string) => post<T.OAuthProviderStatus>("/llm/oauth/complete", { provider, input }),
+  logoutLLMOAuth: (provider: T.OAuthProviderId) => post<{ ok: boolean }>("/llm/oauth/logout", { provider }),
 
-  // ---- agents ----
-  agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
-  getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
-  createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
-  updateAgent: (key: string, name: string, description = "") =>
-    patch<{ ok: boolean }>(`/agents/${key}`, { name, description }),
+  // ---- agents & conversations ----
+  agents: () => get<{ agents: T.Agent[] }>("/agents").then((r) => arr(r.agents)),
+  getAgent: (key: string) => get<T.AgentDetail>(`/agents/${key}`),
+  createAgent: (key: string, name: string, description = "") => post<T.Agent>("/agents", { key, name, description }),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
-
-  // ---- conversations (chat page) ----
-  conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
-  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
-    post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
-  updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
-    patch<Conversation>(`/conversations/${id}`, input),
-  renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
-  pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
-  updateConversationProfile: (id: number, llm_profile_id: number | null) =>
-    patch<{ ok: boolean }>(`/conversations/${id}/profile`, { llm_profile_id }),
+  conversations: () => get<{ conversations: T.Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
+  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) => post<T.Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
+  renameConversation: (id: number, title: string) => patch<T.Conversation>(`/conversations/${id}`, { title }),
+  pinConversation: (id: number, pinned: boolean) => patch<T.Conversation>(`/conversations/${id}`, { pinned }),
+  updateConversationProfile: (id: number, llm_profile_id: number | null) => patch<{ ok: boolean }>(`/conversations/${id}/profile`, { llm_profile_id }),
   deleteConversation: (id: number) => del<{ deleted: number }>(`/conversations/${id}`),
-  deleteConversations: (ids: number[]) =>
-    post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
-  // Incremental tail: steps after `since` (id ASC) — live poll + post-send fetch.
-  conversationMessages: (id: number, since = 0) =>
-    get<{ items: Activity[]; cursor: number; running: boolean }>(`/conversations/${id}/messages?since=${since}`).then(
-      (r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running }),
-    ),
-  // Reverse pagination: the latest `limit` steps (before=0) or the page of older
-  // steps ending before id `before`. hasMore = still-older steps exist.
-  conversationHistory: (id: number, before = 0, limit = 200) => {
-    const q = new URLSearchParams({ limit: String(limit) });
-    if (before > 0) q.set("before", String(before));
-    return get<{ items: Activity[]; cursor: number; running: boolean; hasMore: boolean }>(
-      `/conversations/${id}/messages?${q.toString()}`,
-    ).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, hasMore: !!r.hasMore }));
-  },
-  conversationMsgDetail: (id: number, seq: number) =>
-    get<{ detail: string }>(`/conversations/${id}/messages/${seq}`).then((r) => r.detail ?? ""),
-  sendConversationMessage: (id: number, message: string, attachments?: ChatAttachment[]) =>
-    post<{ status: string }>(`/conversations/${id}/messages`, { message, attachments }),
+  deleteConversations: (ids: number[]) => post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
+  conversationMessages: (id: number, since = 0) => get<{ items: T.Activity[]; cursor: number; running: boolean }>(`/conversations/${id}/messages?since=${since}`).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running })),
+  conversationHistory: (id: number, before = 0, limit = 200) => get<{ items: T.Activity[]; cursor: number; running: boolean; hasMore: boolean }>(`/conversations/${id}/messages${qs({ limit, before: before > 0 ? before : undefined })}`).then((r) => ({ items: arr(r.items), cursor: r.cursor ?? 0, running: !!r.running, hasMore: !!r.hasMore })),
+  conversationMsgDetail: (id: number, seq: number) => get<{ detail: string }>(`/conversations/${id}/messages/${seq}`).then((r) => r.detail ?? ""),
+  sendConversationMessage: (id: number, message: string, attachments?: T.ChatAttachment[]) => post<{ status: string }>(`/conversations/${id}/messages`, { message, attachments }),
   stopConversation: (id: number) => post<{ status: string }>(`/conversations/${id}/stop`, {}),
-  saveAgentPrompt: (key: string, template: string, note = "") =>
-    put<{ version: number }>(`/agents/${key}/prompt`, { template, note }),
+  saveAgentPrompt: (key: string, template: string, note = "") => put<{ version: number }>(`/agents/${key}/prompt`, { template, note }),
   resetAgentPrompt: (key: string) => post<{ version: number }>(`/agents/${key}/prompt/reset`, {}),
-  // Wrap-up prompt (the settlement prompt for timeout/step exhaustion); an empty prompt
-  // clears the override and uses the built-in default; omitting max_turns leaves it untouched, passing 0 uses the built-in default turn count
-  saveAgentWrapup: (key: string, prompt: string, maxTurns?: number) =>
-    put<{ ok: boolean }>(`/agents/${key}/wrapup`, { prompt, max_turns: maxTurns }),
-  resetAgentWrapup: (key: string) =>
-    post<{ ok: boolean; wrapup_default: string; wrapup_max_turns_default: number }>(`/agents/${key}/wrapup/reset`, {}),
-  // Task-level timeout wrap-up prompt (worker/planner only); an empty prompt clears the override and uses the built-in default
-  saveAgentTaskTimeoutWrapup: (key: string, prompt: string, maxTurns?: number) =>
-    put<{ ok: boolean }>(`/agents/${key}/wrapup/task-timeout`, { prompt, max_turns: maxTurns }),
-  resetAgentTaskTimeoutWrapup: (key: string) =>
-    post<{ ok: boolean; task_timeout_wrapup_default: string; task_timeout_wrapup_max_turns_default: number }>(
-      `/agents/${key}/wrapup/task-timeout/reset`,
-      {},
-    ),
-  // P3 triggers (custom agents only)
-  agentTriggers: (key: string) =>
-    get<{ triggers: AgentTrigger[] }>(`/agents/${key}/triggers`).then((r) => arr(r.triggers)),
-  createTrigger: (key: string, t: Omit<AgentTrigger, "id" | "agent_key" | "last_fire">) =>
-    post<AgentTrigger>(`/agents/${key}/triggers`, t),
-  updateTrigger: (id: number, t: Omit<AgentTrigger, "id" | "agent_key" | "last_fire">) =>
-    patch<{ ok: boolean }>(`/triggers/${id}`, t),
+  saveAgentWrapup: (key: string, prompt: string, maxTurns?: number) => put<{ ok: boolean }>(`/agents/${key}/wrapup`, { prompt, max_turns: maxTurns }),
+  resetAgentWrapup: (key: string) => post<{ ok: boolean; wrapup_default: string; wrapup_max_turns_default: number }>(`/agents/${key}/wrapup/reset`, {}),
+  saveAgentTaskTimeoutWrapup: (key: string, prompt: string, maxTurns?: number) => put<{ ok: boolean }>(`/agents/${key}/wrapup/task-timeout`, { prompt, max_turns: maxTurns }),
+  resetAgentTaskTimeoutWrapup: (key: string) => post<{ ok: boolean; task_timeout_wrapup_default: string; task_timeout_wrapup_max_turns_default: number }>(`/agents/${key}/wrapup/task-timeout/reset`, {}),
+  agentTriggers: (key: string) => get<{ triggers: T.AgentTrigger[] }>(`/agents/${key}/triggers`).then((r) => arr(r.triggers)),
+  createTrigger: (key: string, body: Omit<T.AgentTrigger, "id" | "agent_key" | "last_fire">) => post<T.AgentTrigger>(`/agents/${key}/triggers`, body),
+  updateTrigger: (id: number, body: Omit<T.AgentTrigger, "id" | "agent_key" | "last_fire">) => patch<{ ok: boolean }>(`/triggers/${id}`, body),
   deleteTrigger: (id: number) => del<{ deleted: number }>(`/triggers/${id}`),
-  saveAgentConfig: (
-    key: string,
-    patch: {
-      llm_profile_id?: number | null; // number = bound; null = unbound (follow task/global); omitted = untouched
-      max_turns?: number;
-      run_seconds?: number;
-      web_search?: boolean;
-      interactive_shell?: boolean;
-      trigger_run_mode?: "serial" | "parallel";
-      trigger_merge_mode?: "by_task" | "all" | "none";
-      trigger_max_parallel?: number;
-    },
-  ) => put<{ ok: boolean }>(`/agents/${key}/config`, patch),
-  agentPromptVersions: (key: string) =>
-    get<{ versions: PromptVersion[] }>(`/agents/${key}/prompts`).then((r) => arr(r.versions)),
-  agentVariables: (key: string) =>
-    get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
-  previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
-    post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
-  setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
-    put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
+  saveAgentConfig: (key: string, body: { llm_profile_id?: number | null; max_turns?: number; run_seconds?: number; web_search?: boolean; interactive_shell?: boolean; trigger_run_mode?: "serial" | "parallel"; trigger_merge_mode?: "by_task" | "all" | "none"; trigger_max_parallel?: number }) => put<{ ok: boolean }>(`/agents/${key}/config`, body),
+  previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) => post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
+  setAgentVisibility: (key: string, mcp: number[], skill: string[]) => put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
 
-  // ---- tools (built-in tool catalog) ----
-  tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
-  saveTool: (key: string, patch: Pick<Tool, "description" | "schema" | "agents" | "enabled">) =>
-    put<{ ok: boolean }>(`/tools/${key}`, patch),
+  // ---- tools, mcp, sync, skills, visibility ----
+  tools: () => get<{ tools: T.Tool[] }>("/tools").then((r) => arr(r.tools)),
+  saveTool: (key: string, body: Pick<T.Tool, "description" | "schema" | "agents" | "enabled">) => put<{ ok: boolean }>(`/tools/${key}`, body),
   resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${key}/reset`, {}),
-  // custom tools
-  createCustomTool: (
-    t: Pick<Tool, "key" | "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
-  ) => post<{ key: string }>("/tools/custom", t),
-  updateCustomTool: (
-    key: string,
-    t: Pick<Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
-  ) => put<{ ok: boolean }>(`/tools/custom/${key}`, t),
+  createCustomTool: (body: Pick<T.Tool, "key" | "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">) => post<{ key: string }>("/tools/custom", body),
+  updateCustomTool: (key: string, body: Pick<T.Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">) => put<{ ok: boolean }>(`/tools/custom/${key}`, body),
   deleteCustomTool: (key: string) => del<{ deleted: string }>(`/tools/custom/${key}`),
-  testCustomTool: (body: { key?: string; kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>
-    post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
+  testCustomTool: (body: { key?: string; kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) => post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
   detectPython: () => post<{ python_interpreter: string }>("/settings/python/detect", {}),
-
-  // ---- mcp ----
-  mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
-  saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
+  mcpServers: () => get<{ servers: T.MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
+  saveMcpServer: (m: Partial<T.MCPServer>) => post<{ id: number }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
-  mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
-  refreshMcpServer: (id: number) => post<{ tools: MCPTool[]; runtime?: MCPRuntimeStatus }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
-  testMcpServer: (id: number) => post<MCPTestResult>(`/mcp/${id}/test`, {}),
-  resetMcpCircuit: (id: number) => post<{ ok: boolean; runtime?: MCPRuntimeStatus }>(`/mcp/${id}/reset-circuit`, {}),
-  callMcpTool: (id: number, tool_name: string, args: unknown) =>
-    post<MCPCallResult>(`/mcp/${id}/call`, { tool_name, arguments: args }),
-
-  // ---- asset sync (ScopeSentry data source) ----
-  ssStatus: () =>
-    get<{ exists: boolean; configured: boolean; enabled: boolean; reachable: boolean; url?: string; tools: string[] }>(
-      "/sync/scopesentry/status",
-    ),
-  ssDatasource: (body: { url?: string; api_key?: string }) =>
-    post<{ id: number; enabled: boolean }>("/sync/scopesentry/datasource", body),
-  ssProjects: (page = 1, size = 50, search = "") =>
-    get<{ projects: SSProject[]; tag: Record<string, number> }>(
-      `/sync/scopesentry/projects?page=${page}&size=${size}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
-    ).then((r) => ({ projects: arr(r.projects), tag: r.tag ?? {} })),
-  ssTasks: (page = 1, size = 50, search = "") =>
-    get<{ tasks: SSTask[] }>(
-      `/sync/scopesentry/tasks?page=${page}&size=${size}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
-    ).then((r) => arr(r.tasks)),
-  ssSync: (body: {
-    dimension: "project" | "task";
-    targets: string[];
-    asset_types: string[];
-    create_company?: boolean;
-    page_size?: number;
-  }) =>
-    post<{
-      synced: Record<string, number>;
-      companies: string[] | null;
-      warnings: string[] | null;
-      errors: string[] | null;
-    }>("/sync/scopesentry/sync", body),
-
-  // ---- skills (file system) ----
-  skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),
-  createSkill: (s: {
-    name: string;
-    description: string;
-    license?: string;
-    compatibility?: string;
-    mcps?: string[];
-    instructions?: string;
-  }) => post<{ name: string }>("/skills", s),
-  // uploadSkill installs a skill from a .zip (multipart). Surfaces the backend
-  // error text (e.g. already exists / missing SKILL.md) so the UI can show a precise message.
+  mcpTools: (id: number) => get<{ tools: T.MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
+  refreshMcpServer: (id: number) => post<{ tools: T.MCPTool[]; runtime?: T.MCPRuntimeStatus }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  testMcpServer: (id: number) => post<T.MCPTestResult>(`/mcp/${id}/test`, {}),
+  resetMcpCircuit: (id: number) => post<{ ok: boolean; runtime?: T.MCPRuntimeStatus }>(`/mcp/${id}/reset-circuit`, {}),
+  callMcpTool: (id: number, tool_name: string, args: unknown) => post<T.MCPCallResult>(`/mcp/${id}/call`, { tool_name, arguments: args }),
+  ssStatus: () => get<{ exists: boolean; configured: boolean; enabled: boolean; reachable: boolean; url?: string; tools: string[] }>("/sync/scopesentry/status"),
+  ssDatasource: (body: { url?: string; api_key?: string }) => post<{ id: number; enabled: boolean }>("/sync/scopesentry/datasource", body),
+  ssProjects: (page = 1, size = 50, search = "") => get<{ projects: T.SSProject[]; tag: Record<string, number> }>(`/sync/scopesentry/projects${qs({ page, size, search })}`).then((r) => ({ projects: arr(r.projects), tag: r.tag ?? {} })),
+  ssTasks: (page = 1, size = 50, search = "") => get<{ tasks: T.SSTask[] }>(`/sync/scopesentry/tasks${qs({ page, size, search })}`).then((r) => arr(r.tasks)),
+  ssSync: (body: { dimension: "project" | "task"; targets: string[]; asset_types: string[]; create_company?: boolean; page_size?: number }) => post<{ synced: Record<string, number>; companies: string[] | null; warnings: string[] | null; errors: string[] | null }>("/sync/scopesentry/sync", body),
+  skills: () => get<{ skills: T.SkillItem[] }>("/skills").then((r) => arr(r.skills)),
+  createSkill: (s: { name: string; description: string; license?: string; compatibility?: string; mcps?: string[]; instructions?: string }) => post<{ name: string }>("/skills", s),
   uploadSkill: async (file: File, overwrite = false): Promise<{ name: string; files: number }> => {
     if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
-    const fd = new FormData();
-    fd.append("file", file);
-    const token = getToken();
-    const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
-      method: "POST",
-      body: fd,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const fd = new FormData(); fd.append("file", file);
+    const r = await rawFetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, { method: "POST", body: fd });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(body?.error || t("Upload failed ({status})", { status: r.status }));
     return body;
   },
   deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
-  updateSkillMeta: (
-    name: string,
-    meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
-  ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
+  updateSkillMeta: (name: string, meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string }) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
   createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
-  readSkillFile: (name: string, file: string) =>
-    get<{ content: string; file: string }>(
-      `/skills/${encodeURIComponent(name)}/files/${encodePathSegments(file)}`,
-    ).then((r) => r.content),
-  writeSkillFile: (name: string, file: string, content: string) =>
-    put<{ ok: boolean }>(`/skills/${encodeURIComponent(name)}/files/${encodePathSegments(file)}`, { content }),
-  deleteSkillPath: (skill: string, path: string) =>
-    del<{ deleted: string }>(`/skills/${encodeURIComponent(skill)}/files/${encodePathSegments(path)}`),
-  skillUsage: (name: string, limit = 50) =>
-    get<{ calls: SkillCall[] }>(`/skills/${name}/usage?limit=${limit}`).then((r) => arr(r.calls)),
-  missingSkills: (limit = 20) =>
-    get<{ missing: MissingSkill[] }>(`/skills/missing?limit=${limit}`).then((r) => arr(r.missing)),
-
-  // ---- visibility (MCP resource side) ---- (agent ids are strings per spec)
-  resourceVisibility: (kind: string, id: number) =>
-    get<{ agents: string[] }>(`/visibility/${kind}/${id}`).then((r) => arr(r.agents)),
-  toggleVisibility: (agentId: string, kind: string, resourceId: number, visible: boolean) =>
-    post<{ ok: boolean }>("/visibility/toggle", { agent_id: agentId, kind, resource_id: resourceId, visible }),
-
-  // ---- visibility (Skill, by name) ----
+  readSkillFile: (name: string, file: string) => get<{ content: string; file: string }>(`/skills/${enc(name)}/files/${encodePathSegments(file)}`).then((r) => r.content),
+  writeSkillFile: (name: string, file: string, content: string) => put<{ ok: boolean }>(`/skills/${enc(name)}/files/${encodePathSegments(file)}`, { content }),
+  deleteSkillPath: (skill: string, path: string) => del<{ deleted: string }>(`/skills/${enc(skill)}/files/${encodePathSegments(path)}`),
+  skillUsage: (name: string, limit = 50) => get<{ calls: T.SkillCall[] }>(`/skills/${name}/usage?limit=${limit}`).then((r) => arr(r.calls)),
+  missingSkills: (limit = 20) => get<{ missing: T.MissingSkill[] }>(`/skills/missing?limit=${limit}`).then((r) => arr(r.missing)),
+  resourceVisibility: (kind: string, id: number) => get<{ agents: string[] }>(`/visibility/${kind}/${id}`).then((r) => arr(r.agents)),
+  toggleVisibility: (agentId: string, kind: string, resourceId: number, visible: boolean) => post<{ ok: boolean }>("/visibility/toggle", { agent_id: agentId, kind, resource_id: resourceId, visible }),
   skillVisibility: (name: string) => get<{ agents: string[] }>(`/visibility/skill/${name}`).then((r) => arr(r.agents)),
-  toggleSkillVisibility: (agentId: string, skillName: string, visible: boolean) =>
-    post<{ ok: boolean }>("/visibility/skill/toggle", { agent_id: agentId, skill_name: skillName, visible }),
+  toggleSkillVisibility: (agentId: string, skillName: string, visible: boolean) => post<{ ok: boolean }>("/visibility/skill/toggle", { agent_id: agentId, skill_name: skillName, visible }),
 
-  // ---- intercept rules ----
-  interceptRules: () => get<{ rules: InterceptRule[] }>("/intercept/rules").then((r) => arr(r.rules)),
-  createInterceptRule: (rule: Omit<InterceptRule, "id" | "created_at" | "updated_at">) =>
-    post<InterceptRule>("/intercept/rules", rule),
-  updateInterceptRule: (id: number, rule: Omit<InterceptRule, "id" | "created_at" | "updated_at">) =>
-    put<InterceptRule>(`/intercept/rules/${id}`, rule),
+  // ---- intercept ----
+  interceptRules: () => get<{ rules: T.InterceptRule[] }>("/intercept/rules").then((r) => arr(r.rules)),
+  createInterceptRule: (rule: Omit<T.InterceptRule, "id" | "created_at" | "updated_at">) => post<T.InterceptRule>("/intercept/rules", rule),
+  updateInterceptRule: (id: number, rule: Omit<T.InterceptRule, "id" | "created_at" | "updated_at">) => put<T.InterceptRule>(`/intercept/rules/${id}`, rule),
   deleteInterceptRule: (id: number) => del<{ deleted: number }>(`/intercept/rules/${id}`),
-  toggleInterceptRule: (id: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, { enabled }),
-
-  // ---- asset intercept rules (asset interception: global blocklist) ----
-  assetInterceptRules: () => get<{ rules: AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
-  createAssetInterceptRule: (rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
-    post<AssetInterceptRule>("/asset-intercept/rules", rule),
-  updateAssetInterceptRule: (id: number, rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
-    put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
+  toggleInterceptRule: (id: number, enabled: boolean) => post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, { enabled }),
+  assetInterceptRules: () => get<{ rules: T.AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
+  createAssetInterceptRule: (rule: Pick<T.AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) => post<T.AssetInterceptRule>("/asset-intercept/rules", rule),
+  updateAssetInterceptRule: (id: number, rule: Pick<T.AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) => put<T.AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
   deleteAssetInterceptRule: (id: number) => del<{ deleted: number }>(`/asset-intercept/rules/${id}`),
-  toggleAssetInterceptRule: (id: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
+  toggleAssetInterceptRule: (id: number, enabled: boolean) => post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
+  interceptPending: () => get<{ pending: T.InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  interceptGetOne: (id: number) => get<T.InterceptPending>(`/intercept/pending/${id}`),
+  interceptDecide: (id: number, decision: "allowed" | "denied") => post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied") => post<T.InterceptBatchDecideResult>("/intercept/pending/batch-decide", { ids, decision }),
+  interceptAlwaysAllow: (id: number) => post<{ rule: T.InterceptRule; created: boolean }>(`/intercept/pending/${id}/always-allow`),
+  interceptExecution: (id: number, conversationId?: number) => get<T.InterceptExecution>(`/intercept/history/${id}/execution${qs({ conversation: conversationId })}`),
+  interceptDetail: (id: number) => get<T.InterceptDetail>(`/intercept/history/${id}`),
+  interceptHistoryPage: (page = 1, size = 20, filter: T.InterceptApprovalFilter = {}) => get<{ items: T.InterceptApprovalRow[]; total?: number }>(`/intercept/history?${interceptPageQuery(page, size, filter)}`).then((r) => ({ items: arr(r.items), total: r.total ?? r.items?.length ?? 0 })),
+  interceptTask: (taskId: string) => get<{ items: T.InterceptApprovalRow[] }>(`/intercept/task/${taskId}`).then((r) => arr(r.items)),
+  interceptTaskPage: (taskId: string, page = 1, size = 20, filter: T.InterceptApprovalFilter = {}) => get<{ items: T.InterceptApprovalRow[]; total?: number }>(`/intercept/task/${enc(taskId)}?${interceptPageQuery(page, size, filter)}`).then((r) => ({ items: arr(r.items), total: r.total ?? r.items?.length ?? 0 })),
+  interceptGetToolConfig: () => get<{ enabled_tools: string[] }>("/intercept/tool-config"),
+  interceptSetToolConfig: (enabledTools: string[]) => put<{ ok: boolean }>("/intercept/tool-config", { enabled_tools: enabledTools }).then(() => undefined),
+  interceptGetJudgeConfig: () => get<T.JudgeConfig>("/intercept/judge"),
+  interceptSetJudgeConfig: (cfg: T.JudgeConfig) => put<{ ok: boolean }>("/intercept/judge", cfg),
+  interceptJudgeUsage: (days = 30) => get<T.JudgeUsage>(`/intercept/judge/usage?days=${days}`),
 
-  // ---- intercept pending (ask) ----
-  interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
-  interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
-  // 200 even on partial failure: each id carries its own ok/error.
-  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied") =>
-    post<import("@/lib/types").InterceptBatchDecideResult>("/intercept/pending/batch-decide", { ids, decision }),
-  // No body: the server derives the rule from the stored request, which stays pending.
-  interceptAlwaysAllow: (id: number) =>
-    post<{ rule: InterceptRule; created: boolean }>(`/intercept/pending/${id}/always-allow`),
-  interceptExecution: (id: number, conversationId?: number) =>
-    get<import("@/lib/types").InterceptExecution>(
-      `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
-    ),
-  interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
-  interceptHistory: () => get<{ items: InterceptApprovalRow[] }>("/intercept/history").then((r) => arr(r.items)),
-  interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/history?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
-      items: arr(r.items),
-      total: r.total ?? r.items?.length ?? 0,
-    })),
-  interceptTask: (taskId: string) =>
-    get<{ items: InterceptApprovalRow[] }>(`/intercept/task/${taskId}`).then((r) => arr(r.items)),
-  interceptTaskPage: (taskId: string, page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/task/${encodeURIComponent(taskId)}?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
-      items: arr(r.items),
-      total: r.total ?? r.items?.length ?? 0,
-    })),
-
-  // ---- intercept tool-config (global tool interception scope) ----
-  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
-    if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!r.ok) throw new Error(await r.text());
-    return r.json();
-  },
-  interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
-    if (MOCK) return;
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
-    if (!r.ok) throw new Error(await r.text());
-  },
-
-  // ---- intercept LLM judge (model fallback approval, global config) ----
-  interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),
-  interceptSetJudgeConfig: (cfg: JudgeConfig) => put<{ ok: boolean }>("/intercept/judge", cfg),
-  interceptJudgeUsage: (days = 30) => get<JudgeUsage>(`/intercept/judge/usage?days=${days}`),
-
-  // ---- commands (tool execution history, any tool) ----
-  commands: (params?: { task?: string; q?: string; page?: number; size?: number }) => {
-    const sp = new URLSearchParams();
-    if (params?.task) sp.set("task", params.task);
-    if (params?.q) sp.set("q", params.q);
-    sp.set("page", String(params?.page ?? 0));
-    sp.set("size", String(params?.size ?? 50));
-    return get<{ commands: CommandRecord[]; total: number }>(`/commands?${sp}`);
-  },
-  // Per-tool call counts; reuses the list's task/q filters and stats the whole result set, not the current page.
-  commandStats: (params?: { task?: string; q?: string }) => {
-    const sp = new URLSearchParams();
-    if (params?.task) sp.set("task", params.task);
-    if (params?.q) sp.set("q", params.q);
-    return get<{ stats: ToolStat[] }>(`/commands/stats?${sp}`);
-  },
-
-  // ---- LLM records ----
-  llmRecords: (params?: { model?: string; session?: string; task?: string; page?: number; size?: number }) => {
-    const sp = new URLSearchParams();
-    if (params?.model) sp.set("model", params.model);
-    if (params?.session) sp.set("session", params.session);
-    if (params?.task) sp.set("task", params.task);
-    if (params?.page !== undefined) sp.set("page", String(params.page));
-    sp.set("size", String(params?.size ?? 50));
-    return get<{ records: LLMRecordItem[]; total: number }>(`/llm/records?${sp}`);
-  },
-  llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
-  llmTasks: () => get<{ tasks: LLMTask[] }>(`/llm/records/tasks`),
-  llmRecordsDeleteTask: (task: string) => del<{ deleted: number }>(`/llm/records?task=${encodeURIComponent(task)}`),
-  // Token usage of this task aggregated per model (from the always-on llm_usage metering
-  // ledger, exact per call, covering per-agent bindings / pooling / interrupted spend).
-  tokensByModel: (task: string) =>
-    get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+  // ---- commands & LLM records ----
+  commands: (params?: { task?: string; q?: string; page?: number; size?: number }) => get<{ commands: T.CommandRecord[]; total: number }>(`/commands${qs({ task: params?.task, q: params?.q, page: params?.page ?? 0, size: params?.size ?? 50 })}`),
+  commandStats: (params?: { task?: string; q?: string }) => get<{ stats: T.ToolStat[] }>(`/commands/stats${qs({ task: params?.task, q: params?.q })}`),
+  llmRecords: (params?: { model?: string; session?: string; task?: string; page?: number; size?: number }) => get<{ records: T.LLMRecordItem[]; total: number }>(`/llm/records${qs({ model: params?.model, session: params?.session, task: params?.task, page: params?.page, size: params?.size ?? 50 })}`),
+  llmRecordDetail: (id: number) => get<T.LLMRecordDetail>(`/llm/records/${id}`),
+  llmTasks: () => get<{ tasks: T.LLMTask[] }>("/llm/records/tasks"),
+  llmRecordsDeleteTask: (task: string) => del<{ deleted: number }>(`/llm/records?task=${enc(task)}`),
+  tokensByModel: (task: string) => get<{ models: T.ModelTokenStat[] }>(`/llm/records/by-model?task=${enc(task)}`),
 };

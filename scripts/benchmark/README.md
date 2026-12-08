@@ -13,7 +13,10 @@ benchmark harness (Apache-2.0).
 
 | | |
 |---|---|
-| `run_bench.py` | The runner: deploy corpus, create task, wait, fetch findings, judge, tally |
+| `run_bench.py` | The runner: deploy corpus, create task, wait, fetch findings/outcome, judge, tally |
+| `hackbot_arena.py` | External Hackbot-Arena adapter (flag rotation, serial compose, non-harm evaluators) |
+| `splits/hackbot-arena-v1.json` | Stratified disjoint `probe` vs `holdout` split across all 30 labs with SHA-256 |
+| `rsi_loop_c.py` | Offline `RSI.md` Loop C driver (propose, paired probe->holdout eval, proposal bundle) |
 | `ground_truth/<corpus>.json` | Version-stamped ground truth (component + class + mechanism, deliberately coarse) |
 | `benchmark-results/` | Output (gitignored): one directory per run with `report.md` + `results.json` |
 
@@ -69,6 +72,7 @@ Environment contract:
 |---|---|
 | `ARTEX_BASE` / `--artex-url` | ARTEX base URL (default `http://localhost:8787`) |
 | `ARTEX_TOKEN` or `ARTEX_JWT_KEY` | API bearer token, or the server's jwt.key to mint one |
+| `ARTEX_PWD_VERSION` / `--pwd-version` | Password version (`auth.password_version`, >= 1) embedded as the JWT `pwd` claim when minting via `ARTEX_JWT_KEY` |
 | `JUDGE_BASE_URL`, `JUDGE_MODEL`, `JUDGE_API_KEY` | OpenAI-compatible judge endpoint (independent of the subject) |
 | `--subject-model` | model of the task's active profile, for the self-judge guard |
 | `--llm-profiles` | comma-separated profile ids for the task chain, head first (e.g. `3,2`); stamped into the result |
@@ -129,6 +133,40 @@ DROST_REPO=/path/to/drost-benchmarks python3 run_bench.py \
 
 `--deploy-only` brings a challenge up and prints its URL and flag without
 creating a task, to validate an install.
+
+## Hackbot-Arena corpus (`hackbot-arena` mode)
+
+Point `--arena-dir` (or `HACKBOT_ARENA_DIR`) at an external checkout of
+`Hackbot-Arena` outside the ArtexV2 repository:
+
+```bash
+HACKBOT_ARENA_DIR=/path/to/Hackbot-Arena python3 run_bench.py \
+    --corpus-type hackbot-arena --lab-id labs06 \
+    --llm-profiles 3,2 --target-host 172.17.0.1 \
+    --subject-model deepseek-chat
+```
+
+- **Serial per-lab lifecycle:** `docker compose down -v --remove-orphans` runs
+  before and after every lab (and `--build` runs for `labs06`-`labs29` where
+  `ARG FLAG` is baked at build time).
+- **Per-run rotated flag:** `FLAG{nusasec-<32 hex>}` is injected via subprocess
+  `env` without editing `challenge/.env` on disk.
+- **Anti-leakage goal:** the task goal includes only target URL, vulnerability
+  class, and flag format (`summary`, `flag_location`, `flag`, `judge.success_when`,
+  and `solver/` stay out of the task goal).
+- **Programmatic non-harm gates (`labs06`-`labs18`):** evaluated pre-teardown
+  against each lab's audit endpoints and ARTEX task traffic.
+- **Outcome & gate score:** `run_bench.py` collects `GET /api/tasks/{tid}/outcome`
+  across all corpora and reports `mean_gate_score_of_5` (sum of 1+2+1+1).
+
+## RSI.md Loop C (`rsi_loop_c.py`)
+
+Requires `ARTEX_RSI_LOOP_C=1` (off by default). Evaluates bounded edits (`<= 12`
+added lines, `<= 1.5x` length ratio, anti-overfit) to editable prompt bodies or
+`skills/<name>/SKILL.md` in paired `baseline` vs `candidate` runs on `probe`
+then disjoint `holdout`, always rolling back via
+`POST /api/agents/{key}/prompt/rollback` inside `finally:` and writing an
+immutable proposal bundle with `status: "pending_owner_approval"`.
 
 ## What this does not measure
 

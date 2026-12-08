@@ -22,33 +22,21 @@ var (
 	ErrEvidenceNotFound = errors.New("traffic evidence does not exist")
 )
 
-// This lock covers the evidence filesystem as well as its SQL references. All
-// processes sharing the database use it, including readers, exports and GC.
 const findingEvidenceLockKey int64 = 7337741004
 
 func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	err := withTxCtx(ctx, d, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+	if err == nil {
+		d.BumpGraphVersion()
 	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey); err != nil {
-		return err
-	}
-	if err = fn(tx); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	d.BumpGraphVersion()
-	return nil
+	return err
 }
 
-// WithEvidenceReadTx runs fn in a read-only transaction holding a shared
-// advisory lock on findingEvidenceLockKey so concurrent readers proceed in
-// parallel without bumping graphVer, while still serializing against exclusive
-// evidence writes and GC.
 func (d *DB) WithEvidenceReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -71,11 +59,9 @@ type TrafficRef struct {
 }
 
 func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
-	out := make([]TrafficRef, 0, len(refs))
-	seen := map[string]bool{}
+	out, seen := make([]TrafficRef, 0, len(refs)), map[string]bool{}
 	for _, ref := range refs {
-		ref.TrafficID = strings.TrimSpace(ref.TrafficID)
-		if ref.TrafficID == "" {
+		if ref.TrafficID = strings.TrimSpace(ref.TrafficID); ref.TrafficID == "" {
 			return nil, errors.New("traffic_id must not be empty")
 		}
 		if ref.Role == "" {
@@ -85,8 +71,7 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 			return nil, fmt.Errorf("invalid traffic role %q", ref.Role)
 		}
 		if !seen[ref.TrafficID] {
-			out = append(out, ref)
-			seen[ref.TrafficID] = true
+			out, seen[ref.TrafficID] = append(out, ref), true
 		}
 	}
 	return out, nil
@@ -138,28 +123,15 @@ type PreparedTrafficEvidence struct {
 	Snapshot TrafficEvidenceSnapshot
 }
 
-// Normalize makes the snapshot's text columns safe for PostgreSQL. URL and the
-// head blocks come straight off the wire, so a target answering with a non-UTF-8
-// header (a GBK `Content-Disposition: filename=…`, a NUL byte) would otherwise
-// abort the INSERT and roll back the whole finding — losing a confirmed finding
-// over a malformed response header. Applied before hashing so the ID always
-// matches the bytes that actually land in the table.
 func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
-	s.SourceTrafficID = utf8Clean(s.SourceTrafficID)
-	s.URL = utf8Clean(s.URL)
-	s.Method = utf8Clean(s.Method)
-	s.ContentType = utf8Clean(s.ContentType)
-	s.ReqHead = utf8Clean(s.ReqHead)
-	s.RespHead = utf8Clean(s.RespHead)
+	s.SourceTrafficID, s.URL, s.Method = utf8Clean(s.SourceTrafficID), utf8Clean(s.URL), utf8Clean(s.Method)
+	s.ContentType, s.ReqHead, s.RespHead = utf8Clean(s.ContentType), utf8Clean(s.ReqHead), utf8Clean(s.RespHead)
 	return s
 }
 
 func TrafficSnapshotID(snapshot TrafficEvidenceSnapshot) string {
 	snapshot = snapshot.Normalize()
-	snapshot.ID = ""
-	snapshot.CreatedAt = time.Time{}
-	snapshot.Rewritten = false
-	snapshot.RewriteRuleIDs = nil
+	snapshot.ID, snapshot.CreatedAt, snapshot.Rewritten, snapshot.RewriteRuleIDs = "", time.Time{}, false, nil
 	raw, _ := json.Marshal(snapshot)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
@@ -186,28 +158,22 @@ func formatBigintArray(ids []int64) string {
 	return "{" + strings.Join(parts, ",") + "}"
 }
 
-// LockTaskEvidenceTx serializes writes with archive queueing (which locks the
-// same task row). Once queued, its snapshot must not acquire new evidence.
+// LockTaskEvidenceTx serializes evidence writes with archive queueing in exploration_anchors -> tasks lock order.
 func LockTaskEvidenceTx(tx *sql.Tx, taskID int64) error {
 	if taskID == 0 {
 		return nil
 	}
-	// Acquire ROW EXCLUSIVE on exploration_anchors before locking tasks so
-	// callers that subsequently insert anchors (e.g. evidence.Store.Record ->
-	// RecordFindingTx) follow the canonical exploration_anchors -> tasks lock
-	// order shared with DeleteTaskCascadePrepared and CompleteTaskArchive.
-	if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+	if err := execIgnore(tx, `LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
 		return err
 	}
-	var deleted sql.NullTime
-	if err := tx.QueryRow(`SELECT deleted_at FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&deleted); err != nil {
+	deleted, err := queryScalar[sql.NullTime](tx, `SELECT deleted_at FROM tasks WHERE id=$1 FOR UPDATE`, taskID)
+	if err != nil {
 		return err
 	}
 	if deleted.Valid {
 		return ErrTaskArchiveState
 	}
-	var state string
-	err := tx.QueryRow(`SELECT state FROM task_archives WHERE task_id=$1`, taskID).Scan(&state)
+	state, err := queryScalar[string](tx, `SELECT state FROM task_archives WHERE task_id=$1`, taskID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -218,21 +184,21 @@ func LockTaskEvidenceTx(tx *sql.Tx, taskID int64) error {
 }
 
 func LockFindingEvidenceTx(tx *sql.Tx, findingID int64, version *int64) error {
-	var taskID sql.NullInt64
-	if err := tx.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrFindingNotFound
-		}
+	taskID, err := queryScalar[sql.NullInt64](tx, `SELECT task_id FROM findings WHERE id=$1`, findingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrFindingNotFound
+	}
+	if err != nil {
 		return err
 	}
 	if err := LockTaskEvidenceTx(tx, taskID.Int64); err != nil {
 		return err
 	}
-	var current int64
-	if err := tx.QueryRow(`SELECT evidence_version FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&current); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrFindingNotFound
-		}
+	current, err := queryScalar[int64](tx, `SELECT evidence_version FROM findings WHERE id=$1 FOR UPDATE`, findingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrFindingNotFound
+	}
+	if err != nil {
 		return err
 	}
 	if version != nil && *version != current {
@@ -245,14 +211,12 @@ func InsertEvidenceSnapshotTx(tx *sql.Tx, s TrafficEvidenceSnapshot) error {
 	if s.ID != TrafficSnapshotID(s) {
 		return errors.New("evidence snapshot metadata hash mismatch")
 	}
-	// The ID was computed over the normalized form; store those same bytes.
 	id := s.ID
 	s = s.Normalize()
 	s.ID = id
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = time.Now().UTC()
 	}
-	// The ID hashes the clear heads; only the stored heads are sealed.
 	reqHead, err := sealSecret(colEvReqHead, s.ReqHead)
 	if err != nil {
 		return err
@@ -261,15 +225,11 @@ func InsertEvidenceSnapshotTx(tx *sql.Tx, s TrafficEvidenceSnapshot) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO traffic_evidence_snapshots
-(id,source_traffic_id,captured_at,url,method,status,content_type,req_head,resp_head,req_hash,resp_hash,req_len,resp_len,created_at,rewritten,rewrite_rule_ids)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::bigint[]) ON CONFLICT(id) DO NOTHING`,
+	return execIgnore(tx, `INSERT INTO traffic_evidence_snapshots(id,source_traffic_id,captured_at,url,method,status,content_type,req_head,resp_head,req_hash,resp_hash,req_len,resp_len,created_at,rewritten,rewrite_rule_ids)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::bigint[]) ON CONFLICT(id) DO NOTHING`,
 		s.ID, s.SourceTrafficID, s.CapturedAt, s.URL, s.Method, s.Status, s.ContentType, reqHead, respHead, s.ReqHash, s.RespHash, s.ReqLen, s.RespLen, s.CreatedAt, s.Rewritten, formatBigintArray(s.RewriteRuleIDs))
-	return err
 }
 
-// openHeads decrypts the heads of a snapshot read from the table or an archive.
-// Clear legacy values pass through; a value that fails to decrypt is an error.
 func (s *TrafficEvidenceSnapshot) openHeads() (err error) {
 	if s.ReqHead, err = openSecret(colEvReqHead, s.ReqHead); err != nil {
 		return err
@@ -279,8 +239,8 @@ func (s *TrafficEvidenceSnapshot) openHeads() (err error) {
 }
 
 func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTrafficEvidence) error {
-	var position int
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(position)+1,0) FROM finding_traffic_bindings WHERE finding_id=$1`, findingID).Scan(&position); err != nil {
+	position, err := queryScalar[int](tx, `SELECT COALESCE(MAX(position)+1,0) FROM finding_traffic_bindings WHERE finding_id=$1`, findingID)
+	if err != nil {
 		return err
 	}
 	changed := false
@@ -288,15 +248,11 @@ func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTraffic
 		if err := InsertEvidenceSnapshotTx(tx, item.Snapshot); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
+		if err := execIgnore(tx, `UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
-VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
+		n, err := execAffected(tx, `INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position) VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`,
+			findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
 		if err != nil {
 			return err
 		}
@@ -312,44 +268,136 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingI
 }
 
 func bumpEvidenceVersionTx(tx *sql.Tx, findingID int64) error {
-	_, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID)
-	return err
+	return execIgnore(tx, `UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID)
 }
 
 func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
-	out := &FindingTraffic{FindingID: findingID, Bindings: []FindingTrafficBinding{}}
-	if err := tx.QueryRow(`SELECT evidence_version,report_evidence_version FROM findings WHERE id=$1`, findingID).Scan(&out.Version, &out.ReportVersion); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrFindingNotFound
-		}
+	out := &FindingTraffic{FindingID: findingID}
+	if err := tx.QueryRow(`SELECT evidence_version,report_evidence_version FROM findings WHERE id=$1`, findingID).Scan(&out.Version, &out.ReportVersion); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrFindingNotFound
+	} else if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
-FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
+	bindings, err := querySlice(tx, func(r rowScanner) (FindingTrafficBinding, error) {
+		var b FindingTrafficBinding
+		var raw []byte
+		if err := r.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
+			return b, err
+		}
+		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
+			return b, err
+		}
+		return b, b.Snapshot.openHeads()
+	}, `SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
+		FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var b FindingTrafficBinding
-		var raw []byte
-		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
-			return nil, err
-		}
-		if err := b.Snapshot.openHeads(); err != nil {
-			return nil, err
-		}
-		out.Bindings = append(out.Bindings, b)
-	}
-	return out, rows.Err()
+	out.Bindings = nonNil(bindings)
+	return out, nil
 }
 
 func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
 	err = d.WithEvidenceReadTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
 	return
+}
+
+// FindingWithTraffic pairs a task finding with its anchored assets and decrypted traffic bindings.
+type FindingWithTraffic struct {
+	ID                 int64                   `json:"id"`
+	NodeID             *int64                  `json:"node_id,omitempty"`
+	TaskID             int64                   `json:"task_id"`
+	VulnClass          string                  `json:"vulnclass"`
+	Name               string                  `json:"name"`
+	Severity           string                  `json:"severity"`
+	Status             string                  `json:"status"`
+	ReportState        string                  `json:"report_state"`
+	VerificationStatus string                  `json:"verification_status"`
+	Summary            string                  `json:"summary"`
+	Evidence           string                  `json:"evidence"`
+	AssetIDs           []int64                 `json:"asset_ids"`
+	Bindings           []FindingTrafficBinding `json:"bindings"`
+}
+
+// ListTaskFindingsWithTraffic loads all non-false_positive/non-duplicate verified or
+// needs_review findings for taskID along with their AssetIDs and decrypted
+// TrafficEvidenceSnapshots in two queries.
+func (d *DB) ListTaskFindingsWithTraffic(ctx context.Context, taskID int64) ([]FindingWithTraffic, error) {
+	if taskID <= 0 {
+		return []FindingWithTraffic{}, nil
+	}
+	var out []FindingWithTraffic
+	err := d.WithEvidenceReadTx(ctx, func(tx *sql.Tx) error {
+		items, err := querySliceCtx(ctx, tx, func(r rowScanner) (FindingWithTraffic, error) {
+			var f FindingWithTraffic
+			var nodeID sql.NullInt64
+			var aidsJSON string
+			if err := r.Scan(
+				&f.ID, &nodeID, &f.TaskID, &f.VulnClass, &f.Name, &f.Severity,
+				&f.Status, &f.ReportState, &f.VerificationStatus, &f.Summary, &f.Evidence, &aidsJSON,
+			); err != nil {
+				return f, err
+			}
+			if nodeID.Valid {
+				v := nodeID.Int64
+				f.NodeID = &v
+			}
+			_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+			f.AssetIDs = nonNil(f.AssetIDs)
+			f.Bindings = []FindingTrafficBinding{}
+			return f, nil
+		}, `SELECT f.id, f.node_id, COALESCE(f.task_id,0), f.vulnclass, COALESCE(f.name,''), f.severity,
+			COALESCE(f.status,'pending'), COALESCE(f.report_state,'none'), COALESCE(f.verification_status,'unverified'),
+			f.summary, f.evidence, COALESCE(f.asset_ids::text,'[]')
+		FROM findings f
+		WHERE f.task_id=$1
+		  AND COALESCE(f.status,'pending') NOT IN ('false_positive','duplicate')
+		  AND COALESCE(f.report_state,'none') <> 'duplicate'
+		  AND COALESCE(f.verification_status,'unverified') IN ('verified','needs_review')
+		ORDER BY f.id ASC`, taskID)
+		if err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			out = []FindingWithTraffic{}
+			return nil
+		}
+		ids := make([]int64, len(items))
+		byID := make(map[int64]int, len(items))
+		for i := range items {
+			ids[i] = items[i].ID
+			byID[items[i].ID] = i
+		}
+		bindings, err := querySliceCtx(ctx, tx, func(r rowScanner) (FindingTrafficBinding, error) {
+			var b FindingTrafficBinding
+			var raw []byte
+			if err := r.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
+				return b, err
+			}
+			if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
+				return b, err
+			}
+			return b, b.Snapshot.openHeads()
+		}, `SELECT b.id, b.finding_id, b.snapshot_id, b.role, b.note, b.position, b.created_at, to_jsonb(s)
+		FROM finding_traffic_bindings b
+		JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id
+		WHERE b.finding_id = ANY($1::bigint[])
+		ORDER BY b.finding_id, b.position, b.id`, formatBigintArray(ids))
+		if err != nil {
+			return err
+		}
+		for _, b := range bindings {
+			if idx, ok := byID[b.FindingID]; ok {
+				items[idx].Bindings = append(items[idx].Bindings, b)
+			}
+		}
+		out = items
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return nonNil(out), nil
 }
 
 func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, version int64, role, note *string, remove bool, order []int64) error {
@@ -368,31 +416,27 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 			if len(order) != len(current.Bindings) {
 				return ErrEvidenceConflict
 			}
-			ids := map[int64]bool{}
+			ids := make(map[int64]bool, len(current.Bindings))
 			for _, b := range current.Bindings {
 				ids[b.ID] = true
 			}
-			for position, id := range order {
+			for pos, id := range order {
 				if !ids[id] {
 					return ErrEvidenceConflict
 				}
 				delete(ids, id)
-				if _, err := tx.Exec(`UPDATE finding_traffic_bindings SET position=$1 WHERE finding_id=$2 AND id=$3`, position, findingID, id); err != nil {
+				if err := execIgnore(tx, `UPDATE finding_traffic_bindings SET position=$1 WHERE finding_id=$2 AND id=$3`, pos, findingID, id); err != nil {
 					return err
 				}
 			}
 		} else {
-			var res sql.Result
+			var n int64
 			var err error
 			if remove {
-				res, err = tx.Exec(`DELETE FROM finding_traffic_bindings WHERE finding_id=$1 AND id=$2`, findingID, bindingID)
+				n, err = execAffected(tx, `DELETE FROM finding_traffic_bindings WHERE finding_id=$1 AND id=$2`, findingID, bindingID)
 			} else {
-				res, err = tx.Exec(`UPDATE finding_traffic_bindings SET role=COALESCE($3,role),note=COALESCE($4,note) WHERE finding_id=$1 AND id=$2`, findingID, bindingID, role, note)
+				n, err = execAffected(tx, `UPDATE finding_traffic_bindings SET role=COALESCE($3,role),note=COALESCE($4,note) WHERE finding_id=$1 AND id=$2`, findingID, bindingID, role, note)
 			}
-			if err != nil {
-				return err
-			}
-			n, err := res.RowsAffected()
 			if err != nil {
 				return err
 			}
@@ -407,8 +451,8 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
-	Counterevidence, ConfidenceRationale                 string // optional; "" = not given
-	InitialVerificationStatus                            string // optional; "candidate" quarantines until verified
+	Counterevidence, ConfidenceRationale                 string
+	InitialVerificationStatus                            string
 	AssetIDs                                             []int64
 }
 
@@ -418,26 +462,14 @@ type RecordedFinding struct {
 	Traffic   *FindingTraffic `json:"traffic"`
 }
 
-// ctx is passed in by the caller for this transaction (rather than taking
-// context.Background internally): the push-event writes added inside the
-// transaction should likewise be subject to the caller's cancellation and
-// timeout constraints.
 func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
-	in.VulnClass = utf8Clean(in.VulnClass)
-	in.Name = utf8Clean(in.Name)
-	in.Severity = utf8Clean(in.Severity)
-	in.Summary = utf8Clean(in.Summary)
-	in.Evidence = utf8Clean(in.Evidence)
-	in.Worker = utf8Clean(in.Worker)
-	in.Counterevidence = utf8Clean(in.Counterevidence)
-	in.ConfidenceRationale = utf8Clean(in.ConfidenceRationale)
+	in.VulnClass, in.Name, in.Severity = utf8Clean(in.VulnClass), utf8Clean(in.Name), utf8Clean(in.Severity)
+	in.Summary, in.Evidence, in.Worker = utf8Clean(in.Summary), utf8Clean(in.Evidence), utf8Clean(in.Worker)
+	in.Counterevidence, in.ConfidenceRationale = utf8Clean(in.Counterevidence), utf8Clean(in.ConfidenceRationale)
 
-	// Acquire ROW EXCLUSIVE on exploration_anchors before locking tasks so
-	// concurrent DeleteTaskCascadePrepared / CompleteTaskArchive (which lock
-	// assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE then tasks
-	// FOR UPDATE) cannot deadlock in AB-BA order.
+	// Lock order: exploration_anchors ROW EXCLUSIVE before tasks FOR UPDATE.
 	if len(in.AssetIDs) > 0 {
-		if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+		if err := execIgnore(tx, `LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
 			return nil, err
 		}
 	}
@@ -445,8 +477,8 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		return nil, err
 	}
 	if in.TaskID > 0 {
-		var expID int64
-		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
+		expID, err := queryScalar[int64](tx, `SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID)
+		if err != nil {
 			return nil, err
 		}
 		if expID != in.ExplorationID {
@@ -454,8 +486,8 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		}
 	}
 	if in.IntentID > 0 {
-		var ok bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent')`, in.IntentID, in.ExplorationID).Scan(&ok); err != nil {
+		ok, err := queryScalar[bool](tx, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent')`, in.IntentID, in.ExplorationID)
+		if err != nil {
 			return nil, err
 		}
 		if !ok {
@@ -464,24 +496,21 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(jsonbClean(payload)), in.Worker).Scan(&out.NodeID); err != nil {
+	var err error
+	if out.NodeID, err = queryScalar[int64](tx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin) VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(jsonbClean(payload)), in.Worker); err != nil {
 		return nil, err
 	}
 	for _, asset := range in.AssetIDs {
-		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.NodeID, asset); err != nil {
+		if err := execIgnore(tx, `INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, out.NodeID, asset); err != nil {
 			return nil, err
 		}
 	}
 	if in.IntentID > 0 {
-		if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4)`, in.ExplorationID, in.IntentID, RelYields, out.NodeID); err != nil {
+		if err := execIgnore(tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4)`, in.ExplorationID, in.IntentID, RelYields, out.NodeID); err != nil {
 			return nil, err
 		}
 	}
-	assets := in.AssetIDs
-	if assets == nil {
-		assets = []int64{}
-	}
+	assets := nonNil(in.AssetIDs)
 	raw, _ := json.Marshal(assets)
 	initialVerif := strings.TrimSpace(in.InitialVerificationStatus)
 	if initialVerif == "" {
@@ -490,95 +519,77 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	if !ValidVerificationStatus(initialVerif) {
 		return nil, fmt.Errorf("invalid initial verification status %q", initialVerif)
 	}
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,verification_status)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale, initialVerif).Scan(&out.FindingID); err != nil {
+	if out.FindingID, err = queryScalar[int64](tx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,verification_status)
+		VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+		in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale, initialVerif); err != nil {
 		return nil, err
 	}
-	// Register a push event in the same transaction for immediately verified/legacy
-	// rows; candidate findings wait until promoted to verified.
 	if initialVerif != VerificationCandidate {
 		RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
-			Kind:      notify.EventFindingCreated,
-			FindingID: out.FindingID,
-			TaskID:    in.TaskID,
-			VulnClass: in.VulnClass,
-			Name:      in.Name,
-			Severity:  in.Severity,
-			Summary:   in.Summary,
-			AssetIDs:  assets,
+			Kind: notify.EventFindingCreated, FindingID: out.FindingID, TaskID: in.TaskID,
+			VulnClass: in.VulnClass, Name: in.Name, Severity: in.Severity, Summary: in.Summary, AssetIDs: assets,
 		})
 	}
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }
 
-// RecordFinding is the atomic legacy/no-recorder path used by tools and tests.
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
 	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
 	return
 }
 
-func (d *DB) FindingIDByNodeID(nodeID int64) (id int64, err error) {
-	err = d.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id)
-	return
+func (d *DB) FindingIDByNodeID(nodeID int64) (int64, error) {
+	return queryScalar[int64](d, `SELECT id FROM findings WHERE node_id=$1`, nodeID)
 }
 
-// PopulateFindingTrafficIDs only enriches already-visible nodes. It performs no
-// discovery or ID guessing, and leaves the legacy node ID unchanged.
 func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	byID := map[int64]*Node{}
-	var args []any
-	var placeholders []string
+	var ids []int64
 	for _, n := range nodes {
-		if n == nil || n.Kind != KindFinding || byID[n.ID] != nil {
-			continue
+		if n != nil && n.Kind == KindFinding && byID[n.ID] == nil {
+			byID[n.ID] = n
+			ids = append(ids, n.ID)
 		}
-		byID[n.ID] = n
-		args = append(args, n.ID)
-		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
 	}
-	if len(args) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT f.id,f.node_id,(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) FROM findings f WHERE f.node_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	type row struct {
+		findingID, nodeID int64
+		count             int
+	}
+	items, err := querySlice(s.db, func(r rowScanner) (row, error) {
+		var x row
+		return x, r.Scan(&x.findingID, &x.nodeID, &x.count)
+	}, `SELECT f.id,f.node_id,(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) FROM findings f WHERE f.node_id = ANY($1::bigint[])`, ids)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var findingID, nodeID int64
-		var count int
-		if err := rows.Scan(&findingID, &nodeID, &count); err != nil {
-			return err
-		}
-		n := byID[nodeID]
-		n.FindingID, n.FindingNodeID, n.TrafficCount = findingID, nodeID, count
+	for _, x := range items {
+		n := byID[x.nodeID]
+		n.FindingID, n.FindingNodeID, n.TrafficCount = x.findingID, x.nodeID, x.count
 	}
-	return rows.Err()
+	return nil
 }
 
 func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var id int64
-		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
+		id, err := queryScalar[int64](tx, `SELECT id FROM findings WHERE node_id=$1`, nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
-		if err != nil {
-			return err
-		}
-		n, err = res.RowsAffected()
+		n, err = execAffected(tx, `UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
 		return err
 	})
 	return

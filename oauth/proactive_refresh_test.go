@@ -25,6 +25,7 @@ func TestProactiveRefreshRenewsBeforeExpiryAndStopsOnCancel(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  "fresh-anthropic-access",
 			"refresh_token": "fresh-anthropic-refresh",
+			"scope":         chatGPTScope,
 			"expires_in":    28800,
 		})
 	}))
@@ -32,20 +33,20 @@ func TestProactiveRefreshRenewsBeforeExpiryAndStopsOnCancel(t *testing.T) {
 
 	store := newMemStore()
 	now := time.Now()
-	// Anthropic: expiring in 10m (within 20m proactive margin) -> must refresh.
-	_ = store.UpsertOAuthCredential(&Credential{
-		Provider:     ProviderAnthropic,
-		AccessToken:  "old-anthropic-access",
-		RefreshToken: "old-anthropic-refresh",
-		ExpiresAt:    now.Add(10 * time.Minute).Unix(),
-	})
-	// ChatGPT: expiring in 3h (outside 20m margin) -> must NOT refresh.
+	// ChatGPT: expiring in 10m (within 20m proactive margin) -> must refresh.
 	_ = store.UpsertOAuthCredential(&Credential{
 		Provider:     ProviderChatGPT,
 		ClientID:     "cid",
-		AccessToken:  "valid-chatgpt",
-		RefreshToken: "ref-chatgpt",
-		ExpiresAt:    now.Add(3 * time.Hour).Unix(),
+		AccessToken:  "old-chatgpt-access",
+		RefreshToken: "old-chatgpt-refresh",
+		ExpiresAt:    now.Add(10 * time.Minute).Unix(),
+	})
+	// Removed ProviderAnthropic: even if present in DB, must NOT be refreshed proactively.
+	_ = store.UpsertOAuthCredential(&Credential{
+		Provider:     ProviderAnthropic,
+		AccessToken:  "legacy-anthropic",
+		RefreshToken: "legacy-refresh",
+		ExpiresAt:    now.Add(5 * time.Minute).Unix(),
 	})
 	// Devin: non-refreshable (empty RefreshToken) -> must be ignored.
 	_ = store.UpsertOAuthCredential(&Credential{
@@ -55,16 +56,16 @@ func TestProactiveRefreshRenewsBeforeExpiryAndStopsOnCancel(t *testing.T) {
 	})
 
 	mgr := NewManager(store)
-	mgr.anthropicTokenURL = srv.URL
+	mgr.chatGPTTokenURL = srv.URL
 
 	mgr.refreshExpiringProviders(context.Background(), proactiveRefreshMargin)
 
 	if hits.Load() != 1 {
 		t.Fatalf("refresh endpoint hits = %d, want 1", hits.Load())
 	}
-	cred, err := mgr.Credential(context.Background(), ProviderAnthropic, false)
+	cred, err := mgr.Credential(context.Background(), ProviderChatGPT, false)
 	if err != nil || cred.AccessToken != "fresh-anthropic-access" {
-		t.Fatalf("Anthropic credential after proactive refresh = %+v, err=%v", cred, err)
+		t.Fatalf("ChatGPT credential after proactive refresh = %+v, err=%v", cred, err)
 	}
 	if devinCred, err := store.GetOAuthCredential(ProviderDevin); err != nil || devinCred.AccessToken != "devin-pat" {
 		t.Fatalf("Devin credential unexpectedly modified: %+v, err=%v", devinCred, err)
@@ -72,17 +73,18 @@ func TestProactiveRefreshRenewsBeforeExpiryAndStopsOnCancel(t *testing.T) {
 
 	// Transient failure during proactive refresh must preserve an unexpired credential.
 	_ = store.UpsertOAuthCredential(&Credential{
-		Provider:     ProviderAnthropic,
+		Provider:     ProviderChatGPT,
+		ClientID:     "cid",
 		AccessToken:  "still-valid-token",
 		RefreshToken: "ref-2",
 		ExpiresAt:    now.Add(10 * time.Minute).Unix(),
 	})
 	mgr2 := NewManager(store)
-	mgr2.anthropicTokenURL = srv.URL
+	mgr2.chatGPTTokenURL = srv.URL
 	failNext.Store(true)
 	mgr2.refreshExpiringProviders(context.Background(), proactiveRefreshMargin)
 
-	kept, err := mgr2.Credential(context.Background(), ProviderAnthropic, false)
+	kept, err := mgr2.Credential(context.Background(), ProviderChatGPT, false)
 	if err != nil || kept.AccessToken != "still-valid-token" {
 		t.Fatalf("transient proactive refresh failure must preserve unexpired token: %+v, err=%v", kept, err)
 	}
@@ -110,31 +112,32 @@ func TestProactiveRefreshSignOutDuringTransientErrorReturnsNotConnected(t *testi
 
 	store := newMemStore()
 	_ = store.UpsertOAuthCredential(&Credential{
-		Provider:     ProviderAnthropic,
+		Provider:     ProviderChatGPT,
+		ClientID:     "cid",
 		AccessToken:  "expiring-access",
 		RefreshToken: "expiring-refresh",
 		ExpiresAt:    time.Now().Add(5 * time.Minute).Unix(),
 	})
 	mgr := NewManager(store)
-	mgr.anthropicTokenURL = srv.URL
+	mgr.chatGPTTokenURL = srv.URL
 
 	proactiveDone := make(chan struct{})
 	go func() {
 		defer close(proactiveDone)
-		mgr.refreshIfExpiring(context.Background(), ProviderAnthropic, proactiveRefreshMargin)
+		mgr.refreshIfExpiring(context.Background(), ProviderChatGPT, proactiveRefreshMargin)
 	}()
 	<-started
 
 	// Launch a Credential() waiter that piggybacks on the active proactive flight.
 	waiterErr := make(chan error, 1)
 	go func() {
-		_, err := mgr.Credential(context.Background(), ProviderAnthropic, false)
+		_, err := mgr.Credential(context.Background(), ProviderChatGPT, false)
 		waiterErr <- err
 	}()
 	// Give the waiter a moment to attach to flight.done.
 	time.Sleep(25 * time.Millisecond)
 
-	if err := mgr.SignOut(ProviderAnthropic); err != nil {
+	if err := mgr.SignOut(ProviderChatGPT); err != nil {
 		t.Fatalf("SignOut: %v", err)
 	}
 	close(release)
@@ -163,18 +166,19 @@ func TestProactiveRefreshFlightWaiterSemantics(t *testing.T) {
 
 		store := newMemStore()
 		_ = store.UpsertOAuthCredential(&Credential{
-			Provider:     ProviderAnthropic,
+			Provider:     ProviderChatGPT,
+			ClientID:     "cid",
 			AccessToken:  "expiring-access",
 			RefreshToken: "expiring-refresh",
 			ExpiresAt:    time.Now().Add(5 * time.Minute).Unix(),
 		})
 		mgr := NewManager(store)
-		mgr.anthropicTokenURL = srv.URL
+		mgr.chatGPTTokenURL = srv.URL
 
 		proactiveDone := make(chan struct{})
 		go func() {
 			defer close(proactiveDone)
-			mgr.refreshIfExpiring(context.Background(), ProviderAnthropic, proactiveRefreshMargin)
+			mgr.refreshIfExpiring(context.Background(), ProviderChatGPT, proactiveRefreshMargin)
 		}()
 		<-started
 
@@ -185,11 +189,11 @@ func TestProactiveRefreshFlightWaiterSemantics(t *testing.T) {
 		nfCh := make(chan res, 1)
 		frCh := make(chan res, 1)
 		go func() {
-			c, err := mgr.Credential(context.Background(), ProviderAnthropic, false)
+			c, err := mgr.Credential(context.Background(), ProviderChatGPT, false)
 			nfCh <- res{c, err}
 		}()
 		go func() {
-			c, err := mgr.Credential(context.Background(), ProviderAnthropic, true)
+			c, err := mgr.Credential(context.Background(), ProviderChatGPT, true)
 			frCh <- res{c, err}
 		}()
 		time.Sleep(25 * time.Millisecond)
@@ -220,18 +224,19 @@ func TestProactiveRefreshFlightWaiterSemantics(t *testing.T) {
 
 		store := newMemStore()
 		_ = store.UpsertOAuthCredential(&Credential{
-			Provider:     ProviderAnthropic,
+			Provider:     ProviderChatGPT,
+			ClientID:     "cid",
 			AccessToken:  "expiring-access",
 			RefreshToken: "revoked-refresh",
 			ExpiresAt:    time.Now().Add(5 * time.Minute).Unix(),
 		})
 		mgr := NewManager(store)
-		mgr.anthropicTokenURL = srv.URL
+		mgr.chatGPTTokenURL = srv.URL
 
 		proactiveDone := make(chan struct{})
 		go func() {
 			defer close(proactiveDone)
-			mgr.refreshIfExpiring(context.Background(), ProviderAnthropic, proactiveRefreshMargin)
+			mgr.refreshIfExpiring(context.Background(), ProviderChatGPT, proactiveRefreshMargin)
 		}()
 		<-started
 
@@ -242,11 +247,11 @@ func TestProactiveRefreshFlightWaiterSemantics(t *testing.T) {
 		nfCh := make(chan res, 1)
 		frCh := make(chan res, 1)
 		go func() {
-			c, err := mgr.Credential(context.Background(), ProviderAnthropic, false)
+			c, err := mgr.Credential(context.Background(), ProviderChatGPT, false)
 			nfCh <- res{c, err}
 		}()
 		go func() {
-			c, err := mgr.Credential(context.Background(), ProviderAnthropic, true)
+			c, err := mgr.Credential(context.Background(), ProviderChatGPT, true)
 			frCh <- res{c, err}
 		}()
 		time.Sleep(25 * time.Millisecond)

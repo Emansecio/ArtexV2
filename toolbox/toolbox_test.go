@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -128,5 +129,100 @@ func TestMaterializeWordlists(t *testing.T) {
 	note := BashPromptNote()
 	if !strings.Contains(note, filepath.Join(wlDir, "common-paths.txt")) || !strings.Contains(note, "ffuf") {
 		t.Fatalf("BashPromptNote missing wordlists info: %q", note)
+	}
+}
+
+func TestWarmStartPrunesOldVersionsAndStaleExtracts(t *testing.T) {
+	origPath := os.Getenv("PATH")
+	t.Cleanup(func() {
+		_ = os.Setenv("PATH", origPath)
+		stateMu.Lock()
+		activeDir = ""
+		activeTools = nil
+		stateMu.Unlock()
+	})
+
+	dataDir := t.TempDir()
+	raw := buildTestTarZst(t, map[string]string{"nuclei": "#!/bin/sh\necho nuclei\n"})
+	binDir, _, err := materializeArchive(dataDir, raw)
+	if err != nil {
+		t.Fatalf("initial materializeArchive: %v", err)
+	}
+	rootDir := filepath.Dir(filepath.Dir(binDir))
+
+	oldVersion := filepath.Join(rootDir, "oldversion000000")
+	staleExtract := filepath.Join(rootDir, ".extract-stale-123")
+	freshExtract := filepath.Join(rootDir, ".extract-fresh-456")
+	for _, dir := range []string{oldVersion, staleExtract, freshExtract} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	twoHoursAgo := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(staleExtract, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm start must prune old version dirs and .extract-* dirs older than 1 hour,
+	// while keeping active .extract-* dirs younger than 1 hour.
+	if _, _, err := materializeArchive(dataDir, raw); err != nil {
+		t.Fatalf("warm materializeArchive: %v", err)
+	}
+	if _, err := os.Stat(oldVersion); !os.IsNotExist(err) {
+		t.Fatalf("expected old version %s to be pruned on warm start", oldVersion)
+	}
+	if _, err := os.Stat(staleExtract); !os.IsNotExist(err) {
+		t.Fatalf("expected stale extract %s to be pruned on warm start", staleExtract)
+	}
+	if _, err := os.Stat(freshExtract); err != nil {
+		t.Fatalf("expected fresh extract %s to be kept: %v", freshExtract, err)
+	}
+
+	// PruneStaleExtracts removes stale dirs and reports count.
+	stale2 := filepath.Join(rootDir, ".extract-stale-789")
+	if err := os.MkdirAll(stale2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(stale2, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := PruneStaleExtracts(dataDir, time.Hour)
+	if err != nil {
+		t.Fatalf("PruneStaleExtracts: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("PruneStaleExtracts removed=%d, want 1", removed)
+	}
+	if _, err := os.Stat(stale2); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed", stale2)
+	}
+	if _, err := os.Stat(freshExtract); err != nil {
+		t.Fatalf("expected %s still kept: %v", freshExtract, err)
+	}
+}
+
+func TestWordlistNamesAndReadWordlist(t *testing.T) {
+	names := WordlistNames()
+	if !slices.Equal(names, []string{"api-params.txt", "common-paths.txt"}) {
+		t.Fatalf("WordlistNames()=%v, want [api-params.txt common-paths.txt]", names)
+	}
+	params, err := ReadWordlist("api-params.txt")
+	if err != nil {
+		t.Fatalf("ReadWordlist(api-params.txt): %v", err)
+	}
+	if len(params) != 200 || !slices.Contains(params, "access_token") {
+		t.Fatalf("unexpected api-params.txt: len=%d", len(params))
+	}
+	paths, err := ReadWordlist("common-paths.txt")
+	if err != nil {
+		t.Fatalf("ReadWordlist(common-paths.txt): %v", err)
+	}
+	if len(paths) != 454 || !slices.Contains(paths, ".env") {
+		t.Fatalf("unexpected common-paths.txt: len=%d", len(paths))
+	}
+	for _, bad := range []string{"", ".", "..", "../api-params.txt", "sub/api-params.txt", "missing.txt"} {
+		if _, err := ReadWordlist(bad); err == nil {
+			t.Fatalf("expected error for invalid wordlist %q", bad)
+		}
 	}
 }

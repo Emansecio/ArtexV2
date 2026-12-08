@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -355,4 +356,65 @@ func TestTargetGateEndToEndDialRebindBlocked(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatal("the worker run did not end")
 	}
+}
+
+func TestHTTPProxyTransportEvictsAfterCapWithoutLeak(t *testing.T) {
+	s := &Server{m: &Manager{globalProxy: "http://127.0.0.1:8788"}}
+	spec := httpExec{UseRecordingProxy: true}
+
+	// Fill beyond maxCachedHTTPProxyTransports (64) across 80 distinct task IDs.
+	for i := 1; i <= maxCachedHTTPProxyTransports+16; i++ {
+		tr := s.httpProxyTransportForTask(spec, strconv.Itoa(i))
+		if tr == nil || tr.Proxy == nil {
+			t.Fatalf("task %d: expected proxy transport", i)
+		}
+	}
+	if got := s.httpProxyTrCount.Load(); got > maxCachedHTTPProxyTransports {
+		t.Fatalf("httpProxyTrCount = %d, exceeded cap %d", got, maxCachedHTTPProxyTransports)
+	}
+	actualEntries := 0
+	s.httpProxyTr.Range(func(_, _ any) bool {
+		actualEntries++
+		return true
+	})
+	if actualEntries > maxCachedHTTPProxyTransports {
+		t.Fatalf("httpProxyTr map has %d entries, exceeded cap %d", actualEntries, maxCachedHTTPProxyTransports)
+	}
+
+	// Concurrent fill across 128 distinct task IDs must also stay bounded at the cap.
+	sConc := &Server{m: &Manager{globalProxy: "http://127.0.0.1:8788"}}
+	var wg sync.WaitGroup
+	for i := 1; i <= maxCachedHTTPProxyTransports*2; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			tr := sConc.httpProxyTransportForTask(spec, strconv.Itoa(id))
+			if tr == nil || tr.Proxy == nil {
+				t.Errorf("concurrent task %d: expected proxy transport", id)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := sConc.httpProxyTrCount.Load(); got > maxCachedHTTPProxyTransports {
+		t.Fatalf("concurrent httpProxyTrCount = %d, exceeded cap %d", got, maxCachedHTTPProxyTransports)
+	}
+	concEntries := 0
+	sConc.httpProxyTr.Range(func(_, _ any) bool {
+		concEntries++
+		return true
+	})
+	if concEntries > maxCachedHTTPProxyTransports {
+		t.Fatalf("concurrent httpProxyTr map has %d entries, exceeded cap %d", concEntries, maxCachedHTTPProxyTransports)
+	}
+
+	// Verify cleanup callback is returned for uncached transports (e.g. nil Server or gated direct).
+	tr, closeIdle := (&Server{}).httpToolTransportWithCleanup(
+		intercept.WithTargetScope(context.Background(), intercept.TargetScope{TaskID: "9", Enabled: func() bool { return true }}),
+		"probe",
+		httpExec{URL: "http://api.example.com/"},
+	)
+	if tr == nil || closeIdle == nil || !tr.DisableKeepAlives {
+		t.Fatalf("gated direct transport: tr=%v closeIdle=%v disableKeepAlives=%v", tr != nil, closeIdle != nil, tr != nil && tr.DisableKeepAlives)
+	}
+	closeIdle()
 }

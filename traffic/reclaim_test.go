@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // bulkRecord fills the index with inline bodies — the ones that actually make
@@ -21,6 +22,7 @@ func bulkRecord(tr *Traffic, host string, n, size int) {
 }
 
 func TestNewIndexEnablesIncrementalVacuum(t *testing.T) {
+	t.Parallel()
 	tr, _ := openTraffic(t)
 	if !tr.incrementalVacuum {
 		t.Fatal("newly created index database did not enable incremental vacuum")
@@ -38,6 +40,7 @@ func TestNewIndexEnablesIncrementalVacuum(t *testing.T) {
 // index.sqlite at its high-water mark forever, because SQLite only chains freed
 // pages onto its freelist and nothing ever returned them to the filesystem.
 func TestDeleteReclaimsIndexSpace(t *testing.T) {
+	t.Parallel()
 	tr, _ := openTraffic(t)
 	const host = "bulk.example.com"
 	// 30 × 200KB stays under maxInlineBody, so every body lands in the database
@@ -72,6 +75,7 @@ func TestDeleteReclaimsIndexSpace(t *testing.T) {
 // contentless_delete index, so a DELETE only writes tombstones. Without a merge
 // the index keeps growing on every deletion — deleting traffic made it bigger.
 func TestReclaimMergesFTSTombstones(t *testing.T) {
+	t.Parallel()
 	tr, _ := openTraffic(t)
 	if !tr.fts {
 		t.Skip("driver does not have FTS5 enabled")
@@ -111,6 +115,7 @@ func TestReclaimMergesFTSTombstones(t *testing.T) {
 // no-op there, so reclamation must report the situation and finish rather than
 // spin or fail. Only a full compaction can convert such a file.
 func TestReclaimOnLegacyIndexIsHarmless(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "_index"), 0o755); err != nil {
 		t.Fatal(err)
@@ -160,6 +165,7 @@ func TestReclaimOnLegacyIndexIsHarmless(t *testing.T) {
 // knows about — and it must hand the index space back, since an emptied index is
 // the one moment a full rewrite is cheap.
 func TestDeleteAllPurgesAndCompacts(t *testing.T) {
+	t.Parallel()
 	tr, dir := openTraffic(t)
 	bulkRecord(tr, "a.example.com", 10, 200*1024)
 	bulkRecord(tr, "b.example.com", 10, 200*1024)
@@ -222,6 +228,7 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 // VACUUM, and an emptied index is the cheapest place to pay for one. After this,
 // ordinary deletions reclaim space on their own.
 func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	old := openLegacyIndex(t, dir)
 	if err := old.Close(); err != nil {
@@ -253,5 +260,71 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 	tr.reaping.Wait()
 	if after := tr.indexBytes(); after > grown/4 {
 		t.Fatalf("ordinary deletion still did not reclaim after conversion: %d bytes (was %d before)", after, grown)
+	}
+}
+
+func TestPruneExpiredByAgeAndMaxBytes(t *testing.T) {
+	t.Parallel()
+	tr, _ := openTraffic(t)
+
+	// Insert 3 old exchanges (20 days old) and 5 recent exchanges with sizable inline bodies.
+	oldTS := time.Now().Add(-20 * 24 * time.Hour).Unix()
+	newTS := time.Now().Add(-1 * time.Hour).Unix()
+	body := []byte(strings.Repeat("Z", 150*1024))
+	for i := 0; i < 3; i++ {
+		if _, err := tr.DB().Exec(
+			`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,?,?,?,200,'application/octet-stream',0,?,'')`,
+			fmt.Sprintf("old-%d", i), oldTS+int64(i), "old.example.com", "GET", "/old", fmt.Sprintf("https://old.example.com/old/%d", i), len(body),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_body) VALUES(?,?,?,?)`, fmt.Sprintf("old-%d", i), "GET /old", "HTTP 200", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := tr.DB().Exec(
+			`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,?,?,?,200,'application/octet-stream',0,?,'')`,
+			fmt.Sprintf("new-%d", i), newTS+int64(i), "new.example.com", "GET", "/new", fmt.Sprintf("https://new.example.com/new/%d", i), len(body),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,resp_body) VALUES(?,?,?,?)`, fmt.Sprintf("new-%d", i), "GET /new", "HTTP 200", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Age prune only (generous maxBytes) removes the 3 old exchanges.
+	removed, err := tr.PruneExpired(14*24*time.Hour, 100<<20)
+	if err != nil {
+		t.Fatalf("PruneExpired age: %v", err)
+	}
+	if removed != 3 {
+		t.Fatalf("PruneExpired age removed=%d, want 3", removed)
+	}
+	tr.reaping.Wait()
+
+	var cnt int
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 6 {
+		t.Fatalf("remaining after age prune=%d, want 6", cnt)
+	}
+
+	// Size prune with tight maxBytes removes excess oldest exchanges and reclaims space.
+	removed2, err := tr.PruneExpired(14*24*time.Hour, 256*1024)
+	if err != nil {
+		t.Fatalf("PruneExpired bytes: %v", err)
+	}
+	if removed2 == 0 {
+		t.Fatal("expected size-based prune to remove excess exchanges")
+	}
+	tr.reaping.Wait()
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt >= 6 {
+		t.Fatalf("expected fewer than 6 exchanges after byte budget prune, got %d", cnt)
 	}
 }

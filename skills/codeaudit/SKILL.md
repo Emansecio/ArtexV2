@@ -53,9 +53,10 @@ A candidate failing any gate is a hardening note, never a finding. Comment and n
 
 ## PoC and measured impact
 
-Prefer executing the PoC against a real instance of the component: deploy it locally (work dir compose, a lab instance, a local CMS install for a plugin) and demonstrate the attacker's goal achieved end to end. Executed beats static.
+Separate static PoC generation (`static_analysis` mode, offline/zero-egress) from live execution (`active_verification` mode):
 
-When execution is genuinely impossible, a static trace PoC must contain: the concrete attacker input value at the entry, file:line at every propagation step, the literal dangerous value that reaches the sink, and the concrete impact. Label it proof basis static-analysis-unexecuted and mark the finding potential, not confirmed.
+- In `static_analysis` (offline/zero-egress), NEVER attempt outbound network calls or live remote exploitation; produce a reproducible **static trace PoC** containing the concrete attacker input at entry, `file:line` at every propagation step, the literal dangerous expression reaching the sink, and the measured scope/impact. Label it `proof basis: static-analysis-unexecuted` (mark potential, not confirmed), record it via `record_fact` (or `report_finding` when all static gates pass), and hand off live exploitation to `active_verification` via the planner when a live/local target instance is available.
+- In `active_verification` (or an authorized local lab/compose deployment), execute the PoC end to end against the real component instance and record `executed-lab` or `executed-live` proof.
 
 Both cases carry a measured impact with its denominator, per the standing gates.
 

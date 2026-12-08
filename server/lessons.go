@@ -14,14 +14,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// rsiLessonsMode reads the shadow-mode switch:
-//
-//	off (default)  no selection, no logging, no prompt change
-//	shadow         select lessons and log what would have been shown
-//	inject         select, log, and append the block to planner/worker prompts
-//
-// The flag is read per task-bundle build, so changing it needs a new task or a
-// task-agent invalidation, not a restart.
 func rsiLessonsMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_RSI_LESSONS"))) {
 	case "shadow":
@@ -33,11 +25,6 @@ func rsiLessonsMode() string {
 	}
 }
 
-// wireTaskLessons selects the lessons visible to a task and, in inject mode,
-// attaches the rendered block to the planner and worker. The block is
-// code-owned: it is appended after the rendered prompt and cannot be removed
-// by editing the prompt in the UI. Usage is logged in both modes so a later
-// comparison can tell which tasks saw which lessons.
 func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	mode := rsiLessonsMode()
 	if mode == "off" || t == nil {
@@ -65,51 +52,32 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	}
 }
 
-// taskLessons returns the lessons visible to one task plus the rendered block.
-// Read-only: it never extracts.
-func (s *Server) taskLessons(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeErr(w, 400, "invalid task id")
-		return
+func writeLessonTaskErr(w http.ResponseWriter, id int64, op string, err error) bool {
+	if err == nil {
+		return false
 	}
-	lessons, err := s.m.PG().TaskLessons(r.Context(), id, 50)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "task not found")
-		return
+	} else {
+		log.Printf("[rsi] lesson %s failed for task %d: %v", op, id, err)
+		writeErr(w, 500, "lesson "+op+" failed")
 	}
-	if err != nil {
-		log.Printf("[rsi] lesson list failed for task %d: %v", id, err)
-		writeErr(w, 500, "lesson query failed")
-		return
-	}
-	block, _ := db.RenderLessons(lessons, 1800)
-	writeJSON(w, 200, map[string]any{
-		"mode":    rsiLessonsMode(),
-		"lessons": lessons,
-		"block":   block,
-		"count":   len(lessons),
-	})
+	return true
 }
 
-// extractTaskLessons derives candidate lessons from one task's findings and
-// retests. It is idempotent; call it after the task closes (the manager does
-// this automatically on terminal status) or manually for a backfill.
+func (s *Server) taskLessons(w http.ResponseWriter, r *http.Request) {
+	if id, ok := pathInt(r, "id"); !checkCond(w, 400, !ok || id <= 0, "invalid task id") {
+		if lessons, err := s.m.PG().TaskLessons(r.Context(), id, 50); !writeLessonTaskErr(w, id, "query", err) {
+			block, _ := db.RenderLessons(lessons, 1800)
+			writeJSON(w, 200, map[string]any{"mode": rsiLessonsMode(), "lessons": lessons, "block": block, "count": len(lessons)})
+		}
+	}
+}
+
 func (s *Server) extractTaskLessons(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeErr(w, 400, "invalid task id")
-		return
+	if id, ok := pathInt(r, "id"); !checkCond(w, 400, !ok || id <= 0, "invalid task id") {
+		if n, err := s.m.PG().ExtractLessonsForTask(r.Context(), id); !writeLessonTaskErr(w, id, "extraction", err) {
+			writeJSON(w, 200, map[string]any{"extracted": n})
+		}
 	}
-	n, err := s.m.PG().ExtractLessonsForTask(r.Context(), id)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeErr(w, 404, "task not found")
-		return
-	}
-	if err != nil {
-		log.Printf("[rsi] lesson extraction failed for task %d: %v", id, err)
-		writeErr(w, 500, "lesson extraction failed")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"extracted": n})
 }

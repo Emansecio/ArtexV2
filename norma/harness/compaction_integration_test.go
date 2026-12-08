@@ -252,3 +252,112 @@ func TestCompactorPreMicroCompactResetsLastInputTokensOnMidStreamRetry(t *testin
 		t.Fatalf("recorded boundaries = %d, want 0", rec.boundaries)
 	}
 }
+
+func TestDeterministicOverflowFallbackWhenCompactorTripped(t *testing.T) {
+	// 1. Trip the compactor circuit breaker via 3 failed summarizer calls.
+	comp := compaction.New(compaction.Config{
+		ContextWindow:   40000,
+		MaxOutputTokens: 4000,
+		KeepRecent:      2,
+	}, func(_ context.Context, _ []llm.Message) (string, error) {
+		return "", context.DeadlineExceeded
+	})
+	hugeSeed := []llm.Message{
+		llm.UserText("u0"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a0")}},
+		llm.UserText("u1"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a1")}},
+		llm.UserText("u2"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a2")}},
+		llm.UserText("u3"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a3")}},
+		llm.UserText("u4"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("a4")}},
+		llm.UserText(strings.Repeat("Z", 120000)), // oversized user message > budget/4
+	}
+	for range 3 {
+		comp.Reactive(context.Background(), hugeSeed)
+	}
+	if !comp.Tripped() {
+		t.Fatal("expected compactor circuit breaker to be tripped")
+	}
+
+	var calls atomic.Int32
+	var retryReq llm.CompletionRequest
+	deps := QueryDeps{
+		CallModel: func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			n := calls.Add(1)
+			if n == 2 {
+				retryReq = req
+			}
+			return func(yield func(llm.StreamEvent, error) bool) {
+				if n == 1 {
+					yield(llm.StreamEvent{}, &llm.HTTPStatusError{
+						Prefix:     "anthropic",
+						StatusCode: http.StatusBadRequest,
+						Body:       "prompt is too long: 45000 tokens > 40000 maximum",
+					})
+					return
+				}
+				for _, ev := range usageTextTurn("recovered", 500, 10) {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	}
+
+	term := drain(t, QueryInput{
+		System:         []string{"SYSTEM_PROMPT_KEEP"},
+		Messages:       hugeSeed,
+		PermissionMode: permission.ModeBypass,
+		WorkingDir:     t.TempDir(),
+		Compactor:      comp,
+	}, deps)
+	if term.Reason != ReasonCompleted || term.Text != "recovered" {
+		t.Fatalf("got reason=%v text=%q err=%v, want completed/'recovered'", term.Reason, term.Text, term.Err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+	if len(retryReq.System) != 1 || retryReq.System[0] != "SYSTEM_PROMPT_KEEP" {
+		t.Fatalf("system prompt not preserved: %v", retryReq.System)
+	}
+	// Older turns (u0/a0) must be dropped, last turns kept, and oversized tail message capped.
+	for _, m := range retryReq.Messages {
+		if strings.Contains(m.Text(), "u0") || strings.Contains(m.Text(), "a0") {
+			t.Fatalf("expected old head turn to be dropped, still present: %q", m.Text())
+		}
+		if len(m.Text()) > 40000 {
+			t.Fatalf("expected oversized message to be capped under budget/4, got len=%d", len(m.Text()))
+		}
+	}
+
+	// 2. If retry after deterministic fallback STILL overflows, terminate with ReasonPromptTooLong.
+	var failCalls atomic.Int32
+	termFail := drain(t, QueryInput{
+		System:         []string{"SYS"},
+		Messages:       hugeSeed,
+		PermissionMode: permission.ModeBypass,
+		WorkingDir:     t.TempDir(),
+		Compactor:      comp,
+	}, QueryDeps{
+		CallModel: func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			failCalls.Add(1)
+			return func(yield func(llm.StreamEvent, error) bool) {
+				yield(llm.StreamEvent{}, &llm.HTTPStatusError{
+					Prefix:     "anthropic",
+					StatusCode: http.StatusBadRequest,
+					Body:       "prompt is too large",
+				})
+			}
+		},
+	})
+	if termFail.Reason != ReasonPromptTooLong {
+		t.Fatalf("got reason=%v, want ReasonPromptTooLong when retry after fallback still overflows", termFail.Reason)
+	}
+	if failCalls.Load() != 2 {
+		t.Fatalf("failCalls = %d, want 2", failCalls.Load())
+	}
+}

@@ -36,11 +36,8 @@ import {
 } from "@/components/ui/sheet";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { TRAFFIC_TOOL_KEYS } from "@/lib/traffic-tools";
 import type { Agent, Tool } from "@/lib/types";
-
-// Traffic tools are host tools gated by the global traffic capture switch: bindable, but
-// only usable when capture is on. Keep in sync with traffic.SeedToolMetas.
-const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
 
 // paramRows flattens schema.properties into an ordered row list for editing.
 // name/type/required are read-only (welded to the Go handler); description/default
@@ -235,7 +232,7 @@ function ToolEditor({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <Switch checked={enabled} onCheckedChange={setEnabled} id={`en-${tool.key}`} />
+            <Switch checked={enabled} disabled={trafficGated} onCheckedChange={setEnabled} id={`en-${tool.key}`} />
             <Label htmlFor={`en-${tool.key}`} className="text-sm">
               {t("Enable")}
             </Label>

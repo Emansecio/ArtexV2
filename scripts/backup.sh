@@ -5,7 +5,7 @@
 #   scripts/backup.sh [--dsn DSN] [--config FILE] [--with-data] [--keep N] [--output-dir DIR]
 #
 #   --dsn          PostgreSQL connection URI (default: $ARTEX_PG_DSN or config.json)
-#   --config       config.json path (default: config.json)
+#   --config       config.json path (default: $ARTEX_CONFIG or config.json)
 #   --with-data    also archive the local data/ directory (worker artifacts, evidence) as a tar.gz
 #   --keep N       number of db dumps to keep (default 14; data archives rotate to the same count)
 #   --output-dir   where to write (default backups/, relative to the repo root)
@@ -21,7 +21,7 @@ KEEP=14
 OUTPUT_DIR="backups"
 WITH_DATA=0
 DSN="${ARTEX_PG_DSN:-}"
-CONFIG="config.json"
+CONFIG="${ARTEX_CONFIG:-config.json}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,7 +41,8 @@ command -v pg_dump >/dev/null 2>&1 || { echo "pg_dump not found on PATH (install
 declare -a DUMP_ARGS=()
 if [ -n "$DSN" ]; then
   DUMP_ARGS=("$DSN")
-elif [ -f "$CONFIG" ] && command -v python3 >/dev/null 2>&1; then
+elif [ -f "$CONFIG" ]; then
+  command -v python3 >/dev/null 2>&1 || { echo "python3 is required to parse $CONFIG (or pass --dsn / set ARTEX_PG_DSN)" >&2; exit 1; }
   HOST="" PORT="" USER="" DBPASS="" DBNAME="" SSLMODE=""
   while IFS=$'\t' read -r key val; do
     case "$key" in

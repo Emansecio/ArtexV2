@@ -28,6 +28,27 @@ import (
 // baseDial opens a connection with the dialer settings of http.DefaultTransport.
 var baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 
+type policyCheckOnlyCtxKey struct{}
+
+// ErrPolicyCheckAllowed is returned by DialSOCKS5 and PinnedDialer when invoked
+// with WithPolicyCheckOnly(ctx) and the destination passes all target-gate and
+// asset-block checks without opening a direct socket.
+var ErrPolicyCheckAllowed = errors.New("intercept: target allowed (policy check only)")
+
+// WithPolicyCheckOnly marks ctx so DialSOCKS5 and PinnedDialer run all policy
+// checks for addr and return ErrPolicyCheckAllowed on allow instead of dialing.
+func WithPolicyCheckOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, policyCheckOnlyCtxKey{}, true)
+}
+
+func isPolicyCheckOnly(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(policyCheckOnlyCtxKey{}).(bool)
+	return v
+}
+
 // PinnedDialer returns the DialContext of a platform-owned HTTP client run by
 // the tool toolName. The scope is read from the context net/http passes to the
 // dial, which carries the values of the request's context: the scope the hook,
@@ -45,8 +66,14 @@ func PinnedDialer(toolName string, scoped bool) func(ctx context.Context, networ
 		case !ok && scoped:
 			return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the target scope of the session did not reach the connection"}
 		case !ok:
+			if isPolicyCheckOnly(ctx) {
+				return nil, ErrPolicyCheckAllowed
+			}
 			return baseDial(ctx, network, addr)
 		case scope.Enabled == nil || !scope.Enabled():
+			if isPolicyCheckOnly(ctx) {
+				return nil, ErrPolicyCheckAllowed
+			}
 			if scope.Interceptor != nil {
 				return scope.Interceptor.baseDialer()(ctx, network, addr)
 			}
@@ -78,37 +105,67 @@ func (i *Interceptor) baseDialer() func(ctx context.Context, network, addr strin
 // A derived exemption, and a pin that is name-only for this connection, dial
 // the address as received. A stored exemption that holds, and a pin that
 // holds every address of the lookup, dial those addresses and nothing else.
-func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolName, network, addr string) (net.Conn, error) {
-	input, _ := json.Marshal(map[string]string{"dial": addr})
+func (i *Interceptor) checkScopedTarget(ctx context.Context, scope TargetScope, toolName, inputKey, addr, noun string, t Target, parseErr error) (*checkedTarget, error) {
+	input, _ := json.Marshal(map[string]string{inputKey: addr})
 	ctx = WithCall(ctx, toolName, input)
-	t, err := addrTarget(network, addr)
-	if err != nil {
-		res := undeterminedTarget(ctx, scope, toolName, input, "the address of the connection could not be read ("+err.Error()+")")
+	if parseErr != nil {
+		res := undeterminedTarget(ctx, scope, toolName, input, "the address of the "+noun+" could not be read ("+parseErr.Error()+")")
 		return nil, &dialError{code: res.Code, target: addr, reason: res.Reason}
-	}
-	blocked := func(res TargetResult) error {
-		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
 	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true}
 	unpinned, res := c.run([]Target{t})
 	if res.Code != "" {
-		return nil, blocked(res)
+		return nil, &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
 	if len(unpinned) > 0 {
-		// Wait bound 0: the request is found or created, and the dial does not wait.
 		scope.WaitBound = 0
 		res = i.RequestTargets(ctx, scope, toolName, input, unpinned, nil)
 		if res.Code == TargetApprovalPending {
 			res.Reason = notCovered(unpinned[0], scope)
 		}
-		return nil, blocked(res)
+		return nil, &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	switch ct := c.checked[0]; ct.cover {
-	case coverDerived, coverNameOnly:
+	return c.checked[0], nil
+}
+
+func (i *Interceptor) resolveUngatedTarget(ctx context.Context, toolName string, t Target) (*checkedTarget, error) {
+	rules, err := i.targets.BlockRules(db.TargetScopeRef{})
+	if err != nil {
+		return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "the asset rules could not be read: " + err.Error()}
+	}
+	ct := &checkedTarget{Target: t}
+	if t.Kind != TargetDomain {
+		ct.ips, ct.resolver, ct.resolvedAt = []string{t.Host}, literalResolver, time.Now().UTC()
+	}
+	if rule, hit := blockRule(rules, ct); hit {
+		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
+	}
+	if t.Kind == TargetDomain {
+		c := &targetCheck{i: i, ctx: ctx, tool: toolName, fresh: true}
+		c.resolve(ct, true)
+		if ct.err != nil {
+			return nil, &dialError{code: TargetResolveFailed, target: t.String(), reason: ct.err.Error(), err: ct.err}
+		}
+		if rule, hit := blockRule(rules, ct); hit {
+			return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
+		}
+	}
+	return ct, nil
+}
+
+func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolName, network, addr string) (net.Conn, error) {
+	t, err := addrTarget(network, addr)
+	ct, err := i.checkScopedTarget(ctx, scope, toolName, "dial", addr, "connection", t, err)
+	if err != nil {
+		return nil, err
+	}
+	if isPolicyCheckOnly(ctx) {
+		return nil, ErrPolicyCheckAllowed
+	}
+	if ct.cover == coverDerived || ct.cover == coverNameOnly {
 		return i.baseDialer()(ctx, network, addr)
-	default:
-		return i.dialAddrs(ctx, network, ct.ips, t.Port)
 	}
+	return i.dialAddrs(ctx, network, ct.ips, t.Port)
 }
 
 // addrTarget reads the address net/http dials, host:port with the host in
@@ -186,7 +243,10 @@ func notCovered(r TargetRequest, scope TargetScope) string {
 // Both clients hand the error to the model as the tool result.
 type dialError struct {
 	code, target, reason string
+	err                  error
 }
+
+func (e *dialError) Unwrap() error { return e.err }
 
 func (e *dialError) Error() string {
 	msg := "[ARTEX platform control, not target defense] " + e.code + ": the connection to " + e.target + " was not opened: " + e.reason + "."
@@ -216,6 +276,9 @@ func IsTargetBlocked(err error) (string, bool) {
 //     passed those rules.
 func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net.Conn, error) {
 	if i == nil {
+		if isPolicyCheckOnly(ctx) {
+			return nil, ErrPolicyCheckAllowed
+		}
 		return baseDial(ctx, network, addr)
 	}
 	if scope, ok := TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
@@ -226,36 +289,21 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the address of the connection could not be read (" + err.Error() + ")"}
 	}
 	if i.targets == nil {
+		if isPolicyCheckOnly(ctx) {
+			return nil, ErrPolicyCheckAllowed
+		}
 		return i.baseDialer()(ctx, network, addr)
 	}
-	rules, err := i.targets.BlockRules(db.TargetScopeRef{})
+	ct, err := i.resolveUngatedTarget(ctx, "socks5", t)
 	if err != nil {
-		return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "the asset rules could not be read: " + err.Error()}
+		return nil, err
 	}
-	ct := &checkedTarget{Target: t}
-	if t.Kind != TargetDomain {
-		ct.ips, ct.resolver, ct.resolvedAt = []string{t.Host}, literalResolver, time.Now().UTC()
-	}
-	if rule, hit := blockRule(rules, ct); hit {
-		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
-	}
-	if t.Kind == TargetDomain {
-		c := &targetCheck{i: i, ctx: ctx, tool: "socks5", fresh: true}
-		c.resolve(ct, true)
-		if ct.err != nil {
-			return nil, ct.err
-		}
-		if rule, hit := blockRule(rules, ct); hit {
-			return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
-		}
+	if isPolicyCheckOnly(ctx) {
+		return nil, ErrPolicyCheckAllowed
 	}
 	return i.dialAddrs(ctx, network, ct.ips, t.Port)
 }
 
-// PinnedUDP4Resolver returns a per-datagram IPv4 destination resolver that
-// enforces the platform's target gate identically to PinnedDialer. When scoped
-// is true, a missing or incomplete TargetScope fails closed with
-// TARGET_GATE_UNAVAILABLE.
 func PinnedUDP4Resolver(toolName string, scoped bool) func(ctx context.Context, addr string) (*net.UDPAddr, error) {
 	return func(ctx context.Context, addr string) (*net.UDPAddr, error) {
 		scope, ok := TargetScopeFromContext(ctx)
@@ -276,10 +324,6 @@ func PinnedUDP4Resolver(toolName string, scoped bool) func(ctx context.Context, 
 	}
 }
 
-// ResolveUDP4 enforces the platform's target gate before forwarding a SOCKS5
-// UDP ASSOCIATE datagram, reusing the exact same asset block rules, fresh DNS
-// resolution, and TargetScope pin/exemption logic as DialSOCKS5 / PinnedDialer.
-// Returns the first verified IPv4 *net.UDPAddr.
 func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAddr, error) {
 	if i == nil {
 		return resolvePlainUDP4(ctx, addr)
@@ -294,60 +338,23 @@ func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAdd
 	if i.targets == nil {
 		return resolvePlainUDP4(ctx, addr)
 	}
-	rules, err := i.targets.BlockRules(db.TargetScopeRef{})
+	ct, err := i.resolveUngatedTarget(ctx, "socks5-udp", t)
 	if err != nil {
-		return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "the asset rules could not be read: " + err.Error()}
-	}
-	ct := &checkedTarget{Target: t}
-	if t.Kind != TargetDomain {
-		ct.ips, ct.resolver, ct.resolvedAt = []string{t.Host}, literalResolver, time.Now().UTC()
-	}
-	if rule, hit := blockRule(rules, ct); hit {
-		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
-	}
-	if t.Kind == TargetDomain {
-		c := &targetCheck{i: i, ctx: ctx, tool: "socks5-udp", fresh: true}
-		c.resolve(ct, true)
-		if ct.err != nil {
-			return nil, ct.err
-		}
-		if rule, hit := blockRule(rules, ct); hit {
-			return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
-		}
+		return nil, err
 	}
 	return firstIPv4UDPAddr(ct.ips, t.Port)
 }
 
 func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, toolName, addr string) (*net.UDPAddr, error) {
-	input, _ := json.Marshal(map[string]string{"udp": addr})
-	ctx = WithCall(ctx, toolName, input)
 	t, err := addrTargetUDP("udp4", addr)
+	ct, err := i.checkScopedTarget(ctx, scope, toolName, "udp", addr, "datagram", t, err)
 	if err != nil {
-		res := undeterminedTarget(ctx, scope, toolName, input, "the address of the datagram could not be read ("+err.Error()+")")
-		return nil, &dialError{code: res.Code, target: addr, reason: res.Reason}
+		return nil, err
 	}
-	blocked := func(res TargetResult) error {
-		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
-	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true}
-	unpinned, res := c.run([]Target{t})
-	if res.Code != "" {
-		return nil, blocked(res)
-	}
-	if len(unpinned) > 0 {
-		scope.WaitBound = 0
-		res = i.RequestTargets(ctx, scope, toolName, input, unpinned, nil)
-		if res.Code == TargetApprovalPending {
-			res.Reason = notCovered(unpinned[0], scope)
-		}
-		return nil, blocked(res)
-	}
-	switch ct := c.checked[0]; ct.cover {
-	case coverDerived, coverNameOnly:
+	if ct.cover == coverDerived || ct.cover == coverNameOnly {
 		return resolvePlainUDP4(ctx, addr)
-	default:
-		return firstIPv4UDPAddr(ct.ips, t.Port)
 	}
+	return firstIPv4UDPAddr(ct.ips, t.Port)
 }
 
 func firstIPv4UDPAddr(ips []string, port int) (*net.UDPAddr, error) {

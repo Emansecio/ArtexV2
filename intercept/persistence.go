@@ -14,7 +14,7 @@ import (
 var PersistenceTools = []string{
 	"create_custom_tool", "update_custom_tool",
 	"create_mcp", "update_mcp",
-	"create_skill", "update_skill_file",
+	"create_skill", "update_skill_file", "install_skill",
 }
 
 // IsPersistenceTool reports whether name is one of PersistenceTools.

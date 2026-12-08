@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // This file adds the protocol-level tests for the email channel. Before it,
@@ -347,4 +348,66 @@ func TestFilterValidateIsWriteTimeOnly(t *testing.T) {
 	}
 	// And the channel can still judge events (no panic, no blocking).
 	_ = Match(f, Snapshot{Kind: EventFindingCreated, Severity: "critical"})
+}
+
+func TestEmailValidateRejectsCRLF(t *testing.T) {
+	ch := emailChannel{}
+	cases := []struct {
+		name string
+		from string
+		to   []string
+	}{
+		{"from_crlf", "alerts@example.com\r\nBcc: evil@example.com", []string{"ops@example.com"}},
+		{"from_lf", "alerts@example.com\nBcc: evil@example.com", []string{"ops@example.com"}},
+		{"from_cr", "alerts@example.com\rBcc: evil@example.com", []string{"ops@example.com"}},
+		{"to_crlf", "alerts@example.com", []string{"ops@example.com", "x@example.com\r\nSubject: injected"}},
+		{"to_lf", "alerts@example.com", []string{"ops@example.com\nBcc: evil@example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ch.Validate(map[string]any{
+				"host": "smtp.example.com",
+				"port": 587,
+				"from": tc.from,
+				"to":   tc.to,
+			})
+			if err == nil {
+				t.Fatalf("Validate accepted CRLF injection in %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestEmailDialImplicitTLSHonorsContextCancel(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	doneAccept := make(chan struct{})
+	go func() {
+		defer close(doneAccept)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		<-time.After(5 * time.Second)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	client, err := emailDial(ctx, ln.Addr().String(), "localhost", true)
+	elapsed := time.Since(start)
+	if client != nil {
+		_ = client.Close()
+	}
+	if err == nil {
+		t.Fatal("expected implicit TLS dial against stalling peer to fail on ctx deadline")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("implicit TLS dial ignored ctx deadline: took %s", elapsed)
+	}
 }

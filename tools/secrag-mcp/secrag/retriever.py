@@ -105,6 +105,7 @@ INTENT_SOURCE_BOOSTS: dict[str, dict[str, float]] = {
     "bounty": {
         "artex-playbooks": 0.11,
         "portswigger-research": 0.10,
+        "bughunter-playbooks": 0.09,
         "assetnote-research": 0.09,
         "oauth-auth": 0.09,
         "hackerone-disclosed": 0.09,
@@ -123,6 +124,7 @@ INTENT_SOURCE_BOOSTS: dict[str, dict[str, float]] = {
         "ghsa-advisories": 0.10,
         "artex-playbooks": 0.08,
         "osv-advisories": 0.08,
+        "bughunter-playbooks": 0.05,
         "assetnote-research": 0.07,
         "oauth-auth": 0.06,
         "api-security": 0.06,
@@ -136,6 +138,7 @@ INTENT_SOURCE_BOOSTS: dict[str, dict[str, float]] = {
         "hacking-the-cloud": 0.10,
         "hacktricks-cloud": 0.09,
         "artex-playbooks": 0.08,
+        "bughunter-playbooks": 0.06,
         "the-hacker-recipes": 0.06,
         "payloads": 0.04,
         "hackerone-disclosed": 0.04,
@@ -150,6 +153,7 @@ INTENT_SOURCE_BOOSTS: dict[str, dict[str, float]] = {
     "bypass": {
         "artex-playbooks": 0.10,
         "portswigger-research": 0.09,
+        "bughunter-playbooks": 0.08,
         "payloads": 0.09,
         "web-research": 0.09,
         "oauth-auth": 0.08,
@@ -238,6 +242,7 @@ def _excerpt_max_chars() -> int:
 
 TACTICAL_SOURCES = {
     "artex-playbooks",
+    "bughunter-playbooks",
     "portswigger-research",
     "assetnote-research",
     "oauth-auth",

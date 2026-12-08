@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // emptyStop is a completed stream that produced no content (a normal `stop` with
@@ -24,7 +25,7 @@ func TestOpenAIStreamEmptyResponseRetries(t *testing.T) {
 		w.Write([]byte(sse(`data: {"choices":[{"index":0,"delta":{"content":"recovered"}}]}`, ``, `data: [DONE]`, ``)))
 	}))
 	defer srv.Close()
-	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m", EmptyResponseInterval: time.Millisecond})
 	msg := collect(t, p, CompletionRequest{Messages: []Message{UserText("go")}})
 	if msg.Text() != "recovered" {
 		t.Fatalf("text=%q", msg.Text())
@@ -43,7 +44,7 @@ func TestOpenAIStreamEmptyResponseExhausts(t *testing.T) {
 		w.Write([]byte(emptyStop))
 	}))
 	defer srv.Close()
-	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m", EmptyResponseInterval: time.Millisecond})
 	msg := collect(t, p, CompletionRequest{Messages: []Message{UserText("go")}})
 	if len(msg.Content) != 0 {
 		t.Fatalf("want empty message after exhaustion, got %+v", msg.Content)
@@ -96,7 +97,7 @@ func TestOpenAICompleteEmptyResponseRetries(t *testing.T) {
 		w.Write([]byte(`{"choices":[{"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
 	}))
 	defer srv.Close()
-	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	p, _ := NewProvider(Config{Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "m", EmptyResponseInterval: time.Millisecond})
 	msg, _, _, err := p.Complete(context.Background(), CompletionRequest{Messages: []Message{UserText("go")}})
 	if err != nil {
 		t.Fatalf("Complete err: %v", err)

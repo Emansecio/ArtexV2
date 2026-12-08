@@ -15,33 +15,31 @@ import (
 )
 
 func (s *Server) seedFindingWorkflowTools() {
-	const hostSearchDescriptionFlag = "finding_workflow_tools_v3_host_search_description"
-	if value, _, _ := s.m.pg.GetSetting(hostSearchDescriptionFlag); value != "true" {
-		// Only replace the original built-in text. A user-edited description is
-		// authoritative and must survive upgrades.
-		legacy := "Query the target traffic already captured by the recording proxy (host is required; URL substrings or body keywords can further filter). body_contains runs a full-text search across captured request/response headers and bodies, supporting any substring and Chinese (at least 3 characters) — useful for finding passwords, keys, errors, intranet addresses, etc. in responses. Only an ultra-light index (id/method/url/status/resp_len) is returned, without any response content. By default only 3 entries are returned, at most 10 per page; use page to paginate when there are many results (page starts at 0); use traffic_get(id) to see the raw request/response of an entry. Use it first to review visited resources and find endpoints, avoiding repeated curl of the same URL."
-		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='traffic_search' AND system AND description=$2`, traffic.TrafficSearchDescription, legacy); err != nil {
-			// Log and leave the flag unset so the next startup retries; do not
-			// return, or a transient error here would also skip the reporter
-			// migration below — the two are independent.
-			log.Printf("[evidence] upgrade traffic_search description: %v", err)
-		} else {
-			_ = s.m.pg.SetSetting(hostSearchDescriptionFlag, "true")
-		}
-	}
-	const getRewriteDescriptionFlag = "traffic_get_rewrite_description_v1"
-	if value, _, _ := s.m.pg.GetSetting(getRewriteDescriptionFlag); value != "true" {
-		// Same rule: only the original built-in text is replaced.
-		legacy := "Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages."
-		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='traffic_get' AND system AND description=$2`, traffic.TrafficGetDescription, legacy); err != nil {
-			log.Printf("[evidence] upgrade traffic_get description: %v", err)
-		} else {
-			_ = s.m.pg.SetSetting(getRewriteDescriptionFlag, "true")
+	for _, m := range []struct{ flag, key, next, legacy string }{
+		{"finding_workflow_tools_v3_host_search_description", "traffic_search", traffic.TrafficSearchDescription, "Query the target traffic already captured by the recording proxy (host is required; URL substrings or body keywords can further filter). body_contains runs a full-text search across captured request/response headers and bodies, supporting any substring and Chinese (at least 3 characters) — useful for finding passwords, keys, errors, intranet addresses, etc. in responses. Only an ultra-light index (id/method/url/status/resp_len) is returned, without any response content. By default only 3 entries are returned, at most 10 per page; use page to paginate when there are many results (page starts at 0); use traffic_get(id) to see the raw request/response of an entry. Use it first to review visited resources and find endpoints, avoiding repeated curl of the same URL."},
+		{"traffic_get_rewrite_description_v1", "traffic_get", traffic.TrafficGetDescription, "Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages."},
+	} {
+		if v, _, _ := s.m.pg.GetSetting(m.flag); v != "true" {
+			if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key=$2 AND system AND description=$3`, m.next, m.key, m.legacy); err != nil {
+				log.Printf("[evidence] upgrade %s description: %v", m.key, err)
+			} else {
+				_ = s.m.pg.SetSetting(m.flag, "true")
+				s.m.pg.InvalidateToolCache()
+			}
 		}
 	}
 	const flag = "finding_workflow_tools_v2_reporter"
-	if value, _, _ := s.m.pg.GetSetting(flag); value == "true" {
-		return
+	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
+		s.upgradeFindingWorkflowToolsV2Reporter(flag)
+	}
+	s.upgradeTrafficSuiteToolsV1()
+}
+
+func (s *Server) upgradeFindingWorkflowToolsV2Reporter(flag string) {
+	setAbsent := func(m map[string]any, k string, v any) {
+		if _, ok := m[k]; !ok {
+			m[k] = v
+		}
 	}
 	for _, key := range []string{"report_finding", "add_hint", "add_task_hint"} {
 		row, err := s.m.pg.GetTool(key)
@@ -53,68 +51,105 @@ func (s *Server) seedFindingWorkflowTools() {
 			continue
 		}
 		var schema map[string]any
-		if err := json.Unmarshal(row.Schema, &schema); err != nil {
+		if err := json.Unmarshal(row.Schema, &schema); err != nil || schema == nil {
 			log.Printf("[evidence] invalid schema for %s: %v", key, err)
-			return
-		}
-		if schema == nil {
-			log.Printf("[evidence] missing object schema for %s", key)
 			return
 		}
 		props := objectProperty(schema, "properties")
 		if key == "report_finding" {
-			if _, exists := props["evidence_hint_id"]; !exists {
-				props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "optional: the hint ID in this task corresponding to this finding; the traffic_refs saved with that hint are bound as well; omit when there is no hint"}
-			}
+			setAbsent(props, "evidence_hint_id", map[string]any{"type": "integer", "description": "optional: the hint ID in this task corresponding to this finding; the traffic_refs saved with that hint are bound as well; omit when there is no hint"})
 		} else {
-			if _, exists := props["traffic_refs"]; !exists {
-				props["traffic_refs"] = agent.HintTrafficSchema()
-			}
+			setAbsent(props, "traffic_refs", agent.HintTrafficSchema())
 			hints := objectProperty(props, "hints")
-			if _, exists := hints["type"]; !exists {
-				hints["type"] = "array"
-			}
+			setAbsent(hints, "type", "array")
 			items := objectProperty(hints, "items")
-			if _, ok := items["type"]; !ok {
-				items["type"] = "object"
-			}
-			itemProps := objectProperty(items, "properties")
-			for name, value := range map[string]any{"text": strParam("hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
-				if _, exists := itemProps[name]; !exists {
-					itemProps[name] = value
-				}
+			setAbsent(items, "type", "object")
+			for name, val := range map[string]any{"text": strParam("hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
+				setAbsent(objectProperty(items, "properties"), name, val)
 			}
 		}
 		raw, _ := json.Marshal(schema)
-		result, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(raw), string(row.Schema))
-		if err != nil {
+		if res, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, key, string(raw), string(row.Schema)); err != nil {
 			log.Printf("[evidence] upgrade %s: %v", key, err)
 			return
-		}
-		if n, _ := result.RowsAffected(); n != 1 {
-			return
-		} // preserve concurrent user edits
-	}
-	// Upgrade only the original default binding. Customized lists and enabled
-	// flags survive; the one-time flag also preserves future user unbinding.
-	readers := `["worker","reporter"]`
-	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_messages"} {
-		if _, err := s.m.pg.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1 AND system AND (agents='["worker"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, key, readers); err != nil {
-			return
+		} else if n, _ := res.RowsAffected(); n != 1 {
+			return // preserve concurrent user edits
 		}
 	}
-	if _, err := s.m.pg.Exec(`UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, `["auto","reporter","worker","planner","mainagent","pentest"]`); err != nil {
-		return
+	// Upgrade default bindings only; customized lists survive.
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE tools SET agents=$1::jsonb WHERE key IN ('traffic_search','traffic_get','traffic_blob','traffic_messages') AND system AND (agents='["worker"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, []any{`["worker","reporter"]`}},
+		{`UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, []any{`["auto","reporter","worker","planner","mainagent","pentest"]`}},
+		{`UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`, nil},
+	} {
+		if _, err := s.m.pg.Exec(q.sql, q.args...); err != nil {
+			return
+		}
 	}
-	// Replace the previous code default only; preserve customized binding lists.
-	if _, err := s.m.pg.Exec(`UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`); err != nil {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"}); err != nil {
+	if s.m.pg.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"}) != nil {
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	s.m.pg.InvalidateToolCache()
+}
+
+func (s *Server) upgradeTrafficSuiteToolsV1() {
+	const flag = "traffic_suite_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	legacySearchDescs := []string{
+		"Query the target traffic already captured by the recording proxy (host is required; URL substrings or body keywords can further filter). body_contains runs a full-text search across captured request/response headers and bodies, supporting any substring and Chinese (at least 3 characters) — useful for finding passwords, keys, errors, intranet addresses, etc. in responses. Only an ultra-light index (id/method/url/status/resp_len) is returned, without any response content. By default only 3 entries are returned, at most 10 per page; use page to paginate when there are many results (page starts at 0); use traffic_get(id) to see the raw request/response of an entry. Use it first to review visited resources and find endpoints, avoiding repeated curl of the same URL.",
+		"Query the target traffic already captured by the recording proxy (host is required; accepts a bare host, host:port, or full URL; URL substrings or body keywords can further filter). body_contains runs a full-text search across captured request/response headers and bodies, supporting any substring and Chinese (at least 3 characters) — useful for finding passwords, keys, errors, intranet addresses, etc. in responses. Only an ultra-light index (id/method/url/status/resp_len) is returned, without any response content. By default only 3 entries are returned, at most 10 per page; use page to paginate when there are many results (page starts at 0); use traffic_get(id) to see the raw request/response of an entry. Use it first to review visited resources and find endpoints, avoiding repeated curl of the same URL.",
+		traffic.TrafficSearchDescription,
+	}
+	legacyGetDescs := []string{
+		"Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages.",
+		"Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages. When proxy rewrite rules changed the exchange, the result starts with a REWRITTEN line naming the rule ids and shows what the client sent and the target returned; traffic_search searches those original values, never what a rule wrote.",
+		traffic.TrafficGetDescription,
+	}
+	metas := map[string]actool.CoreTool{}
+	for _, mt := range traffic.SeedToolMetas() {
+		metas[mt.Name()] = mt
+	}
+	upgradeOne := func(key string, legacyDescs []string) bool {
+		mt, ok := metas[key]
+		if !ok {
+			return true
+		}
+		schema, _ := json.Marshal(mt.InputSchema())
+		row, err := s.m.pg.GetTool(key)
+		if err != nil {
+			log.Printf("[traffic-suite] load %s: %v", key, err)
+			return false
+		}
+		if row == nil || !row.System {
+			return true
+		}
+		for _, oldDesc := range legacyDescs {
+			if row.Description == oldDesc {
+				if err := s.m.pg.RefreshToolDefaults(key, mt.Description(), schema); err != nil {
+					log.Printf("[traffic-suite] refresh %s defaults: %v", key, err)
+					return false
+				}
+				return true
+			}
+		}
+		return true // preserve customized user descriptions
+	}
+	if !upgradeOne("traffic_search", legacySearchDescs) || !upgradeOne("traffic_get", legacyGetDescs) {
+		return
+	}
+	for _, role := range []string{"retester", "pentest"} {
+		if err := s.m.pg.AddAgentToToolBinding(role, []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_messages"}); err != nil {
+			log.Printf("[traffic-suite] bind %s to traffic read tools: %v", role, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 func objectProperty(parent map[string]any, key string) map[string]any {
@@ -142,11 +177,9 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 		if task == nil {
 			return errors.New("task not found")
 		}
-		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
-		if !allowed {
+		if _, inherited, allowed := findingProvenanceInTask(task, f.TaskID); !allowed {
 			return errors.New("the current task cannot read this finding")
-		}
-		if write && inherited {
+		} else if write && inherited {
 			return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
 		}
 	}
@@ -184,9 +217,16 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			if len(args.Refs) == 0 {
 				return actool.Errorf("binding requires at least one verified traffic_refs entry; no need to call this tool when there is no traffic"), nil
 			}
+			var beforeVer int64 = -1
+			if cur, gErr := s.m.pg.GetFinding(id); gErr == nil && cur != nil {
+				beforeVer = cur.EvidenceVersion
+			}
 			list, err := s.evidenceStore().Bind(ctx, id, args.Refs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if hasProofOrVerificationRef(args.Refs) && (beforeVer < 0 || list.Version > beforeVer) {
+				s.enqueueFindingReverificationOnBind(id)
 			}
 			return jsonResult(trafficSummary(list))
 		})

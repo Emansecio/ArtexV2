@@ -956,11 +956,11 @@ func TestTaskArchiveScrubsPendingTurnsAndRoundTripsFullColumns(t *testing.T) {
 			t.Fatalf("pending_chat_turns after CompleteTaskArchive = %d err=%v, want 0", pendingCount, err)
 		}
 		var (
-			stubRoles, stubCharter, stubEndReason          string
-			stubMaxWorkers                                 int
-			stubRotate, stubTargetGate, stubPlanQuietMode  bool
-			stubPausedAt                                   *time.Time
-			stubRoundNo                                    int64
+			stubRoles, stubCharter, stubEndReason         string
+			stubMaxWorkers                                int
+			stubRotate, stubTargetGate, stubPlanQuietMode bool
+			stubPausedAt                                  *time.Time
+			stubRoundNo                                   int64
 		)
 		if err := d.QueryRow(`SELECT role_llm_profiles::text, engagement_charter::text, max_workers, llm_rotate, target_gate, plan_quiet_mode, paused_at, end_reason FROM tasks WHERE id=$1`, task.ID).
 			Scan(&stubRoles, &stubCharter, &stubMaxWorkers, &stubRotate, &stubTargetGate, &stubPlanQuietMode, &stubPausedAt, &stubEndReason); err != nil {

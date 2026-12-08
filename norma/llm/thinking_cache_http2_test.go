@@ -130,10 +130,16 @@ func TestAnthropicPerRoleCacheTTL(t *testing.T) {
 		t.Fatalf("buildBody: %v", err)
 	}
 	var body struct {
-		Tools    []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"tools"`
-		System   []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"system"`
+		Tools []struct {
+			CacheControl map[string]any `json:"cache_control"`
+		} `json:"tools"`
+		System []struct {
+			CacheControl map[string]any `json:"cache_control"`
+		} `json:"system"`
 		Messages []struct {
-			Content []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"content"`
+			Content []struct {
+				CacheControl map[string]any `json:"cache_control"`
+			} `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -173,10 +179,16 @@ func TestAnthropicPerRoleCacheTTL(t *testing.T) {
 		t.Fatalf("buildBody 5m override: %v", err)
 	}
 	body = struct {
-		Tools    []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"tools"`
-		System   []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"system"`
+		Tools []struct {
+			CacheControl map[string]any `json:"cache_control"`
+		} `json:"tools"`
+		System []struct {
+			CacheControl map[string]any `json:"cache_control"`
+		} `json:"system"`
 		Messages []struct {
-			Content []struct{ CacheControl map[string]any `json:"cache_control"` } `json:"content"`
+			Content []struct {
+				CacheControl map[string]any `json:"cache_control"`
+			} `json:"content"`
 		} `json:"messages"`
 	}{}
 	if err := json.Unmarshal(raw5m, &body); err != nil {

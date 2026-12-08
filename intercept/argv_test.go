@@ -159,7 +159,9 @@ func TestArgvRuleMatching(t *testing.T) {
 		{[]string{"nmap"}, "Bash", "nmap $(rm -rf /)", false},
 		{[]string{"nmap"}, "Bash", "nmap x`id`", false},
 		{[]string{"nmap"}, "Bash", "/usr/bin/nmap x", false},
-		{[]string{"nmap"}, "shell_open", "nmap x", false}, // Bash only
+		{[]string{"nmap"}, "shell_open", "nmap x", true},
+		{[]string{"nmap"}, "Monitor", "nmap x", true},
+		{[]string{"nmap"}, "WebFetch", "nmap x", false}, // shell tools only
 		{[]string{"git", "push"}, "Bash", "git push --force", true},
 		{[]string{"git", "push"}, "Bash", "git -C /repo push", false},
 		{[]string{"git", "push"}, "Bash", "git pushx", false},
@@ -232,5 +234,35 @@ func TestArgvAllowBelowDeny(t *testing.T) {
 	}
 	if _, ok := compileRule(db.InterceptRule{MatchType: "argv", Pattern: `["-x"]`}); ok {
 		t.Fatal("an argv rule with a flag token compiled")
+	}
+}
+
+func TestArgvRulesApplyToShellOpenAndMonitor(t *testing.T) {
+	ic := New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{
+		{ID: 1, Name: "deny curl", Enabled: true, Priority: 50, MatchTarget: "tool_input", MatchType: "argv",
+			Pattern: `["curl"]`, Action: "deny", Message: "curl denied"},
+		{ID: 2, Name: "ask nmap", Enabled: true, Priority: 40, MatchTarget: "tool_input", MatchType: "argv",
+			Pattern: `["nmap"]`, Action: "ask", Message: "nmap ask"},
+		{ID: 3, Name: "allow echo", Enabled: true, Priority: 30, MatchTarget: "tool_input", MatchType: "argv",
+			Pattern: `["echo"]`, Action: "allow"},
+	})
+	for _, tool := range []string{"Bash", "shell_open", "Monitor"} {
+		dec, ok := ic.Match(tool, []byte(`{"command":"curl https://example.com && ls","timeout_sec":10}`))
+		if !ok || dec.Action != "deny" || dec.RuleID != 1 {
+			t.Errorf("%s deny curl: got (%+v, %v), want deny rule 1", tool, dec, ok)
+		}
+		dec, ok = ic.Match(tool, []byte(`{"command":"nmap -sV 10.0.0.1"}`))
+		if !ok || dec.Action != "ask" || dec.RuleID != 2 {
+			t.Errorf("%s ask nmap: got (%+v, %v), want ask rule 2", tool, dec, ok)
+		}
+		dec, ok = ic.Match(tool, []byte(`{"command":"echo ok"}`))
+		if !ok || dec.Action != "allow" || dec.RuleID != 3 {
+			t.Errorf("%s allow echo: got (%+v, %v), want allow rule 3", tool, dec, ok)
+		}
+	}
+	// Non-shell tools must not trigger argv rules even if their JSON has a "command" field.
+	if dec, ok := ic.Match("WebFetch", []byte(`{"command":"curl https://example.com"}`)); ok {
+		t.Fatalf("WebFetch unexpectedly matched argv rule: %+v", dec)
 	}
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -777,5 +779,132 @@ func TestMCPPoolTestServerAndCallTool(t *testing.T) {
 	okRes, err := p.CallTool(ctx, srv, ExecPrivilege{}, "echo", json.RawMessage(`{"mode":"fast"}`))
 	if err != nil || okRes.IsError || !strings.Contains(okRes.Output, "fast") {
 		t.Fatalf("expected valid CallTool to succeed, got err=%v res=%+v", err, okRes)
+	}
+}
+
+func TestBrowserMCPIsolatedPerTaskAndReapedOnStop(t *testing.T) {
+	t.Setenv("ARTEX_MCP_IDLE_TTL_MIN", "0")
+	t.Setenv("ARTEX_MAX_TASK_BROWSERS", "2")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dataDir := t.TempDir()
+	m := &Manager{dir: dataDir, trafficOn: true}
+	p := newMCPPool(ctx)
+	m.SetMCPPool(p)
+
+	baseBrowser := &db.MCPServer{
+		ID:        55,
+		Name:      browserMCPName,
+		Transport: "stdio",
+		Command:   "patchright-mcp",
+		Args:      json.RawMessage(`["--headless"]`),
+		Enabled:   true,
+	}
+	p.lookupFn = func(id int64) (*db.MCPServer, bool) {
+		if id == baseBrowser.ID {
+			return baseBrowser, true
+		}
+		return nil, false
+	}
+	p.browserConfigFn = func(base *db.MCPServer, taskID int64) *db.MCPServer {
+		return materializeBrowserMCPForTask(base, taskID, "http://t-"+itoaTest(taskID)+"@127.0.0.1:8080", "/tmp/ca.pem", dataDir)
+	}
+
+	var mu sync.Mutex
+	var dialed []*db.MCPServer
+	var clients []*fakeMCPClient
+	p.connectFn = func(_ context.Context, srv *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		cl := &fakeMCPClient{}
+		cl.onTools = func(context.Context) ([]actool.CoreTool, error) {
+			return []actool.CoreTool{
+				actool.Build(actool.Spec{
+					Name:        "mcp__browser__browser_navigate",
+					Description: "nav",
+					Schema:      map[string]any{"type": "object"},
+					ReadOnly:    func(json.RawMessage) bool { return true },
+					Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+						return actool.Text("ok:" + string(srv.Args)), nil
+					},
+				}),
+			}, nil
+		}
+		mu.Lock()
+		dialed = append(dialed, cloneMCPServer(srv))
+		clients = append(clients, cl)
+		mu.Unlock()
+		return cl, nil
+	}
+
+	// 1. Acquire task:101 and task:102 — must dial 2 isolated clients with task-specific args/env.
+	srv101 := p.browserConfigFn(baseBrowser, 101)
+	tools101, err := p.AcquireScoped(ctx, srv101, ExecPrivilege{}, "task:101")
+	if err != nil || len(tools101) != 1 {
+		t.Fatalf("AcquireScoped(101): len=%d err=%v", len(tools101), err)
+	}
+	srv102 := p.browserConfigFn(baseBrowser, 102)
+	tools102, err := p.AcquireScoped(ctx, srv102, ExecPrivilege{}, "task:102")
+	if err != nil || len(tools102) != 1 {
+		t.Fatalf("AcquireScoped(102): len=%d err=%v", len(tools102), err)
+	}
+
+	mu.Lock()
+	if len(dialed) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 isolated browser dials, got %d", len(dialed))
+	}
+	args101 := string(dialed[0].Args)
+	env101 := decodeStrMap(dialed[0].Env)
+	args102 := string(dialed[1].Args)
+	cl101, cl102 := clients[0], clients[1]
+	mu.Unlock()
+
+	wantOut101 := filepath.Join(dataDir, "tasks", "101", "browser-out")
+	for _, needle := range []string{"--isolated", "--ignore-https-errors", "http://t-101@127.0.0.1:8080", wantOut101} {
+		if !strings.Contains(args101, needle) {
+			t.Fatalf("task 101 args missing %q: %s", needle, args101)
+		}
+	}
+	if env101["NODE_EXTRA_CA_CERTS"] != "/tmp/ca.pem" {
+		t.Fatalf("task 101 NODE_EXTRA_CA_CERTS = %q, want /tmp/ca.pem", env101["NODE_EXTRA_CA_CERTS"])
+	}
+	if !strings.Contains(args102, "http://t-102@127.0.0.1:8080") {
+		t.Fatalf("task 102 args missing task proxy: %s", args102)
+	}
+
+	// 2. Pooled tool reconnect must preserve task config via activeServerConfig()!
+	reconnectedCfg, err := tools101[0].(pooledMCPTool).activeServerConfig()
+	if err != nil || !strings.Contains(string(reconnectedCfg.Args), "http://t-101@127.0.0.1:8080") {
+		t.Fatalf("activeServerConfig dropped task proxy config: cfg=%+v err=%v", reconnectedCfg, err)
+	}
+
+	// 3. Reap task 101 on teardownTaskTrafficSuite — closes ONLY cl101, leaving cl102 alive.
+	m.teardownTaskTrafficSuite(101)
+	deadline := time.Now().Add(2 * time.Second)
+	for cl101.closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cl101.closed.Load() != 1 || cl102.closed.Load() != 0 {
+		t.Fatalf("expected only task 101 closed (cl101=%d, cl102=%d)", cl101.closed.Load(), cl102.closed.Load())
+	}
+
+	// 4. LRU cap (ARTEX_MAX_TASK_BROWSERS=2): acquiring task 103 & 104 evicts oldest (task 102).
+	p.mu.Lock()
+	if ent102 := p.scopedEntries[mcpPoolKey{serverID: baseBrowser.ID, scope: "task:102"}]; ent102 != nil {
+		ent102.setLastUsedForTest(time.Now().Add(-5 * time.Minute).UnixNano())
+	}
+	p.mu.Unlock()
+	if _, err := p.AcquireScoped(ctx, p.browserConfigFn(baseBrowser, 103), ExecPrivilege{}, "task:103"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.AcquireScoped(ctx, p.browserConfigFn(baseBrowser, 104), ExecPrivilege{}, "task:104"); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for cl102.closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cl102.closed.Load() != 1 {
+		t.Fatalf("expected LRU eviction to close task 102 browser (cl102.closed=%d)", cl102.closed.Load())
 	}
 }

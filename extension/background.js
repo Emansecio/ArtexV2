@@ -32,6 +32,50 @@ async function saveState() {
   });
 }
 
+// Rehydrate service-worker state after MV3 idle suspension so debugger events
+// and popup status keep tracking the active tab seamlessly.
+const stateReady = (async () => {
+  try {
+    const saved = await chrome.storage.session.get([
+      "capturing",
+      "tabId",
+      "ingested",
+      "failed",
+      "lastError",
+    ]);
+    if (typeof saved.capturing === "boolean") session.capturing = saved.capturing;
+    if (typeof saved.tabId === "number") session.tabId = saved.tabId;
+    if (typeof saved.ingested === "number") session.ingested = saved.ingested;
+    if (typeof saved.failed === "number") session.failed = saved.failed;
+    if (typeof saved.lastError === "string") session.lastError = saved.lastError;
+  } catch (_) {
+    // storage.session unavailable; start fresh
+  }
+})();
+
+function sanitizeHeaders(raw) {
+  const out = {};
+  if (!raw) return out;
+  const assign = (k, v) => {
+    const name = String(k || "").trim().toLowerCase();
+    // Drop HTTP/2 pseudo-headers (:method, :path, :authority, :scheme, :status)
+    // which are not RFC 9110 header tokens and get rejected by server ingest.
+    if (!name || name.startsWith(":")) return;
+    const val = String(v == null ? "" : v)
+      .replace(/\r\n|\r|\n/g, ", ")
+      .trim();
+    out[name] = val;
+  };
+  if (Array.isArray(raw)) {
+    for (const h of raw) {
+      if (h && h.name != null) assign(h.name, h.value);
+    }
+  } else {
+    for (const [k, v] of Object.entries(raw)) assign(k, v);
+  }
+  return out;
+}
+
 async function getConfig() {
   const { serverUrl = "", token = "" } = await chrome.storage.local.get(["serverUrl", "token"]);
   return { serverUrl: serverUrl.replace(/\/+$/, ""), token };
@@ -46,16 +90,38 @@ async function start() {
   if (session.capturing) return { ok: true };
   const { serverUrl, token } = await getConfig();
   if (!serverUrl || !token) {
-    return { ok: false, error: "Set the ARTEX URL and token first." };
+    const error = "Set the ARTEX URL and token first.";
+    session.lastError = error;
+    await saveState();
+    return { ok: false, error };
   }
   const tabId = await getActiveTabId();
-  if (tabId == null) return { ok: false, error: "No active tab." };
+  if (tabId == null) {
+    const error = "No active tab.";
+    session.lastError = error;
+    await saveState();
+    return { ok: false, error };
+  }
+  let attached = false;
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
+    attached = true;
+    await chrome.debugger.sendCommand({ tabId }, "Network.enable", {});
   } catch (e) {
-    return { ok: false, error: `attach failed: ${e.message}` };
+    if (attached) {
+      try {
+        await chrome.debugger.detach({ tabId });
+      } catch (_) {
+        // already detached
+      }
+    }
+    const error = attached
+      ? `Network.enable failed: ${e.message}`
+      : `attach failed: ${e.message}`;
+    session.lastError = error;
+    await saveState();
+    return { ok: false, error };
   }
-  await chrome.debugger.sendCommand({ tabId }, "Network.enable", {});
   session = { ...session, capturing: true, tabId, queue: [], requests: new Map(), ingested: 0, failed: 0, lastError: "" };
   chrome.action.setBadgeText({ text: "REC" });
   chrome.action.setBadgeBackgroundColor({ color: "#c2410c" });
@@ -75,6 +141,7 @@ async function stop() {
   }
   session.capturing = false;
   session.tabId = null;
+  session.requests.clear();
   chrome.action.setBadgeText({ text: "" });
   await saveState();
   return { ok: true };
@@ -91,18 +158,8 @@ function truncate(s) {
 }
 
 async function queueExchange(info, response) {
-  const respHeaders = {};
-  // CDP hands back response.headers as a plain object (dict), not an array of
-  // {name,value} records; iterating it with for...of throws "object is not
-  // iterable" and no exchange is ever queued. Accept both shapes.
-  const rawHeaders = response.headers || {};
-  if (Array.isArray(rawHeaders)) {
-    for (const h of rawHeaders) {
-      if (h && h.name != null) respHeaders[String(h.name).toLowerCase()] = h.value;
-    }
-  } else {
-    for (const [k, v] of Object.entries(rawHeaders)) respHeaders[String(k).toLowerCase()] = v;
-  }
+  const respHeaders = sanitizeHeaders(response.headers);
+  const reqHeaders = sanitizeHeaders(info.headers);
   const mime = respHeaders["content-type"] || "";
 
   let reqBody = info.postData || "";
@@ -127,7 +184,7 @@ async function queueExchange(info, response) {
     method: info.method,
     url: info.url,
     status: response.status || 0,
-    requestHeaders: info.headers || {},
+    requestHeaders: reqHeaders,
     requestBody: reqBody,
     responseHeaders: respHeaders,
     responseBody: respBody,
@@ -164,44 +221,70 @@ async function flush() {
   await saveState();
 }
 
-chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (!session.capturing || !source.tabId || source.tabId !== session.tabId) return;
-  if (method === "Network.requestWillBeSent") {
-    session.requests.set(params.requestId, {
-      requestId: params.requestId,
-      method: params.request.method,
-      url: params.request.url,
-      headers: params.request.headers,
-      postData: params.request.postData || "",
-    });
-  } else if (method === "Network.responseReceived") {
-    const info = session.requests.get(params.requestId);
-    if (info) info.response = params.response;
-  } else if (method === "Network.loadingFinished") {
-    const info = session.requests.get(params.requestId);
-    session.requests.delete(params.requestId);
-    if (!info || !info.response) return;
-    queueExchange(info, info.response).catch((e) => {
-      session.lastError = e.message;
-      saveState();
-    });
+function isCaptureableUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  try {
+    const proto = new URL(rawUrl).protocol;
+    return proto === "http:" || proto === "https:";
+  } catch (_) {
+    return false;
   }
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  (async () => {
+    await stateReady;
+    if (!session.capturing || !source.tabId || source.tabId !== session.tabId) return;
+    if (method === "Network.requestWillBeSent") {
+      if (!params?.request || !isCaptureableUrl(params.request.url)) {
+        if (params?.requestId) session.requests.delete(params.requestId);
+        return;
+      }
+      session.requests.set(params.requestId, {
+        requestId: params.requestId,
+        method: params.request.method,
+        url: params.request.url,
+        headers: params.request.headers,
+        postData: params.request.postData || "",
+      });
+    } else if (method === "Network.responseReceived") {
+      const info = session.requests.get(params.requestId);
+      if (info) info.response = params.response;
+    } else if (method === "Network.loadingFailed") {
+      session.requests.delete(params.requestId);
+    } else if (method === "Network.loadingFinished") {
+      const info = session.requests.get(params.requestId);
+      session.requests.delete(params.requestId);
+      if (!info || !info.response) return;
+      try {
+        await queueExchange(info, info.response);
+      } catch (e) {
+        session.lastError = e.message;
+        await saveState();
+      }
+    }
+  })();
 });
 
 chrome.debugger.onDetach.addListener((source) => {
-  if (session.capturing && source.tabId === session.tabId) {
-    // DevTools opened, or the tab navigated somewhere undebaggable: stop
-    // cleanly instead of silently dropping events.
-    session.capturing = false;
-    session.tabId = null;
-    session.lastError = "debugger detached (DevTools opened?)";
-    chrome.action.setBadgeText({ text: "" });
-    saveState();
-  }
+  (async () => {
+    await stateReady;
+    if (session.capturing && source.tabId === session.tabId) {
+      // DevTools opened, or the tab navigated somewhere undebaggable: stop
+      // cleanly instead of silently dropping events.
+      session.capturing = false;
+      session.tabId = null;
+      session.requests.clear();
+      session.lastError = "debugger detached (DevTools opened?)";
+      chrome.action.setBadgeText({ text: "" });
+      await saveState();
+    }
+  })();
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
+    await stateReady;
     switch (msg?.type) {
       case "getState": {
         sendResponse({

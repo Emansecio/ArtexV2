@@ -50,9 +50,11 @@ func TestPauseShiftsTaskDeadlineOnResume(t *testing.T) {
 		t.Fatalf("pause should stamp paused_at at the current time, got %v", pausedAt.Time)
 	}
 
-	// Keep the task parked long enough for the credited interval to be measurable.
-	const paused = 1100 * time.Millisecond
-	time.Sleep(paused)
+	// Backdate paused_at so the credited interval on resume is measurable without sleeping.
+	const paused = 5 * time.Second
+	if _, err := pg.Exec(`UPDATE tasks SET paused_at = paused_at - interval '5 seconds' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
 
 	// Admission out of the paused state (a paused task keeps its lifecycle status).
 	if err := m.ApplyTaskAdmission(task.ID, "running", "running", false, "resume", false); err != nil {

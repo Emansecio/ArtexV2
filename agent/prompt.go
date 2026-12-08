@@ -71,10 +71,19 @@ func renderSystem(agentKey, def string, vars any) string {
 	return def
 }
 
+var parsedTmplCache sync.Map
+
 func renderTmpl(tmpl string, vars any) (string, error) {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
-	if err != nil {
-		return "", err
+	var t *template.Template
+	if cached, ok := parsedTmplCache.Load(tmpl); ok {
+		t = cached.(*template.Template)
+	} else {
+		parsed, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+		if err != nil {
+			return "", err
+		}
+		actual, _ := parsedTmplCache.LoadOrStore(tmpl, parsed)
+		t = actual.(*template.Template)
 	}
 	var b bytes.Buffer
 	if err := t.Execute(&b, vars); err != nil {

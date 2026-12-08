@@ -93,6 +93,9 @@ func (s *Server) runXSSOracle(ctx context.Context, f *db.DBFinding, bindings []d
 	if !ok {
 		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, Summary: "no proof URL available for browser DOM execution"}
 	}
+	if err := targetGateURLChecker("finding_oracle")(ctx, "finding_oracle", req.URL); err != nil {
+		return OracleResult{Oracle: "target_gate", Verdict: OracleInconclusive, Summary: err.Error()}
+	}
 	if err := s.validateOracleURL(ctx, req.URL); err != nil {
 		return OracleResult{Oracle: "xss_dom", Verdict: OracleInconclusive, Summary: err.Error()}
 	}
@@ -122,9 +125,31 @@ func (s *Server) runXSSOracle(ctx context.Context, f *db.DBFinding, bindings []d
 		rawIn, _ := json.Marshal(inPayload)
 		cmd := exec.CommandContext(ctx, nodeBin, scriptPath)
 		cmd.Stdin = bytes.NewReader(rawIn)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		stdout := &cappedBuffer{max: 2 << 20}
+		stderr := &cappedBuffer{max: 2 << 20}
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		var releaseEgress func()
+		if gov := egress.Current(); gov != nil && !s.oracleAllowLoopback {
+			if parsedTarget, perr := url.Parse(targetURL); perr == nil && parsedTarget.Host != "" {
+				var taskIDNum int64
+				if f.TaskID != nil && *f.TaskID > 0 {
+					taskIDNum = *f.TaskID
+				}
+				rel, admitErr := gov.Admit(ctx, egress.AdmitReq{
+					Host:   egress.HostKey(parsedTarget),
+					TaskID: taskIDNum,
+					Lane:   egress.LaneVerify,
+				})
+				if admitErr != nil {
+					return xssOracleOutput{}, "", admitErr
+				}
+				releaseEgress = rel
+			}
+		}
+		if releaseEgress != nil {
+			defer releaseEgress()
+		}
 		if err := cmd.Run(); err != nil && stdout.Len() == 0 {
 			return xssOracleOutput{}, stderr.String(), err
 		}

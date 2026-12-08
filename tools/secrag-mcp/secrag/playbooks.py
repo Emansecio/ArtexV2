@@ -175,26 +175,13 @@ def delete_playbook(store: KnowledgeStore, rel_path: str) -> dict:
     if row is None:
         return {"deleted": False, "doc_id": None, "rel_path": safe_rel, "removed_vectors": 0}
     doc_id = int(row["id"])
-    vec_rows = store.conn.execute(
-        "SELECT id FROM chunks WHERE doc_id = ? AND embedded = 1",
-        (doc_id,),
-    ).fetchall()
-    vec_ids = [(int(r["id"]),) for r in vec_rows]
-    if not store.conn.in_transaction:
-        store.conn.execute("BEGIN")
-    if vec_ids:
-        store.conn.executemany(
-            "INSERT OR IGNORE INTO deleted_vectors(chunk_id) VALUES (?)",
-            vec_ids,
-        )
-    store.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-    store.conn.commit()
+    res = store.delete_document(doc_id)
     store.update_ingestion_state(PLAYBOOK_SOURCE, 3, "done")
     return {
-        "deleted": True,
+        "deleted": res["deleted"],
         "doc_id": doc_id,
         "rel_path": safe_rel,
-        "removed_vectors": len(vec_ids),
+        "removed_vectors": res["removed_vectors"],
     }
 
 

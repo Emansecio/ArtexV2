@@ -1,9 +1,14 @@
 package transcript
 
 import (
+	"compress/gzip"
 	"context"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -180,4 +185,150 @@ func appendRaw(path, line string) error {
 	defer f.Close()
 	_, err = f.WriteString(line)
 	return err
+}
+
+type gzipTestCodec struct{}
+
+func (gzipTestCodec) Ext() string { return ".gz" }
+
+func (gzipTestCodec) NewReader(r io.Reader) (io.ReadCloser, error) {
+	return gzip.NewReader(r)
+}
+
+func (gzipTestCodec) NewWriter(w io.Writer) (io.WriteCloser, error) {
+	return gzip.NewWriter(w), nil
+}
+
+func TestTranscriptCodecCompactLoadResumeRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	s.SetCodec(gzipTestCodec{})
+	defer func() { _ = s.Close() }()
+
+	w := s.NewWriter("sess-rt", "")
+	w.RecordMessage(llm.UserText(strings.Repeat("alpha ", 64)), llm.Usage{InputTokens: 7})
+	w.RecordMessage(llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(strings.Repeat("beta ", 64))}}, llm.Usage{OutputTokens: 11})
+	if err := w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := w.Err(); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+
+	rawPath := s.MainPath("sess-rt")
+	saved, err := s.CompactPath(rawPath)
+	if err != nil {
+		t.Fatalf("CompactPath: %v", err)
+	}
+	if saved <= 0 {
+		t.Fatalf("expected positive savedBytes, got %d", saved)
+	}
+	if _, err := os.Stat(rawPath); !os.IsNotExist(err) {
+		t.Fatalf("expected raw %s to be removed after CompactPath, err=%v", rawPath, err)
+	}
+	if _, err := os.Stat(rawPath + ".gz"); err != nil {
+		t.Fatalf("expected compressed file %s.gz: %v", rawPath, err)
+	}
+
+	recs, err := s.Load(rawPath)
+	if err != nil {
+		t.Fatalf("Load compressed: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("Load compressed records=%d, want 2", len(recs))
+	}
+	last := LastUUID(recs)
+
+	rw := s.ResumeWriter("sess-rt", last)
+	if err := rw.Err(); err != nil {
+		t.Fatalf("ResumeWriter err: %v", err)
+	}
+	// ResumeWriter should have atomically decompressed back to .jsonl and removed .gz.
+	if _, err := os.Stat(rawPath); err != nil {
+		t.Fatalf("expected decompressed %s after ResumeWriter: %v", rawPath, err)
+	}
+	if _, err := os.Stat(rawPath + ".gz"); !os.IsNotExist(err) {
+		t.Fatalf("expected compressed %s.gz removed after ResumeWriter, err=%v", rawPath, err)
+	}
+
+	rw.RecordMessage(llm.UserText("gamma"), llm.Usage{InputTokens: 3})
+	if err := rw.Flush(); err != nil {
+		t.Fatalf("resume flush: %v", err)
+	}
+	if err := rw.Err(); err != nil {
+		t.Fatalf("resume err: %v", err)
+	}
+
+	recs2, err := s.Load(rawPath)
+	if err != nil {
+		t.Fatalf("Load after resume append: %v", err)
+	}
+	if len(recs2) != 3 {
+		t.Fatalf("records after append=%d, want 3", len(recs2))
+	}
+	if recs2[2].ParentUUID != last {
+		t.Fatalf("parent chain broken after resume: got %q want %q", recs2[2].ParentUUID, last)
+	}
+	msgs, total := Messages(recs2)
+	if len(msgs) != 3 || msgs[2].Text() != "gamma" {
+		t.Fatalf("messages mismatch: %+v", msgs)
+	}
+	if total != (llm.Usage{InputTokens: 10, OutputTokens: 11}) {
+		t.Fatalf("usage mismatch: %+v", total)
+	}
+}
+
+func TestCompactIdleSkipsActiveAndOpenWriters(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	s.SetCodec(gzipTestCodec{})
+	defer func() { _ = s.Close() }()
+
+	// Open writer (handle stays open in runWriter for 15s) -> must be skipped by CompactIdle.
+	wOpen := s.NewWriter("open-sess", "")
+	wOpen.RecordMessage(llm.UserText(strings.Repeat("open ", 40)), llm.Usage{})
+	if err := wOpen.Flush(); err != nil {
+		t.Fatalf("flush open: %v", err)
+	}
+
+	// Closed files on disk (written by separate store and closed).
+	seed := NewStore(dir)
+	for _, id := range []string{"idle-old", "active-sess", "too-young"} {
+		w := seed.NewWriter(id, "")
+		w.RecordMessage(llm.UserText(strings.Repeat("payload ", 50)), llm.Usage{})
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close seed: %v", err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	for _, p := range []string{s.MainPath("idle-old"), s.MainPath("active-sess")} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", p, err)
+		}
+	}
+
+	active := map[string]struct{}{
+		s.MainPath("active-sess"): {},
+	}
+	files, saved, err := s.CompactIdle(active, time.Hour)
+	if err != nil {
+		t.Fatalf("CompactIdle: %v", err)
+	}
+	if files != 1 || saved <= 0 {
+		t.Fatalf("CompactIdle=(%d,%d), want (1, >0)", files, saved)
+	}
+	if _, err := os.Stat(s.MainPath("idle-old") + ".gz"); err != nil {
+		t.Fatalf("expected idle-old.jsonl.gz: %v", err)
+	}
+	if _, err := os.Stat(s.MainPath("idle-old")); !os.IsNotExist(err) {
+		t.Fatalf("expected idle-old.jsonl removed")
+	}
+	for _, kept := range []string{s.MainPath("open-sess"), s.MainPath("active-sess"), s.MainPath("too-young")} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s untouched: %v", filepath.Base(kept), err)
+		}
+		if _, err := os.Stat(kept + ".gz"); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not compressed", filepath.Base(kept))
+		}
+	}
 }

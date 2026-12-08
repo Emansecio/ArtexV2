@@ -223,6 +223,8 @@ func insecureTransport() *http.Transport {
 // timeoutSeconds bounds each request (handshake, tools/list, one tools/call); 0
 // falls back to the 120s default. Analysis servers with minutes-long tool calls
 // raise it per server.
+var clientTimeoutUnit = time.Second
+
 func New(ctx context.Context, server, url string, headers map[string]string, insecure bool, timeoutSeconds int) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
@@ -230,7 +232,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	}
 	timeout := 120 * time.Second
 	if timeoutSeconds > 0 {
-		timeout = time.Duration(timeoutSeconds) * time.Second
+		timeout = time.Duration(timeoutSeconds) * clientTimeoutUnit
 	}
 	base, err := parseMCPURL(url)
 	if err != nil {

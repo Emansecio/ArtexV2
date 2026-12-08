@@ -465,3 +465,188 @@ func TestMainAgentRetriesTransientErrorAndRecovers(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerStallHookIgnoresPlanningToolsAndNudgesOnRepeat(t *testing.T) {
+	nudges := &atomic.Int64{}
+	inner := steerHooks{
+		drain:  func() (string, bool) { return "", false },
+		nudges: nudges,
+		limit:  2,
+		label:  "stall-test",
+	}
+	h := newWorkerStallHook(inner)
+	ctx := context.Background()
+
+	// 1. Interleaved planning tools must NOT reset repeat counter or count as productive progress.
+	planningTools := []string{"update_plan", "add_hint", "get_task_graph", "graph_overview", "TodoWrite"}
+	for i := 0; i < 4; i++ {
+		input := []byte(`{"command":"id"}`)
+		if i%2 == 1 {
+			input = []byte(`{ "command" : "id" }`) // normalized whitespace/key equality
+		}
+		if block, _, _ := h.PreToolUse(ctx, "Bash", input); block {
+			t.Fatalf("unexpected block on call %d before threshold", i+1)
+		}
+		h.PostToolUse(ctx, "Bash", input, []byte("uid=1000"), false)
+
+		pt := planningTools[i%len(planningTools)]
+		if block, _, _ := h.PreToolUse(ctx, pt, []byte(`{"step":"x"}`)); block {
+			t.Fatalf("planning tool %s should not be blocked", pt)
+		}
+		h.PostToolUse(ctx, pt, []byte(`{"step":"x"}`), []byte("ok"), false)
+	}
+
+	// 5th call after 4 identical repeats must inject 1 course-correction nudge via PreToolUse.
+	block, msg, _ := h.PreToolUse(ctx, "Bash", []byte(`{"command":"id"}`))
+	if !block || !strings.Contains(msg, "Stall detector") {
+		t.Fatalf("expected stall nudge after 4 identical calls, got block=%v msg=%q", block, msg)
+	}
+
+	// Planning tools after nudge must NOT advance turnsSinceNudge or clear stall.
+	for _, pt := range planningTools {
+		h.PostToolUse(ctx, pt, []byte(`{}`), []byte("ok"), false)
+	}
+
+	// 3 non-productive turns after nudge -> next active probe triggers wrap-up termination.
+	for i := 0; i < 3; i++ {
+		if b, _, _ := h.PreToolUse(ctx, "Read", []byte(`{"file":"a.txt"}`)); b {
+			t.Fatalf("unexpected wrap-up before 3 post-nudge turns (turn %d)", i+1)
+		}
+		h.PostToolUse(ctx, "Read", []byte(`{"file":"a.txt"}`), []byte("data"), false)
+	}
+	block, msg, _ = h.PreToolUse(ctx, "Bash", []byte(`{"command":"whoami"}`))
+	if !block || !strings.Contains(msg, "Stall wrap-up") {
+		t.Fatalf("expected stall wrap-up after 3 post-nudge turns, got block=%v msg=%q", block, msg)
+	}
+	// Productive write tools must remain unblocked during wrap-up.
+	if b, _, _ := h.PreToolUse(ctx, "record_fact", []byte(`{"summary":"x"}`)); b {
+		t.Fatal("record_fact must remain allowed during stall wrap-up")
+	}
+	// Stop must terminate cleanly without duplicating empty-turn idle nudges.
+	if prevent, blocking, _ := h.Stop(ctx, []llm.Message{{Role: llm.RoleAssistant}}); !prevent || len(blocking) != 0 {
+		t.Fatalf("expected clean Stop termination after stall wrap-up, got prevent=%v blocking=%v", prevent, blocking)
+	}
+
+	// 2. Productive write resets stall state, and 6 consecutive errors trigger nudge.
+	h2 := newWorkerStallHook(inner)
+	for i := 0; i < 5; i++ {
+		h2.PostToolUse(ctx, "Bash", []byte(string(rune('a'+i))), []byte("err"), true)
+	}
+	// Productive write resets error streak back to 0.
+	h2.PostToolUse(ctx, "record_fact", []byte(`{"summary":"found"}`), []byte("ok"), false)
+	if b, _, _ := h2.PreToolUse(ctx, "Bash", []byte(`{"command":"ls"}`)); b {
+		t.Fatal("productive write should have reset consecutive error streak")
+	}
+	for i := 0; i < 6; i++ {
+		h2.PostToolUse(ctx, "Bash", []byte(string(rune('g'+i))), []byte("err"), true)
+	}
+	block2, msg2, _ := h2.PreToolUse(ctx, "Bash", []byte(`{"command":"next"}`))
+	if !block2 || !strings.Contains(msg2, "Stall detector") {
+		t.Fatalf("expected stall nudge after 6 consecutive errors, got block=%v msg=%q", block2, msg2)
+	}
+
+	// 3. When not stalled, Stop delegates thinking-only turns cleanly to steerHooks without duplication.
+	h3 := newWorkerStallHook(steerHooks{drain: func() (string, bool) { return "", false }, nudges: &atomic.Int64{}, limit: 1, label: "idle-delegate"})
+	prevent, blocking, _ := h3.Stop(ctx, []llm.Message{{Role: llm.RoleAssistant}})
+	if prevent || len(blocking) != 1 {
+		t.Fatalf("expected steerHooks idle nudge delegation once, got prevent=%v blocking=%v", prevent, blocking)
+	}
+
+	// 4. Inner hook updated input is preserved on non-blocked paths.
+	h4 := newWorkerStallHook(fakeUpdatedInputHook{updated: []byte(`{"rewritten":true}`)})
+	if b, _, upd := h4.PreToolUse(ctx, "Bash", []byte(`{"orig":1}`)); b || string(upd) != `{"rewritten":true}` {
+		t.Fatalf("expected inner updated input preserved, got block=%v upd=%q", b, upd)
+	}
+	if b, _, upd := h4.PreToolUse(ctx, "update_plan", []byte(`{"orig":1}`)); b || string(upd) != `{"rewritten":true}` {
+		t.Fatalf("expected inner updated input preserved for planning tool, got block=%v upd=%q", b, upd)
+	}
+}
+
+type fakeUpdatedInputHook struct{ updated []byte }
+
+func (f fakeUpdatedInputHook) PreToolUse(context.Context, string, []byte) (bool, string, []byte) {
+	return false, "", f.updated
+}
+func (f fakeUpdatedInputHook) PostToolUse(context.Context, string, []byte, []byte, bool) {}
+func (f fakeUpdatedInputHook) Stop(context.Context, []llm.Message) (bool, []string, string) {
+	return false, nil, ""
+}
+
+type promptTooLongProvider struct {
+	calls atomic.Int32
+}
+
+func (p *promptTooLongProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	n := p.calls.Add(1)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		switch n {
+		case 1:
+			// Turn 1: emit a tool_use so s.Messages() has >= 2 messages before overflow.
+			yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "tu1", ToolName: "record_fact"}, nil)
+			yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"summary":"initial observation"}`}, nil)
+			yield(llm.StreamEvent{Type: llm.SEToolUseStop}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		case 2, 3:
+			// Turns 2-3: return prompt_too_long so deterministicOverflowFallback exhausts and Worker triggers clean_slate_checkpoint.
+			yield(llm.StreamEvent{}, &llm.HTTPStatusError{
+				Prefix:     "anthropic",
+				StatusCode: 400,
+				Body:       `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`,
+			})
+		default:
+			// Turn 4 (after clean_slate_checkpoint): complete cleanly.
+			yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "Recovered cleanly after clean_slate_checkpoint."}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		}
+	}
+}
+
+func (p *promptTooLongProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, errors.New("unused")
+}
+
+func TestWorkerCleanSlateRecoveryOnPromptTooLong(t *testing.T) {
+	skipWithoutDSN(t)
+	pg := openScratchPGForServerTest(t, "worker_clean_slate_ptl")
+	task, err := pg.CreateTask("clean-slate-ptl", "verify clean_slate_checkpoint on prompt_too_long", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
+
+	store := pg.Exploration(task.ExplorationID)
+	iid, err := store.AddIntent(map[string]any{"summary": "analyze local evidence"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := store.GetNode(iid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &promptTooLongProvider{}
+	dir := t.TempDir()
+	w := agent.NewWorker(prov, "ptl-test", dir, nil, 100000, 10)
+	var acts []db.Activity
+	reason, _, execErr := w.Execute(context.Background(), "worker-1", task.ID, pg.Assets(), store, intent, nil, func(a db.Activity) {
+		acts = append(acts, a)
+	}, nil, nil)
+	if execErr != nil {
+		t.Fatalf("Worker.Execute failed after clean-slate recovery: reason=%v err=%v", reason, execErr)
+	}
+	if prov.calls.Load() < 4 {
+		t.Fatalf("expected clean-slate retry call (>=4), got %d", prov.calls.Load())
+	}
+	foundCheckpoint := false
+	for _, a := range acts {
+		if strings.Contains(a.Summary, "Clean-slate context checkpoint triggered after prompt-too-long overflow") {
+			foundCheckpoint = true
+			break
+		}
+	}
+	if !foundCheckpoint {
+		t.Fatalf("expected clean-slate prompt-too-long activity, got %+v", acts)
+	}
+}

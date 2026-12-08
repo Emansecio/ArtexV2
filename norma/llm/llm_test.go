@@ -322,3 +322,38 @@ func TestMergeAdjacentSameRoleAfterDrop(t *testing.T) {
 		t.Fatalf("user turns not coalesced: %+v", merged[1])
 	}
 }
+
+func TestStreamSetsAcceptEncodingIdentity(t *testing.T) {
+	cases := []struct {
+		name   string
+		format Format
+		sse    string
+	}{
+		{"anthropic", FormatAnthropic, sse(`data: {"type":"message_stop"}`, ``)},
+		{"openai", FormatOpenAI, sse(`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`, ``, `data: [DONE]`, ``)},
+		{"openai-responses", FormatOpenAIResponses, sse(`event: response.completed`, `data: {"type":"response.completed","response":{"status":"completed"}}`, ``)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAE string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAE = r.Header.Get("Accept-Encoding")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tc.sse))
+			}))
+			defer srv.Close()
+			p, err := NewProvider(Config{Format: tc.format, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+			if err != nil {
+				t.Fatalf("NewProvider: %v", err)
+			}
+			for _, err := range p.Stream(context.Background(), CompletionRequest{Messages: []Message{UserText("hi")}}) {
+				if err != nil {
+					t.Fatalf("stream error: %v", err)
+				}
+			}
+			if gotAE != "identity" {
+				t.Fatalf("Accept-Encoding = %q, want identity", gotAE)
+			}
+		})
+	}
+}

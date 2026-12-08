@@ -1,9 +1,114 @@
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
+private let artexServerPort = 8797
+
+private func isArtexLoopbackOrigin(scheme: String?, host: String?, port: Int?) -> Bool {
+    guard let scheme = scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = host?.lowercased(),
+          host == "127.0.0.1" || host == "localhost",
+          port == artexServerPort else {
+        return false
+    }
+    return true
+}
+
+final class ArtexWebView: WKWebView {
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        ensureFileURLDragRegistered()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        ensureFileURLDragRegistered()
+    }
+
+    private func ensureFileURLDragRegistered() {
+        var types = registeredDraggedTypes
+        if !types.contains(.fileURL) {
+            types.append(.fileURL)
+            registerForDraggedTypes(types)
+        }
+    }
+
+    private var isLoopbackPageLoaded: Bool {
+        guard let url = self.url else {
+            return false
+        }
+        return isArtexLoopbackOrigin(scheme: url.scheme, host: url.host, port: url.port)
+    }
+
+    private func localFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true
+        ]
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+            return []
+        }
+        return urls.filter(\.isFileURL)
+    }
+
+    private func isDirectory(_ url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return true
+        }
+        let resolved = url.resolvingSymlinksInPath()
+        return (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isLoopbackPageLoaded && localFileURLs(from: sender).contains(where: isDirectory) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isLoopbackPageLoaded && localFileURLs(from: sender).contains(where: isDirectory) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard isLoopbackPageLoaded else {
+            return super.performDragOperation(sender)
+        }
+        let urls = localFileURLs(from: sender)
+        var dirs: [String] = []
+        var files: [String] = []
+        for url in urls {
+            if isDirectory(url) {
+                dirs.append(url.path)
+            } else {
+                files.append(url.path)
+            }
+        }
+        guard !dirs.isEmpty else {
+            return super.performDragOperation(sender)
+        }
+        let payload: [String: [String]] = [
+            "dirs": dirs,
+            "files": files
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        let safeJSON = json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let js = "window.dispatchEvent(new CustomEvent(\"artex-native-drop\", { detail: \(safeJSON) }));"
+        evaluateJavaScript(js, completionHandler: nil)
+        return true
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandlerWithReply {
     private var window: NSWindow!
-    private var webView: WKWebView!
+    private var webView: ArtexWebView!
     private var activityToken: NSObjectProtocol?
 
     // Backend lifecycle state — mutable fields guarded by stateLock so Cmd+Q
@@ -52,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private let appDir = ProcessInfo.processInfo.environment["ARTEX_HOME"] ?? "\(NSHomeDirectory())/ArtexV2"
-    private let serverAddr = "127.0.0.1:8797"
+    private let serverAddr = "127.0.0.1:\(artexServerPort)"
     private let proxyAddr = "127.0.0.1:8798"
     private var baseURL: URL { URL(string: "http://\(serverAddr)/")! }
     private var healthURL: URL { URL(string: "http://\(serverAddr)/api/health")! }
@@ -101,7 +206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private func terminateProcess(_ proc: Process) {
         guard proc.isRunning else { return }
         proc.terminate()
-        let deadline = Date().addingTimeInterval(5.0)
+        // Exceed the backend's 25s graceful shutdown budget before resorting to SIGKILL.
+        let deadline = Date().addingTimeInterval(26.0)
         while proc.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -153,8 +259,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let desktopFlagScript = WKUserScript(
+            source: "if ((location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port === '\(artexServerPort)') { window.__ARTEX_DESKTOP__ = true; }",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        config.userContentController.addUserScript(desktopFlagScript)
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "artexPickDirectory")
 
-        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
+        webView = ArtexWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.uiDelegate = self
         webView.navigationDelegate = self
@@ -193,7 +306,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     // MARK: - Backend lifecycle
 
-    private func enrichedEnvironment() -> [String: String] {
+    private func hasConfigFile(env: [String: String], workingDir: String, binDir: String) -> Bool {
+        if let cfg = env["ARTEX_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines), !cfg.isEmpty {
+            return true
+        }
+        for dir in Set([appDir, workingDir, binDir]) {
+            if FileManager.default.fileExists(atPath: "\(dir)/config.json") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func enrichedEnvironment(workingDir: String, binDir: String) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
         let extraPaths = [
@@ -216,7 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         }
         env["PATH"] = parts.joined(separator: ":")
         env["HOME"] = home
-        if env["ARTEX_PG_DSN"] == nil || env["ARTEX_PG_DSN"]!.isEmpty {
+        let hasDSN = !(env["ARTEX_PG_DSN"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if !hasDSN && !hasConfigFile(env: env, workingDir: workingDir, binDir: binDir) {
             let user = NSUserName()
             env["ARTEX_PG_DSN"] = "postgres://\(user)@127.0.0.1:5432/artex?sslmode=disable"
         }
@@ -289,14 +415,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             return
         }
 
-        let env = enrichedEnvironment()
-        ensurePostgresRunning(env: env)
+        let baseEnv = ProcessInfo.processInfo.environment
 
-        let binPath = "\(appDir)/artex"
-        guard FileManager.default.isExecutableFile(atPath: binPath) else {
-            completion(false, "Binário não encontrado em \(binPath). Execute ./build.sh primeiro.")
+        #if arch(arm64)
+        let archName = "arm64"
+        #else
+        let archName = "amd64"
+        #endif
+        var candidates: [String] = []
+        if let explicit = baseEnv["ARTEX_BIN"], !explicit.isEmpty {
+            candidates.append(explicit)
+        }
+        candidates.append("\(appDir)/artex")
+        candidates.append("\(appDir)/dist/artex-darwin-\(archName)/artex")
+        guard let binPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            let tried = candidates.joined(separator: ", ")
+            completion(false, "Binário não encontrado (tentados: \(tried)). Execute ./build.sh ou ARTEX_OUTPUT=./artex ./build.sh primeiro (ou defina ARTEX_BIN / ARTEX_HOME).")
             return
         }
+
+        let binDir = URL(fileURLWithPath: binPath).deletingLastPathComponent().path
+        var isAppDir: ObjCBool = false
+        let workingDir: String
+        if FileManager.default.fileExists(atPath: appDir, isDirectory: &isAppDir), isAppDir.boolValue {
+            workingDir = appDir
+        } else {
+            workingDir = binDir
+        }
+
+        let env = enrichedEnvironment(workingDir: workingDir, binDir: binDir)
+        ensurePostgresRunning(env: env)
 
         let logDir = "\(NSHomeDirectory())/Library/Logs/Artex"
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
@@ -309,7 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
-        proc.currentDirectoryURL = URL(fileURLWithPath: appDir)
+        proc.currentDirectoryURL = URL(fileURLWithPath: workingDir)
         proc.arguments = ["-addr", serverAddr, "-proxy", proxyAddr]
         proc.environment = env
         if let fh = logHandle {
@@ -528,6 +676,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         NSWorkspace.shared.open(webView.url ?? baseURL)
     }
 
+    // MARK: - WKScriptMessageHandlerWithReply (native folder picker)
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.name == "artexPickDirectory",
+              message.frameInfo.isMainFrame,
+              isArtexLoopbackOrigin(scheme: origin.`protocol`, host: origin.host, port: origin.port) else {
+            replyHandler(nil, "forbidden")
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let win = self.window else {
+                replyHandler([], nil)
+                return
+            }
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = true
+            panel.canCreateDirectories = false
+            panel.beginSheetModal(for: win) { resp in
+                if resp == .OK {
+                    replyHandler(panel.urls.map(\.path), nil)
+                } else {
+                    replyHandler([], nil)
+                }
+            }
+        }
+    }
+
     // MARK: - WKUIDelegate (file uploads, alerts, external links)
 
     func webView(
@@ -554,7 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            (scheme == "http" || scheme == "https") {
-            if url.host == "127.0.0.1" || url.host == "localhost" {
+            if isArtexLoopbackOrigin(scheme: scheme, host: url.host, port: url.port) {
                 webView.load(navigationAction.request)
             } else {
                 NSWorkspace.shared.open(url)
@@ -638,7 +821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            (scheme == "http" || scheme == "https"),
-           url.host != "127.0.0.1" && url.host != "localhost" {
+           !isArtexLoopbackOrigin(scheme: scheme, host: url.host, port: url.port) {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return

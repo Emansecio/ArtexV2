@@ -50,6 +50,20 @@ function isPrivateHost(hostname) {
   return isPrivateIPv4(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]));
 }
 
+function buildProxyConfig(rawProxy) {
+  const raw = String(rawProxy || '').trim();
+  if (!raw) return null;
+  try {
+    const pu = new URL(raw);
+    const cfg = { server: `${pu.protocol}//${pu.host}` };
+    if (pu.username) cfg.username = decodeURIComponent(pu.username);
+    if (pu.password) cfg.password = decodeURIComponent(pu.password);
+    return cfg;
+  } catch {
+    return { server: raw };
+  }
+}
+
 async function main() {
   const raw = await readStdin();
   const input = JSON.parse(raw || '{}');
@@ -70,8 +84,9 @@ async function main() {
     headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   };
-  if (input.proxy) {
-    launchOpts.proxy = { server: String(input.proxy) };
+  const proxyCfg = buildProxyConfig(input.proxy);
+  if (proxyCfg) {
+    launchOpts.proxy = proxyCfg;
   }
 
   let browser;

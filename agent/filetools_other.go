@@ -4,6 +4,11 @@ package agent
 
 import "io/fs"
 
+const (
+	openNonBlockFlag = 0
+	openNoFollowFlag = 0
+)
+
 // extraHardLinks: the link count is not available here; the executor identity that
 // could plant a link only exists on unix (server/execpriv_unix.go).
 func extraHardLinks(fs.FileInfo) bool { return false }

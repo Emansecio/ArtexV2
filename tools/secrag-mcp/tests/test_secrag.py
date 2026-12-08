@@ -549,11 +549,16 @@ def test_fts5_paths_dotfiles_punctuation_and_porter_df(tmp_path):
     assert store._token_doc_freq("escalation") == 1
     assert store._token_doc_freq("exploitation") == 1
 
-    # Verify chunks_au trigger is scoped to text columns (does not refire on embedded=1).
-    au_sql = store.conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_au'"
-    ).fetchone()["sql"]
-    assert "OF title, breadcrumb, tags, cves, content" in au_sql
+    # Verify legacy SQL triggers do NOT exist (chunks_fts is Python-maintained contentless)
+    # and mark_chunks_embedded preserves FTS5 hits cleanly.
+    trig_rows = store.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('chunks_ai', 'chunks_ad', 'chunks_au')"
+    ).fetchall()
+    assert trig_rows == []
+    cids = [int(r[0]) for r in store.conn.execute("SELECT id FROM chunks").fetchall()]
+    store.mark_chunks_embedded(cids)
+    assert len(store.fts_search(".git/config")) == 1
+    assert len(store.fts_search("CVE-2024-3094")) == 1
     store.close()
 
 
@@ -766,8 +771,14 @@ def test_gtfobins_v2_schema_contexts_aliases_and_ld_so(tmp_path, monkeypatch):
     ing.ingest_privesc_bins(store, src_dir)
 
     docs = {
-        r["rel_path"]: r
-        for r in store.conn.execute("SELECT rel_path, title, url, tags, full_text FROM documents").fetchall()
+        r["rel_path"]: {
+            "id": int(r["id"]),
+            "title": r["title"],
+            "url": r["url"],
+            "tags": r["tags"],
+            "full_text": store._load_document_text(int(r["id"])),
+        }
+        for r in store.conn.execute("SELECT id, rel_path, title, url, tags FROM documents").fetchall()
     }
     assert "gtfobins/bash" in docs
     assert "bash -p" in docs["gtfobins/bash"]["full_text"]
@@ -1146,9 +1157,16 @@ def test_ingest_privesc_bins_multi_hop_and_cyclic_aliases(tmp_path, monkeypatch)
     ing.ingest_privesc_bins(store, src_dir)
 
     docs = {
-        r["rel_path"]: r
+        r["rel_path"]: {
+            "id": int(r["id"]),
+            "title": r["title"],
+            "url": r["url"],
+            "tags": r["tags"],
+            "content_hash": r["content_hash"],
+            "full_text": store._load_document_text(int(r["id"])),
+        }
         for r in store.conn.execute(
-            "SELECT rel_path, title, url, tags, content_hash, full_text FROM documents"
+            "SELECT id, rel_path, title, url, tags, content_hash FROM documents"
         ).fetchall()
     }
     assert "gtfobins/rview" in docs
@@ -2979,7 +2997,7 @@ def test_mcp_tool_docstrings_expose_top_sources_and_routing():
         assert required in search_doc
     assert "see kb_stats" not in search_doc
     assert "kb_check_package" in (srv.kb_lookup_cve.__doc__ or "")
-    assert "500-6800, default 5500" in (srv.kb_read_section.__doc__ or "")
+    assert "500-6800, default 4000" in (srv.kb_read_section.__doc__ or "")
 
 
 def test_split_section_rebalances_oversized_code_fences_and_long_lines():
@@ -3944,6 +3962,8 @@ def test_p0_p1_p2_audit_regressions(tmp_path):
         assert [k for k, _ in store.vector_search(q_vec, limit=5)] == [cids_keep[0]]
 
         # 4. compact_redundant_full_text clears full_text and read_section reconstructs from sections.
+        store.conn.execute("UPDATE documents SET full_text = 'Keep body text' WHERE id = ?", (doc_id,))
+        store.conn.commit()
         cleared = store.compact_redundant_full_text()
         assert cleared >= 1
         assert store.conn.execute("SELECT full_text FROM documents WHERE id = ?", (doc_id,)).fetchone()[0] == ""
@@ -4294,6 +4314,400 @@ def test_secrag_focus_aliases_fuzzy_suggestions_and_stats_readiness(tmp_path, mo
         assert "Retrieval mode:" in st_txt and "Embedder warm:" in st_txt and "Reranker warm:" in st_txt
     finally:
         ro.close()
+
+
+def test_lossless_zlib_compression_dedup_and_contentless_fts_maintenance(tmp_path):
+    from secrag.playbooks import delete_playbook, ingest_playbook_file
+    from secrag.storage import _ZLIB_MAGIC, _compress_text, _decompress_text
+
+    # 1. Threshold & round-trip helpers
+    assert _compress_text("") == ""
+    short = "short string < 64 bytes"
+    assert _compress_text(short) == short
+    assert _decompress_text(short) == short
+    assert _decompress_text(None) == ""
+
+    long_text = ("SQL injection via \"union select\" and CVE-2024-9999 bypass. " * 6).strip()
+    comp = _compress_text(long_text)
+    assert isinstance(comp, bytes) and comp.startswith(_ZLIB_MAGIC)
+    assert len(comp) < len(long_text.encode("utf-8"))
+    assert _decompress_text(comp) == long_text
+
+    # Incompressible short-ish random ASCII stays str when zlib+magic is not smaller
+    incomp = "".join(chr(33 + ((i * 37 + 11) % 90)) for i in range(64))
+    assert _compress_text(incomp) == incomp or isinstance(_compress_text(incomp), bytes)
+    assert _decompress_text(_compress_text(incomp)) == incomp
+
+    # 2. upsert_document deduplication, compression, char_len, content_hash='', and contentless FTS5
+    store = KnowledgeStore(data_dir=tmp_path)
+    try:
+        sec1 = ("SSTI Jinja2 payload " * 8).strip()
+        sec2_part1 = ("OAuth PKCE redirect_uri bypass " * 8).strip()
+        sec2_part2 = ("Second chunk for multi-chunk section " * 8).strip()
+        sec2 = sec2_part1 + "\n\n" + sec2_part2
+        full_with_extra = sec1 + "\n\n" + sec2 + "\n\nExtra trailing advisory metadata " * 5
+
+        doc_id, cids, _ = store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="compressed.md",
+            title="Compressed Multi-Section",
+            url="https://example.invalid/compressed",
+            tags=["ssti", "oauth"],
+            cves=["CVE-2024-9999"],
+            full_text=full_with_extra,
+            sections_with_chunks=[
+                ("Sec1", "Doc > Sec1", sec1, [sec1]),
+                ("Sec2", "Doc > Sec2", sec2, [sec2_part1, sec2_part2]),
+            ],
+            cve_entries=[("CVE-2024-9999", "HIGH", True, "Summary CVE-2024-9999")],
+        )
+        store.conn.commit()
+
+        # Verify raw DB representation
+        doc_raw = store.conn.execute("SELECT full_text FROM documents WHERE id = ?", (doc_id,)).fetchone()[0]
+        assert isinstance(doc_raw, bytes) and doc_raw.startswith(_ZLIB_MAGIC)
+
+        sec_rows = store.conn.execute(
+            "SELECT id, content, char_len FROM sections WHERE doc_id = ? ORDER BY section_idx ASC",
+            (doc_id,),
+        ).fetchall()
+        # Sec1 is 1-chunk exact match -> content='' and char_len=len(sec1)
+        assert sec_rows[0]["content"] == ""
+        assert int(sec_rows[0]["char_len"]) == len(sec1)
+        # Sec2 has 2 chunks -> zlib compressed content and char_len=len(sec2)
+        assert isinstance(sec_rows[1]["content"], bytes) and sec_rows[1]["content"].startswith(_ZLIB_MAGIC)
+        assert int(sec_rows[1]["char_len"]) == len(sec2)
+
+        ch_rows = store.conn.execute("SELECT id, content, content_hash FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
+        assert len(ch_rows) == 3
+        for cr in ch_rows:
+            assert isinstance(cr["content"], bytes) and cr["content"].startswith(_ZLIB_MAGIC)
+            assert cr["content_hash"] == ""
+
+        # Verify WITHOUT ROWID & redundant indexes absent
+        idx_names = {
+            r["name"] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        assert "idx_cve_lookup" not in idx_names
+        assert "idx_documents_source" not in idx_names
+        assert "idx_cve_epss_score" not in idx_names
+        assert "WITHOUT ROWID" in store.conn.execute("SELECT sql FROM sqlite_master WHERE name='cve_index'").fetchone()[0].upper()
+        assert "WITHOUT ROWID" in store.conn.execute("SELECT sql FROM sqlite_master WHERE name='cve_epss'").fetchone()[0].upper()
+
+        # Verify reads & quoted phrase FTS5 queries decode transparently
+        assert store._load_document_text(doc_id) == full_with_extra
+        r1 = store.read_section(doc_id, section_id=int(sec_rows[0]["id"]))
+        assert r1["content"] == sec1
+        r2 = store.read_section(doc_id, section_id=int(sec_rows[1]["id"]))
+        assert r2["content"] == sec2
+        r_ov = store.read_section(doc_id)
+        assert [o["chars"] for o in r_ov["outline"]] == [len(sec1), len(sec2)]
+
+        # Quoted phrase search on contentless_delete=1 (detail=full)
+        phrase_sql = store.conn.execute(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", ('"redirect_uri bypass"',)
+        ).fetchall()
+        assert len(phrase_sql) == 1 and int(phrase_sql[0][0]) == cids[1]
+        assert store.conn.execute(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", ('"bypass redirect_uri"',)
+        ).fetchall() == []
+        phrase_hits2 = store.fts_search("redirect_uri bypass")
+        assert len(phrase_hits2) == 1 and phrase_hits2[0][0] == cids[1]
+
+        # lookup_cve _hydrate_index_rows works against deduped & compressed sections
+        cve_res = store.lookup_cve("CVE-2024-9999")
+        assert cve_res["match_count"] == 1
+        assert "SSTI Jinja2 payload" in cve_res["matches"][0]["excerpt"]
+
+        # iter_unembedded_chunks & get_chunks_by_ids decompress cleanly
+        batches = list(store.iter_unembedded_chunks(batch_size=10, doc_ids=[doc_id]))
+        assert len(batches) == 1 and len(batches[0]) == 3
+        assert sec1 in batches[0][0][1]
+        by_ids = store.get_chunks_by_ids(cids)
+        assert by_ids[cids[0]].content == sec1
+        assert by_ids[cids[1]].content == sec2_part1
+
+        # Matching full_text == joined clears full_text to '' immediately
+        doc2_body = ("unique_old_omega matching full_text " * 5).strip()
+        doc2_id, doc2_cids, _ = store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="matching.md",
+            title="Matching Doc",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text=doc2_body,
+            sections_with_chunks=[("Body", "Body", doc2_body, [doc2_body])],
+        )
+        store.conn.commit()
+        assert store.conn.execute("SELECT full_text FROM documents WHERE id = ?", (doc2_id,)).fetchone()[0] == ""
+        assert store._load_document_text(doc2_id) == doc2_body
+
+        # Python FTS cleanup on upsert replace, delete_document, prune_missing_source_docs, delete_playbook
+        store.upsert_document(
+            source="hacktricks",
+            category="web",
+            rel_path="matching.md",
+            title="Matching Doc",
+            url="",
+            tags=["web"],
+            cves=[],
+            full_text="Replaced unique_token_alpha content here " * 3,
+            sections_with_chunks=[("Body", "Body", "Replaced unique_token_alpha content here " * 3, ["Replaced unique_token_alpha content here " * 3])],
+        )
+        store.conn.commit()
+        assert store.fts_search("unique_old_omega") == []
+        assert len(store.fts_search("unique_token_alpha")) == 1
+
+        # delete_document cleans FTS & queues deleted_vectors
+        store.mark_chunks_embedded(cids[:1])
+        d_res = store.delete_document(doc_id)
+        assert d_res["deleted"] is True and d_res["removed_chunks"] == 3 and d_res["removed_vectors"] == 1
+        assert store.fts_search('"redirect_uri bypass"') == []
+        assert cids[0] in store.get_deleted_vector_ids()
+
+        # prune_missing_source_docs cleans FTS
+        assert store.prune_missing_source_docs("hacktricks", {"keep-other.md"}) == 1
+        assert store.fts_search("unique_token_alpha") == []
+
+        # delete_playbook cleans FTS too
+        pb = tmp_path / "pb.md"
+        pb.write_text("# Playbook Title\n\nDetailed unique_playbook_xylophone exploitation steps for testing.", encoding="utf-8")
+        ingest_playbook_file(store, pb, rel_path="pb.md")
+        assert len(store.fts_search("unique_playbook_xylophone")) == 1
+        del_pb = delete_playbook(store, "pb.md")
+        assert del_pb["deleted"] is True
+        assert store.fts_search("unique_playbook_xylophone") == []
+    finally:
+        store.close()
+
+
+def test_compact_storage_legacy_migration_and_cli(tmp_path, monkeypatch):
+    import sqlite3
+    import sys
+    from secrag import ingest as ing
+    from secrag.storage import _ZLIB_MAGIC
+
+    # Build a legacy-schema DB manually before opening KnowledgeStore
+    db_path = tmp_path / "kb.sqlite"
+    c = sqlite3.connect(str(db_path))
+    c.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL, category TEXT NOT NULL, rel_path TEXT NOT NULL,
+            title TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '',
+            cves TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL, full_text TEXT NOT NULL,
+            updated_at INTEGER NOT NULL, UNIQUE(source, rel_path)
+        );
+        CREATE INDEX idx_documents_source ON documents(source);
+        CREATE INDEX idx_documents_category ON documents(category);
+        CREATE TABLE sections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            section_idx INTEGER NOT NULL, heading TEXT NOT NULL, breadcrumb TEXT NOT NULL, content TEXT NOT NULL
+        );
+        CREATE INDEX idx_sections_doc ON sections(doc_id, section_idx);
+        CREATE TABLE chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE,
+            source TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL, breadcrumb TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '', cves TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
+            content_hash TEXT NOT NULL, embedded INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_chunks_doc ON chunks(doc_id);
+        CREATE INDEX idx_chunks_section ON chunks(section_id);
+        CREATE INDEX idx_chunks_source ON chunks(source);
+        CREATE INDEX idx_chunks_category ON chunks(category);
+        CREATE INDEX idx_chunks_embedded ON chunks(embedded) WHERE embedded = 0;
+        CREATE INDEX idx_chunks_meta_embedded ON chunks(category, source, id) WHERE embedded = 1;
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(
+            title, breadcrumb, tags, cves, content,
+            content='chunks', content_rowid='id',
+            tokenize='porter unicode61 tokenchars ''-_.:/'''
+        );
+        CREATE VIRTUAL TABLE chunks_fts_vocab USING fts5vocab(chunks_fts, row);
+        CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+            INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content)
+            VALUES (new.id, new.title, new.breadcrumb, new.tags, new.cves, new.content);
+        END;
+        CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, title, breadcrumb, tags, cves, content)
+            VALUES ('delete', old.id, old.title, old.breadcrumb, old.tags, old.cves, old.content);
+        END;
+        CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, title, breadcrumb, tags, cves, content)
+            VALUES ('delete', old.id, old.title, old.breadcrumb, old.tags, old.cves, old.content);
+            INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content)
+            VALUES (new.id, new.title, new.breadcrumb, new.tags, new.cves, new.content);
+        END;
+        CREATE TABLE cve_index (
+            cve_id TEXT NOT NULL,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            source TEXT NOT NULL, severity TEXT NOT NULL DEFAULT '', is_kev INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '', PRIMARY KEY (cve_id, doc_id)
+        );
+        CREATE INDEX idx_cve_lookup ON cve_index(cve_id);
+        CREATE INDEX idx_cve_doc ON cve_index(doc_id);
+        CREATE TABLE deleted_vectors (chunk_id INTEGER PRIMARY KEY);
+        CREATE TABLE advisory_packages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            advisory_id TEXT NOT NULL, cve_id TEXT NOT NULL DEFAULT '', ecosystem TEXT NOT NULL DEFAULT '',
+            package_name TEXT NOT NULL, package_norm TEXT NOT NULL, introduced TEXT NOT NULL DEFAULT '',
+            fixed TEXT NOT NULL DEFAULT '', last_affected TEXT NOT NULL DEFAULT '',
+            severity TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE cve_epss (
+            cve_id TEXT PRIMARY KEY, epss REAL NOT NULL, percentile REAL NOT NULL,
+            model_version TEXT NOT NULL DEFAULT '', epss_date TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX idx_cve_epss_score ON cve_epss(epss DESC);
+        CREATE TABLE ingestion_state (
+            source TEXT PRIMARY KEY, phase INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
+            doc_count INTEGER NOT NULL DEFAULT 0, chunk_count INTEGER NOT NULL DEFAULT 0,
+            revision TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    sec_txt = ("Legacy advisory CVE-2025-4242 details with \"exact quoted phrase\" and repeated text. " * 6).strip()
+    c.execute(
+        "INSERT INTO documents(id, source, category, rel_path, title, url, tags, cves, content_hash, full_text, updated_at) VALUES (1, 'cvelist-v5', 'cve', 'c1.json', 'CVE-2025-4242', '', 'cve', 'CVE-2025-4242', 'h1', ?, 1)",
+        (sec_txt,),
+    )
+    c.execute(
+        "INSERT INTO sections(id, doc_id, section_idx, heading, breadcrumb, content) VALUES (1, 1, 0, 'H', 'CVE > CVE-2025-4242', ?)",
+        (sec_txt,),
+    )
+    c.execute(
+        "INSERT INTO chunks(id, doc_id, section_id, source, category, title, breadcrumb, tags, cves, content, content_hash, embedded) VALUES (1, 1, 1, 'cvelist-v5', 'cve', 'CVE-2025-4242', 'CVE > CVE-2025-4242', 'cve', 'CVE-2025-4242', ?, 'deadbeef', 2)",
+        (sec_txt,),
+    )
+    c.execute(
+        "INSERT INTO cve_index(cve_id, doc_id, source, severity, is_kev, summary) VALUES ('CVE-2025-4242', 1, 'cvelist-v5', 'high', 1, 'Legacy CVE')"
+    )
+    c.execute(
+        "INSERT INTO cve_epss(cve_id, epss, percentile, model_version, epss_date) VALUES ('CVE-2025-4242', 0.91, 0.99, 'v3', '2026-01-01')"
+    )
+    c.commit()
+    c.close()
+
+    # Open read-only against legacy DB (lacking char_len) must work cleanly too
+    ro_legacy = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    assert ro_legacy.read_section(1)["outline"][0]["chars"] == len(sec_txt)
+    ro_legacy.close()
+
+    # Run CLI --compact
+    monkeypatch.setattr(sys, "argv", ["secrag-ingest", "--data-dir", str(tmp_path), "--compact"])
+    ing.main()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        assert ro.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert int(ro.conn.execute("PRAGMA page_size").fetchone()[0]) == 16384
+        idx_names = {r["name"] for r in ro.conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert not ({"idx_cve_lookup", "idx_documents_source", "idx_cve_epss_score"} & idx_names)
+        assert "idx_cve_doc" in idx_names
+        assert "WITHOUT ROWID" in ro.conn.execute("SELECT sql FROM sqlite_master WHERE name='cve_index'").fetchone()[0].upper()
+        assert "WITHOUT ROWID" in ro.conn.execute("SELECT sql FROM sqlite_master WHERE name='cve_epss'").fetchone()[0].upper()
+        assert "contentless_delete=1" in ro.conn.execute("SELECT sql FROM sqlite_master WHERE name='chunks_fts'").fetchone()[0].lower()
+        assert ro.conn.execute("SELECT full_text FROM documents WHERE id=1").fetchone()[0] == ""
+        s_row = ro.conn.execute("SELECT content, char_len FROM sections WHERE id=1").fetchone()
+        assert s_row["content"] == "" and int(s_row["char_len"]) == len(sec_txt)
+        ch_row = ro.conn.execute("SELECT content, content_hash FROM chunks WHERE id=1").fetchone()
+        assert isinstance(ch_row["content"], bytes) and ch_row["content"].startswith(_ZLIB_MAGIC)
+        assert ch_row["content_hash"] == ""
+
+        # Full parity on search, read_section, _load_document_text, lookup_cve, EPSS
+        assert ro._load_document_text(1) == sec_txt
+        assert ro.read_section(1, section_id=1)["content"] == sec_txt
+        assert ro.read_section(1)["outline"][0]["chars"] == len(sec_txt)
+        assert len(ro.fts_search('"exact quoted phrase"')) == 1
+        assert ro._token_doc_freq("advisory") == 1
+        lkp = ro.lookup_cve("CVE-2025-4242")
+        assert lkp["is_kev"] is True and lkp["epss"]["score"] == 0.91
+        assert "exact quoted phrase" in lkp["matches"][0]["excerpt"]
+    finally:
+        ro.close()
+
+
+def test_ingest_bughunter_playbooks_offline_and_search(tmp_path):
+    from secrag import ingest as ing
+    from secrag import retriever as ret
+    from secrag import server as srv
+
+    skills_dir = tmp_path / "repo" / "skills"
+    (skills_dir / "hunt-idor").mkdir(parents=True)
+    (skills_dir / "hunt-idor" / "SKILL.md").write_text(
+        "---\nname: hunt-idor\ndescription: IDOR playbook\n---\n\n"
+        "## Attack Surface\n"
+        "Test `/api/v1/orders/{id}` with sequential ID swapping and verify cross-tenant ownership.\n\n"
+        "```bash\ncurl -s https://example.test/api/v1/orders/102 -H 'Authorization: Bearer <token>'\n```\n",
+        encoding="utf-8",
+    )
+    (skills_dir / "hunt-graphql").mkdir(parents=True)
+    (skills_dir / "hunt-graphql" / "SKILL.md").write_text(
+        "---\nname: hunt-graphql\n---\n\n"
+        "## Introspection & Batching\n"
+        "Check GraphQL field suggestions, alias batching, and unauthenticated nested queries.\n",
+        encoding="utf-8",
+    )
+    (skills_dir / "triage-validation").mkdir(parents=True)
+    (skills_dir / "triage-validation" / "SKILL.md").write_text(
+        "---\nname: triage-validation\n---\n\n"
+        "## 7-Question Gate\n"
+        "Every finding requires a concrete live HTTP request, in-scope root cause, and negative control.\n",
+        encoding="utf-8",
+    )
+    # Out-of-scope non-hunt/non-methodology skill must be ignored.
+    (skills_dir / "meme-coin-audit").mkdir(parents=True)
+    (skills_dir / "meme-coin-audit" / "SKILL.md").write_text(
+        "---\nname: meme-coin-audit\n---\n\n## Meme Coin Rug Pull Checks\nSolana SPL token checks.\n",
+        encoding="utf-8",
+    )
+
+    assert "bughunter-playbooks" in srv.VALID_SOURCES
+    assert "bughunter-playbooks" in ret.TACTICAL_SOURCES
+    assert ret.INTENT_SOURCE_BOOSTS["bounty"]["bughunter-playbooks"] < ret.INTENT_SOURCE_BOOSTS["bounty"]["artex-playbooks"]
+
+    kb_dir = tmp_path / "kb"
+    store = KnowledgeStore(data_dir=kb_dir, read_only=False)
+    try:
+        added, pruned = ing._ingest_bughunter_dir(store, skills_dir)
+        assert added == 3 and pruned == 0
+
+        docs = store.conn.execute(
+            "SELECT category, rel_path, url, tags FROM documents WHERE source='bughunter-playbooks' ORDER BY rel_path"
+        ).fetchall()
+        assert len(docs) == 3
+        cats = {r["rel_path"]: r["category"] for r in docs}
+        assert cats["hunt-idor/SKILL.md"] == "api"
+        assert cats["hunt-graphql/SKILL.md"] == "api"
+        assert cats["triage-validation/SKILL.md"] == "writeups"
+        assert all("cc-by-4.0" in r["tags"] for r in docs)
+        assert docs[0]["url"].startswith("https://github.com/elementalsouls/Claude-BugHunter/blob/main/skills/")
+
+        # Idempotent re-run + prune check when a skill disappears
+        added2, pruned2 = ing._ingest_bughunter_dir(store, skills_dir)
+        assert added2 == 0 and pruned2 == 0
+
+        (skills_dir / "hunt-graphql" / "SKILL.md").unlink()
+        added3, pruned3 = ing._ingest_bughunter_dir(store, skills_dir)
+        assert added3 == 0 and pruned3 == 1
+
+        hr = HybridRetriever(store=store, embedder=_DummyEmbedder())
+        res_all = hr.search("IDOR sequential order cross-tenant", top_k=5, use_reranker=False)
+        assert any(hit["source"] == "bughunter-playbooks" for hit in res_all["results"])
+        res_src = hr.search("GraphQL introspection", source="bughunter-playbooks", top_k=5, use_reranker=False)
+        assert res_src["results"] == []
+    finally:
+        store.close()
+
 
 
 

@@ -35,6 +35,14 @@ type archiveBatchItem struct {
 	Archive int64  `json:"archive_id,omitempty"`
 }
 
+func (s *Server) archiveProgress(id int64, stage string, pct int) {
+	_ = s.m.pg.UpdateTaskArchiveProgress(id, stage, pct)
+}
+func (s *Server) warnTaskArchive(jobID int64, taskID, msg string) {
+	log.Printf("[task-archive] task %s: %s", taskID, msg)
+	_ = s.m.pg.AppendTaskArchiveWarning(jobID, msg)
+}
+
 // initTaskArchiveStore captures credentials before New scrubs the process environment.
 func (s *Server) initTaskArchiveStore() {
 	if s.m == nil || s.m.pg == nil {
@@ -55,20 +63,21 @@ func (s *Server) startTaskArchiveWorker() {
 	if err := s.m.pg.RecoverTaskArchiveJobs(); err != nil {
 		log.Printf("[task-archive] recover jobs: %v", err)
 	}
-	recoveryFailed := false
-	if err := recoverTaskArchiveStages(s.m.dir, s.m.pg); err != nil {
-		log.Printf("[task-archive] recover file staging: %v", err)
-		recoveryFailed = true
+	failed := false
+	for _, step := range []struct {
+		name string
+		fn   func(string, *pgdb.DB) error
+	}{
+		{"file staging", recoverTaskArchiveStages},
+		{"restore staging", recoverTaskArchiveRestoreStages},
+		{"delete packages", recoverTaskArchiveDeletePackages},
+	} {
+		if err := step.fn(s.m.dir, s.m.pg); err != nil {
+			log.Printf("[task-archive] recover %s: %v", step.name, err)
+			failed = true
+		}
 	}
-	if err := recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg); err != nil {
-		log.Printf("[task-archive] recover restore staging: %v", err)
-		recoveryFailed = true
-	}
-	if err := recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg); err != nil {
-		log.Printf("[task-archive] recover delete packages: %v", err)
-		recoveryFailed = true
-	}
-	if recoveryFailed {
+	if failed {
 		log.Printf("[task-archive] worker disabled because startup recovery is incomplete")
 		return
 	}
@@ -79,10 +88,7 @@ func (s *Server) startTaskArchiveWorker() {
 		defer s.archiveWG.Done()
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
-		for {
-			if ctx.Err() != nil {
-				return
-			}
+		for ctx.Err() == nil {
 			if err := s.runOneTaskArchiveJobWithContext(ctx); err != nil {
 				log.Printf("[task-archive] worker: %v", err)
 			}
@@ -107,16 +113,12 @@ func (s *Server) notifyTaskArchiveWorker() {
 	}
 }
 
-func (s *Server) runOneTaskArchiveJob() error {
-	return s.runOneTaskArchiveJobWithContext(s.ctx)
-}
+func (s *Server) runOneTaskArchiveJob() error { return s.runOneTaskArchiveJobWithContext(s.ctx) }
 
 func (s *Server) runOneTaskArchiveJobWithContext(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// Retry deferred remote cleanup only when startup or a prior failure
-	// marked remote journals as dirty, avoiding idle directory scans.
 	if s.remoteJournalDirty.Swap(false) {
 		if err := s.recoverRemoteArchiveJournals(); err != nil {
 			s.remoteJournalDirty.Store(true)
@@ -133,17 +135,11 @@ func (s *Server) runOneTaskArchiveJobWithContext(ctx context.Context) error {
 		}
 		return fmt.Errorf("archive job %d (%s): %w", job.ID, job.State, runErr)
 	}
-	// Drain another queued item without waiting for the periodic poll.
 	s.notifyTaskArchiveWorker()
 	return nil
 }
 
-// runClaimedTaskArchiveJob runs one claimed job and turns a panic below it into
-// an ordinary job failure. The worker goroutine has no other recover: a panic
-// there (the S3 upload manager dereferences a nil UploadId when an endpoint
-// answers CreateMultipartUpload without one) would end the whole server with the
-// job half done. The job's deferred rollbacks have already run when the panic is
-// recovered here, so the caller fails the job with its source data in place.
+// runClaimedTaskArchiveJob executes one claimed job, turning any panic into a job failure after rollbacks run.
 func (s *Server) runClaimedTaskArchiveJob(job *pgdb.TaskArchive) (runErr error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -171,9 +167,24 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if !s.beginTaskDelete(taskID) {
 		return errors.New("task is already undergoing another archive or delete operation")
 	}
-	committed := false
+	var (
+		committed     bool
+		removePackage bool
+		archivePath   string
+		fileStage     *taskArchiveFileStage
+		trafficStage  *traffic.HostDeleteStage
+	)
 	defer func() {
+		if removePackage && archivePath != "" {
+			_ = os.Remove(archivePath)
+		}
 		if !committed {
+			if trafficStage != nil {
+				runErr = errors.Join(runErr, trafficStage.Rollback())
+			}
+			if fileStage != nil {
+				runErr = errors.Join(runErr, fileStage.rollback())
+			}
 			s.abortTaskDelete(taskID)
 		}
 	}()
@@ -186,9 +197,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err := s.drainTaskSideQuestions(drainCtx, taskID); err != nil {
 		return err
 	}
-	// Commit queued usage-activity and usage-ledger writes before snapshotting
-	// and deleting the task so archive snapshots are complete and async writers
-	// cannot hit FK violations after the live task is removed.
+	// Flush async usage queues before snapshotting/deleting to avoid missing rows or FK violations.
 	s.engine.FlushUsageActivities()
 	flushUsageLedger(s.m.pg)
 	task, err := s.m.pg.GetTask(job.TaskID)
@@ -198,16 +207,10 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
-	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
-	if err != nil {
+	s.archiveProgress(job.ID, "stage_files", 10)
+	if fileStage, err = stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID); err != nil {
 		return err
 	}
-	defer func() {
-		if !committed {
-			runErr = errors.Join(runErr, fileStage.rollback())
-		}
-	}()
 	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
 	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
 		return err
@@ -216,28 +219,27 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
+	s.archiveProgress(job.ID, "snapshot_database", 20)
 	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
 	var syncErr error
 	if snapshotErr == nil {
 		syncErr = streamFile.Sync()
 	}
-	closeErr := streamFile.Close()
-	if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
+	if err := errors.Join(snapshotErr, syncErr, streamFile.Close()); err != nil {
 		return err
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
 		return errors.New("the task's exploration record changed during the archive snapshot")
 	}
 	if s.m.traffic != nil && len(snapshot.Hosts) > 0 {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_traffic", 38)
+		s.archiveProgress(job.ID, "snapshot_traffic", 38)
 		trafficCount, err := s.m.traffic.ExportHosts(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"))
 		if err != nil {
 			return err
 		}
 		snapshot.DataCounts["traffic"] = trafficCount
 	}
-	archivePath := taskArchivePath(s.m.dir, job.ID, taskID)
+	archivePath = taskArchivePath(s.m.dir, job.ID, taskID)
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(snapshot)
 	if err != nil {
 		return err
@@ -245,69 +247,46 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
+	s.archiveProgress(job.ID, "compress", 50)
 	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
 	if err != nil {
 		return err
 	}
-	removePackage := true
-	defer func() {
-		if removePackage {
-			_ = os.Remove(archivePath)
-		}
-	}()
-	storedPath := archivePath
-	var remoteJournal string
+	removePackage = true
+	storedPath, remoteJournal := archivePath, ""
 	if s.archiveStore != nil {
 		storedPath = s.archiveStore.URI(job.TaskID, job.ID, checksum)
-		remoteJournal, err = s.writeRemoteArchiveJournal(remoteArchiveJournal{
+		if remoteJournal, err = s.writeRemoteArchiveJournal(remoteArchiveJournal{
 			ArchiveID: job.ID, URI: storedPath, LocalPath: archivePath, Operation: "upload",
-		})
-		if err != nil {
+		}); err != nil {
 			return err
 		}
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "upload_and_verify", 65)
+		s.archiveProgress(job.ID, "upload_and_verify", 65)
 		if err := s.archiveStore.Upload(s.ctx, storedPath, archivePath, checksum); err != nil {
 			return err
 		}
 	}
-	var trafficStage *traffic.HostDeleteStage
 	if s.m.traffic != nil && len(snapshot.ExclusiveHosts) > 0 {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_traffic", 68)
-		trafficStage, err = s.m.traffic.StageDeleteHostsExactForArchive(snapshot.ExclusiveHosts, job.ID, job.TaskID)
-		if err != nil {
+		s.archiveProgress(job.ID, "compact_traffic", 68)
+		if trafficStage, err = s.m.traffic.StageDeleteHostsExactForArchive(snapshot.ExclusiveHosts, job.ID, job.TaskID); err != nil {
 			return err
 		}
-		defer func() {
-			if !committed {
-				runErr = errors.Join(runErr, trafficStage.Rollback())
-			}
-		}()
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
+	s.archiveProgress(job.ID, "compact_database", 78)
 	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, storedPath, checksum, originalSize, compressedSize); err != nil {
 		return err
 	}
-	committed = true
-	removePackage = s.archiveStore != nil
-	if remoteJournal != "" {
-		// The journal also covers a crash after database commit but before local
-		// package removal. Keep it if cleanup fails, so the worker can retry.
-		if err := removeLocalArchivePackage(archivePath); err == nil {
-			_ = os.Remove(remoteJournal)
-		}
+	committed, removePackage = true, s.archiveStore != nil
+	if remoteJournal != "" && removeLocalArchivePackage(archivePath) == nil {
+		_ = os.Remove(remoteJournal)
 	}
 	if trafficStage != nil {
 		if err := trafficStage.Commit(); err != nil {
-			warning := "archive completed, but cleaning the exclusive traffic hot store failed (the archive package can still restore it): " + err.Error()
-			log.Printf("[task-archive] task %s: %s", taskID, warning)
-			_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
+			s.warnTaskArchive(job.ID, taskID, "archive completed, but cleaning the exclusive traffic hot store failed (the archive package can still restore it): "+err.Error())
 		}
 	}
 	if err := fileStage.commit(); err != nil {
-		warning := "archive completed, but cleaning the staging directory failed: " + err.Error()
-		log.Printf("[task-archive] task %s: %s", taskID, warning)
-		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
+		s.warnTaskArchive(job.ID, taskID, "archive completed, but cleaning the staging directory failed: "+err.Error())
 	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
@@ -317,25 +296,27 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	return nil
 }
 
+func (s *Server) finishArchiveRestore(job *pgdb.TaskArchive) error {
+	if err := s.removeStoredArchive(job.ArchivePath); err != nil {
+		return err
+	}
+	if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
+		return err
+	}
+	s.loadRestoredTask(job.TaskID)
+	return nil
+}
+
 func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err := s.validateStoredArchive(job.ArchivePath); err != nil {
 		return err
 	}
-	// A prior attempt may have committed PostgreSQL and files, then failed only
-	// while consuming the package. Finish that cleanup without replaying rows.
 	if restored, err := s.m.pg.IsTaskArchiveRestored(job.ID); err != nil {
 		return err
 	} else if restored {
-		if err := s.removeStoredArchive(job.ArchivePath); err != nil {
-			return err
-		}
-		if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
-			return err
-		}
-		s.loadRestoredTask(job.TaskID)
-		return nil
+		return s.finishArchiveRestore(job)
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "verify_package", 10)
+	s.archiveProgress(job.ID, "verify_package", 10)
 	restoreParent := filepath.Join(taskArchiveRoot(s.m.dir), ".restore")
 	if err := os.MkdirAll(restoreParent, archiveDirMode); err != nil {
 		return err
@@ -347,7 +328,7 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	defer func() { _ = os.RemoveAll(extracted) }()
 	packagePath := job.ArchivePath
 	if strings.HasPrefix(packagePath, "s3://") {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "download_and_verify", 12)
+		s.archiveProgress(job.ID, "download_and_verify", 12)
 		packagePath = filepath.Join(extracted, "download.tar.zst")
 		if err := s.archiveStore.Download(s.ctx, job.ArchivePath, packagePath, job.SHA256, job.CompressedSize); err != nil {
 			return err
@@ -379,15 +360,12 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
 	var err error
 	var llmRecordsFile *os.File
-	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if len(snapshot.StreamedTables) > 0 &&
-		(snapshot.FormatVersion < 2 || !hasStreamedLLMRecords || len(snapshot.StreamedTables) != 1 ||
-			relative != pgdb.TaskArchiveLLMRecordsPath) {
+	rel, hasStreamed := snapshot.StreamedTables["llm_records"]
+	if len(snapshot.StreamedTables) > 0 && (snapshot.FormatVersion < 2 || !hasStreamed || len(snapshot.StreamedTables) != 1 || rel != pgdb.TaskArchiveLLMRecordsPath) {
 		return pgdb.ErrTaskArchiveFormatMismatch
 	}
-	if hasStreamedLLMRecords {
-		llmRecordsFile, err = os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
-		if err != nil {
+	if hasStreamed {
+		if llmRecordsFile, err = os.Open(filepath.Join(extracted, filepath.FromSlash(rel))); err != nil {
 			return err
 		}
 		defer func() {
@@ -397,12 +375,12 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}()
 	}
 	if s.m.traffic != nil {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_traffic", 35)
+		s.archiveProgress(job.ID, "restore_traffic", 35)
 		if _, err := s.m.traffic.ImportArchive(filepath.Join(extracted, "traffic")); err != nil {
 			return err
 		}
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
+	s.archiveProgress(job.ID, "restore_files", 55)
 	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID, s.execPriv)
 	if err != nil {
 		return err
@@ -413,23 +391,23 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 			runErr = errors.Join(runErr, files.rollback())
 		}
 	}()
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
+	s.archiveProgress(job.ID, "restore_database", 70)
 	var warnings []string
 	if llmRecordsFile != nil {
-		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(
-			job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
-		)
-		closeErr := llmRecordsFile.Close()
+		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile)
+		err = errors.Join(err, llmRecordsFile.Close())
 		llmRecordsFile = nil
-		err = errors.Join(err, closeErr)
 	} else {
 		warnings, err = s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
 	}
 	if err != nil {
 		return err
 	}
-	for _, warning := range warnings {
-		log.Printf("[task-archive] restored task %d with warning: %s", job.TaskID, warning)
+	if pt, gerr := s.m.pg.GetTask(job.TaskID); gerr == nil && pt != nil {
+		warnings = append(warnings, missingReferenceDirWarnings(pt.ReferenceDirs)...)
+	}
+	for _, w := range warnings {
+		log.Printf("[task-archive] restored task %d with warning: %s", job.TaskID, w)
 	}
 	if len(warnings) > 0 {
 		if _, err := s.m.pg.Exploration(snapshot.ExplorationID).AppendActivity(pgdb.Activity{
@@ -442,15 +420,26 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 	if err := files.commit(); err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "consume_package", 95)
-	if err := s.removeStoredArchive(job.ArchivePath); err != nil {
-		return err
+	s.archiveProgress(job.ID, "consume_package", 95)
+	return s.finishArchiveRestore(job)
+}
+
+func missingReferenceDirWarnings(dirs []pgdb.ReferenceDir) []string {
+	var out []string
+	for _, rd := range dirs {
+		p := strings.TrimSpace(rd.RealPath)
+		if p == "" {
+			p = strings.TrimSpace(rd.HostPath)
+		}
+		if p == "" {
+			continue
+		}
+		fi, err := os.Stat(p)
+		if err != nil || !fi.IsDir() {
+			out = append(out, fmt.Sprintf("reference directory %q (%s) is missing or inaccessible on this host; restored without local folder access", rd.Alias, p))
+		}
 	}
-	if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
-		return err
-	}
-	s.loadRestoredTask(job.TaskID)
-	return nil
+	return out
 }
 
 func (s *Server) loadRestoredTask(taskID int64) {
@@ -463,18 +452,16 @@ func (s *Server) loadRestoredTask(taskID int64) {
 		}
 	}
 	if restored == nil {
-		if task, ok := s.m.Task(id); ok {
-			restored = task
-		}
+		restored, _ = s.m.Task(id)
 	}
 	if restored == nil {
 		return
 	}
-	lifecycle := restored.lifecycleSnapshot()
-	if lifecycle.Paused {
+	lc := restored.lifecycleSnapshot()
+	if lc.Paused {
 		s.engine.Pause(id, agent.AbortPausedOnReload)
 	}
-	if !isTerminalStatus(lifecycle.Status) {
+	if !isTerminalStatus(lc.Status) {
 		s.engine.startDeadlineCoordinator(s.ctx, restored)
 	}
 }
@@ -486,12 +473,12 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {
 	if strings.HasPrefix(job.ArchivePath, "s3://") {
 		return s.deleteRemoteTaskArchive(job)
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_package_delete", 35)
+	s.archiveProgress(job.ID, "stage_package_delete", 35)
 	staged, moved, err := stageTaskArchivePackageDelete(job.ArchivePath, job.ID)
 	if err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
+	s.archiveProgress(job.ID, "delete_metadata", 70)
 	if err := s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
 		if moved {
 			_ = os.Rename(staged, job.ArchivePath)
@@ -518,24 +505,19 @@ func validateArchivePath(dataDir, candidate string) error {
 	if err != nil {
 		return err
 	}
-	relative, err := filepath.Rel(root, path)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	if rel, err := filepath.Rel(root, path); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return errors.New("archive package path is outside the managed directory")
 	}
 	return nil
 }
 
 func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
-	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, result)
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	size, _ := strconv.Atoi(q.Get("size"))
+	result, err := s.m.pg.ListTaskArchives(q.Get("q"), q.Get("state"), page, size)
+	writeJSONOrErr(w, http.StatusOK, result, err)
 }
-
 func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
@@ -543,8 +525,7 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item, err := s.m.pg.GetTaskArchive(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if checkErr(w, err) {
 		return
 	}
 	if item == nil {
@@ -553,7 +534,14 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, item)
 }
-
+func (s *Server) queueArchiveItem(w http.ResponseWriter, item *pgdb.TaskArchive, err error) {
+	if err != nil {
+		writeArchiveError(w, err)
+		return
+	}
+	s.notifyTaskArchiveWorker()
+	writeJSON(w, http.StatusAccepted, item)
+}
 func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
@@ -562,48 +550,39 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
 	item, err := s.m.pg.QueueTaskArchive(numeric)
-	if err != nil {
-		writeArchiveError(w, err)
+	s.queueArchiveItem(w, item, err)
+}
+func (s *Server) queueArchiveByID(w http.ResponseWriter, r *http.Request, fn func(int64) (*pgdb.TaskArchive, error)) {
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "invalid archive id")
 		return
 	}
-	s.notifyTaskArchiveWorker()
-	writeJSON(w, http.StatusAccepted, item)
+	item, err := fn(id)
+	s.queueArchiveItem(w, item, err)
 }
-
 func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "invalid archive id")
-		return
-	}
-	item, err := s.m.pg.QueueTaskArchiveRestore(id)
-	if err != nil {
-		writeArchiveError(w, err)
-		return
-	}
-	s.notifyTaskArchiveWorker()
-	writeJSON(w, http.StatusAccepted, item)
+	s.queueArchiveByID(w, r, s.m.pg.QueueTaskArchiveRestore)
 }
-
 func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "invalid archive id")
-		return
-	}
-	item, err := s.m.pg.QueueTaskArchiveDelete(id)
-	if err != nil {
-		writeArchiveError(w, err)
-		return
-	}
-	s.notifyTaskArchiveWorker()
-	writeJSON(w, http.StatusAccepted, item)
+	s.queueArchiveByID(w, r, s.m.pg.QueueTaskArchiveDelete)
 }
-
+func makeBatchItem(id string, fallbackArchive int64, archive *pgdb.TaskArchive, err error) archiveBatchItem {
+	item := archiveBatchItem{ID: id, Archive: fallbackArchive, OK: err == nil, Queued: err == nil}
+	if err != nil {
+		item.Error = err.Error()
+	} else if archive != nil {
+		item.Archive = archive.ID
+	}
+	return item
+}
+func (s *Server) writeArchiveBatch(w http.ResponseWriter, items []archiveBatchItem) {
+	s.notifyTaskArchiveWorker()
+	writeJSON(w, http.StatusAccepted, map[string]any{"items": items})
+}
 func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) {
-	var request archiveBatchRequest
-	if err := decode(w, r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+	request, ok := decodeJSON[archiveBatchRequest](w, r, 0)
+	if !ok {
 		return
 	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
@@ -615,35 +594,24 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "at most 100 tasks can be processed at once")
 		return
 	}
-	ids := make([]string, 0, len(parsed))
-	items := make([]archiveBatchItem, 0, len(parsed))
-	for _, item := range parsed {
-		if !item.valid {
-			items = append(items, archiveBatchItem{ID: item.id, Error: "invalid task id"})
-			continue
-		}
-		ids = append(ids, item.id)
-	}
-	ids = s.orderLiveTaskArchiveBatch(ids)
-	for _, id := range ids {
-		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchive(numeric)
-		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
-		if err != nil {
-			item.Error = err.Error()
+	ids, items := make([]string, 0, len(parsed)), make([]archiveBatchItem, 0, len(parsed))
+	for _, it := range parsed {
+		if !it.valid {
+			items = append(items, archiveBatchItem{ID: it.id, Error: "invalid task id"})
 		} else {
-			item.Archive = archive.ID
+			ids = append(ids, it.id)
 		}
-		items = append(items, item)
 	}
-	s.notifyTaskArchiveWorker()
-	writeJSON(w, http.StatusAccepted, map[string]any{"items": items})
+	for _, id := range s.orderLiveTaskArchiveBatch(ids) {
+		n, _ := strconv.ParseInt(id, 10, 64)
+		archive, err := s.m.pg.QueueTaskArchive(n)
+		items = append(items, makeBatchItem(id, 0, archive, err))
+	}
+	s.writeArchiveBatch(w, items)
 }
-
 func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Request, action string) {
-	var request archiveBatchRequest
-	if err := decode(w, r, &request); err != nil {
-		writeErr(w, 400, err.Error())
+	request, ok := decodeJSON[archiveBatchRequest](w, r, 0)
+	if !ok {
 		return
 	}
 	ids, err := normalizeArchiveIDs(request.ArchiveIDs)
@@ -651,31 +619,21 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 		writeErr(w, 400, err.Error())
 		return
 	}
-	ids = s.orderColdTaskArchiveBatch(ids, action == "restore")
-	items := make([]archiveBatchItem, 0, len(ids))
-	for _, id := range ids {
-		var archive *pgdb.TaskArchive
-		if action == "restore" {
-			archive, err = s.m.pg.QueueTaskArchiveRestore(id)
-		} else {
-			archive, err = s.m.pg.QueueTaskArchiveDelete(id)
-		}
-		item := archiveBatchItem{ID: strconv.FormatInt(id, 10), Archive: id, OK: err == nil, Queued: err == nil}
-		if err != nil {
-			item.Error = err.Error()
-		} else if archive != nil {
-			item.Archive = archive.ID
-		}
-		items = append(items, item)
+	fn := s.m.pg.QueueTaskArchiveDelete
+	if action == "restore" {
+		fn = s.m.pg.QueueTaskArchiveRestore
 	}
-	s.notifyTaskArchiveWorker()
-	writeJSON(w, http.StatusAccepted, map[string]any{"items": items})
+	ordered := s.orderColdTaskArchiveBatch(ids, action == "restore")
+	items := make([]archiveBatchItem, 0, len(ordered))
+	for _, id := range ordered {
+		archive, err := fn(id)
+		items = append(items, makeBatchItem(strconv.FormatInt(id, 10), id, archive, err))
+	}
+	s.writeArchiveBatch(w, items)
 }
-
 func (s *Server) restoreTaskArchivesBatch(w http.ResponseWriter, r *http.Request) {
 	s.queueTaskArchiveActionBatch(w, r, "restore")
 }
-
 func (s *Server) deleteTaskArchivesBatch(w http.ResponseWriter, r *http.Request) {
 	s.queueTaskArchiveActionBatch(w, r, "delete")
 }
@@ -687,15 +645,13 @@ func normalizeArchiveIDs(ids []int64) ([]int64, error) {
 	if len(ids) > 100 {
 		return nil, errors.New("at most 100 archives can be processed at once")
 	}
-	seen := map[int64]bool{}
-	out := make([]int64, 0, len(ids))
+	seen, out := map[int64]bool{}, make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if id <= 0 {
 			return nil, fmt.Errorf("invalid archive id %d", id)
 		}
 		if !seen[id] {
-			seen[id] = true
-			out = append(out, id)
+			seen[id], out = true, append(out, id)
 		}
 	}
 	return out, nil
@@ -705,8 +661,8 @@ func (s *Server) orderLiveTaskArchiveBatch(ids []string) []string {
 	sources := map[string][]string{}
 	for _, id := range ids {
 		if task, ok := s.m.Task(id); ok {
-			for _, sourceID := range task.lifecycleSnapshot().SourceTaskIDs {
-				sources[id] = append(sources[id], strconv.FormatInt(sourceID, 10))
+			for _, src := range task.lifecycleSnapshot().SourceTaskIDs {
+				sources[id] = append(sources[id], strconv.FormatInt(src, 10))
 			}
 		}
 	}
@@ -714,28 +670,21 @@ func (s *Server) orderLiveTaskArchiveBatch(ids []string) []string {
 }
 
 func (s *Server) orderColdTaskArchiveBatch(ids []int64, restore bool) []int64 {
-	taskToArchive := map[string]int64{}
-	sources := map[string][]string{}
+	taskToArchive, sources := map[string]int64{}, map[string][]string{}
 	var taskIDs []string
 	for _, id := range ids {
-		archive, err := s.m.pg.GetTaskArchive(id)
-		if err != nil || archive == nil {
-			continue
-		}
-		taskID := strconv.FormatInt(archive.TaskID, 10)
-		taskToArchive[taskID] = id
-		taskIDs = append(taskIDs, taskID)
-		for _, sourceID := range archive.SourceTaskIDs {
-			sources[taskID] = append(sources[taskID], strconv.FormatInt(sourceID, 10))
+		if a, err := s.m.pg.GetTaskArchive(id); err == nil && a != nil {
+			tid := strconv.FormatInt(a.TaskID, 10)
+			taskToArchive[tid], taskIDs = id, append(taskIDs, tid)
+			for _, src := range a.SourceTaskIDs {
+				sources[tid] = append(sources[tid], strconv.FormatInt(src, 10))
+			}
 		}
 	}
-	orderedTasks := topoTaskIDs(taskIDs, sources, restore)
-	ordered := make([]int64, 0, len(ids))
-	seen := map[int64]bool{}
-	for _, taskID := range orderedTasks {
-		id := taskToArchive[taskID]
-		ordered = append(ordered, id)
-		seen[id] = true
+	ordered, seen := make([]int64, 0, len(ids)), map[int64]bool{}
+	for _, tid := range topoTaskIDs(taskIDs, sources, restore) {
+		id := taskToArchive[tid]
+		ordered, seen[id] = append(ordered, id), true
 	}
 	for _, id := range ids {
 		if !seen[id] {
@@ -745,46 +694,37 @@ func (s *Server) orderColdTaskArchiveBatch(ids []int64, restore bool) []int64 {
 	return ordered
 }
 
-// topoTaskIDs orders source->dependent for restore and dependent->source for
-// archive/delete. Cycles are impossible at creation, but stable fallback keeps a
-// damaged database operable.
+// topoTaskIDs orders source->dependent for restore and dependent->source for archive/delete.
 func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []string {
-	set := map[string]bool{}
+	set, adj, indeg := map[string]bool{}, map[string][]string{}, map[string]int{}
 	for _, id := range ids {
 		set[id] = true
 	}
-	adjacency := map[string][]string{}
-	indegree := map[string]int{}
-	for id := range set {
-		indegree[id] = 0
-	}
-	for dependent, sourceIDs := range sources {
-		for _, source := range sourceIDs {
-			if !set[dependent] || !set[source] {
+	for dep, srcIDs := range sources {
+		for _, src := range srcIDs {
+			if !set[dep] || !set[src] {
 				continue
 			}
-			from, to := dependent, source
+			from, to := dep, src
 			if restore {
-				from, to = source, dependent
+				from, to = src, dep
 			}
-			adjacency[from] = append(adjacency[from], to)
-			indegree[to]++
+			adj[from] = append(adj[from], to)
+			indeg[to]++
 		}
 	}
-	queue := []string{}
+	var queue []string
 	for _, id := range ids {
-		if indegree[id] == 0 {
+		if indeg[id] == 0 {
 			queue = append(queue, id)
 		}
 	}
 	ordered := make([]string, 0, len(ids))
 	for len(queue) > 0 {
 		id := queue[0]
-		queue = queue[1:]
-		ordered = append(ordered, id)
-		for _, next := range adjacency[id] {
-			indegree[next]--
-			if indegree[next] == 0 {
+		queue, ordered = queue[1:], append(ordered, id)
+		for _, next := range adj[id] {
+			if indeg[next]--; indeg[next] == 0 {
 				queue = append(queue, next)
 			}
 		}
@@ -807,10 +747,8 @@ func writeArchiveError(w http.ResponseWriter, err error) {
 	status := http.StatusConflict
 	if errors.Is(err, pgdb.ErrTaskArchiveNotFound) {
 		status = http.StatusNotFound
-	} else if !errors.Is(err, pgdb.ErrTaskArchiveIneligible) &&
-		!errors.Is(err, pgdb.ErrTaskArchiveQueued) &&
-		!errors.Is(err, pgdb.ErrTaskArchiveDependent) &&
-		!errors.Is(err, pgdb.ErrTaskArchiveState) &&
+	} else if !errors.Is(err, pgdb.ErrTaskArchiveIneligible) && !errors.Is(err, pgdb.ErrTaskArchiveQueued) &&
+		!errors.Is(err, pgdb.ErrTaskArchiveDependent) && !errors.Is(err, pgdb.ErrTaskArchiveState) &&
 		!errors.Is(err, pgdb.ErrTaskArchiveDeleteBlocked) {
 		status = http.StatusInternalServerError
 	}

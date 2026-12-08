@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -29,9 +28,8 @@ const (
 )
 
 type kbReadKey struct {
-	DocID     int64
-	SectionID int64
-	Offset    int
+	DocID, SectionID int64
+	Offset           int
 }
 
 type kbReadRecord struct {
@@ -39,10 +37,6 @@ type kbReadRecord struct {
 	Complete bool
 }
 
-// kbReadDedup tracks kb_read_section and repeated identical kb_search /
-// kb_lookup_cve / kb_check_package calls within a single active session.
-// It is never shared across parallel workers and is reset whenever compaction
-// or Clean-Slate Checkpoint drops prior tool outputs from active context.
 type kbReadDedup struct {
 	mu          sync.Mutex
 	seen        map[kbReadKey]kbReadRecord
@@ -50,10 +44,7 @@ type kbReadDedup struct {
 }
 
 func newKBReadDedup() *kbReadDedup {
-	return &kbReadDedup{
-		seen:        make(map[kbReadKey]kbReadRecord),
-		seenQueries: make(map[string]struct{}),
-	}
+	return &kbReadDedup{seen: map[kbReadKey]kbReadRecord{}, seenQueries: map[string]struct{}{}}
 }
 
 func (d *kbReadDedup) Reset() {
@@ -82,7 +73,7 @@ func (d *kbReadDedup) markQuery(key string) {
 	}
 	d.mu.Lock()
 	if d.seenQueries == nil {
-		d.seenQueries = make(map[string]struct{})
+		d.seenQueries = map[string]struct{}{}
 	}
 	d.seenQueries[key] = struct{}{}
 	d.mu.Unlock()
@@ -92,40 +83,28 @@ func (d *kbReadDedup) covered(k kbReadKey, reqMaxChars int) bool {
 	d.mu.Lock()
 	rec, ok := d.seen[k]
 	d.mu.Unlock()
-	if !ok {
-		return false
-	}
-	return rec.Complete || reqMaxChars <= rec.MaxChars
+	return ok && (rec.Complete || reqMaxChars <= rec.MaxChars)
 }
 
 func (d *kbReadDedup) mark(k kbReadKey, reqMaxChars int, complete bool) {
 	d.mu.Lock()
 	rec := d.seen[k]
-	if reqMaxChars > rec.MaxChars {
-		rec.MaxChars = reqMaxChars
-	}
-	if complete {
-		rec.Complete = true
-	}
+	rec.MaxChars = max(rec.MaxChars, reqMaxChars)
+	rec.Complete = rec.Complete || complete
 	d.seen[k] = rec
 	d.mu.Unlock()
 }
 
-// attachKBCompactionResetWithBudget resets d on compaction and refunds up to
-// a small portion of budget when compaction drops prior KB outputs so re-reading
-// cleared sections does not double-charge the KB session budget.
 func attachKBCompactionResetWithBudget(cfg *compaction.Config, d *kbReadDedup, budget *kbCallBudget) {
 	if cfg == nil {
 		return
 	}
 	prev := cfg.OnCompact
 	cfg.OnCompact = func(kind string) {
-		if d != nil {
-			d.Reset()
-		}
+		d.Reset()
 		if budget != nil {
 			switch kind {
-			case "auto", "reactive":
+			case "auto", "reactive", "noa_reactive", "noa_compress":
 				budget.refundN(4)
 			case "micro":
 				budget.refundN(2)
@@ -137,30 +116,18 @@ func attachKBCompactionResetWithBudget(cfg *compaction.Config, d *kbReadDedup, b
 	}
 }
 
-// attachKBCompactionReset resets d whenever MicroCompact or AutoCompact/Reactive
-// removes prior tool results from the active API context, preserving any existing
-// OnCompact callback.
 func attachKBCompactionReset(cfg *compaction.Config, d *kbReadDedup) {
 	attachKBCompactionResetWithBudget(cfg, d, nil)
 }
 
-// kbCallBudget caps non-deduplicated KB MCP calls within a single intent or
-// planning round to prevent runaway KB read loops.
 type kbCallBudget struct {
 	max  int32
 	used atomic.Int32
 }
 
 func resolveKBBudget(defaultMax int) int {
-	raw := strings.TrimSpace(os.Getenv("ARTEX_KB_MAX_CALLS_PER_SESSION"))
-	if raw == "" {
-		return defaultMax
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		return defaultMax
-	}
-	if n <= 0 {
+	n, ok := parseEnvInt("ARTEX_KB_MAX_CALLS_PER_SESSION", defaultMax)
+	if ok && n <= 0 {
 		return 0
 	}
 	return n
@@ -188,9 +155,7 @@ func (b *kbCallBudget) tryAcquire() (int, bool) {
 	}
 }
 
-func (b *kbCallBudget) refund() {
-	b.refundN(1)
-}
+func (b *kbCallBudget) refund() { b.refundN(1) }
 
 func (b *kbCallBudget) refundN(n int) {
 	if b == nil || b.max <= 0 || n <= 0 {
@@ -202,11 +167,7 @@ func (b *kbCallBudget) refundN(n int) {
 		if cur <= 0 {
 			return
 		}
-		next := cur - delta
-		if next < 0 {
-			next = 0
-		}
-		if b.used.CompareAndSwap(cur, next) {
+		if b.used.CompareAndSwap(cur, max(int32(0), cur-delta)) {
 			return
 		}
 	}
@@ -217,16 +178,12 @@ var (
 	kbSectionIDRE = regexp.MustCompile("`section_id=(\\d+)`")
 )
 
-// kbRefRegistry tracks KB doc_id:section_id pairs observed in planner secrag
-// tool outputs across a task so add_intent can reject hallucinated kb_refs.
 type kbRefRegistry struct {
 	mu   sync.Mutex
 	seen map[string]struct{}
 }
 
-func newKBRefRegistry() *kbRefRegistry {
-	return &kbRefRegistry{seen: make(map[string]struct{})}
-}
+func newKBRefRegistry() *kbRefRegistry { return &kbRefRegistry{seen: map[string]struct{}{}} }
 
 func (r *kbRefRegistry) Observe(text string) {
 	if r == nil || text == "" {
@@ -239,24 +196,20 @@ func (r *kbRefRegistry) Observe(text string) {
 	r.mu.Lock()
 	for _, m := range matches {
 		if len(m) >= 3 {
-			r.seen[m[1]+":"+m[2]] = struct{}{}
-			r.seen[m[1]+":0"] = struct{}{}
+			r.seen[m[1]+":"+m[2]], r.seen[m[1]+":0"] = struct{}{}, struct{}{}
 		}
 	}
 	r.mu.Unlock()
 }
 
-// Seed allowlists persisted doc_id:section_id pairs (e.g. after server restart).
 func (r *kbRefRegistry) Seed(refs []string) {
 	if r == nil || len(refs) == 0 {
 		return
 	}
 	r.mu.Lock()
 	for _, ref := range normalizeKBRefs(refs) {
-		docStr, _, ok := strings.Cut(ref, ":")
-		if ok {
-			r.seen[ref] = struct{}{}
-			r.seen[docStr+":0"] = struct{}{}
+		if docStr, _, ok := strings.Cut(ref, ":"); ok {
+			r.seen[ref], r.seen[docStr+":0"] = struct{}{}, struct{}{}
 		}
 	}
 	r.mu.Unlock()
@@ -270,7 +223,6 @@ func (r *kbRefRegistry) ObserveDocSections(docID int64, text string) {
 	r.mu.Lock()
 	r.seen[docPrefix+"0"] = struct{}{}
 	for _, line := range strings.Split(text, "\n") {
-		// Skip section_not_found diagnostic lines so missing section_ids are never allowlisted.
 		if strings.HasPrefix(line, "- note:") && strings.Contains(line, "was not found in `doc_id=") {
 			continue
 		}
@@ -304,13 +256,7 @@ func wrapKBTools(tools []actool.CoreTool, dedup *kbReadDedup, budget *kbCallBudg
 	out := slices.Clone(tools)
 	for i, t := range out {
 		if strings.HasPrefix(t.Name(), kbToolPrefix) {
-			out[i] = &kbGuardTool{
-				CoreTool: t,
-				isRead:   t.Name() == kbReadSectionToolName,
-				dedup:    dedup,
-				budget:   budget,
-				refs:     refs,
-			}
+			out[i] = &kbGuardTool{CoreTool: t, isRead: t.Name() == kbReadSectionToolName, dedup: dedup, budget: budget, refs: refs}
 		}
 	}
 	return out
@@ -347,44 +293,23 @@ func parseKBReadRequest(input json.RawMessage) (kbReadKey, int, bool) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(input))
 	dec.UseNumber()
-	if err := dec.Decode(&in); err != nil {
+	if dec.Decode(&in) != nil {
 		return kbReadKey{}, 0, false
 	}
-	docID, ok := parseJSONInt64(in.DocID)
-	if !ok || docID <= 0 {
+	docID, ok1 := parseJSONInt64(in.DocID)
+	secID, ok2 := parseJSONInt64(in.SectionID)
+	off64, ok3 := parseJSONInt64(in.Offset)
+	max64, ok4 := parseJSONInt64(in.MaxChars)
+	if !ok1 || docID <= 0 || !ok2 || !ok3 || !ok4 {
 		return kbReadKey{}, 0, false
-	}
-	secID, ok := parseJSONInt64(in.SectionID)
-	if !ok {
-		return kbReadKey{}, 0, false
-	}
-	off64, ok := parseJSONInt64(in.Offset)
-	if !ok {
-		return kbReadKey{}, 0, false
-	}
-	max64, ok := parseJSONInt64(in.MaxChars)
-	if !ok {
-		return kbReadKey{}, 0, false
-	}
-	if secID < 0 {
-		secID = 0
-	}
-	if off64 < 0 {
-		off64 = 0
 	}
 	maxChars := int(max64)
 	if maxChars <= 0 {
 		maxChars = kbReadDefaultMaxChars
-	} else if maxChars < kbReadMinMaxChars {
-		maxChars = kbReadMinMaxChars
-	} else if maxChars > kbReadMaxMaxChars {
-		maxChars = kbReadMaxMaxChars
+	} else {
+		maxChars = min(max(maxChars, kbReadMinMaxChars), kbReadMaxMaxChars)
 	}
-	return kbReadKey{
-		DocID:     docID,
-		SectionID: secID,
-		Offset:    int(off64),
-	}, maxChars, true
+	return kbReadKey{docID, max(int64(0), secID), int(max(int64(0), off64))}, maxChars, true
 }
 
 func kbResultText(res actool.Result) string {
@@ -396,9 +321,7 @@ func kbResultText(res actool.Result) string {
 	}
 	var b strings.Builder
 	for _, blk := range res.Content {
-		if blk.Text != "" {
-			b.WriteString(blk.Text)
-		}
+		b.WriteString(blk.Text)
 	}
 	return b.String()
 }
@@ -410,25 +333,21 @@ func isKBReadSoftMiss(text string) bool {
 }
 
 func isKBQuerySoftMiss(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	return strings.HasPrefix(trimmed, "Invalid category ") ||
-		strings.HasPrefix(trimmed, "Invalid source ") ||
-		strings.HasPrefix(trimmed, "Invalid focus ") ||
-		strings.HasPrefix(trimmed, "No knowledge-base matches found") ||
-		strings.HasPrefix(trimmed, "No indexed records found") ||
-		strings.HasPrefix(trimmed, "Please provide a ") ||
-		strings.Contains(trimmed, "No indexed package advisories found")
+	t := strings.TrimSpace(text)
+	for _, p := range []string{"Invalid category ", "Invalid source ", "Invalid focus ", "No knowledge-base matches found", "No indexed records found", "Please provide a "} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return strings.Contains(t, "No indexed package advisories found")
 }
 
 func canonicalKBQueryKey(toolName string, input json.RawMessage) string {
 	switch toolName {
 	case "mcp__secrag__kb_search":
 		var in struct {
-			Query    string `json:"query"`
-			Category string `json:"category"`
-			Source   string `json:"source"`
-			Focus    string `json:"focus"`
-			TopK     int    `json:"top_k"`
+			Query, Category, Source, Focus string
+			TopK                           int `json:"top_k"`
 		}
 		if json.Unmarshal(input, &in) != nil {
 			return ""
@@ -437,17 +356,11 @@ func canonicalKBQueryKey(toolName string, input json.RawMessage) string {
 		if q == "" {
 			return ""
 		}
-		topK := in.TopK
-		if topK <= 0 {
-			topK = 5
+		if in.TopK <= 0 {
+			in.TopK = 5
 		}
-		return fmt.Sprintf("search|%s|%s|%s|%s|%d",
-			q,
-			strings.ToLower(strings.TrimSpace(in.Category)),
-			strings.ToLower(strings.TrimSpace(in.Source)),
-			strings.ToLower(strings.TrimSpace(in.Focus)),
-			topK,
-		)
+		return fmt.Sprintf("search|%s|%s|%s|%s|%d", q, strings.ToLower(strings.TrimSpace(in.Category)),
+			strings.ToLower(strings.TrimSpace(in.Source)), strings.ToLower(strings.TrimSpace(in.Focus)), in.TopK)
 	case "mcp__secrag__kb_lookup_cve":
 		var in struct {
 			CVEID string `json:"cve_id"`
@@ -460,35 +373,28 @@ func canonicalKBQueryKey(toolName string, input json.RawMessage) string {
 		if id == "" {
 			return ""
 		}
-		lim := in.Limit
-		if lim <= 0 {
-			lim = 6
+		if in.Limit <= 0 {
+			in.Limit = 6
 		}
-		return fmt.Sprintf("cve|%s|%d", id, lim)
+		return fmt.Sprintf("cve|%s|%d", id, in.Limit)
 	case "mcp__secrag__kb_check_package":
 		var in struct {
-			Package   string `json:"package"`
-			Version   string `json:"version"`
-			Ecosystem string `json:"ecosystem"`
-			Limit     int    `json:"limit"`
+			Package, Version, Ecosystem string
+			Limit                       int `json:"limit"`
 		}
 		if json.Unmarshal(input, &in) != nil {
 			return ""
 		}
-		pkg := strings.ToLower(strings.TrimSpace(in.Package))
-		ver := strings.TrimSpace(in.Version)
+		pkg, ver := strings.ToLower(strings.TrimSpace(in.Package)), strings.TrimSpace(in.Version)
 		if pkg == "" || ver == "" {
 			return ""
 		}
-		lim := in.Limit
-		if lim <= 0 {
-			lim = 15
+		if in.Limit <= 0 {
+			in.Limit = 15
 		}
-		return fmt.Sprintf("pkg|%s|%s|%s|%d",
-			pkg, ver, strings.ToLower(strings.TrimSpace(in.Ecosystem)), lim)
-	default:
-		return ""
+		return fmt.Sprintf("pkg|%s|%s|%s|%d", pkg, ver, strings.ToLower(strings.TrimSpace(in.Ecosystem)), in.Limit)
 	}
+	return ""
 }
 
 func isKBReadTruncated(text string) bool {
@@ -503,46 +409,34 @@ func (t *kbGuardTool) Call(ctx context.Context, input json.RawMessage, tc *actoo
 		queryKey    string
 	)
 	if t.isRead {
-		key, reqMaxChars, parsedOK = parseKBReadRequest(input)
-		if parsedOK && t.dedup != nil && t.dedup.covered(key, reqMaxChars) {
-			return actool.Text(fmt.Sprintf(
-				"[Already read in this active session context: doc_id=%d, section_id=%d, offset=%d. Reuse the section text above, or pass a different section_id or offset.]",
-				key.DocID, key.SectionID, key.Offset,
-			)), nil
+		if key, reqMaxChars, parsedOK = parseKBReadRequest(input); parsedOK && t.dedup != nil && t.dedup.covered(key, reqMaxChars) {
+			return actool.Text(fmt.Sprintf("[Already read in this active session context: doc_id=%d, section_id=%d, offset=%d. Reuse the section text above, or pass a different section_id or offset.]", key.DocID, key.SectionID, key.Offset)), nil
 		}
 	} else if t.dedup != nil {
-		queryKey = canonicalKBQueryKey(t.Name(), input)
-		if queryKey != "" && t.dedup.hasQuery(queryKey) {
-			return actool.Text(fmt.Sprintf(
-				"[Already executed identical %s in this active session context. Reuse the results above, narrow/broaden your query, or call kb_read_section on a returned doc_id.]",
-				t.Name(),
-			)), nil
+		if queryKey = canonicalKBQueryKey(t.Name(), input); queryKey != "" && t.dedup.hasQuery(queryKey) {
+			return actool.Text(fmt.Sprintf("[Already executed identical %s in this active session context. Reuse the results above, narrow/broaden your query, or call kb_read_section on a returned doc_id.]", t.Name())), nil
 		}
 	}
 	if t.budget != nil {
 		if limit, ok := t.budget.tryAcquire(); !ok {
-			return actool.Text(fmt.Sprintf(
-				"[KB call budget reached (%d/%d in this run). Proceed with target verification or write findings/facts using what you already retrieved.]",
-				limit, limit,
-			)), nil
+			return actool.Text(fmt.Sprintf("[KB call budget reached (%d/%d in this run). Proceed with target verification or write findings/facts using what you already retrieved.]", limit, limit)), nil
 		}
 	}
 	res, err := t.CoreTool.Call(ctx, input, tc)
 	if err != nil || res.IsError {
-		if t.budget != nil {
-			t.budget.refund()
-		}
+		t.budget.refund()
 		return res, err
 	}
 	text := kbResultText(res)
 	softMiss := (t.isRead && isKBReadSoftMiss(text)) || (!t.isRead && isKBQuerySoftMiss(text))
-	if softMiss && t.budget != nil {
+	if softMiss {
 		t.budget.refund()
-	}
-	if t.isRead && parsedOK && t.dedup != nil && !softMiss {
-		t.dedup.mark(key, reqMaxChars, !isKBReadTruncated(text))
-	} else if !t.isRead && queryKey != "" && t.dedup != nil && !softMiss {
-		t.dedup.markQuery(queryKey)
+	} else if t.dedup != nil {
+		if t.isRead && parsedOK {
+			t.dedup.mark(key, reqMaxChars, !isKBReadTruncated(text))
+		} else if !t.isRead && queryKey != "" {
+			t.dedup.markQuery(queryKey)
+		}
 	}
 	if t.refs != nil {
 		if t.isRead && parsedOK && !strings.HasPrefix(text, "Document/section not found (") {

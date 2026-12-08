@@ -1,7 +1,5 @@
-// Package hookvm implements a small, deterministic, resource-bounded Go-subset
-// evaluator built on Go's standard library go/parser and go/ast packages.
-// Zero external dependencies; no filesystem, network, subprocess, environment,
-// wall-clock, randomness, goroutine, channel, pointer, or global-state access.
+// Package hookvm implements a deterministic, resource-bounded Go-subset evaluator
+// built on go/parser and go/ast with zero external dependencies or host I/O.
 package hookvm
 
 import (
@@ -41,17 +39,22 @@ var allowedBuiltins = map[string]bool{
 	"string": true, "int": true, "int64": true, "float64": true, "byte": true, "panic": true,
 }
 
+var forbiddenBuiltins = map[string]bool{
+	"recover": true, "print": true, "println": true, "close": true,
+	"complex": true, "real": true, "imag": true, "new": true,
+}
+
 // Program is a validated AST ready for concurrent read-only execution.
 type Program struct {
 	phase   string
 	imports map[string]string
 	funcs   map[string]*ast.FuncDecl
 	consts  map[string]any
+	lits    map[*ast.BasicLit]any
 	entry   *ast.FuncDecl
 }
 
-// Compile parses and statically validates a Go-subset tampering hook for phase
-// ("request" or "response").
+// Compile parses and statically validates a Go-subset tampering hook for phase ("request" or "response").
 func Compile(phase, source string) (*Program, error) {
 	if phase != "request" && phase != "response" {
 		return nil, fmt.Errorf("invalid hook phase %q", phase)
@@ -68,8 +71,8 @@ func Compile(phase, source string) (*Program, error) {
 	}
 
 	prog := &Program{
-		phase: phase, imports: map[string]string{},
-		funcs: map[string]*ast.FuncDecl{}, consts: map[string]any{},
+		phase: phase, imports: map[string]string{}, funcs: map[string]*ast.FuncDecl{},
+		consts: map[string]any{}, lits: map[*ast.BasicLit]any{},
 	}
 	for _, imp := range file.Imports {
 		path := strings.Trim(imp.Path.Value, `"`)
@@ -92,8 +95,18 @@ func Compile(phase, source string) (*Program, error) {
 			switch d.Tok {
 			case token.IMPORT:
 			case token.CONST:
-				if err := collectConsts(d, prog.consts); err != nil {
-					return nil, err
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok || len(vs.Names) != len(vs.Values) {
+						return nil, errors.New("const declarations must have explicit values")
+					}
+					for i, name := range vs.Names {
+						v, err := evalConstExpr(vs.Values[i])
+						if err != nil {
+							return nil, fmt.Errorf("const %s: %w", name.Name, err)
+						}
+						prog.consts[name.Name] = v
+					}
 				}
 			case token.VAR:
 				return nil, errors.New("package-level variables are forbidden (hooks must be stateless)")
@@ -113,7 +126,7 @@ func Compile(phase, source string) (*Program, error) {
 			if _, dup := prog.funcs[name]; dup || d.Body == nil {
 				return nil, fmt.Errorf("invalid or duplicate function %q", name)
 			}
-			if err := validateBlock(d.Body); err != nil {
+			if err := validateBlock(d.Body, prog.lits); err != nil {
 				return nil, fmt.Errorf("function %s: %w", name, err)
 			}
 			prog.funcs[name] = d
@@ -137,32 +150,13 @@ func Compile(phase, source string) (*Program, error) {
 	return prog, nil
 }
 
-func countFields(fl *ast.FieldList) int {
-	if fl == nil {
-		return 0
-	}
-	n := 0
-	for _, f := range fl.List {
-		n += max(1, len(f.Names))
+func countFields(fl *ast.FieldList) (n int) {
+	if fl != nil {
+		for _, f := range fl.List {
+			n += max(1, len(f.Names))
+		}
 	}
 	return n
-}
-
-func collectConsts(d *ast.GenDecl, out map[string]any) error {
-	for _, spec := range d.Specs {
-		vs, ok := spec.(*ast.ValueSpec)
-		if !ok || len(vs.Names) != len(vs.Values) {
-			return errors.New("const declarations must have explicit values")
-		}
-		for i, name := range vs.Names {
-			v, err := evalConstExpr(vs.Values[i])
-			if err != nil {
-				return fmt.Errorf("const %s: %w", name.Name, err)
-			}
-			out[name.Name] = v
-		}
-	}
-	return nil
 }
 
 func evalConstExpr(e ast.Expr) (any, error) {
@@ -176,11 +170,11 @@ func evalConstExpr(e ast.Expr) (any, error) {
 	case *ast.UnaryExpr:
 		if x.Op == token.SUB {
 			if v, err := evalConstExpr(x.X); err == nil {
-				if n, ok := v.(int64); ok {
+				switch n := v.(type) {
+				case int64:
 					return -n, nil
-				}
-				if f, ok := v.(float64); ok {
-					return -f, nil
+				case float64:
+					return -n, nil
 				}
 			}
 		}
@@ -188,13 +182,21 @@ func evalConstExpr(e ast.Expr) (any, error) {
 	return nil, fmt.Errorf("unsupported const expression %T", e)
 }
 
-func validateBlock(body *ast.BlockStmt) error {
+func validateBlock(body *ast.BlockStmt, lits map[*ast.BasicLit]any) error {
 	var firstErr error
 	ast.Inspect(body, func(n ast.Node) bool {
 		if firstErr != nil || n == nil {
 			return false
 		}
 		switch x := n.(type) {
+		case *ast.BasicLit:
+			if lits != nil {
+				if v, err := parseBasicLit(x); err != nil {
+					firstErr = err
+				} else {
+					lits[x] = v
+				}
+			}
 		case *ast.GoStmt:
 			firstErr = errors.New("goroutines ('go') are forbidden in hooks")
 		case *ast.SendStmt, *ast.ChanType, *ast.SelectStmt:
@@ -214,11 +216,8 @@ func validateBlock(body *ast.BlockStmt) error {
 				firstErr = errors.New("goto is forbidden in hooks")
 			}
 		case *ast.CallExpr:
-			if id, ok := x.Fun.(*ast.Ident); ok {
-				switch id.Name {
-				case "recover", "print", "println", "close", "complex", "real", "imag", "new":
-					firstErr = fmt.Errorf("builtin %q is forbidden in hooks", id.Name)
-				}
+			if id, ok := x.Fun.(*ast.Ident); ok && forbiddenBuiltins[id.Name] {
+				firstErr = fmt.Errorf("builtin %q is forbidden in hooks", id.Name)
 			}
 		}
 		return firstErr == nil

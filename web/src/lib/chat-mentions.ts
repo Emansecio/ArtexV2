@@ -10,7 +10,12 @@ export const mentionKinds = [
   { kind: "service", label: "service", alias: "service" },
 ] as const;
 
+export const folderMentionCategory = { kind: "folder", label: "folder", alias: "path" } as const;
+
 export type MentionKind = (typeof mentionKinds)[number]["kind"];
+export type MentionSearchKind = MentionKind | typeof folderMentionCategory.kind;
+export type MentionCategoryItem = (typeof mentionKinds)[number] | typeof folderMentionCategory;
+
 export interface ChatMention {
   kind: MentionKind;
   id: number;
@@ -27,16 +32,28 @@ export function activeMention(value: string, caret: number) {
   return { start, end: caret, query };
 }
 
-export function mentionSearch(query: string) {
+export function mentionSearch(query: string, opts?: { enableFolderMentions?: boolean }) {
   const text = query.trimStart().toLowerCase();
-  for (const item of mentionKinds) {
+  const availableKinds: readonly MentionCategoryItem[] = opts?.enableFolderMentions
+    ? [...mentionKinds, folderMentionCategory]
+    : mentionKinds;
+
+  if (opts?.enableFolderMentions && (text.startsWith("/") || text.startsWith("~"))) {
+    return { kind: "folder" as const, query: query.trimStart(), categories: [] as MentionCategoryItem[] };
+  }
+
+  for (const item of availableKinds) {
     for (const alias of [item.label.toLowerCase(), item.alias]) {
       if (text === alias || text.startsWith(`${alias} `) || (/[^a-z]/.test(alias) && text.startsWith(alias))) {
-        return { kind: item.kind, query: query.trimStart().slice(alias.length).trim(), categories: [] };
+        return {
+          kind: item.kind,
+          query: query.trimStart().slice(alias.length).trim(),
+          categories: [] as MentionCategoryItem[],
+        };
       }
     }
   }
-  const categories = mentionKinds.filter(
+  const categories = availableKinds.filter(
     (item) => item.label.toLowerCase().startsWith(text) || item.alias.startsWith(text),
   );
   return { kind: "" as const, query: query.trim(), categories };

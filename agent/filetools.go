@@ -16,8 +16,100 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// ReferenceMount describes a read-only local directory mounted into confined
+// read-only file tools (Read/LS/Glob/Grep).
+type ReferenceMount struct {
+	Alias    string
+	HostPath string
+	RealPath string
+}
+
+type refMountsCtxKey struct{}
+
+type refMountsCtxVal struct {
+	mounts    []ReferenceMount
+	denyFiles []string
+}
+
+// WithReferenceMounts attaches read-only reference directory mounts and
+// protected file paths that confined file tools must refuse to read.
+func WithReferenceMounts(ctx context.Context, mounts []ReferenceMount, denyFiles []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(mounts) == 0 && len(denyFiles) == 0 {
+		return ctx
+	}
+	cpMounts := make([]ReferenceMount, len(mounts))
+	copy(cpMounts, mounts)
+	cpDeny := normalizeDenyFiles(denyFiles)
+	return context.WithValue(ctx, refMountsCtxKey{}, refMountsCtxVal{
+		mounts:    cpMounts,
+		denyFiles: cpDeny,
+	})
+}
+
+func referenceMountsFromContext(ctx context.Context) ([]ReferenceMount, []string) {
+	if ctx == nil {
+		return nil, nil
+	}
+	v, _ := ctx.Value(refMountsCtxKey{}).(refMountsCtxVal)
+	return v.mounts, v.denyFiles
+}
+
+// ToReferenceMounts converts persisted db.ReferenceDir metadata into filetools mounts.
+func ToReferenceMounts(dirs []db.ReferenceDir) []ReferenceMount {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]ReferenceMount, 0, len(dirs))
+	for _, d := range dirs {
+		if strings.TrimSpace(d.RealPath) == "" {
+			continue
+		}
+		out = append(out, ReferenceMount{
+			Alias:    d.Alias,
+			HostPath: d.HostPath,
+			RealPath: d.RealPath,
+		})
+	}
+	return out
+}
+
+func normalizeDenyFiles(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(files)*2)
+	out := make([]string, 0, len(files)*2)
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, f := range files {
+		f = strings.TrimSpace(f)
+		if f == "" || strings.ContainsRune(f, 0) {
+			continue
+		}
+		clean := filepath.Clean(f)
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
+		add(clean)
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			add(real)
+		} else if dirReal, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+			add(filepath.Join(dirReal, filepath.Base(clean)))
+		}
+	}
+	return out
+}
 
 // Confined file tools. The SDK's Read/Write/Edit/MultiEdit/LS/Glob/Grep run inside
 // the server process, which is root in the Docker image, and accept any absolute or
@@ -84,12 +176,15 @@ func (t *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *act
 	if tc != nil {
 		dir = tc.WorkingDir
 	}
+	mounts, denyFiles := referenceMountsFromContext(ctx)
 	w, err := openWorkRoot(t.base, dir)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), err)), nil
 	}
 	w.base = t.base
 	w.readOnly = t.readOnly
+	w.refMounts = mounts
+	w.denyFiles = denyFiles
 	defer w.Close()
 	return t.run(ctx, w, in, tc)
 }
@@ -98,16 +193,21 @@ func (t *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *act
 // model knows it by: absolute paths inside it are accepted and outputs use it.
 type workRoot struct {
 	*os.Root
-	dir      string
-	base     string
-	readOnly bool
+	dir              string
+	base             string
+	readOnly         bool
+	isReferenceMount bool
+	refMounts        []ReferenceMount
+	denyFiles        []string
 }
 
 var (
-	errOutsideWorkDir = errors.New("outside the working directory")
-	errNotRegular     = errors.New("not a regular file")
-	errHardLinked     = errors.New("the file has other hard links, which can lead outside the working directory")
-	errFileTooLarge   = errors.New("file exceeds maximum readable size")
+	errOutsideWorkDir   = errors.New("outside the working directory")
+	errNotRegular       = errors.New("not a regular file")
+	errHardLinked       = errors.New("the file has other hard links, which can lead outside the working directory")
+	errFileTooLarge     = errors.New("file exceeds maximum readable size")
+	errDeniedSecretFile = errors.New("access to protected secret file denied")
+	errWalkLimitReached = errors.New("walk limit reached")
 )
 
 // confinedMaxReadBytes caps the size of a file read into memory by the confined
@@ -172,6 +272,9 @@ func (w *workRoot) rel(p string) (string, error) {
 	if p == "" {
 		return ".", nil
 	}
+	if p == "@ref" || strings.HasPrefix(p, "@ref/") {
+		return "", errOutsideWorkDir
+	}
 	if filepath.IsAbs(p) {
 		r, err := filepath.Rel(w.dir, filepath.Clean(p))
 		if err != nil {
@@ -224,42 +327,177 @@ func (w *workRoot) resolveRead(p string) (*workRoot, string, func(), error) {
 	if !w.readOnly || strings.ContainsRune(p, 0) {
 		return nil, "", func() {}, errOutsideWorkDir
 	}
-	taskDir := w.taskRootDir()
-	if taskDir == "" {
-		return nil, "", func() {}, errOutsideWorkDir
+	if p == "@ref" || strings.HasPrefix(p, "@ref/") {
+		if len(w.refMounts) == 0 {
+			return nil, "", func() {}, errOutsideWorkDir
+		}
+		return w.resolveReferenceMount(p)
 	}
-	target := p
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(w.dir, target)
+	if taskDir := w.taskRootDir(); taskDir != "" {
+		target := p
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(w.dir, target)
+		}
+		target = filepath.Clean(target)
+		if relToTask, err := filepath.Rel(taskDir, target); err == nil && filepath.IsLocal(relToTask) {
+			if tr, err := openWorkRoot(w.base, taskDir); err == nil {
+				tr.base = w.base
+				tr.readOnly = true
+				tr.refMounts = w.refMounts
+				tr.denyFiles = w.denyFiles
+				return tr, filepath.Clean(relToTask), func() { _ = tr.Close() }, nil
+			}
+		}
 	}
-	target = filepath.Clean(target)
-	relToTask, err := filepath.Rel(taskDir, target)
-	if err != nil || !filepath.IsLocal(relToTask) {
-		return nil, "", func() {}, errOutsideWorkDir
+	if len(w.refMounts) > 0 {
+		return w.resolveReferenceMount(p)
 	}
-	tr, err := openWorkRoot(w.base, taskDir)
-	if err != nil {
-		return nil, "", func() {}, errOutsideWorkDir
+	return nil, "", func() {}, errOutsideWorkDir
+}
+
+func (w *workRoot) resolveReferenceMount(p string) (*workRoot, string, func(), error) {
+	for _, m := range w.refMounts {
+		rel, matched := matchReferenceMountPath(m, p)
+		if !matched {
+			continue
+		}
+		if err := validateReferenceMountRoot(m); err != nil {
+			return nil, "", func() {}, errOutsideWorkDir
+		}
+		r, err := os.OpenRoot(m.RealPath)
+		if err != nil {
+			return nil, "", func() {}, errOutsideWorkDir
+		}
+		rw := &workRoot{
+			Root:             r,
+			dir:              m.RealPath,
+			base:             w.base,
+			readOnly:         true,
+			isReferenceMount: true,
+			refMounts:        w.refMounts,
+			denyFiles:        w.denyFiles,
+		}
+		return rw, rel, func() { _ = rw.Close() }, nil
 	}
-	tr.base = w.base
-	tr.readOnly = true
-	return tr, filepath.Clean(relToTask), func() { _ = tr.Close() }, nil
+	return nil, "", func() {}, errOutsideWorkDir
+}
+
+func matchReferenceMountPath(m ReferenceMount, p string) (string, bool) {
+	if strings.HasPrefix(p, "@ref/") {
+		if m.Alias == "" {
+			return "", false
+		}
+		prefix := "@ref/" + m.Alias
+		if p == prefix {
+			return ".", true
+		}
+		if !strings.HasPrefix(p, prefix+"/") {
+			return "", false
+		}
+		sub := strings.TrimPrefix(p, prefix+"/")
+		if sub == "" {
+			return ".", true
+		}
+		sub = filepath.FromSlash(sub)
+		if filepath.IsAbs(sub) {
+			return "", false
+		}
+		cleanSub := filepath.Clean(sub)
+		if !filepath.IsLocal(cleanSub) {
+			return "", false
+		}
+		return cleanSub, true
+	}
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	cleanP := filepath.Clean(p)
+	if m.RealPath != "" {
+		if rel, err := filepath.Rel(filepath.Clean(m.RealPath), cleanP); err == nil && filepath.IsLocal(rel) {
+			return filepath.Clean(rel), true
+		}
+	}
+	if m.HostPath != "" && m.HostPath != m.RealPath {
+		if rel, err := filepath.Rel(filepath.Clean(m.HostPath), cleanP); err == nil && filepath.IsLocal(rel) {
+			return filepath.Clean(rel), true
+		}
+	}
+	return "", false
+}
+
+func validateReferenceMountRoot(m ReferenceMount) error {
+	if strings.TrimSpace(m.RealPath) == "" {
+		return errOutsideWorkDir
+	}
+	fi, err := os.Lstat(m.RealPath)
+	if err != nil || !fi.IsDir() {
+		return errOutsideWorkDir
+	}
+	cleanReal := filepath.Clean(m.RealPath)
+	if m.HostPath != "" && filepath.Clean(m.HostPath) != cleanReal {
+		realHost, err := filepath.EvalSymlinks(m.HostPath)
+		if err != nil {
+			return errOutsideWorkDir
+		}
+		evalReal, _ := filepath.EvalSymlinks(cleanReal)
+		if realHost != cleanReal && (evalReal == "" || realHost != evalReal) {
+			return errOutsideWorkDir
+		}
+	}
+	return nil
 }
 
 // refuse answers a path outside the allowed directory.
 func (w *workRoot) refuse(p string) actool.Result {
 	if w.readOnly {
-		if taskDir := w.taskRootDir(); taskDir != "" {
-			return actool.Errorf(fmt.Sprintf("Error: %s is outside the task directory %s. Read-only file tools only reach paths inside this task (including uploads/ and sibling intent folders; symlinks leaving it are refused too). To read a file elsewhere that your shell may access, use Bash.", p, taskDir))
+		refSuffix := ""
+		if len(w.refMounts) > 0 {
+			parts := make([]string, 0, len(w.refMounts))
+			for _, m := range w.refMounts {
+				if m.Alias != "" {
+					parts = append(parts, fmt.Sprintf("@ref/%s (%s)", m.Alias, m.RealPath))
+				} else {
+					parts = append(parts, m.RealPath)
+				}
+			}
+			refSuffix = " Mounted read-only reference directories: " + strings.Join(parts, ", ") + "."
 		}
+		if taskDir := w.taskRootDir(); taskDir != "" {
+			return actool.Errorf(fmt.Sprintf("Error: %s is outside the task directory %s. Read-only file tools only reach paths inside this task (including uploads/, sibling intent folders, and any mounted reference directories; symlinks leaving them are refused too).%s", p, taskDir, refSuffix))
+		}
+		return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. Read-only file tools only reach paths inside it and any mounted reference directories (symlinks leaving them are refused too).%s", p, w.dir, refSuffix))
 	}
-	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.dir))
+	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only write inside the run working directory (symlinks leaving it are refused too).", p, w.dir))
 }
 
 // readFile reads a regular file inside the root. A file with more than one hard
 // link is refused: a link made in the working directory to a file outside it would
-// otherwise be read with the server's rights.
+// otherwise be read with the server's rights. Opening with O_NONBLOCK on Unix
+// prevents a swapped-in FIFO (TOCTOU between Stat and Open) from blocking the
+// goroutine before checkOpened rejects the non-regular file descriptor.
+func (w *workRoot) isDeniedFile(rel string) bool {
+	if len(w.denyFiles) == 0 {
+		return false
+	}
+	clean := filepath.Clean(filepath.Join(w.dir, rel))
+	realPath := clean
+	if r, err := filepath.EvalSymlinks(clean); err == nil {
+		realPath = r
+	} else if dirReal, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		realPath = filepath.Join(dirReal, filepath.Base(clean))
+	}
+	for _, d := range w.denyFiles {
+		if clean == d || realPath == d {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *workRoot) readFile(rel string) ([]byte, error) {
+	if w.isDeniedFile(rel) {
+		return nil, errDeniedSecretFile
+	}
 	if fi, err := w.Stat(rel); err != nil {
 		return nil, err
 	} else if !fi.Mode().IsRegular() {
@@ -267,13 +505,18 @@ func (w *workRoot) readFile(rel string) ([]byte, error) {
 	} else if fi.Size() > confinedMaxReadBytes {
 		return nil, fmt.Errorf("%w (%d bytes, max %d)", errFileTooLarge, fi.Size(), confinedMaxReadBytes)
 	}
-	f, err := w.Open(rel)
+	f, err := w.OpenFile(rel, os.O_RDONLY|openNonBlockFlag, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if err := checkOpened(f); err != nil {
+	allowMultiLink := w.isReferenceMount && os.Geteuid() != 0
+	fi, err := checkOpenedStatMode(f, allowMultiLink)
+	if err != nil {
 		return nil, err
+	}
+	if fi.Size() > confinedMaxReadBytes {
+		return nil, fmt.Errorf("%w (%d bytes, max %d)", errFileTooLarge, fi.Size(), confinedMaxReadBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, confinedMaxReadBytes+1))
 	if err != nil {
@@ -285,14 +528,44 @@ func (w *workRoot) readFile(rel string) ([]byte, error) {
 	return data, nil
 }
 
+// openRegularNoFollow opens a regular, non-symlink, single-link file bounded by
+// maxBytes without blocking if a FIFO is swapped into place between Lstat and Open.
+func (w *workRoot) openRegularNoFollow(rel string, maxBytes int64) (*os.File, error) {
+	if w.isDeniedFile(rel) {
+		return nil, errDeniedSecretFile
+	}
+	if fi, err := w.Lstat(rel); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, errNotRegular
+	} else if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("file is %d bytes, over the %d byte cap", fi.Size(), maxBytes)
+	}
+	f, err := w.OpenFile(rel, os.O_RDONLY|openNoFollowFlag|openNonBlockFlag, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := checkOpenedStat(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.Size() > maxBytes {
+		f.Close()
+		return nil, fmt.Errorf("file is %d bytes, over the %d byte cap", st.Size(), maxBytes)
+	}
+	return f, nil
+}
+
 // writeFile replaces the contents of rel, creating it when missing. The checks run
-// on the opened file before it is truncated.
+// on the opened file before it is truncated. O_NONBLOCK prevents blocking if a
+// FIFO is swapped in between Stat and OpenFile.
 func (w *workRoot) writeFile(rel string, data []byte) error {
 	if fi, err := w.Stat(rel); err == nil && !fi.Mode().IsRegular() {
 		return errNotRegular
 	}
 	// 0664: the executor group shares the workspace tree (server/execpriv.go).
-	f, err := w.OpenFile(rel, os.O_WRONLY|os.O_CREATE, 0o664)
+	f, err := w.OpenFile(rel, os.O_WRONLY|os.O_CREATE|openNonBlockFlag, 0o664)
 	if err != nil {
 		return err
 	}
@@ -311,17 +584,26 @@ func (w *workRoot) writeFile(rel string, data []byte) error {
 	return f.Close()
 }
 
-func checkOpened(f *os.File) error {
+func checkOpenedStat(f *os.File) (fs.FileInfo, error) {
+	return checkOpenedStatMode(f, false)
+}
+
+func checkOpenedStatMode(f *os.File, allowMultiLink bool) (fs.FileInfo, error) {
 	fi, err := f.Stat()
 	switch {
 	case err != nil:
-		return err
+		return nil, err
 	case !fi.Mode().IsRegular():
-		return errNotRegular
-	case extraHardLinks(fi):
-		return errHardLinked
+		return nil, errNotRegular
+	case !allowMultiLink && extraHardLinks(fi):
+		return nil, errHardLinked
 	}
-	return nil
+	return fi, nil
+}
+
+func checkOpened(f *os.File) error {
+	_, err := checkOpenedStat(f)
+	return err
 }
 
 // ---------- Read ----------
@@ -585,7 +867,21 @@ func runConfinedLS(_ context.Context, w *workRoot, input json.RawMessage, tc *ac
 
 // ---------- Glob ----------
 
-var confinedSkipDirs = map[string]bool{".git": true, "node_modules": true, "vendor": true}
+const confinedMaxGrepBytes = 128 << 20
+
+var confinedMaxWalkEntries = 10_000
+
+var confinedSkipDirs = map[string]bool{
+	".git":         true,
+	"node_modules": true,
+	"vendor":       true,
+	"dist":         true,
+	"build":        true,
+	"target":       true,
+	".venv":        true,
+	"__pycache__":  true,
+	".next":        true,
+}
 
 // relUnder returns p relative to the walk base (both slash paths from fs.WalkDir).
 func relUnder(base, p string) string {
@@ -620,6 +916,8 @@ func runConfinedGlob(ctx context.Context, w *workRoot, input json.RawMessage, tc
 		mod  int64
 	}
 	var matches []match
+	walked := 0
+	truncated := false
 	walkErr := fs.WalkDir(rw.FS(), base, func(p string, d fs.DirEntry, err error) error {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
@@ -633,6 +931,11 @@ func runConfinedGlob(ctx context.Context, w *workRoot, input json.RawMessage, tc
 			}
 			return nil
 		}
+		walked++
+		if walked > confinedMaxWalkEntries {
+			truncated = true
+			return errWalkLimitReached
+		}
 		if globMatch(in.Pattern, relUnder(base, p)) {
 			var mod int64
 			if info, e := rw.Lstat(filepath.FromSlash(p)); e == nil {
@@ -642,17 +945,23 @@ func runConfinedGlob(ctx context.Context, w *workRoot, input json.RawMessage, tc
 		}
 		return nil
 	})
-	if walkErr != nil {
+	if walkErr != nil && !errors.Is(walkErr, errWalkLimitReached) {
 		return actool.Result{}, walkErr
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].mod > matches[j].mod })
 	if len(matches) == 0 {
+		if truncated {
+			return actool.Text(fmt.Sprintf("No files found (search truncated after scanning %d entries; narrow the path or pattern)", confinedMaxWalkEntries)), nil
+		}
 		return actool.Text("No files found"), nil
 	}
 	var b strings.Builder
 	for _, m := range matches {
 		b.WriteString(m.path)
 		b.WriteByte('\n')
+	}
+	if truncated {
+		fmt.Fprintf(&b, "... [Glob truncated after scanning %d entries; narrow the path or pattern.]\n", confinedMaxWalkEntries)
 	}
 	return actool.Text(actool.Capture(tc, b.String())), nil
 }
@@ -670,25 +979,52 @@ func globMatch(pattern, p string) bool {
 	return globSegs(strings.Split(pattern, "/"), strings.Split(p, "/"))
 }
 
+// globSegs matches slash-split pattern and path segments in O(len(pat)*len(name))
+// time and O(len(name)) space using iterative DP, preventing exponential
+// backtracking on repeated "**" segments.
 func globSegs(pat, name []string) bool {
-	if len(pat) == 0 {
-		return len(name) == 0
+	m := len(name)
+	var stackDP [64]bool
+	var dp []bool
+	if m+1 <= len(stackDP) {
+		dp = stackDP[:m+1]
+	} else {
+		dp = make([]bool, m+1)
 	}
-	if pat[0] == "**" {
-		for i := 0; i <= len(name); i++ {
-			if globSegs(pat[1:], name[i:]) {
-				return true
+	dp[0] = true
+	prevStar := false
+	for _, p := range pat {
+		if p == "**" {
+			if prevStar {
+				continue
+			}
+			prevStar = true
+			for j := 1; j <= m; j++ {
+				if dp[j-1] {
+					dp[j] = true
+				}
+			}
+			continue
+		}
+		prevStar = false
+		any := false
+		for j := m; j >= 1; j-- {
+			if dp[j-1] {
+				ok, _ := path.Match(p, name[j-1])
+				dp[j] = ok
+				if ok {
+					any = true
+				}
+			} else {
+				dp[j] = false
 			}
 		}
-		return false
+		dp[0] = false
+		if !any {
+			return false
+		}
 	}
-	if len(name) == 0 {
-		return false
-	}
-	if ok, _ := path.Match(pat[0], name[0]); !ok {
-		return false
-	}
-	return globSegs(pat[1:], name[1:])
+	return dp[m]
 }
 
 // ---------- Grep ----------
@@ -749,14 +1085,24 @@ func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc
 	}
 	typeGlobs := grepTypeGlobs(in.Type)
 	var results []grepFileHit
-	scan := func(p, shown string) {
+	var bytesScanned int64
+	var limitNote string
+	scan := func(p, shown string) error {
 		data, err := rw.readFile(filepath.FromSlash(p))
-		if err != nil || isBinaryData(data) {
-			return
+		if err != nil {
+			return nil
 		}
-		if h := grepScan(data, filepath.FromSlash(shown), re, mode, showLines, in.Multiline, before, after); h != nil {
-			results = append(results, *h)
+		bytesScanned += int64(len(data))
+		if !isBinaryData(data) {
+			if h := grepScan(data, filepath.FromSlash(shown), re, mode, showLines, in.Multiline, before, after); h != nil {
+				results = append(results, *h)
+			}
 		}
+		if bytesScanned >= confinedMaxGrepBytes {
+			limitNote = fmt.Sprintf("... [Grep truncated after scanning %d MiB; narrow the path or glob.]", confinedMaxGrepBytes>>20)
+			return errWalkLimitReached
+		}
+		return nil
 	}
 	base := filepath.ToSlash(rel)
 	info, err := rw.Stat(rel)
@@ -764,6 +1110,7 @@ func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc
 		return actool.Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
 	if info.IsDir() {
+		walked := 0
 		walkErr := fs.WalkDir(rw.FS(), base, func(p string, d fs.DirEntry, err error) error {
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
@@ -777,6 +1124,11 @@ func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc
 				}
 				return nil
 			}
+			walked++
+			if walked > confinedMaxWalkEntries {
+				limitNote = fmt.Sprintf("... [Grep truncated after scanning %d entries; narrow the path or glob.]", confinedMaxWalkEntries)
+				return errWalkLimitReached
+			}
 			name := path.Base(p)
 			if in.Glob != "" {
 				if ok, _ := path.Match(in.Glob, name); !ok {
@@ -786,19 +1138,21 @@ func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc
 			if len(typeGlobs) > 0 && !grepMatchAny(typeGlobs, name) {
 				return nil
 			}
-			scan(p, relUnder(base, p))
-			return nil
+			return scan(p, relUnder(base, p))
 		})
-		if walkErr != nil {
+		if walkErr != nil && !errors.Is(walkErr, errWalkLimitReached) {
 			return actool.Result{}, walkErr
 		}
 	} else {
 		if ctx != nil && ctx.Err() != nil {
 			return actool.Result{}, ctx.Err()
 		}
-		scan(base, path.Base(base))
+		_ = scan(base, path.Base(base))
 	}
 	if len(results) == 0 {
+		if limitNote != "" {
+			return actool.Text("No matches found\n" + limitNote), nil
+		}
 		return actool.Text("No matches found"), nil
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].path < results[j].path })
@@ -829,6 +1183,9 @@ func runConfinedGrep(ctx context.Context, w *workRoot, input json.RawMessage, tc
 	}
 	if more > 0 {
 		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
+	}
+	if limitNote != "" {
+		out += limitNote + "\n"
 	}
 	return actool.Text(actool.Capture(tc, out)), nil
 }

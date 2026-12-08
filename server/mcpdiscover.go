@@ -12,22 +12,17 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// mcpClient is the shared surface of a connected MCP server (stdio, Streamable HTTP,
-// or legacy SSE),
-// so tools/list and cleanup are handled uniformly regardless of transport.
 type mcpClient interface {
 	Tools(context.Context) ([]actool.CoreTool, error)
 	Close() error
 }
 
-// connectMCP dials one MCP server per its transport. Callers must Close the client.
 func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpClient, error) {
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio transport is missing a command")
 		}
-		// The stdio command runs as the executor identity (see execpriv.go).
 		command, args, err := execDropCommand(priv, m.Command, jsonStrSlice(m.Args))
 		if err != nil {
 			return nil, err
@@ -37,7 +32,6 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 		if m.URL == "" {
 			return nil, fmt.Errorf("http transport is missing a URL")
 		}
-		// env map doubles as HTTP headers (e.g. Authorization).
 		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
 	case "sse":
 		if m.URL == "" {
@@ -49,8 +43,6 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 	}
 }
 
-// discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
-// names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCP(ctx, m, s.execPriv)
 	if err != nil {
@@ -77,9 +69,6 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	return nil
 }
 
-// discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run), and then pre-warms enabled
-// MCP servers in the runtime pool so the first agent turn avoids cold-start lag.
 func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return

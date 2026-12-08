@@ -14,6 +14,8 @@ func TestOpenRestrictsCAKey(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix permission bits")
 	}
+	disableTestCA.Store(true)
+	t.Cleanup(func() { disableTestCA.Store(false) })
 	dir := t.TempDir()
 	key := filepath.Join(dir, "_ca", "mitmproxy-ca.pem")
 	check := func(stage string) {

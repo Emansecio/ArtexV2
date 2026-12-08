@@ -87,6 +87,7 @@ func main() {
 	// Started as the Bash shim or as an MCP drop command: drop the identity and exec
 	// the real program. It returns only for an ordinary start.
 	server.RunExecShimIfRequested(os.Args)
+	agent.RunSandboxShimIfRequested(os.Args)
 	// Before any listener or child exists: keep the secrets out of /proc/<pid>/environ.
 	server.SealProcessEnv()
 	if os.Getenv("GOMEMLIMIT") == "" {
@@ -228,7 +229,8 @@ func run() int {
 
 	mgr, err := server.NewManager(*dataDir, *proxy)
 	if err != nil {
-		log.Fatalf("open stores: %v", err)
+		log.Printf("open stores: %v", err)
+		return 1
 	}
 	defer mgr.Close()
 
@@ -244,15 +246,22 @@ func run() int {
 		IdleTimeout:       2 * time.Minute,
 	}
 
+	serveErrCh := make(chan error, 1)
 	go func() {
 		log.Printf("ARTEX %s backend listening on %s (data=%s, workers=%d)", version, *addr, *dataDir, mgr.Workers())
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("serve: %v", err)
+			serveErrCh <- err
 		}
 	}()
 
-	// Wait for a stop signal.
-	<-ctx.Done()
+	// Wait for a stop signal or fatal listen/serve error so shutdown defers always run.
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveErrCh:
+		log.Printf("serve: %v", serveErr)
+		shutdown(agent.AbortShutdown)
+	}
 
 	log.Println("shutting down...")
 	// Close the listener before draining. Otherwise a request accepted during
@@ -275,7 +284,7 @@ func run() int {
 	// The health writer flushes on ctx.Done(). Wait for it before the deferred
 	// store close, so the last cooling window is not written at a closed database.
 	srv.FlushLLMHealth()
-	if httpErr != nil || drainErr != nil {
+	if serveErr != nil || httpErr != nil || drainErr != nil {
 		return 1
 	}
 	return 0

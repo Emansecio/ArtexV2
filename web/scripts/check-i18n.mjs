@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,6 +39,13 @@ function placeholders(s) {
 
 const allKeys = new Set(dictionaries.flatMap(([, dict]) => Object.keys(dict)));
 const errors = [];
+const requiredLocales = ["pt-BR.json", "tr.json", "zh-CN.json"];
+const foundLocales = dictionaries.map(([name]) => name);
+for (const req of requiredLocales) {
+  if (!foundLocales.includes(req)) {
+    errors.push(`Missing required locale dictionary ${req} (4-locale parity: en, pt-BR, tr, zh-CN)`);
+  }
+}
 if (!dictionaries.length) errors.push("No locale dictionaries found");
 for (const [name, dict] of dictionaries) {
   for (const key of new Set([...allKeys, ...calls.keys()])) {
@@ -54,6 +61,12 @@ for (const [name, dict] of dictionaries) {
     }
   }
   console.log(`i18n: ${calls.size} literal keys checked against ${Object.keys(dict).length} ${name} entries`);
+  const pubPath = join(root, "public/locales", name);
+  if (!existsSync(pubPath)) {
+    errors.push(`public/locales/${name} missing (run npm run sync:locales)`);
+  } else if (readFileSync(pubPath, "utf8") !== readFileSync(join(localeDir, name), "utf8")) {
+    errors.push(`public/locales/${name} is out of sync with src/i18n/locales/${name} (run npm run sync:locales)`);
+  }
 }
 if (errors.length) {
   console.error(errors.join("\n"));

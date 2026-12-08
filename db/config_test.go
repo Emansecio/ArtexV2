@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -255,4 +257,237 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestRollbackPromptVersionMovesPointerAndInvalidatesCache(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	ag, err := d.GetAgentByKey("planner")
+	if err != nil || ag == nil {
+		t.Fatalf("planner agent: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`UPDATE agents SET current_prompt_id=NULL WHERE id=$1`, ag.ID)
+		_, _ = d.Exec(`DELETE FROM agent_prompts WHERE agent_id=$1`, ag.ID)
+		d.cfgRef().drop("prompt:" + fmt.Sprintf("%d", ag.ID))
+	})
+
+	v1, err := d.SavePrompt(ag.ID, "prompt version one {{.Goal}}", "v1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := d.SavePrompt(ag.ID, "prompt version two {{.Goal}}", "v2", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate cache with v2.
+	cur, err := d.CurrentPrompt(ag.ID)
+	if err != nil || cur != "prompt version two {{.Goal}}" {
+		t.Fatalf("cached prompt before rollback=%q err=%v", cur, err)
+	}
+
+	gotVer, err := d.RollbackPromptVersion(ag.ID, v1)
+	if err != nil {
+		t.Fatalf("RollbackPromptVersion(%d): %v", v1, err)
+	}
+	if gotVer != v1 {
+		t.Fatalf("rolled back version=%d, want %d", gotVer, v1)
+	}
+	after, err := d.CurrentPrompt(ag.ID)
+	if err != nil || after != "prompt version one {{.Goal}}" {
+		t.Fatalf("CurrentPrompt after rollback=%q err=%v", after, err)
+	}
+	vers, err := d.ListPromptVersions(ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vers) != 2 || vers[0].Version != v2 || vers[1].Version != v1 {
+		t.Fatalf("rollback should not append a new version: got %+v", vers)
+	}
+	if _, err := d.RollbackPromptVersion(ag.ID, 999999); err == nil {
+		t.Fatal("expected error when rolling back missing version")
+	}
+	if _, err := d.RollbackPromptVersion(0, v1); err == nil {
+		t.Fatal("expected error for invalid agentID")
+	}
+	if _, err := d.RollbackPromptVersion(ag.ID, 0); err == nil {
+		t.Fatal("expected error for non-positive version")
+	}
+}
+
+func TestListTaskFindingsWithTrafficFiltersAndDecryptsHeads(t *testing.T) {
+	d := openTestPG(t)
+	t.Cleanup(func() { d.Close() })
+	ctx := t.Context()
+
+	task, err := d.CreateTaskWithOptions("findings-with-traffic", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleanupSnapID string
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM finding_traffic_bindings WHERE finding_id IN (SELECT id FROM findings WHERE task_id=$1)`, task.ID)
+		if cleanupSnapID != "" {
+			_, _ = d.Exec(`DELETE FROM traffic_evidence_snapshots WHERE id=$1`, cleanupSnapID)
+		}
+		_, _ = d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID)
+		cleanupErr(t, "task", d.DeleteTask(task.ID))
+	})
+
+	as := d.Assets()
+	a1, err := as.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://app.example", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := as.UpsertEndpoint(UpsertEndpointReq{URL: "https://app.example/profile", Method: "GET", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = as.DeleteByIDs([]int64{a1, a2}) })
+
+	es := d.Exploration(task.ExplorationID)
+	recVer, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "xss", Name: "Verified XSS", Severity: SeverityMedium,
+		Summary: "s1", Evidence: "e1", Worker: "w1", AssetIDs: []int64{a1, a2},
+		InitialVerificationStatus: VerificationVerified,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recNR, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "idor", Name: "Needs review IDOR", Severity: SeverityLow,
+		Summary: "s2", Evidence: "e2", Worker: "w1", AssetIDs: []int64{a2},
+		InitialVerificationStatus: VerificationNeedsReview,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recCand, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "sqli", Name: "Candidate SQLi", Severity: SeverityHigh,
+		Summary: "s3", Evidence: "e3", Worker: "w1",
+		InitialVerificationStatus: VerificationCandidate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = recCand
+	recFP, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "xss", Name: "FP XSS", Severity: SeverityLow,
+		Summary: "s4", Evidence: "e4", Worker: "w1",
+		InitialVerificationStatus: VerificationVerified,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetFindingStatus(recFP.FindingID, FindingFalsePositive); err != nil {
+		t.Fatal(err)
+	}
+	recDup, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "xss", Name: "Dup XSS", Severity: SeverityLow,
+		Summary: "s5", Evidence: "e5", Worker: "w1",
+		InitialVerificationStatus: VerificationVerified,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetFindingStatus(recDup.FindingID, FindingDuplicate); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := TrafficEvidenceSnapshot{
+		SourceTrafficID: "tr-chain-1",
+		CapturedAt:      1700000010,
+		URL:             "https://app.example/profile",
+		Method:          "GET",
+		Status:          200,
+		ContentType:     "application/json",
+		ReqHead:         "GET /profile HTTP/1.1\nCookie: sid=secretval\n",
+		RespHead:        "HTTP/1.1 200 OK\nSet-Cookie: csrftoken=abc123\n",
+		ReqHash:         strings.Repeat("a", 64),
+		RespHash:        strings.Repeat("b", 64),
+		ReqLen:          12,
+		RespLen:         34,
+	}
+	snap.ID = TrafficSnapshotID(snap)
+	cleanupSnapID = snap.ID
+	if err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		return AddFindingTrafficTx(tx, recVer.FindingID, []PreparedTrafficEvidence{
+			{Ref: TrafficRef{TrafficID: snap.SourceTrafficID, Role: "proof"}, Snapshot: snap},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := d.ListTaskFindingsWithTraffic(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("ListTaskFindingsWithTraffic: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("got %d findings, want 2 (verified + needs_review, excluding candidate/fp/dup): %+v", len(items), items)
+	}
+	if items[0].ID != recVer.FindingID || items[1].ID != recNR.FindingID {
+		t.Fatalf("unexpected finding IDs: %+v", items)
+	}
+	if len(items[0].AssetIDs) != 2 || items[0].AssetIDs[0] != a1 || items[0].AssetIDs[1] != a2 {
+		t.Fatalf("unexpected asset IDs: %+v", items[0].AssetIDs)
+	}
+	if len(items[0].Bindings) != 1 || items[0].Bindings[0].Snapshot.ReqHead != snap.ReqHead || items[0].Bindings[0].Snapshot.RespHead != snap.RespHead {
+		t.Fatalf("traffic snapshot heads not decrypted properly: %+v", items[0].Bindings)
+	}
+	if len(items[1].Bindings) != 0 {
+		t.Fatalf("expected 0 bindings for second finding, got %d", len(items[1].Bindings))
+	}
+}
+
+func TestRetestAutoVerifyConversationLLMProfile(t *testing.T) {
+	d := openTestPG(t)
+	t.Cleanup(func() { d.Close() })
+	ctx := t.Context()
+
+	sfx := fmt.Sprintf("-%d", time.Now().UnixNano())
+	p1, err := d.SaveProfile(&LLMProfile{Name: "t-av-p1" + sfx, Format: "openai", Model: "gpt-a", APIKey: "k1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteTestProfile(t, d, p1) })
+	p2, err := d.SaveProfile(&LLMProfile{Name: "t-av-p2" + sfx, Format: "anthropic", Model: "claude-sonnet-4-6", APIKey: "k2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteTestProfile(t, d, p2) })
+
+	fid, err := d.AddFinding(0, 0, "xss", "profile pin test", SeverityMedium, "sum", "ev", "w1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = d.DeleteFinding(fid)
+	})
+
+	_, conv, created, err := d.CreateAutoVerificationRunWithProfile(ctx, fid, json.RawMessage(`{}`), "round 1", &p1)
+	if err != nil || !created || conv == nil {
+		t.Fatalf("CreateAutoVerificationRunWithProfile: created=%v conv=%+v err=%v", created, conv, err)
+	}
+	if conv.LLMProfileID == nil || *conv.LLMProfileID != p1 {
+		t.Fatalf("conv.LLMProfileID=%v, want %d", conv.LLMProfileID, p1)
+	}
+	if err := d.SetConversationLLMProfile(ctx, conv.ID, p2); err != nil {
+		t.Fatalf("SetConversationLLMProfile: %v", err)
+	}
+	gotConv, err := d.GetConversation(conv.ID)
+	if err != nil || gotConv == nil || gotConv.LLMProfileID == nil || *gotConv.LLMProfileID != p2 {
+		t.Fatalf("GetConversation after SetConversationLLMProfile: %+v err=%v", gotConv, err)
+	}
+	if err := d.SetConversationLLMProfile(ctx, conv.ID, 0); err != nil {
+		t.Fatalf("clear SetConversationLLMProfile: %v", err)
+	}
+	gotConv2, err := d.GetConversation(conv.ID)
+	if err != nil || gotConv2 == nil || gotConv2.LLMProfileID != nil {
+		t.Fatalf("expected nil LLMProfileID after clear, got %+v err=%v", gotConv2, err)
+	}
 }

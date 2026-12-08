@@ -23,42 +23,30 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 		return taskLLMResolution{Source: source, Reason: "LLM profile does not exist"}
 	}
 	id := p.ID
-	result := taskLLMResolution{
-		ProfileID: &id,
-		Name:      p.Name,
-		Format:    p.Format,
-		Model:     p.Model,
-		Source:    source,
-	}
+	res := taskLLMResolution{ProfileID: &id, Name: p.Name, Format: p.Format, Model: p.Model, Source: source}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	if p.APIKey == "" && cfg.NeedsAPIKey() {
-		result.Reason = "LLM profile has no API Key set"
-		return result
+		res.Reason = "LLM profile has no API Key set"
+		return res
 	}
 	if _, _, ok := s.providerForProfile(p.ID); !ok {
 		if cfg.OAuthProvider() != "" {
-			result.Reason = "OAuth provider is not signed in"
+			res.Reason = "OAuth provider is not signed in"
 		} else {
-			result.Reason = "LLM profile format or parameters are invalid"
+			res.Reason = "LLM profile format or parameters are invalid"
 		}
-		return result
+		return res
 	}
-	result.Available = true
-	return result
+	res.Available = true
+	return res
 }
 
-// resolveTaskRoleLLM mirrors taskLLMRuntime.currentFor without creating a provider:
-// 1. Task per-role override (task_role; "goals" inherits "planner")
-// 2. Explicit task chain (task_chain)
-// 3. Global role binding (agent_binding; "goals" falls back to "planner")
-// 4. Global active profile / environment config.
-// Database failures are returned rather than represented as an unavailable model.
+// Mirrors taskLLMRuntime.currentFor: task_role -> task_chain -> agent_binding -> global/env.
 func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return taskLLMResolution{}, fmt.Errorf("database unavailable")
 	}
 	state := t.llmStateSnapshot()
-	// 1. Task per-role override.
 	if roleID, hasOverride := taskRoleOverrideProfileID(state.RoleProfiles, agentKey); hasOverride {
 		p, err := s.m.pg.ProfileByID(roleID)
 		if err != nil {
@@ -66,7 +54,6 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		}
 		return s.resolutionFromProfile(p, "task_role"), nil
 	}
-	// 2. Task general LLM chain.
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID == nil {
 			return taskLLMResolution{Source: "task_chain", Reason: "task LLM profile chain quota exhausted"}, nil
@@ -77,7 +64,6 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		}
 		return s.resolutionFromProfile(p, "task_chain"), nil
 	}
-	// 3. Global role binding (agents.llm_profile_id), with "goals" -> "planner" fallback.
 	lookupKeys := []string{agentKey}
 	if agentKey == "goals" {
 		lookupKeys = append(lookupKeys, "planner")
@@ -93,21 +79,18 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 				return taskLLMResolution{}, fmt.Errorf("load agent LLM profile: %w", err)
 			}
 			if p != nil {
-				resolved := s.resolutionFromProfile(p, "agent_binding")
-				if resolved.Available {
+				if resolved := s.resolutionFromProfile(p, "agent_binding"); resolved.Available {
 					return resolved, nil
 				}
 			}
 		}
 	}
-	// 4. Global active profile / environment config.
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil {
 		return taskLLMResolution{}, fmt.Errorf("load global LLM profile: %w", err)
 	}
 	if p != nil {
-		resolved := s.resolutionFromProfile(p, "global_profile")
-		if resolved.Available {
+		if resolved := s.resolutionFromProfile(p, "global_profile"); resolved.Available {
 			return resolved, nil
 		}
 	}
@@ -115,35 +98,21 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	on, name, cfg := s.llmOn, s.llmProf, s.llmCfg
 	s.cfgMu.Unlock()
 	if on {
-		if name == "" {
-			name = "global configuration"
-		}
-		return taskLLMResolution{
-			Name: name, Format: cfg.Provider(), Model: cfg.Model,
-			Source: "environment", Available: true,
-		}, nil
+		return taskLLMResolution{Name: firstNonEmpty(name, "global configuration"), Format: cfg.Provider(), Model: cfg.Model, Source: "environment", Available: true}, nil
 	}
 	return taskLLMResolution{Source: "global", Reason: "no available LLM profile"}, nil
 }
 
 func (s *Server) taskLLMResolutionHandler(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
-	if !ok {
-		writeErr(w, 404, "task not found")
-		return
-	}
-	roles := map[string]taskLLMResolution{}
-	for responseKey, agentKey := range map[string]string{
-		"mainagent": "mainagent",
-		"planner":   "planner",
-		"worker":    "worker",
-	} {
-		resolved, err := s.resolveTaskRoleLLM(t, agentKey)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+	if t, ok := s.requireTask(w, r); ok {
+		roles := make(map[string]taskLLMResolution, 3)
+		for _, k := range []string{"mainagent", "planner", "worker"} {
+			resolved, err := s.resolveTaskRoleLLM(t, k)
+			if checkErr(w, err) {
+				return
+			}
+			roles[k] = resolved
 		}
-		roles[responseKey] = resolved
+		writeJSON(w, http.StatusOK, roles)
 	}
-	writeJSON(w, http.StatusOK, roles)
 }

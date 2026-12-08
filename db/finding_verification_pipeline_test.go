@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -97,7 +98,7 @@ func TestFindingRetestAutoVerifyVerdictsAndOraclePersistence(t *testing.T) {
 	}
 	es := d.Exploration(task.ExplorationID)
 	fFP, err := es.RecordFinding(ctx, RecordFindingInput{
-		TaskID: task.ID, VulnClass: "idor", Severity: SeverityHigh, Summary: "fp candidate",
+		TaskID: task.ID, VulnClass: "idor", Severity: SeverityMedium, Summary: "fp candidate",
 		Evidence: "GET /api/user/2 -> 200", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
 	})
 	if err != nil {
@@ -207,5 +208,212 @@ func TestFindingRetestAutoVerifyVerdictsAndOraclePersistence(t *testing.T) {
 	}
 	if notifCount != 1 {
 		t.Fatalf("expected 1 finding_created notification on auto_verify promotion, got %d", notifCount)
+	}
+}
+
+func TestFindingAutoVerifyConsensusHighSeverityRequiresTwoFPs(t *testing.T) {
+	d := openTestPG(t)
+	defer d.Close()
+	ctx := t.Context()
+
+	task, err := d.CreateTaskWithOptions("auto-verify consensus", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	fAgree, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "logic", Severity: SeverityHigh, Summary: "high fp agree",
+		Evidence: "GET /api/high1", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fDiverge, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "logic", Severity: SeverityCritical, Summary: "crit diverge",
+		Evidence: "GET /api/crit1", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fRescued, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "sqli", Severity: SeverityHigh, Summary: "high rescued",
+		Evidence: "GET /api/high2", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id IN ($1,$2,$3))`, fAgree.FindingID, fDiverge.FindingID, fRescued.FindingID)
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2,$3)`, fAgree.FindingID, fDiverge.FindingID, fRescued.FindingID)
+		_, _ = d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	oracleRaw := json.RawMessage(`{"class":"logic","oracle":"diagnostic_diff","verdict":"inconclusive"}`)
+
+	// Case 1: High finding gets FP on Round 1 -> stays candidate with NeedsConsensus=true; Round 2 FP -> closes as false_positive.
+	r1, _, _, err := d.CreateAutoVerificationRun(ctx, fAgree.FindingID, oracleRaw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = d.StartFindingRetest(ctx, r1.ID)
+	_ = d.RecordFindingRetestResult(ctx, *r1.ConversationID, "false_positive", "round 1 fp", "control matched")
+	out1, err := d.FinishFindingRetestDetailed(r1.ID, "completed", "")
+	if err != nil || !out1.NeedsConsensus {
+		t.Fatalf("expected NeedsConsensus=true on high FP round 1, got out=%+v err=%v", out1, err)
+	}
+	got1, _ := d.GetFinding(fAgree.FindingID)
+	if got1.VerificationStatus != VerificationCandidate || got1.Status != FindingPending {
+		t.Fatalf("finding must stay candidate/pending before consensus round 2, got verif=%q status=%q", got1.VerificationStatus, got1.Status)
+	}
+	r2, _, _, err := d.CreateAutoVerificationRun(ctx, fAgree.FindingID, oracleRaw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = d.StartFindingRetest(ctx, r2.ID)
+	_ = d.RecordFindingRetestResult(ctx, *r2.ConversationID, "false_positive", "round 2 fp", "confirmed fp")
+	out2, err := d.FinishFindingRetestDetailed(r2.ID, "completed", "")
+	if err != nil || out2.NeedsConsensus {
+		t.Fatalf("expected consensus closure on round 2, got out=%+v err=%v", out2, err)
+	}
+	got2, _ := d.GetFinding(fAgree.FindingID)
+	if got2.VerificationStatus != VerificationFalsePositive || got2.Status != FindingFalsePositive || !strings.Contains(got2.VerificationNote, "2/2 false_positive") {
+		t.Fatalf("expected 2/2 consensus false_positive, got %+v", got2)
+	}
+
+	// Case 2: Critical finding gets FP on Round 1, needs_review on Round 2 -> routes to needs_review.
+	d1, _, _, _ := d.CreateAutoVerificationRun(ctx, fDiverge.FindingID, oracleRaw, "")
+	_, _ = d.StartFindingRetest(ctx, d1.ID)
+	_ = d.RecordFindingRetestResult(ctx, *d1.ConversationID, "false_positive", "r1 fp", "c1")
+	outD1, _ := d.FinishFindingRetestDetailed(d1.ID, "completed", "")
+	if !outD1.NeedsConsensus {
+		t.Fatalf("expected NeedsConsensus=true for critical finding, got %+v", outD1)
+	}
+	d2, _, _, _ := d.CreateAutoVerificationRun(ctx, fDiverge.FindingID, oracleRaw, "")
+	_, _ = d.StartFindingRetest(ctx, d2.ID)
+	_ = d.RecordFindingRetestResult(ctx, *d2.ConversationID, "needs_review", "ambiguous", "needs manual check")
+	_, _ = d.FinishFindingRetestDetailed(d2.ID, "completed", "")
+	gotDiv, _ := d.GetFinding(fDiverge.FindingID)
+	if gotDiv.VerificationStatus != VerificationNeedsReview || !strings.Contains(gotDiv.VerificationNote, "diverged") {
+		t.Fatalf("expected diverged needs_review, got %+v", gotDiv)
+	}
+
+	// Case 3: High finding gets FP on Round 1, reproduced on Round 2 -> promoted to verified.
+	s1, _, _, _ := d.CreateAutoVerificationRun(ctx, fRescued.FindingID, oracleRaw, "")
+	_, _ = d.StartFindingRetest(ctx, s1.ID)
+	_ = d.RecordFindingRetestResult(ctx, *s1.ConversationID, "false_positive", "r1 fp", "c1")
+	_, _ = d.FinishFindingRetestDetailed(s1.ID, "completed", "")
+	s2, _, _, _ := d.CreateAutoVerificationRun(ctx, fRescued.FindingID, oracleRaw, "")
+	_, _ = d.StartFindingRetest(ctx, s2.ID)
+	_ = d.RecordFindingRetestResult(ctx, *s2.ConversationID, "reproduced", "r2 reproduced", "verified")
+	outS2, _ := d.FinishFindingRetestDetailed(s2.ID, "completed", "")
+	if !outS2.PromotedToVerified {
+		t.Fatalf("expected PromotedToVerified=true on round 2 reproduced, got %+v", outS2)
+	}
+	gotRes, _ := d.GetFinding(fRescued.FindingID)
+	if gotRes.VerificationStatus != VerificationVerified || gotRes.PoELevel < 3 {
+		t.Fatalf("expected verified PoE>=3, got %+v", gotRes)
+	}
+}
+
+func TestApplyFindingVerificationDecisionFromGuardsTerminalStates(t *testing.T) {
+	d := openTestPG(t)
+	defer d.Close()
+	ctx := t.Context()
+
+	task, err := d.CreateTaskWithOptions("guarded decision test", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	fNR, _ := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "xss", Severity: SeverityHigh, Summary: "needs review",
+		Evidence: "GET /x", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
+	})
+	fIgnored, _ := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "xss", Severity: SeverityMedium, Summary: "ignored",
+		Evidence: "GET /y", Worker: "w1", InitialVerificationStatus: VerificationNeedsReview,
+	})
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2)`, fNR.FindingID, fIgnored.FindingID)
+		_, _ = d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	// Move fNR from candidate -> needs_review (0 notifications so far), then promote from needs_review -> verified.
+	_, _ = d.ApplyFindingVerificationDecision(ctx, fNR.FindingID, VerificationNeedsReview, 0, "waiting traffic", nil, "")
+	allowed := []string{VerificationCandidate, VerificationNeedsReview, VerificationUnverified, VerificationNotAssessed}
+	promoted, err := d.ApplyFindingVerificationDecisionFrom(ctx, fNR.FindingID, allowed, VerificationVerified, 3, "verified after bind", nil, "")
+	if err != nil || !promoted {
+		t.Fatalf("expected needs_review -> verified promotion, got promoted=%v err=%v", promoted, err)
+	}
+	var notifCount int
+	_ = d.QueryRow(`SELECT count(*) FROM notification_events WHERE kind='finding_created' AND finding_id=$1`, fNR.FindingID).Scan(&notifCount)
+	if notifCount != 1 {
+		t.Fatalf("expected 1 finding_created notification on needs_review promotion, got %d", notifCount)
+	}
+	// Attempting to overwrite verified with false_positive under allowedFrom must be ignored.
+	promoted2, err := d.ApplyFindingVerificationDecisionFrom(ctx, fNR.FindingID, allowed, VerificationFalsePositive, 0, "should not overwrite", nil, FindingFalsePositive)
+	if err != nil || promoted2 {
+		t.Fatalf("unexpected change on already-verified finding: promoted=%v err=%v", promoted2, err)
+	}
+	gotNR, _ := d.GetFinding(fNR.FindingID)
+	if gotNR.VerificationStatus != VerificationVerified {
+		t.Fatalf("verified finding was overwritten: %+v", gotNR)
+	}
+
+	// Manually ignored triage status must not be auto-verified.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fIgnored.FindingID, FindingIgnored); err != nil {
+		t.Fatal(err)
+	}
+	promotedIgn, err := d.ApplyFindingVerificationDecisionFrom(ctx, fIgnored.FindingID, allowed, VerificationVerified, 3, "should not touch ignored", nil, "")
+	if err != nil || promotedIgn {
+		t.Fatalf("ignored finding should not promote, got promoted=%v err=%v", promotedIgn, err)
+	}
+	gotIgn, _ := d.GetFinding(fIgnored.FindingID)
+	if gotIgn.VerificationStatus != VerificationNeedsReview || gotIgn.Status != FindingIgnored {
+		t.Fatalf("ignored finding mutated unexpectedly: %+v", gotIgn)
+	}
+}
+
+func TestFindingAutoVerifyNeedsReviewPromotionEmitsSingleNotification(t *testing.T) {
+	d := openTestPG(t)
+	defer d.Close()
+	ctx := t.Context()
+
+	task, err := d.CreateTaskWithOptions("auto-verify needs_review notif", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	f, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "sqli", Severity: SeverityHigh, Summary: "needs_review -> verified",
+		Evidence: "GET /x", Worker: "w1", InitialVerificationStatus: VerificationCandidate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, f.FindingID)
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id=$1`, f.FindingID)
+		_, _ = d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+	})
+
+	_, _ = d.ApplyFindingVerificationDecision(ctx, f.FindingID, VerificationNeedsReview, 0, "waiting", nil, "")
+	r, _, _, err := d.CreateAutoVerificationRun(ctx, f.FindingID, json.RawMessage(`{}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = d.StartFindingRetest(ctx, r.ID)
+	_ = d.RecordFindingRetestResult(ctx, *r.ConversationID, "reproduced", "verified after re-run", "evidence")
+	out, err := d.FinishFindingRetestDetailed(r.ID, "completed", "")
+	if err != nil || !out.PromotedToVerified {
+		t.Fatalf("expected promotion from needs_review, got out=%+v err=%v", out, err)
+	}
+	var notifCount int
+	_ = d.QueryRow(`SELECT count(*) FROM notification_events WHERE kind='finding_created' AND finding_id=$1`, f.FindingID).Scan(&notifCount)
+	if notifCount != 1 {
+		t.Fatalf("expected 1 finding_created notification after needs_review promotion, got %d", notifCount)
 	}
 }

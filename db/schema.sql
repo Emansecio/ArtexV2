@@ -252,6 +252,7 @@ CREATE INDEX IF NOT EXISTS idx_expnodes_part_id_desc  ON exploration_nodes(explo
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier      ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
 CREATE INDEX IF NOT EXISTS idx_exp_nodes_updated        ON exploration_nodes(exploration_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_expnodes_met_goals       ON exploration_nodes(id) WHERE kind = 'goal' AND state = 'met';
 -- exploration_nodes gets its own updated_at trigger: bookkeeping-only writes
 -- (cold_since_round stamp maintenance, claim-lease heartbeat/token) must NOT
 -- bump updated_at — it backs OverviewFingerprint and graph-overview caches,
@@ -372,6 +373,25 @@ CREATE INDEX IF NOT EXISTS idx_act_result_usage ON activity(exploration_id)
     INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     WHERE kind='result';
 CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_act_result_created
+    ON activity(created_at)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens)
+    WHERE kind = 'result';
+CREATE INDEX IF NOT EXISTS idx_activity_tool_use_desc
+    ON activity(id DESC) WHERE kind = 'tool_use';
+
+-- Activities that could not be inserted (missing exploration row or write failure)
+-- are kept here and replayed once the parent row accepts them.
+CREATE TABLE IF NOT EXISTS activity_outbox (
+    id             BIGSERIAL PRIMARY KEY,
+    exploration_id BIGINT NOT NULL,
+    payload        JSONB NOT NULL,
+    last_error     TEXT,
+    attempts       INT NOT NULL DEFAULT 0,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS activity_outbox_exploration_idx
+    ON activity_outbox (exploration_id, id);
 
 -- main_sessions records the resettable main-agent conversation segments of a task.
 -- Segment 0 (the original session) is implicit and never stored; this table holds
@@ -530,6 +550,104 @@ CREATE TABLE IF NOT EXISTS llm_profile_health (
     last_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- OAuth credentials for subscription-backed LLM providers (shared across profiles).
+CREATE TABLE IF NOT EXISTS oauth_credentials (
+    provider      TEXT PRIMARY KEY,
+    client_id     TEXT NOT NULL DEFAULT '',
+    access_token  TEXT NOT NULL DEFAULT '',
+    refresh_token TEXT NOT NULL DEFAULT '',
+    id_token      TEXT NOT NULL DEFAULT '',
+    account_hint  TEXT NOT NULL DEFAULT '',
+    scopes        TEXT NOT NULL DEFAULT '',
+    expires_at    BIGINT NOT NULL DEFAULT 0,
+    updated_at    BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS llm_records (
+    id            BIGSERIAL PRIMARY KEY,
+    ts            TIMESTAMPTZ DEFAULT now(),
+    model         TEXT,
+    profile_name  TEXT,
+    session_id    TEXT,
+    task_id       TEXT,
+    worker        TEXT,
+    latency_ms    INTEGER,
+    input_tokens  INTEGER,
+    output_tokens INTEGER,
+    cache_read    INTEGER,
+    cache_write   INTEGER,
+    status        TEXT,
+    error         TEXT,
+    request_body  TEXT,
+    response_body TEXT,
+    raw_request   TEXT,
+    raw_response  TEXT
+);
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS task_id TEXT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS worker TEXT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS profile_name TEXT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_request TEXT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_response TEXT;
+CREATE INDEX IF NOT EXISTS idx_llm_records_ts      ON llm_records(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
+CREATE INDEX IF NOT EXISTS idx_llm_records_task_id
+    ON llm_records(task_id)
+    WHERE task_id IS NOT NULL AND task_id <> '';
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id             BIGSERIAL PRIMARY KEY,
+    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id        TEXT,
+    exploration_id BIGINT,
+    worker         TEXT,
+    model          TEXT,
+    profile_name   TEXT,
+    latency_ms     INTEGER,
+    ttft_ms        INTEGER,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read     INTEGER NOT NULL DEFAULT 0,
+    cache_write    INTEGER NOT NULL DEFAULT 0,
+    status         TEXT
+);
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_judge_ts
+    ON llm_usage(ts)
+    INCLUDE (input_tokens, output_tokens, cache_read, cache_write)
+    WHERE worker = 'judge';
+
+-- Opt-in per-call LLM context size telemetry (ARTEX_CONTEXT_TELEMETRY=1).
+CREATE TABLE IF NOT EXISTS llm_context (
+    id                       BIGSERIAL PRIMARY KEY,
+    ts                       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id                  TEXT,
+    worker                   TEXT,
+    model                    TEXT,
+    profile                  TEXT,
+    tool_count               INTEGER NOT NULL DEFAULT 0,
+    message_count            INTEGER NOT NULL DEFAULT 0,
+    system_static_bytes      BIGINT NOT NULL DEFAULT 0,
+    system_dynamic_bytes     BIGINT NOT NULL DEFAULT 0,
+    tools_bytes              BIGINT NOT NULL DEFAULT 0,
+    messages_user_bytes      BIGINT NOT NULL DEFAULT 0,
+    messages_assistant_bytes BIGINT NOT NULL DEFAULT 0,
+    messages_other_bytes     BIGINT NOT NULL DEFAULT 0,
+    tool_result_bytes        BIGINT NOT NULL DEFAULT 0,
+    last_message_bytes       BIGINT NOT NULL DEFAULT 0,
+    input_tokens             INTEGER NOT NULL DEFAULT 0,
+    output_tokens            INTEGER NOT NULL DEFAULT 0,
+    cache_read               INTEGER NOT NULL DEFAULT 0,
+    cache_write              INTEGER NOT NULL DEFAULT 0,
+    status                   TEXT NOT NULL DEFAULT 'ok'
+);
+CREATE INDEX IF NOT EXISTS idx_llm_context_ts           ON llm_context(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_context_task         ON llm_context(task_id);
+CREATE INDEX IF NOT EXISTS idx_llm_context_worker_model ON llm_context(worker, model);
+
 -- =====================================================================
 -- D. Task layer
 -- =====================================================================
@@ -568,6 +686,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     max_workers    INTEGER NOT NULL DEFAULT 0,
     role_llm_profiles JSONB NOT NULL DEFAULT '{}'::jsonb,
     engagement_charter JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reference_dirs JSONB NOT NULL DEFAULT '[]'::jsonb,
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
@@ -663,7 +782,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     progress                   INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
-    format_version             INTEGER NOT NULL DEFAULT 2,
+    format_version             INTEGER NOT NULL DEFAULT 3,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -683,7 +802,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 3;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);
@@ -843,6 +962,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+CREATE INDEX IF NOT EXISTS idx_ts_icp     ON task_scope(value) WHERE kind = 'icp';
 
 -- =====================================================================
 -- E. Agents / prompt templates / variable catalog
@@ -865,8 +985,8 @@ CREATE TABLE IF NOT EXISTS agents (
     wrapup_max_turns  INTEGER NOT NULL DEFAULT 0,
     task_timeout_wrapup_prompt    TEXT NOT NULL DEFAULT '',
     task_timeout_wrapup_max_turns INTEGER NOT NULL DEFAULT 0,
-    trigger_run_mode     TEXT    NOT NULL DEFAULT 'serial'  CHECK (trigger_run_mode IN ('serial','parallel')),
-    trigger_merge_mode   TEXT    NOT NULL DEFAULT 'all' CHECK (trigger_merge_mode IN ('by_task','all','none')),
+    trigger_run_mode     TEXT    NOT NULL DEFAULT 'serial'  CONSTRAINT agents_trigger_run_mode_ck CHECK (trigger_run_mode IN ('serial','parallel')),
+    trigger_merge_mode   TEXT    NOT NULL DEFAULT 'all' CONSTRAINT agents_trigger_merge_mode_ck CHECK (trigger_merge_mode IN ('by_task','all','none')),
     trigger_max_parallel INTEGER NOT NULL DEFAULT 5,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -877,6 +997,15 @@ CREATE TABLE IF NOT EXISTS agents (
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_run_mode     TEXT    NOT NULL DEFAULT 'serial';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_merge_mode   TEXT    NOT NULL DEFAULT 'all';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NULL DEFAULT 5;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agents'::regclass AND conname IN ('agents_trigger_run_mode_ck','agents_trigger_run_mode_check')) THEN
+        ALTER TABLE agents ADD CONSTRAINT agents_trigger_run_mode_ck CHECK (trigger_run_mode IN ('serial','parallel')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agents'::regclass AND conname IN ('agents_trigger_merge_mode_ck','agents_trigger_merge_mode_check')) THEN
+        ALTER TABLE agents ADD CONSTRAINT agents_trigger_merge_mode_ck CHECK (trigger_merge_mode IN ('by_task','all','none')) NOT VALID;
+    END IF;
+END $$;
 -- per-agent LLM binding (agent-level default model): the column has been in the CREATE above since the first version;
 -- this ALTER is only a fallback for very old databases (idempotent).
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
@@ -1011,6 +1140,8 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_exp
+    ON skill_usage(exploration_id) WHERE exploration_id IS NOT NULL;
 
 -- Tool call ledger (see db/tool_usage.go). One row per actual CoreTool.Call; attribution dimensions only,
 -- no tool arguments or return content. Deliberately no foreign keys, so stats survive task, session, or custom tool deletion.
@@ -1026,6 +1157,8 @@ CREATE TABLE IF NOT EXISTS tool_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_tool_usage_exp
+    ON tool_usage(exploration_id) WHERE exploration_id IS NOT NULL;
 
 -- =====================================================================
 -- H. Built-in tool catalog
@@ -1086,6 +1219,10 @@ CREATE TABLE IF NOT EXISTS conversation_activities (
 CREATE INDEX IF NOT EXISTS idx_conv_act ON conversation_activities(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, tool_use_id, id)
   WHERE kind IN ('tool_use', 'tool_result');
+CREATE INDEX IF NOT EXISTS idx_conv_act_result
+    ON conversation_activities(conversation_id)
+    INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+    WHERE kind = 'result';
 
 -- =====================================================================
 -- J. Agent triggers
@@ -1350,9 +1487,13 @@ CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     resp_hash TEXT NOT NULL,
     req_len BIGINT NOT NULL,
     resp_len BIGINT NOT NULL,
+    rewritten BOOLEAN NOT NULL DEFAULT false,
+    rewrite_rule_ids BIGINT[] NOT NULL DEFAULT '{}'::bigint[],
     unreferenced_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE traffic_evidence_snapshots ADD COLUMN IF NOT EXISTS rewritten BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE traffic_evidence_snapshots ADD COLUMN IF NOT EXISTS rewrite_rule_ids BIGINT[] NOT NULL DEFAULT '{}'::bigint[];
 CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
     id BIGSERIAL PRIMARY KEY,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -1462,7 +1603,7 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
     task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     enabled     BOOLEAN NOT NULL DEFAULT true,
-    action      TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('block','allow')),
+    action      TEXT NOT NULL DEFAULT 'block' CONSTRAINT task_intercept_rules_action_ck CHECK (action IN ('block','allow')),
     kind        TEXT NOT NULL CHECK (kind IN (
                     'exact_domain', 'exact_ip', 'exact_url',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
@@ -1492,6 +1633,12 @@ CREATE TABLE IF NOT EXISTS task_credentials (
 );
 
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'task_intercept_rules'::regclass AND conname IN ('task_intercept_rules_action_ck','task_intercept_rules_action_check')) THEN
+        ALTER TABLE task_intercept_rules ADD CONSTRAINT task_intercept_rules_action_ck CHECK (action IN ('block','allow')) NOT VALID;
+    END IF;
+END $$;
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1598,6 +1745,9 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_claimable
+    ON notification_deliveries(channel_id, next_attempt_at, id)
+    WHERE state IN ('pending', 'sending');
 
 -- Cost ledger (#70): optional per-profile pricing, EUR per 1M tokens. NULL/0 = unset;
 -- usage aggregations compute cost only when at least one price is set.
@@ -1723,3 +1873,128 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_passive_signals_dedup
     ON passive_signals(task_id, rule_id, host, method, url_template);
 CREATE INDEX IF NOT EXISTS idx_passive_signals_task_sev
     ON passive_signals(task_id, severity, last_seen_at DESC);
+
+-- Task-scoped authentication session profiles (Autonomous Offensive Traffic Suite).
+CREATE TABLE IF NOT EXISTS task_auth_profiles (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name               TEXT NOT NULL,
+    role               TEXT NOT NULL DEFAULT 'user',
+    domain             TEXT NOT NULL DEFAULT '',
+    cookies_enc        TEXT NOT NULL DEFAULT '',
+    headers_enc        TEXT NOT NULL DEFAULT '',
+    validity_oracle    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    refresh_recipe_enc TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'unverified',
+    last_verified_at   TIMESTAMPTZ,
+    expires_at         TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_task_auth_profiles_task
+    ON task_auth_profiles (task_id, status);
+
+-- Out-of-band (OAST/Interactsh) correlations and interactions.
+CREATE TABLE IF NOT EXISTS oob_correlations (
+    id                BIGSERIAL PRIMARY KEY,
+    task_id           BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id         BIGINT,
+    corr_id           TEXT NOT NULL,
+    fqdn              TEXT NOT NULL,
+    origin_traffic_id TEXT NOT NULL DEFAULT '',
+    param             TEXT NOT NULL DEFAULT '',
+    vuln_class        TEXT NOT NULL DEFAULT '',
+    tag               TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, corr_id)
+);
+CREATE TABLE IF NOT EXISTS oob_interactions (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    corr_id         TEXT NOT NULL,
+    protocol        TEXT NOT NULL,
+    remote_addr     TEXT NOT NULL DEFAULT '',
+    raw_request_enc TEXT NOT NULL DEFAULT '',
+    summary         TEXT NOT NULL DEFAULT '',
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    consumed_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_oob_interactions_unconsumed
+    ON oob_interactions (task_id, received_at DESC)
+    WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_oob_interactions_task_received
+    ON oob_interactions (task_id, received_at DESC, id DESC);
+
+-- Capture-proxy rewrite rules (global when task_id IS NULL, task-scoped otherwise).
+CREATE TABLE IF NOT EXISTS traffic_rewrite_rules (
+    id         BIGSERIAL PRIMARY KEY,
+    name       TEXT NOT NULL,
+    enabled    BOOLEAN NOT NULL DEFAULT false,
+    phase      TEXT NOT NULL CHECK (phase IN ('request', 'response')),
+    priority   INTEGER NOT NULL DEFAULT 0,
+    matchers   JSONB NOT NULL,
+    actions    JSONB NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    task_id    BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    created_by TEXT NOT NULL DEFAULT 'user',
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE traffic_rewrite_rules
+    ADD COLUMN IF NOT EXISTS task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'user',
+    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_traffic_rewrite_rules_task
+    ON traffic_rewrite_rules (task_id)
+    WHERE task_id IS NOT NULL;
+DROP TRIGGER IF EXISTS trg_traffic_rewrite_rules_upd ON traffic_rewrite_rules;
+CREATE TRIGGER trg_traffic_rewrite_rules_upd BEFORE UPDATE ON traffic_rewrite_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Constrained Go tampering hooks of the capture proxy (global or task-scoped) and version history.
+CREATE TABLE IF NOT EXISTS traffic_tamper_hooks (
+    id            BIGSERIAL PRIMARY KEY,
+    name          TEXT NOT NULL,
+    enabled       BOOLEAN NOT NULL DEFAULT false,
+    phase         TEXT NOT NULL CHECK (phase IN ('request', 'response')),
+    priority      INTEGER NOT NULL DEFAULT 0,
+    matchers      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source        TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    version       INTEGER NOT NULL DEFAULT 1,
+    note          TEXT NOT NULL DEFAULT '',
+    task_id       BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    created_by    TEXT NOT NULL DEFAULT 'user',
+    expires_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE traffic_tamper_hooks
+    ADD COLUMN IF NOT EXISTS task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'user',
+    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_traffic_tamper_hooks_task
+    ON traffic_tamper_hooks (task_id)
+    WHERE task_id IS NOT NULL;
+DROP TRIGGER IF EXISTS trg_traffic_tamper_hooks_upd ON traffic_tamper_hooks;
+CREATE TRIGGER trg_traffic_tamper_hooks_upd BEFORE UPDATE ON traffic_tamper_hooks
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS traffic_tamper_hook_versions (
+    id            BIGSERIAL PRIMARY KEY,
+    hook_id       BIGINT NOT NULL REFERENCES traffic_tamper_hooks(id) ON DELETE CASCADE,
+    version       INTEGER NOT NULL,
+    name          TEXT NOT NULL,
+    phase         TEXT NOT NULL CHECK (phase IN ('request', 'response')),
+    priority      INTEGER NOT NULL DEFAULT 0,
+    matchers      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source        TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (hook_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_tamper_hook_versions_hook
+    ON traffic_tamper_hook_versions(hook_id, version DESC);

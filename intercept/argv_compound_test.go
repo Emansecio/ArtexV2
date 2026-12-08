@@ -190,9 +190,15 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		}
 	}
 
-	// Non-Bash tool never matches argv rules.
-	if dec, ok := matchSingleArgvRule("deny", `["nmap"]`, "shell_open", bashInput("nmap -p 80 x")); ok {
-		t.Errorf("non-Bash tool matched deny rule: %+v", dec)
+	// shell_open and Monitor also execute shell commands via {"command":"..."} and
+	// must enforce argv deny rules; non-shell tools must never match argv rules.
+	for _, tool := range []string{"shell_open", "Monitor"} {
+		if dec, ok := matchSingleArgvRule("deny", `["nmap"]`, tool, bashInput("nmap -p 80 x")); !ok || dec.Action != "deny" {
+			t.Errorf("%s did not match deny rule: %+v (ok=%v)", tool, dec, ok)
+		}
+	}
+	if dec, ok := matchSingleArgvRule("deny", `["nmap"]`, "WebFetch", bashInput("nmap -p 80 x")); ok {
+		t.Errorf("non-shell tool matched deny rule: %+v", dec)
 	}
 }
 

@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	DevinDefaultBaseURL  = "https://server.codeium.com"
-	DevinDefaultModel    = "swe-1-6"
-	devinChatMessagePath = "/exa.api_server_pb.ApiServerService/GetChatMessage"
-	devinAuthPath        = "/exa.auth_pb.AuthService/GetUserJwt"
-	devinAssignModelPath = "/exa.api_server_pb.ApiServerService/AssignModel"
+	DevinDefaultBaseURL   = "https://server.codeium.com"
+	DevinDefaultModel     = "swe-1-6"
+	devinChatMessagePath  = "/exa.api_server_pb.ApiServerService/GetChatMessage"
+	devinAuthPath         = "/exa.auth_pb.AuthService/GetUserJwt"
+	devinAssignModelPath  = "/exa.api_server_pb.ApiServerService/AssignModel"
 	devinModelConfigsPath = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs"
 
 	devinSessionTokenPrefix = "devin-session-token$"

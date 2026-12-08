@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,83 +20,56 @@ const (
 	settingStopLossAction          = "stop_loss_action"
 )
 
-// StopLossDefaults returns the global default result-based stop-loss policy.
-// Persisted settings win over ARTEX_STOP_LOSS_* environment variables; unset
-// means disabled (seconds=0, tokens=0).
-func (m *Manager) StopLossDefaults() db.StopLossConfig {
-	cfg := db.StopLossConfig{
-		MinFindings: 1,
-		Action:      db.StopLossActionStop,
-	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_SECONDS")); v != "" {
+func applyStopLossSetting(cfg *db.StopLossConfig, key, raw string) {
+	v := strings.TrimSpace(raw)
+	switch key {
+	case settingStopLossSeconds:
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Seconds = n
 		}
-	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_TOKENS")); v != "" {
+	case settingStopLossTokens:
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			cfg.Tokens = n
 		}
-	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_MIN_FINDINGS")); v != "" {
+	case settingStopLossMinFindings:
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.MinFindings = n
 		}
+	case settingStopLossMinSeverity:
+		cfg.MinSeverity = raw
+	case settingStopLossRequireVerified:
+		cfg.RequireVerified = parseBoolText(raw)
+	case settingStopLossAction:
+		cfg.Action = raw
 	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_MIN_SEVERITY")); v != "" {
-		cfg.MinSeverity = v
-	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_REQUIRE_VERIFIED")); v != "" {
-		cfg.RequireVerified = parseBoolText(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("ARTEX_STOP_LOSS_ACTION")); v != "" {
-		cfg.Action = v
-	}
+}
 
+// StopLossDefaults returns global stop-loss defaults; DB settings override ARTEX_STOP_LOSS_* env vars.
+func (m *Manager) StopLossDefaults() db.StopLossConfig {
+	cfg := db.StopLossConfig{MinFindings: 1, Action: db.StopLossActionStop}
+	keys := []string{settingStopLossSeconds, settingStopLossTokens, settingStopLossMinFindings, settingStopLossMinSeverity, settingStopLossRequireVerified, settingStopLossAction}
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv("ARTEX_" + strings.ToUpper(k))); v != "" {
+			applyStopLossSetting(&cfg, k, v)
+		}
+	}
 	if m != nil && m.pg != nil {
-		if v, ok, err := m.pg.GetSetting(settingStopLossSeconds); err == nil && ok {
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				cfg.Seconds = n
+		for _, k := range keys {
+			if v, ok, err := m.pg.GetSetting(k); err == nil && ok {
+				applyStopLossSetting(&cfg, k, v)
 			}
-		}
-		if v, ok, err := m.pg.GetSetting(settingStopLossTokens); err == nil && ok {
-			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-				cfg.Tokens = n
-			}
-		}
-		if v, ok, err := m.pg.GetSetting(settingStopLossMinFindings); err == nil && ok {
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				cfg.MinFindings = n
-			}
-		}
-		if v, ok, err := m.pg.GetSetting(settingStopLossMinSeverity); err == nil && ok {
-			cfg.MinSeverity = v
-		}
-		if v, ok, err := m.pg.GetSetting(settingStopLossRequireVerified); err == nil && ok {
-			cfg.RequireVerified = parseBoolText(v)
-		}
-		if v, ok, err := m.pg.GetSetting(settingStopLossAction); err == nil && ok {
-			cfg.Action = v
 		}
 	}
-
-	norm, err := db.NormalizeStopLossConfig(cfg)
-	if err != nil {
-		return db.StopLossConfig{MinFindings: 1, Action: db.StopLossActionStop}
+	if norm, err := db.NormalizeStopLossConfig(cfg); err == nil {
+		return norm
 	}
-	return norm
+	return db.StopLossConfig{MinFindings: 1, Action: db.StopLossActionStop}
 }
 
 func parseBoolText(s string) bool {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains([]string{"1", "true", "yes", "on"}, strings.ToLower(strings.TrimSpace(s)))
 }
 
-// SetStopLossDefaults validates and persists global stop-loss defaults.
 func (m *Manager) SetStopLossDefaults(cfg db.StopLossConfig) (db.StopLossConfig, error) {
 	norm, err := db.NormalizeStopLossConfig(cfg)
 	if err != nil {
@@ -104,30 +78,17 @@ func (m *Manager) SetStopLossDefaults(cfg db.StopLossConfig) (db.StopLossConfig,
 	if m == nil || m.pg == nil {
 		return norm, fmt.Errorf("database unavailable")
 	}
-	if err := m.pg.SetSetting(settingStopLossSeconds, strconv.Itoa(norm.Seconds)); err != nil {
-		return norm, err
+	for _, kv := range [][2]string{
+		{settingStopLossSeconds, strconv.Itoa(norm.Seconds)}, {settingStopLossTokens, strconv.FormatInt(norm.Tokens, 10)},
+		{settingStopLossMinFindings, strconv.Itoa(norm.MinFindings)}, {settingStopLossMinSeverity, norm.MinSeverity}, {settingStopLossAction, norm.Action},
+	} {
+		if err := m.pg.SetSetting(kv[0], kv[1]); err != nil {
+			return norm, err
+		}
 	}
-	if err := m.pg.SetSetting(settingStopLossTokens, strconv.FormatInt(norm.Tokens, 10)); err != nil {
-		return norm, err
-	}
-	if err := m.pg.SetSetting(settingStopLossMinFindings, strconv.Itoa(norm.MinFindings)); err != nil {
-		return norm, err
-	}
-	if err := m.pg.SetSetting(settingStopLossMinSeverity, norm.MinSeverity); err != nil {
-		return norm, err
-	}
-	if err := m.pg.SetBool(settingStopLossRequireVerified, norm.RequireVerified); err != nil {
-		return norm, err
-	}
-	if err := m.pg.SetSetting(settingStopLossAction, norm.Action); err != nil {
-		return norm, err
-	}
-	return norm, nil
+	return norm, m.pg.SetBool(settingStopLossRequireVerified, norm.RequireVerified)
 }
 
-// UpdateTaskStopLoss updates per-task stop-loss configuration and syncs the
-// live Task handle. When resetWindow is true, base_seconds/base_tokens are
-// rebased to current spend and stop_loss_checked_at is cleared.
 func (m *Manager) UpdateTaskStopLoss(id string, cfg db.StopLossConfig, resetWindow bool) (*Task, error) {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
@@ -144,9 +105,7 @@ func (m *Manager) UpdateTaskStopLoss(id string, cfg db.StopLossConfig, resetWind
 			baseTokens = tok
 		}
 		if fn := m.liveTokenSpendFn.Load(); fn != nil && *fn != nil {
-			if live := (*fn)(id); live > baseTokens {
-				baseTokens = live
-			}
+			baseTokens = max(baseTokens, (*fn)(id))
 		}
 	}
 	m.taskStateMu.Lock()
@@ -159,11 +118,8 @@ func (m *Manager) UpdateTaskStopLoss(id string, cfg db.StopLossConfig, resetWind
 	t := m.tasks[id]
 	if t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.StopLoss = row.StopLoss
-			state.StopLossBaseSeconds = row.StopLossBaseSeconds
-			state.StopLossBaseTokens = row.StopLossBaseTokens
-			state.StopLossCheckedAt = unixOrZero(row.StopLossCheckedAt)
-			state.StopLossTriggerMetric = row.StopLossTriggerMetric
+			state.StopLoss, state.StopLossBaseSeconds, state.StopLossBaseTokens = row.StopLoss, row.StopLossBaseSeconds, row.StopLossBaseTokens
+			state.StopLossCheckedAt, state.StopLossTriggerMetric = unixOrZero(row.StopLossCheckedAt), row.StopLossTriggerMetric
 		})
 	}
 	m.mu.Unlock()

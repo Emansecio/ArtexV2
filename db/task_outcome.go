@@ -24,9 +24,12 @@ type TaskOutcomeFindings struct {
 
 // TaskOutcomeRetests is the retest verdict split for this task's findings.
 type TaskOutcomeRetests struct {
-	Reproduced   int `json:"reproduced"`
-	Fixed        int `json:"fixed"`
-	Inconclusive int `json:"inconclusive"`
+	Reproduced    int `json:"reproduced"`
+	Fixed         int `json:"fixed"`
+	Inconclusive  int `json:"inconclusive"`
+	FalsePositive int `json:"false_positive"`
+	Duplicate     int `json:"duplicate"`
+	NeedsReview   int `json:"needs_review"`
 }
 
 // TaskOutcomeTokens is the task's result-row token total.
@@ -57,12 +60,20 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 	var o TaskOutcome
 	err := d.QueryRowContext(ctx, `
 		SELECT t.id, t.status,
-		       COALESCE(t.category_id,0), COALESCE(t.company_id,0),
+		       COALESCE(t.category_id,0),
+		       COALESCE(
+		           (SELECT ts.company_id FROM task_scope ts
+		            WHERE ts.task_id=t.id AND ts.kind='company' AND ts.company_id IS NOT NULL
+		            ORDER BY ts.id LIMIT 1),
+		           t.company_id,
+		           0
+		       ),
 		       COALESCE(f.total,0), COALESCE(f.confirmed,0), COALESCE(f.open,0),
 		       COALESCE(f.false_positive,0), COALESCE(f.duplicate,0),
 		       COALESCE(f.critical,0), COALESCE(f.high,0),
 		       COALESCE(f.medium,0), COALESCE(f.low,0),
 		       COALESCE(r.reproduced,0), COALESCE(r.fixed,0), COALESCE(r.inconclusive,0),
+		       COALESCE(r.false_positive,0), COALESCE(r.duplicate,0), COALESCE(r.needs_review,0),
 		       COALESCE(a.input_tokens,0), COALESCE(a.output_tokens,0),
 		       COALESCE(a.cache_read_tokens,0), COALESCE(a.cache_write_tokens,0),
 		       COALESCE(tu.calls,0), COALESCE(su.misses,0),
@@ -83,9 +94,12 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 			WHERE task_id=t.id
 		) f ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) FILTER (WHERE fr.verdict='reproduced')   AS reproduced,
-			       COUNT(*) FILTER (WHERE fr.verdict='fixed')        AS fixed,
-			       COUNT(*) FILTER (WHERE fr.verdict='inconclusive') AS inconclusive
+			SELECT COUNT(*) FILTER (WHERE fr.verdict='reproduced')     AS reproduced,
+			       COUNT(*) FILTER (WHERE fr.verdict='fixed')          AS fixed,
+			       COUNT(*) FILTER (WHERE fr.verdict='inconclusive')   AS inconclusive,
+			       COUNT(*) FILTER (WHERE fr.verdict='false_positive') AS false_positive,
+			       COUNT(*) FILTER (WHERE fr.verdict='duplicate')      AS duplicate,
+			       COUNT(*) FILTER (WHERE fr.verdict='needs_review')   AS needs_review
 			FROM finding_retests fr
 			JOIN findings f2 ON f2.id=fr.finding_id
 			WHERE f2.task_id=t.id
@@ -111,6 +125,7 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		&o.Findings.FalsePositive, &o.Findings.Duplicate,
 		&o.Findings.Critical, &o.Findings.High, &o.Findings.Medium, &o.Findings.Low,
 		&o.Retests.Reproduced, &o.Retests.Fixed, &o.Retests.Inconclusive,
+		&o.Retests.FalsePositive, &o.Retests.Duplicate, &o.Retests.NeedsReview,
 		&o.Tokens.InputTokens, &o.Tokens.OutputTokens,
 		&o.Tokens.CacheReadTokens, &o.Tokens.CacheWriteTokens,
 		&o.ToolCalls, &o.SkillMisses, &o.WallSeconds,

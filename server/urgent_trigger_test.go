@@ -56,19 +56,19 @@ func TestHasUrgentTrigger(t *testing.T) {
 	}
 }
 
-// plannerDebounceDuration: routine wakes coalesce at ~200ms; the env knob stays
+// plannerDebounceDuration: routine wakes coalesce at ~2000ms; the env knob stays
 // authoritative for tuning, and invalid values fall back to the default.
 func TestPlannerDebounceDuration(t *testing.T) {
 	t.Setenv("ARTEX_PLANNER_DEBOUNCE_MS", "")
-	if got := plannerDebounceDuration(); got != 200*time.Millisecond {
-		t.Fatalf("default debounce = %v, want 200ms", got)
+	if got := plannerDebounceDuration(); got != 2000*time.Millisecond {
+		t.Fatalf("default debounce = %v, want 2000ms", got)
 	}
 	t.Setenv("ARTEX_PLANNER_DEBOUNCE_MS", "450")
 	if got := plannerDebounceDuration(); got != 450*time.Millisecond {
 		t.Fatalf("env debounce = %v, want 450ms", got)
 	}
 	t.Setenv("ARTEX_PLANNER_DEBOUNCE_MS", "bogus")
-	if got := plannerDebounceDuration(); got != 200*time.Millisecond {
-		t.Fatalf("invalid env debounce = %v, want fallback 200ms", got)
+	if got := plannerDebounceDuration(); got != 2000*time.Millisecond {
+		t.Fatalf("invalid env debounce = %v, want fallback 2000ms", got)
 	}
 }

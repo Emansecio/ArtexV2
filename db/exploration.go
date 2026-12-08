@@ -16,29 +16,18 @@ import (
 	"time"
 )
 
-// ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
-// it to distinguish an expected control race (HTTP 409) from a storage failure.
+// ErrIntentStateConflict marks a failed compare-and-set transition (HTTP 409).
 var ErrIntentStateConflict = errors.New("intent state changed concurrently")
 
-// ErrIntentClaimLost marks a heartbeat or a result write rejected by the claim
-// fence: the caller's unclaim token is no longer the intent's current one (its
-// claim expired and another worker took the intent over, or it was already
-// settled). Nothing was written; the caller must stop working on that intent.
+// ErrIntentClaimLost marks a heartbeat or settlement rejected by the claim fence.
 var ErrIntentClaimLost = errors.New("intent claim lost")
 
-// IntentClaimTTL is how long an intent claim stays valid without a heartbeat. A
-// running intent whose last_heartbeat_at is older than this (per the database
-// clock) is considered abandoned — its worker crashed or its process is gone —
-// and may be taken over; a younger claim is live and is never taken over. It is
-// six heartbeat intervals, so a live worker loses its claim only after five
-// consecutive missed heartbeats (about 75s of lost database connectivity).
+// IntentClaimTTL is how long an intent claim stays valid without a heartbeat (6 intervals).
 const IntentClaimTTL = 90 * time.Second
 
-// IntentClaimHeartbeatInterval is how often a busy worker renews its claim, and
-// how often the engine looks for expired claims to take over.
+// IntentClaimHeartbeatInterval is the worker lease-renewal and stale-claim sweep interval.
 const IntentClaimHeartbeatInterval = 15 * time.Second
 
-// newUnclaimToken returns a fresh random claim token (128 bits, hex).
 func newUnclaimToken() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -47,40 +36,25 @@ func newUnclaimToken() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// utf8Clean makes a string safe for a PostgreSQL text column. It (1) replaces
-// invalid UTF-8 byte sequences with U+FFFD and (2) strips NUL (0x00) bytes.
-// Tool output (nmap/curl/… stdout) can carry raw/truncated bytes that PostgreSQL's
-// UTF8 encoding rejects ("invalid byte sequence for encoding UTF8"); without this
-// the INSERT fails and the activity record is silently lost. NUL is *valid* UTF-8
-// (U+0000) so ToValidUTF8 leaves it in place, yet PostgreSQL text still rejects it
-// (SQLSTATE 22021) — so it must be removed separately. JSONB columns need the
-// separate jsonbClean below: json.Marshal encodes a NUL as the escape backslash-u-0000,
-// which the text-type json accepts but jsonb rejects (SQLSTATE 22P05).
+// utf8Clean strips NUL bytes and replaces invalid UTF-8 sequences for PostgreSQL text columns.
 func utf8Clean(s string) string {
 	if strings.IndexByte(s, 0) >= 0 {
 		s = strings.ReplaceAll(s, "\x00", "")
 	}
-	return strings.ToValidUTF8(s, "�")
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
-// jsonbClean makes marshaled JSON safe for a PostgreSQL jsonb column. json.Marshal
-// faithfully encodes a NUL byte (U+0000) as the 6-byte escape sequence \u0000; the
-// json type stores it, but jsonb rejects it with "unsupported Unicode escape
-// sequence" (SQLSTATE 22P05). Captured HTTP/tool bytes can carry NULs, so drop the
-// escape — this also covers NULs nested inside json.RawMessage fields, which are
-// copied verbatim into the output. Only a *real* escape is stripped: a \u0000 is
-// genuine when preceded by an even number of backslashes, so an escaped-backslash
-// run such as \\u0000 (the literal text u0000) is left intact.
+// jsonbClean strips unescaped \u0000 sequences rejected by PostgreSQL jsonb (SQLSTATE 22P05).
 func jsonbClean(b []byte) []byte {
 	if !bytes.Contains(b, []byte("\\u0000")) {
 		return b
 	}
 	out := make([]byte, 0, len(b))
-	bs := 0 // consecutive backslashes already emitted before position i
+	bs := 0
 	for i := 0; i < len(b); i++ {
 		if b[i] == '\\' && bs%2 == 0 && i+5 < len(b) &&
 			b[i+1] == 'u' && b[i+2] == '0' && b[i+3] == '0' && b[i+4] == '0' && b[i+5] == '0' {
-			i += 5 // skip the whole \u0000
+			i += 5
 			bs = 0
 			continue
 		}
@@ -94,9 +68,13 @@ func jsonbClean(b []byte) []byte {
 	return out
 }
 
-// Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
+func isTerminalIntentState(state string) bool {
+	return state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+}
+
+// Node is a typed reasoning node (kind in goal|intent|finding|hint|fact|digest).
 type Node struct {
-	FindingID     int64           `json:"finding_id,omitempty"` // populated by finding-aware reads; never inferred from ID
+	FindingID     int64           `json:"finding_id,omitempty"`
 	FindingNodeID int64           `json:"finding_node_id,omitempty"`
 	TrafficCount  int             `json:"traffic_count,omitempty"`
 	ID            int64           `json:"id"`
@@ -107,39 +85,36 @@ type Node struct {
 	Origin        string          `json:"origin,omitempty"`
 	Owner         string          `json:"owner,omitempty"`
 	BlockedReason string          `json:"blocked_reason,omitempty"`
-	DeleteReason  string          `json:"delete_reason,omitempty"` // non-empty only when an intent is soft-deleted (state='deleted')
+	DeleteReason  string          `json:"delete_reason,omitempty"`
 	Anchors       []int64         `json:"anchors,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
 	Inherited     bool            `json:"inherited,omitempty"`
 }
 
-// Activity is one worker execution step (= old task_activity).
+// Activity is one worker execution step.
 type Activity struct {
-	ID        int64           `json:"id"`
-	NodeID    *int64          `json:"node_id,omitempty"`
-	Worker    string          `json:"worker,omitempty"`
-	Kind      string          `json:"kind,omitempty"`
-	Tool      string          `json:"tool,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	IsError   bool            `json:"is_error"`
-	Summary   string          `json:"summary,omitempty"`
-	Detail    string          `json:"-"` // full blob; lazy-loaded, omitted from list payloads
-	Metadata  json.RawMessage `json:"metadata,omitempty"`
-	CreatedAt time.Time       `json:"created_at"`
-	// Token usage — set only on the terminal kind='result' record; nil elsewhere.
-	InputTokens      *int  `json:"input_tokens,omitempty"`
-	OutputTokens     *int  `json:"output_tokens,omitempty"`
-	CacheReadTokens  *int  `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens *int  `json:"cache_write_tokens,omitempty"`
-	SourceTaskID     int64 `json:"source_task_id,omitempty"`
-	Inherited        bool  `json:"inherited,omitempty"`
-	// MainSeg is the main-agent conversation segment (nil for non-mainagent rows;
-	// nil/0 == the original session). Lets the UI route a mainagent row to its segment.
-	MainSeg *int `json:"main_seg,omitempty"`
+	ID               int64           `json:"id"`
+	NodeID           *int64          `json:"node_id,omitempty"`
+	Worker           string          `json:"worker,omitempty"`
+	Kind             string          `json:"kind,omitempty"`
+	Tool             string          `json:"tool,omitempty"`
+	ToolUseID        string          `json:"tool_use_id,omitempty"`
+	IsError          bool            `json:"is_error"`
+	Summary          string          `json:"summary,omitempty"`
+	Detail           string          `json:"-"`
+	Metadata         json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	InputTokens      *int            `json:"input_tokens,omitempty"`
+	OutputTokens     *int            `json:"output_tokens,omitempty"`
+	CacheReadTokens  *int            `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int            `json:"cache_write_tokens,omitempty"`
+	SourceTaskID     int64           `json:"source_task_id,omitempty"`
+	Inherited        bool            `json:"inherited,omitempty"`
+	MainSeg          *int            `json:"main_seg,omitempty"`
 }
 
-// TokenUsage is a per-worker token aggregate (TokenStatsByWorker).
+// TokenUsage is a per-worker token aggregate.
 type TokenUsage struct {
 	Worker           string `json:"worker"`
 	InputTokens      int    `json:"input_tokens"`
@@ -148,9 +123,7 @@ type TokenUsage struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// SessionTokenUsage is the authoritative completed-run total for one task UI
-// session. Worker sessions are keyed by intent rather than the reusable work#N
-// executor name, so retries and reassignment remain attached to the same row.
+// SessionTokenUsage is the authoritative completed-run total for one task UI session.
 type SessionTokenUsage struct {
 	Session          string `json:"session"`
 	InputTokens      int    `json:"input_tokens"`
@@ -161,45 +134,27 @@ type SessionTokenUsage struct {
 
 // DailyTokenBucket is one day's global token aggregate across all tasks.
 type DailyTokenBucket struct {
-	Day             string `json:"day"` // "YYYY-MM-DD"
+	Day             string `json:"day"`
 	InputTokens     int    `json:"input_tokens"`
 	OutputTokens    int    `json:"output_tokens"`
 	CacheReadTokens int    `json:"cache_read_tokens"`
 }
 
-// TokenDailyAll aggregates token consumption by calendar day (UTC) for the
-// past `days` days across all explorations. Only kind='result' rows carry token
-// counts (the terminal per-run summary), so there is no double-counting.
+// TokenDailyAll aggregates token consumption by UTC calendar day for the past days.
 func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
 	if days <= 0 {
 		days = 30
 	}
-	rows, err := d.Query(`
-		SELECT TO_CHAR(DATE_TRUNC('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
-		       COALESCE(SUM(input_tokens), 0),
-		       COALESCE(SUM(output_tokens), 0),
-		       COALESCE(SUM(cache_read_tokens), 0)
-		FROM activity
-		WHERE kind = 'result'
-		  AND created_at >= NOW() - ($1 * INTERVAL '1 day')
-		GROUP BY day
-		ORDER BY day`, days)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []DailyTokenBucket
-	for rows.Next() {
+	return querySlice(d, func(r rowScanner) (DailyTokenBucket, error) {
 		var b DailyTokenBucket
-		if err := rows.Scan(&b.Day, &b.InputTokens, &b.OutputTokens, &b.CacheReadTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
+		return b, r.Scan(&b.Day, &b.InputTokens, &b.OutputTokens, &b.CacheReadTokens)
+	}, `SELECT TO_CHAR(DATE_TRUNC('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+		       COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0)
+		FROM activity WHERE kind = 'result' AND created_at >= NOW() - ($1 * INTERVAL '1 day')
+		GROUP BY day ORDER BY day`, days)
 }
 
-// ExplorationStore is a handle onto one exploration's reasoning graph + activity.
+// ExplorationStore is a handle onto one exploration's reasoning graph and activity.
 type ExplorationStore struct {
 	db    *DB
 	expID int64
@@ -207,15 +162,12 @@ type ExplorationStore struct {
 
 // CreateExploration creates a new exploration root and returns its id.
 func (d *DB) CreateExploration(description, goal string) (int64, error) {
-	var id int64
-	err := d.QueryRow(`INSERT INTO explorations(description, goal) VALUES ($1, $2) RETURNING id`, description, goal).Scan(&id)
-	return id, err
+	return queryScalar[int64](d, `INSERT INTO explorations(description, goal) VALUES ($1, $2) RETURNING id`, description, goal)
 }
 
 // Exploration returns a handle bound to an exploration id.
 func (d *DB) Exploration(id int64) *ExplorationStore { return &ExplorationStore{db: d, expID: id} }
-
-func (s *ExplorationStore) ID() int64 { return s.expID }
+func (s *ExplorationStore) ID() int64                { return s.expID }
 
 // GraphVersion returns the parent DB's monotonic graph mutation counter.
 func (s *ExplorationStore) GraphVersion() uint64 {
@@ -235,41 +187,33 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	// Acquire ROW EXCLUSIVE on exploration_anchors before taking FOR KEY SHARE
-	// locks on assets (via checkFactAnchorAssets) or explorations (via FK on
-	// exploration_nodes) so concurrent DeleteTaskCascadePrepared /
-	// CompleteTaskArchive (which lock assets, exploration_anchors IN SHARE ROW
-	// EXCLUSIVE MODE before deleting assets/explorations) cannot deadlock.
-	if len(anchors) > 0 {
-		if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
-			return 0, err
-		}
-	}
-	// Validate fact anchors before creating a node. Key-share locks retain the
-	// checked assets through commit, closing the check/insert deletion race.
-	if kind == KindFact && len(anchors) > 0 {
-		if err := checkFactAnchorAssets(tx, anchors); err != nil {
-			return 0, err
-		}
-	}
 	var id int64
-	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
-VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(jsonbClean(raw)), priority, state, origin).Scan(&id); err != nil {
-		return 0, err
-	}
-	for _, a := range anchors {
-		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, a); err != nil {
-			return 0, err
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		// Lock order: exploration_anchors ROW EXCLUSIVE before FOR KEY SHARE on assets/explorations
+		// so concurrent DeleteTaskCascadePrepared / CompleteTaskArchive cannot deadlock.
+		if len(anchors) > 0 {
+			if err := execIgnore(tx, `LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+				return err
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		if kind == KindFact && len(anchors) > 0 {
+			if err := checkFactAnchorAssets(tx, anchors); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+			s.expID, kind, string(jsonbClean(raw)), priority, state, origin).Scan(&id); err != nil {
+			return err
+		}
+		for _, a := range anchors {
+			if err := execIgnore(tx, `INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, id, a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	s.db.BumpGraphVersion()
@@ -277,26 +221,13 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 }
 
 func checkFactAnchorAssets(tx *sql.Tx, ids []int64) error {
-	rows, err := tx.Query("SELECT id FROM assets WHERE id = ANY($1::bigint[]) ORDER BY id FOR KEY SHARE", ids)
+	foundIDs, err := queryScalars[int64](tx, `SELECT id FROM assets WHERE id = ANY($1::bigint[]) ORDER BY id FOR KEY SHARE`, ids)
 	if err != nil {
 		return err
 	}
-	found := make(map[int64]bool, len(ids))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
+	found := make(map[int64]bool, len(foundIDs))
+	for _, id := range foundIDs {
 		found[id] = true
-	}
-	err = rows.Err()
-	closeErr := rows.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	var missing []int64
 	for _, id := range ids {
@@ -310,7 +241,7 @@ func checkFactAnchorAssets(tx *sql.Tx, ids []int64) error {
 	return nil
 }
 
-// AddIntent is a convenience: an open intent.
+// AddIntent writes an open intent node.
 func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, anchors []int64, origin string) (int64, error) {
 	if origin == "" {
 		origin = "planner"
@@ -318,204 +249,123 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	return s.AddNode("intent", payload, priority, "open", origin, anchors)
 }
 
-// AddGoal writes a goal node (state open).
+// AddGoal writes an open goal node.
 func (s *ExplorationStore) AddGoal(payload map[string]any, origin string) (int64, error) {
 	return s.AddNode("goal", payload, 0, "open", origin, nil)
 }
 
-// OriginFactID returns this exploration's root fact id — the KindFact node with
-// state='origin' seeded at task creation (the task root). Every intent traces
-// back to it. Returns 0 (no error) when none exists (legacy explorations created
-// under the old 'begin' root, or none yet).
+// OriginFactID returns this exploration's root fact id (0 when none exists).
 func (s *ExplorationStore) OriginFactID() (int64, error) {
-	var id int64
-	err := s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID).Scan(&id)
+	id, err := queryScalar[int64](s.db, `SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1`, s.expID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
 	return id, err
 }
 
-// Anchor records a node→asset reference edge (many-to-many): it captures which
-// global assets an exploration node touched, as lineage/provenance. The asset
-// graph itself is global and shared — anchoring no longer gates visibility (any
-// task may read any asset via search); it only preserves the reasoning trail.
-// Idempotent.
+// Anchor records an idempotent node->asset provenance edge.
 func (s *ExplorationStore) Anchor(nodeID, assetID int64) error {
 	if nodeID <= 0 || assetID <= 0 {
 		return nil
 	}
-	_, err := s.db.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID)
-	return err
+	return execIgnore(s.db, `INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, nodeID, assetID)
 }
 
-// Link adds a typed exploration edge (idempotent).
+// Link adds an idempotent typed exploration edge.
 func (s *ExplorationStore) Link(from int64, rel string, to int64) error {
-	_, err := s.db.Exec(`
-INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to)
-	return err
+	return execIgnore(s.db, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4) ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, rel, to)
 }
 
-// SetNodeState updates any node's state (never deletes). content_version bumps
-// so a folded member's state flip invalidates its digest's cached body (§5.3).
+// SetNodeState updates any node's state and bumps content_version.
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
-	return err
+	return execIgnore(s.db, `UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
 }
 
-// UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
-// scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
-// error if no such goal exists in this exploration.
+// UpdateGoalPayload rewrites a goal node's text and optional vulnclass.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
 	payload := map[string]any{"text": text}
 	if vulnclass != "" {
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	n, err := execAffected(s.db, `UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		return fmt.Errorf("goal does not exist")
 	}
 	return nil
 }
 
-// DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
-// an intent/fact by id. The edges (spawns) and anchors reference it with ON DELETE
-// CASCADE, so they go with it; activity.node_id is ON DELETE SET NULL. Returns an
-// error if no such goal exists in this exploration.
+// DeleteGoal hard-deletes a goal node in this exploration.
 func (s *ExplorationStore) DeleteGoal(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, id, s.expID)
+	n, err := execAffected(s.db, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, id, s.expID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		return fmt.Errorf("goal does not exist")
 	}
 	return nil
 }
 
-// SetIntentState updates an intent node's state.
-// ResetRunningIntents returns any intent left in 'running' back to 'open' so it
-// is re-claimed. Called on startup: a 'running' intent with no live worker (a
-// backend restart or crashed worker goroutine left it stuck) would otherwise spin
-// forever in the UI. Workers resume from their transcript, so reopening is safe.
-//
-// Only an expired claim is taken over: last_heartbeat_at older than
-// IntentClaimTTL, or NULL (a legacy row claimed before the lease columns
-// existed, whose claimer never heartbeats). A live claim — including one held by
-// another instance on the same database — is left alone. The expiry check and
-// the takeover are one atomic UPDATE on the database clock, and clearing
-// unclaim_token fences the previous claimer out. The engine also calls this
-// periodically, so a claim that was still live at startup is taken over once it
-// expires.
+// ResetRunningIntents resets expired running intents back to open (atomic DB clock check).
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	// Use raw s.db.DB.Exec so empty periodic sweeps do not thrash overviewCache.
-	res, err := s.db.DB.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'
-  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if n > 0 {
+	// Bypass s.db.Exec so empty periodic sweeps do not thrash overviewCache.
+	n, err := execAffected(s.db.DB, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+		WHERE exploration_id=$1 AND kind='intent' AND state='running'
+		  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
+	if err == nil && n > 0 {
 		s.db.BumpGraphVersion()
 	}
-	return n, nil
+	return n, err
 }
 
-// ResetAllRunningIntents unconditionally resets every 'running' intent of this
-// exploration back to 'open' regardless of last_heartbeat_at. Called only on
-// process startup (restoreTaskRuntimes) when no worker from the previous run is
-// alive, so interrupted workers resume immediately instead of waiting for
-// IntentClaimTTL to expire.
+// ResetAllRunningIntents unconditionally resets every running intent to open on startup.
 func (s *ExplorationStore) ResetAllRunningIntents() (int64, error) {
-	res, err := s.db.DB.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if n > 0 {
+	n, err := execAffected(s.db.DB, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+		WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+	if err == nil && n > 0 {
 		s.db.BumpGraphVersion()
 	}
-	return n, nil
+	return n, err
 }
 
-// HasAnyGoal reports whether this exploration already has at least one goal node
-// (distinguishing a task whose round-0 goal decomposition was interrupted by a
-// restart before persisting any goals).
+// HasAnyGoal reports whether this exploration has at least one goal node.
 func (s *ExplorationStore) HasAnyGoal() (bool, error) {
-	var exists bool
-	err := s.db.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal')`, s.expID).Scan(&exists)
-	return exists, err
+	return queryScalar[bool](s.db.DB, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal')`, s.expID)
 }
 
-// ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
-// back to 'open' so a worker re-claims it (graph writes it already produced stay).
-// The worker resumes from its prior LLM transcript instead of restarting from scratch.
-// done/open/running are left untouched. Returns whether a row changed. Used by "rerun".
+// ReopenIntent flips a blocked/exhausted/stopped intent back to open.
 func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE id=$1 AND exploration_id=$2 AND kind='intent'
-  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := execAffected(s.db, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
+		WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
+	return n > 0, err
 }
 
-// ReopenBlockedIntents flips EVERY 'blocked' intent in this exploration back to 'open'
-// (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
-// number reopened. Workers resume from their transcripts; kept graph writes remain.
+// ReopenBlockedIntents flips every blocked intent in this exploration back to open.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	return execAffected(s.db, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
+		WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 }
 
+// SetIntentState updates an intent node's state and completed_at timestamp.
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
-	// terminal states stamp completed_at; reopening (back to open/running) clears it.
-	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
-	return err
+	return execIgnore(s.db, `UPDATE exploration_nodes
+		SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
+		WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, isTerminalIntentState(state))
 }
 
-// CompareAndSetIntentState transitions one local intent only when its current
-// state still matches expected. It is the state boundary used by pause/resume and
-// worker settlement, so a stale API read cannot overwrite a concurrent finish.
+// CompareAndSetIntentState transitions an intent only when its state matches expected.
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
-	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
+	n, err := execAffected(s.db, `UPDATE exploration_nodes
+		SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
+		WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, isTerminalIntentState(state))
 	return n == 1, err
 }
 
-// IntentCleanup summarizes the blackboard records removed when a user cancels
-// one worker intent. Global assets and traffic are deliberately not part of this
-// operation; exploration anchors disappear only because their owning nodes do.
+// IntentCleanup summarizes blackboard records removed when cancelling an intent.
 type IntentCleanup struct {
 	Intents    int64 `json:"intents"`
 	Facts      int64 `json:"facts"`
@@ -523,158 +373,98 @@ type IntentCleanup struct {
 	Activities int64 `json:"activities"`
 }
 
-// SoftDeleteIntent soft-deletes an open/running/paused intent: it sets
-// state='deleted' and records the user-provided delete reason in the
-// delete_reason field, keeping the intent node and all its outputs/lineage
-// (unlike the old implementation, which attached a separate fact to the graph).
-// Returns the intent's summary from before deletion, for the planner
-// notification. Side conversations are cleaned up together with the deleted
-// state. The caller must stop any running worker first to avoid later writes.
+// SoftDeleteIntent marks an open/running/paused intent deleted and cleans up its side sessions.
 func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	// Lock the owning task row FOR SHARE before locking exploration_nodes so
-	// SoftDeleteIntent follows the canonical tasks -> exploration_nodes ->
-	// side_question_sessions lock order (matching lockSideParent) and serializes
-	// cleanly against DeleteTaskCascadePrepared and CompleteTaskArchive.
-	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(new(int64)); err != nil && err != sql.ErrNoRows {
-		return "", err
-	}
-
-	var state string
-	var rawPayload []byte
-	if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes
-		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&state, &rawPayload); err != nil {
-		if err == sql.ErrNoRows {
-			return "", fmt.Errorf("intent not found")
-		}
-		return "", err
-	}
-	if state != "running" && state != "paused" && state != "open" {
-		return "", fmt.Errorf("%w: intent state %s cannot be deleted", ErrIntentStateConflict, state)
-	}
-	if _, err := tx.Exec(`UPDATE exploration_nodes
-		SET state='deleted', delete_reason=$3, blocked_reason=NULL,
-		    content_version=content_version+1, completed_at=now()
-		WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
-		return "", err
-	}
-	// The main intent's audit trail is kept, but the side-question session is
-	// atomically cleaned up with the deleted state (the delayed snapshot would
-	// reject it).
-	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
-		return "", err
-	}
 	var summary string
-	var p map[string]any
-	if json.Unmarshal(rawPayload, &p) == nil {
-		if sm, ok := p["summary"].(string); ok {
-			summary = sm
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		// Lock order: tasks FOR SHARE -> exploration_nodes FOR UPDATE -> side_question_sessions.
+		if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(new(int64)); err != nil && err != sql.ErrNoRows {
+			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
+		var state string
+		var rawPayload []byte
+		if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&state, &rawPayload); err != nil {
+			if err == sql.ErrNoRows {
+				return fmt.Errorf("intent not found")
+			}
+			return err
+		}
+		if state != "running" && state != "paused" && state != "open" {
+			return fmt.Errorf("%w: intent state %s cannot be deleted", ErrIntentStateConflict, state)
+		}
+		if err := execIgnore(tx, `UPDATE exploration_nodes SET state='deleted', delete_reason=$3, blocked_reason=NULL, content_version=content_version+1, completed_at=now() WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
+			return err
+		}
+		if err := execIgnore(tx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
+			return err
+		}
+		var p map[string]any
+		if json.Unmarshal(rawPayload, &p) == nil {
+			if sm, ok := p["summary"].(string); ok {
+				summary = sm
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
 	s.db.BumpGraphVersion()
 	return summary, nil
 }
 
-// CancelIntent physically deletes an intent plus all exclusively-owned
-// descendant nodes "supported only by that intent" — nodes reachable downward
-// from the intent along yields/derived_from whose every parent (the source of
-// every edge pointing at them) falls inside the deletion set. Goals and origin
-// facts are never deleted; shared nodes still referenced by intents/digests
-// outside the deletion set are kept, so other branches are not broken and no
-// dangling links appear. Each deleted intent gets a token rollup first (to
-// preserve irreversible metering) and then has its activity and side sessions
-// cleaned; a deleted finding has its findings-table row removed first (the
-// node_id FK is ON DELETE SET NULL, otherwise it would be orphaned). Edges are
-// CASCADE-cleaned with the nodes, and the whole cleanup stays in one
-// transaction. The caller must stop any running worker first to prevent later
-// writes.
+// CancelIntent hard-deletes an intent and exclusively-owned descendants, rolling up tokens first.
 func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	var out IntentCleanup
 	err := s.db.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
-		// Acquire ROW EXCLUSIVE on exploration_anchors and FOR SHARE on the owning
-		// tasks row before row-locking exploration_nodes so CancelIntent follows
-		// the canonical WithEvidenceTx -> exploration_anchors -> tasks ->
-		// exploration_nodes -> side_question_sessions/findings lock order and
-		// cannot AB-BA deadlock with DeleteTaskCascadePrepared /
-		// CompleteTaskArchive / RestoreTaskArchive.
-		if _, err := tx.Exec(`LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
+		// Lock order: WithEvidenceTx -> exploration_anchors -> tasks -> exploration_nodes -> side_question_sessions/findings.
+		if err := execIgnore(tx, `LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE`); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 FOR SHARE`, s.expID).Scan(new(int64)); err != nil && err != sql.ErrNoRows {
 			return err
 		}
-
-		// Lock the intent row to confirm it exists (idempotent: already deleted -> not
-		// found). State is not checked — hard deletion is valid for any state; the
-		// caller stops a running worker first.
-		if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
-			WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
+		if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
 			if err == sql.ErrNoRows {
 				return fmt.Errorf("intent not found")
 			}
 			return err
 		}
 
-		// Load the whole graph's nodes (to decide protected) and edges (to compute
-		// downward reachability + the parent sets). The graph is small for real tasks.
-		kind := map[int64]string{}
+		type nodeMeta struct {
+			id    int64
+			kind  string
+			state string
+		}
+		allNodes, err := querySlice(tx, func(r rowScanner) (nodeMeta, error) {
+			var m nodeMeta
+			return m, r.Scan(&m.id, &m.kind, &m.state)
+		}, `SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+		if err != nil {
+			return err
+		}
+		kind := make(map[int64]string, len(allNodes))
 		protected := map[int64]bool{}
-		nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+		for _, m := range allNodes {
+			kind[m.id] = m.kind
+			if m.kind == KindGoal || (m.kind == KindFact && m.state == StateOrigin) {
+				protected[m.id] = true
+			}
+		}
+
+		allEdges, err := querySlice(tx, scanEdge, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
 		if err != nil {
 			return err
 		}
-		for nrows.Next() {
-			var nid int64
-			var k, st string
-			if err := nrows.Scan(&nid, &k, &st); err != nil {
-				nrows.Close()
-				return err
+		parentsOf := map[int64][]int64{}
+		downOf := map[int64][]int64{}
+		for _, e := range allEdges {
+			parentsOf[e.To] = append(parentsOf[e.To], e.From)
+			if e.Rel == RelYields || e.Rel == RelDerivedFrom {
+				downOf[e.From] = append(downOf[e.From], e.To)
 			}
-			kind[nid] = k
-			if k == KindGoal || (k == KindFact && st == StateOrigin) {
-				protected[nid] = true // goals and task root facts are never deleted with an intent
-			}
-		}
-		nrows.Close()
-		if err := nrows.Err(); err != nil {
-			return err
 		}
 
-		parentsOf := map[int64][]int64{} // dst -> src of every edge pointing at it (any rel, including covers: members covered by a digest thus have a digest parent and are kept)
-		downOf := map[int64][]int64{}    // src -> downward neighbors along yields/derived_from
-		erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
-		if err != nil {
-			return err
-		}
-		for erows.Next() {
-			var src, dst int64
-			var rel string
-			if err := erows.Scan(&src, &rel, &dst); err != nil {
-				erows.Close()
-				return err
-			}
-			parentsOf[dst] = append(parentsOf[dst], src)
-			if rel == RelYields || rel == RelDerivedFrom {
-				downOf[src] = append(downOf[src], dst)
-			}
-		}
-		erows.Close()
-		if err := erows.Err(); err != nil {
-			return err
-		}
-
-		// Exclusive cascade: expand downward from the intent; a node joins the
-		// deletion set if and only if it is unprotected and every parent of it is
-		// already in the set (i.e. it has no incoming path except through deleted
-		// nodes). Iterate to a fixed point.
 		del := map[int64]bool{id: true}
 		for changed := true; changed; {
 			changed = false
@@ -698,7 +488,6 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 			}
 		}
 
-		// Bucket by kind.
 		var res IntentCleanup
 		var ids, intentIDs, findingIDs []int64
 		for nid := range del {
@@ -715,28 +504,23 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 			}
 		}
 
-		// Each deleted intent: token rollup (preserving irreversible metering), then
-		// clear activity. The rollup row's node_id is NULL, so the node_id-based
-		// deletion below does not hit it.
 		for _, iid := range intentIDs {
 			tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
 			if err != nil {
 				return err
 			}
-			actRes, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
+			n, err := execAffected(tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, iid)
 			if err != nil {
 				return err
 			}
-			if n, _ := actRes.RowsAffected(); n > 0 {
-				res.Activities += n
-			}
+			res.Activities += n
 			for _, bucket := range tokenBuckets {
 				metadata, _ := json.Marshal(map[string]any{
 					"cancelled_intent_id": iid,
 					"token_day":           bucket.Day.Format(time.DateOnly),
 					"token_rollup":        true,
 				})
-				if _, err := tx.Exec(`INSERT INTO activity(
+				if err := execIgnore(tx, `INSERT INTO activity(
 					exploration_id, worker, kind, summary, metadata,
 					input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
 					VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
@@ -746,30 +530,24 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 					return err
 				}
 			}
-			if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
+			if err := execIgnore(tx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
 				return err
 			}
 		}
 
-		// Delete the findings-table row before deleting the finding node (otherwise a
-		// node_id=NULL orphan is left behind).
 		for _, fid := range findingIDs {
-			if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
+			if err := execIgnore(tx, `DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 				return err
 			}
 		}
 
-		// Delete the nodes (edges are cleaned up via CASCADE). Delete one by one and
-		// verify row counts to guard against concurrent changes.
 		var removed int64
 		for _, nid := range ids {
-			delRes, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
+			n, err := execAffected(tx, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
 			if err != nil {
 				return err
 			}
-			if n, _ := delRes.RowsAffected(); n > 0 {
-				removed += n
-			}
+			removed += n
 		}
 		if removed != int64(len(ids)) {
 			return fmt.Errorf("intent cleanup changed concurrently")
@@ -788,16 +566,9 @@ type tokenUsageBucket struct {
 	Usage TokenUsage
 }
 
-// intentTokenRollup returns exactly-once usage grouped by its original UTC day.
-// Each result terminates one run. A result carrying usage is authoritative; an
-// older error/cancel result without usage falls back to the latest cumulative
-// usage frame since the previous result. A trailing frame represents a run that
-// was interrupted before its terminal result could be persisted.
 func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageBucket, error) {
 	rows, err := tx.Query(`SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
-		FROM activity
-		WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('usage','result')
-		ORDER BY id`, explorationID, intentID)
+		FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('usage','result') ORDER BY id`, explorationID, intentID)
 	if err != nil {
 		return nil, err
 	}
@@ -805,8 +576,7 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 
 	byDay := make(map[time.Time]TokenUsage)
 	add := func(at time.Time, usage TokenUsage) {
-		if usage.InputTokens == 0 && usage.OutputTokens == 0 &&
-			usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
+		if usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 			return
 		}
 		utc := at.UTC()
@@ -827,10 +597,8 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 			return nil, err
 		}
 		current := TokenUsage{
-			InputTokens:      int(input.Int64),
-			OutputTokens:     int(output.Int64),
-			CacheReadTokens:  int(read.Int64),
-			CacheWriteTokens: int(write.Int64),
+			InputTokens: int(input.Int64), OutputTokens: int(output.Int64),
+			CacheReadTokens: int(read.Int64), CacheWriteTokens: int(write.Int64),
 		}
 		hasCurrent := input.Valid || output.Valid || read.Valid || write.Valid
 		if kind == "usage" {
@@ -839,10 +607,7 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 			}
 			continue
 		}
-
 		if hasCurrent {
-			// Preserve a partially populated legacy terminal row by filling only its
-			// missing dimensions from the latest cumulative usage frame.
 			if hasPending {
 				if !input.Valid {
 					current.InputTokens = pending.InputTokens
@@ -869,7 +634,6 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 	if hasPending {
 		add(pendingAt, pending)
 	}
-
 	buckets := make([]tokenUsageBucket, 0, len(byDay))
 	for day, usage := range byDay {
 		buckets = append(buckets, tokenUsageBucket{Day: day, Usage: usage})
@@ -887,7 +651,7 @@ func (u *TokenUsage) add(other TokenUsage) {
 
 const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), created_at`
 
-func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
+func scanNode(sc rowScanner) (*Node, error) {
 	var n Node
 	var payload []byte
 	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt); err != nil {
@@ -909,36 +673,32 @@ func scanNodes(rows *sql.Rows) ([]*Node, error) {
 	return out, rows.Err()
 }
 
+// FindLatestNodeByOrigin returns the newest node matching kind and origin scoped to this exploration.
+func (s *ExplorationStore) FindLatestNodeByOrigin(kind, origin string) (*Node, error) {
+	nodes, err := querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 AND origin=$3 ORDER BY id DESC LIMIT 1`, s.expID, kind, origin)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+	return nodes[0], nil
+}
+
 // ListByKind lists nodes of a kind (newest first).
 func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
 }
 
-// ListByKindPage returns one newest-first page of nodes of a kind for reverse
-// pagination: up to `limit` nodes with id < `before` (before<=0 = the newest page).
-// hasMore reports whether still-older nodes exist, so a client (e.g. the worker
-// session list) can page past the old fixed cap instead of losing older intents.
+// ListByKindPage returns one newest-first page of nodes of a kind for reverse pagination.
 func (s *ExplorationStore) ListByKindPage(kind string, before int64, limit int) ([]*Node, bool, error) {
 	if limit <= 0 {
 		limit = 300
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3)
-ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	nodes, err := scanNodes(rows)
+	nodes, err := querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3) ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -949,9 +709,6 @@ ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 	return nodes, hasMore, nil
 }
 
-// listByKindPageFiltered is ListByKindPage with an optional summary keyword
-// filter (payload->>'summary' ILIKE %q%). Fetches one extra row so the caller can
-// probe hasMore. Empty q = no filter. Newest-first by id.
 func (s *ExplorationStore) listByKindPageFiltered(kind string, before int64, limit int, q string) ([]*Node, error) {
 	where := `exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3)`
 	args := []any{s.expID, kind, before}
@@ -960,17 +717,9 @@ func (s *ExplorationStore) listByKindPageFiltered(kind string, before int64, lim
 		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
 	}
 	args = append(args, limit+1)
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE `+where+` ORDER BY id DESC LIMIT $`+fmt.Sprintf("%d", len(args)), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE `+where+fmt.Sprintf(` ORDER BY id DESC LIMIT $%d`, len(args)), args...)
 }
 
-// countByKindFiltered counts nodes of a kind under the same summary filter, for a
-// page's total. Empty q = count all of that kind.
 func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
 	where := `exploration_id=$1 AND kind=$2`
 	args := []any{s.expID, kind}
@@ -978,31 +727,17 @@ func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
 		args = append(args, "%"+q+"%")
 		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
 	}
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE `+where, args...).Scan(&n)
-	return n, err
+	return queryScalar[int](s.db, `SELECT COUNT(*) FROM exploration_nodes WHERE `+where, args...)
 }
 
-// CountFinishedIntents counts this exploration's intents in a terminal explored
-// state (done/blocked/exhausted) — graph_overview's done_intents_total, so the planner
-// knows recent_done_intents (capped at a recent window) is a truncated view and
-// stays cautious about "already tried" dedup. Excludes 'stopped' (killed/deleted),
-// matching exactly what recent_done_intents surfaces.
+// CountFinishedIntents counts terminal explored intents (done/blocked/exhausted).
 func (s *ExplorationStore) CountFinishedIntents() (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted')`, s.expID).Scan(&n)
-	return n, err
+	return queryScalar[int](s.db, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted')`, s.expID)
 }
 
-// CountOpenIntents counts this exploration's open intents — graph_overview's
-// frontier_open, so the planner knows open_intents (capped at the top-N by
-// priority) is a truncated view and there may be more claimable work.
+// CountOpenIntents counts open intents in this exploration.
 func (s *ExplorationStore) CountOpenIntents() (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
-	return n, err
+	return queryScalar[int](s.db, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID)
 }
 
 // GetNode returns one node of this exploration by id (nil, nil if not found).
@@ -1019,51 +754,35 @@ func (s *ExplorationStore) Nodes(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 2000
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id LIMIT $2`, s.expID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id LIMIT $2`, s.expID, limit)
 }
 
-// NodeFilter narrows a NodesPage query. Empty fields include every value.
+// NodeFilter narrows a NodesPage query.
 type NodeFilter struct {
-	Kinds  []string // exploration_nodes.kind
-	States []string // exploration_nodes.state
-	Query  string   // case-insensitive substring over payload text / origin
-	Asc    bool     // true = oldest first (replay); default newest first (broadcast)
+	Kinds  []string
+	States []string
+	Query  string
+	Asc    bool
 }
 
-// NodesPage returns one 1-based page of this exploration's nodes plus the total
-// matching count. The broadcast board reads the graph as a time series, so it
-// pages in SQL rather than pulling the whole graph like Nodes does. Ordering is
-// by id, which is BIGSERIAL and therefore creation order — stable when several
-// nodes share a created_at second.
+// NodesPage returns one 1-based page of this exploration's nodes plus total count.
 func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int, error) {
 	if page < 1 {
 		page = 1
 	}
 	if size <= 0 {
 		size = 20
-	}
-	if size > 200 {
+	} else if size > 200 {
 		size = 200
 	}
-	offset := (page - 1) * size
-
 	conds := []string{"exploration_id=$1"}
 	args := []any{s.expID}
-	addIn := func(column string, values []string) {
-		if len(values) == 0 {
+	addIn := func(col string, vals []string) {
+		if len(vals) == 0 {
 			return
 		}
-		marks := make([]string, 0, len(values))
-		for _, v := range values {
-			args = append(args, v)
-			marks = append(marks, "$"+fmt.Sprint(len(args)))
-		}
-		conds = append(conds, column+" IN ("+strings.Join(marks, ",")+")")
+		args = append(args, vals)
+		conds = append(conds, fmt.Sprintf("%s = ANY($%d::text[])", col, len(args)))
 	}
 	addIn("kind", f.Kinds)
 	addIn("state", f.States)
@@ -1071,8 +790,6 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 		args = append(args, "%"+q+"%")
 		mark := "$" + fmt.Sprint(len(args))
 		ors := []string{"payload::text ILIKE " + mark, "COALESCE(origin,'') ILIKE " + mark}
-		// A bare number (or the "#"-prefixed form the UI shows, e.g. "#41") is
-		// treated as an exact node-id match, making it easy to jump to a node.
 		if idStr := strings.TrimPrefix(q, "#"); idStr != "" {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil {
 				args = append(args, id)
@@ -1082,82 +799,28 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 		conds = append(conds, "("+strings.Join(ors, " OR ")+")")
 	}
 	where := " WHERE " + strings.Join(conds, " AND ")
-
-	var total int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes`+where, args...).Scan(&total); err != nil {
+	total, err := queryScalar[int](s.db, `SELECT COUNT(*) FROM exploration_nodes`+where, args...)
+	if err != nil {
 		return nil, 0, err
 	}
 	order := "DESC"
 	if f.Asc {
 		order = "ASC"
 	}
-	args = append(args, size, offset)
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes`+where+
-		` ORDER BY id `+order+
-		` LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	nodes, err := scanNodes(rows)
+	args = append(args, size, (page-1)*size)
+	nodes, err := querySlice(s.db, scanNode, fmt.Sprintf(`SELECT `+nodeCols+` FROM exploration_nodes%s ORDER BY id %s LIMIT $%d OFFSET $%d`, where, order, len(args)-1, len(args)), args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	return nodes, total, nil
 }
 
-// NodesByIDs loads the given nodes of this exploration in id order. Used to
-// resolve the neighbours of a broadcast-board page without fetching the whole
-// graph.
+// NodesByIDs loads the given nodes of this exploration in id order.
 func (s *ExplorationStore) NodesByIDs(ids []int64) ([]*Node, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, s.expID)
-	marks := make([]string, 0, len(ids))
-	for _, id := range ids {
-		args = append(args, id)
-		marks = append(marks, "$"+fmt.Sprint(len(args)))
-	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND id IN (`+strings.Join(marks, ",")+`) ORDER BY id`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
-}
-
-// EdgesTouching returns every edge with one end among ids — the broadcast board
-// uses it to spell out where a node came from and what it produced.
-func (s *ExplorationStore) EdgesTouching(ids []int64) ([]Edge, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, s.expID)
-	marks := make([]string, 0, len(ids))
-	for _, id := range ids {
-		args = append(args, id)
-		marks = append(marks, "$"+fmt.Sprint(len(args)))
-	}
-	list := strings.Join(marks, ",")
-	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges
-WHERE exploration_id=$1 AND (src_id IN (`+list+`) OR dst_id IN (`+list+`))`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Edge
-	for rows.Next() {
-		var e Edge
-		if err := rows.Scan(&e.From, &e.Rel, &e.To); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND id = ANY($2::bigint[]) ORDER BY id`, s.expID, ids)
 }
 
 // Edge is one row from exploration_edges.
@@ -1167,299 +830,162 @@ type Edge struct {
 	To   int64
 }
 
+func scanEdge(r rowScanner) (Edge, error) {
+	var e Edge
+	return e, r.Scan(&e.From, &e.Rel, &e.To)
+}
+
+// EdgesTouching returns every edge with at least one endpoint among ids.
+func (s *ExplorationStore) EdgesTouching(ids []int64) ([]Edge, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return querySlice(s.db, scanEdge, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 AND (src_id = ANY($2::bigint[]) OR dst_id = ANY($2::bigint[]))`, s.expID, ids)
+}
+
 // Edges lists exploration edges (for graph viz).
 func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
 		limit = 5000
 	}
-	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 LIMIT $2`, s.expID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Edge
-	for rows.Next() {
-		var e Edge
-		if err := rows.Scan(&e.From, &e.Rel, &e.To); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return querySlice(s.db, scanEdge, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 LIMIT $2`, s.expID, limit)
 }
 
-// FactsYielded returns the ids of fact nodes an intent produced (intent --yields-->
-// fact), oldest first. Used to spell out the round's incremental facts to the planner
-// alongside the finished worker's output. Best-effort: returns nil for an intent with
-// no facts (or a missing one).
+// FactsYielded returns the ids of fact nodes produced by intentID, oldest first.
 func (s *ExplorationStore) FactsYielded(intentID int64) ([]int64, error) {
-	rows, err := s.db.Query(`SELECT n.id
-		FROM exploration_edges e
+	return queryScalars[int64](s.db, `SELECT n.id FROM exploration_edges e
 		JOIN exploration_nodes n ON n.id=e.dst_id AND n.exploration_id=e.exploration_id
-		WHERE e.exploration_id=$1 AND e.src_id=$2 AND e.rel=$3 AND n.kind=$4
-		ORDER BY n.id`, s.expID, intentID, RelYields, KindFact)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+		WHERE e.exploration_id=$1 AND e.src_id=$2 AND e.rel=$3 AND n.kind=$4 ORDER BY n.id`, s.expID, intentID, RelYields, KindFact)
 }
 
-// FindingLineage returns the sub-DAG that leads FROM the exploration root TO the
-// given node: the node itself plus all its ancestors (nodes reverse-reachable by
-// following edges backward), and every edge whose both endpoints are in that set.
-// Used to render "how this finding was reached" — origin → … → finding. Returns
-// empty (not error) for a nonexistent node.
+// FindingLineage returns the ancestor sub-DAG leading to nodeID.
 func (s *ExplorationStore) FindingLineage(nodeID int64) ([]*Node, []Edge, error) {
-	// anc = the node + everything that can reach it via edges (walk src<-dst).
-	nodeRows, err := s.db.Query(`
-WITH RECURSIVE anc(id) AS (
-    SELECT $2::bigint
-  UNION
-    SELECT e.src_id
-    FROM exploration_edges e
-    JOIN anc ON e.dst_id = anc.id
-    WHERE e.exploration_id = $1
-)
-SELECT `+nodeCols+`
-FROM exploration_nodes
-WHERE exploration_id = $1 AND id IN (SELECT id FROM anc)
-ORDER BY id`, s.expID, nodeID)
-	if err != nil {
+	nodes, err := querySlice(s.db, scanNode, `WITH RECURSIVE anc(id) AS (
+			SELECT $2::bigint
+		  UNION
+			SELECT e.src_id FROM exploration_edges e JOIN anc ON e.dst_id = anc.id WHERE e.exploration_id = $1
+		)
+		SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id = $1 AND id IN (SELECT id FROM anc) ORDER BY id`, s.expID, nodeID)
+	if err != nil || len(nodes) == 0 {
 		return nil, nil, err
-	}
-	nodes, err := scanNodes(nodeRows)
-	_ = nodeRows.Close()
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(nodes) == 0 {
-		return nil, nil, nil
 	}
 	ids := make([]int64, len(nodes))
 	for i, n := range nodes {
 		ids[i] = n.ID
 	}
-	// edges among the ancestor set only (the lineage's internal relations).
-	edgeRows, err := s.db.Query(`
-SELECT src_id, rel, dst_id
-FROM exploration_edges
-WHERE exploration_id = $1
-  AND src_id = ANY($2::bigint[])
-  AND dst_id = ANY($2::bigint[])`, s.expID, ids)
+	edges, err := querySlice(s.db, scanEdge, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id = $1 AND src_id = ANY($2::bigint[]) AND dst_id = ANY($2::bigint[])`, s.expID, ids)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer edgeRows.Close()
-	var edges []Edge
-	for edgeRows.Next() {
-		var e Edge
-		if err := edgeRows.Scan(&e.From, &e.Rel, &e.To); err != nil {
-			return nil, nil, err
-		}
-		edges = append(edges, e)
-	}
-	return nodes, edges, edgeRows.Err()
+	return nodes, edges, nil
 }
 
-// FindingIntents maps each finding id to the intent that produced it (the
-// intent --yields--> finding edge; report_finding links it). Findings with no
-// producing intent are absent. Precise (JOIN, no edge-scan limit).
+// FindingIntents maps each finding node id to its producing intent id.
 func (s *ExplorationStore) FindingIntents() (map[int64]int64, error) {
-	rows, err := s.db.Query(`SELECT e.dst_id, e.src_id
-FROM exploration_edges e
-JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
-WHERE e.exploration_id=$1 AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]int64{}
-	for rows.Next() {
-		var findingID, intentID int64
-		if err := rows.Scan(&findingID, &intentID); err != nil {
-			return nil, err
-		}
-		out[findingID] = intentID
-	}
-	return out, rows.Err()
+	return queryMap[int64, int64](s.db, `SELECT e.dst_id, e.src_id FROM exploration_edges e
+		JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
+		WHERE e.exploration_id=$1 AND e.rel=$2 AND n.kind='finding'`, s.expID, RelYields)
 }
 
-// FindingIntentsTerminal is the inherited-history variant: it returns finding
-// lineage only when the producing intent has reached an immutable terminal
-// state. This keeps a source task's live worker topology private.
+// FindingIntentsTerminal returns finding lineage only for terminal producing intents.
 func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
-	rows, err := s.db.Query(`SELECT e.dst_id, e.src_id
-	FROM exploration_edges e
-	JOIN exploration_nodes finding ON finding.id=e.dst_id AND finding.exploration_id=e.exploration_id
-	JOIN exploration_nodes intent ON intent.id=e.src_id AND intent.exploration_id=e.exploration_id
-	WHERE e.exploration_id=$1 AND e.rel=$2 AND finding.kind='finding'
-	  AND intent.kind='intent' AND intent.state IN ('done','blocked','exhausted','stopped')`, s.expID, RelYields)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]int64{}
-	for rows.Next() {
-		var findingID, intentID int64
-		if err := rows.Scan(&findingID, &intentID); err != nil {
-			return nil, err
-		}
-		out[findingID] = intentID
-	}
-	return out, rows.Err()
+	return queryMap[int64, int64](s.db, `SELECT e.dst_id, e.src_id FROM exploration_edges e
+		JOIN exploration_nodes finding ON finding.id=e.dst_id AND finding.exploration_id=e.exploration_id
+		JOIN exploration_nodes intent ON intent.id=e.src_id AND intent.exploration_id=e.exploration_id
+		WHERE e.exploration_id=$1 AND e.rel=$2 AND finding.kind='finding'
+		  AND intent.kind='intent' AND intent.state IN ('done','blocked','exhausted','stopped')`, s.expID, RelYields)
 }
 
-// Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
+// Frontier returns open intents ordered by priority desc then id asc.
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state='open'
-ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanNodes(rows)
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='open' ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 }
 
-// HasActiveIntent reports whether this exploration has any intent still in play
-// (state open OR running). Used to decide whether to kick the FIRST planner round:
-// a seeded task's intent may already have been claimed (open→running) by a worker
-// before the check, so counting only 'open' (Frontier) races with worker claim and
-// wrongly kicks a redundant first round. Counting open+running is race-proof.
+// HasActiveIntent reports whether any intent is open or running.
 func (s *ExplorationStore) HasActiveIntent() (bool, error) {
-	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.expID).Scan(&exists)
-	return exists, err
+	return queryScalar[bool](s.db, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.expID)
 }
 
-// ActiveIntentCounts returns the number of open and running intents for this
-// exploration using the raw DB handle so quiet-mode checks never thrash caches.
+// ActiveIntentCounts returns open and running intent counts without touching caches.
 func (s *ExplorationStore) ActiveIntentCounts() (openCount, runningCount int, err error) {
-	err = s.db.DB.QueryRow(`SELECT
-COUNT(*) FILTER (WHERE state = 'open'),
-COUNT(*) FILTER (WHERE state = 'running')
-FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')`, s.expID).Scan(&openCount, &runningCount)
+	err = s.db.DB.QueryRow(`SELECT COUNT(*) FILTER (WHERE state = 'open'), COUNT(*) FILTER (WHERE state = 'running')
+		FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')`, s.expID).Scan(&openCount, &runningCount)
 	return openCount, runningCount, err
 }
 
-// HasOpenGoal reports whether this exploration still has any goal in state 'open'.
-// false ⇒ all goals are met/abandoned (or the task has no goals) ⇒ enter the
-// goalless (human-dispatched) branch: the planner stops, and whether the task
-// ends is instead decided by whether the frontier is drained. Both met and
-// abandoned count as "settled".
+// HasOpenGoal reports whether this exploration still has any open goal.
 func (s *ExplorationStore) HasOpenGoal() (bool, error) {
-	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exists)
-	return exists, err
+	return queryScalar[bool](s.db, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID)
 }
 
-// OpenGoalFingerprint returns a stable fingerprint of the open-goal set: the
-// sorted "id:updated_at" pairs joined by commas, "" when none. Planner
-// quiet-mode (#79) uses it to tell "the goal set changed since the last
-// planning round" apart from "nothing the plan depends on changed".
-// updated_at is mixed in so an in-place goal edit (NotifyGoalEdited) busts the
-// fingerprint — hashing ids alone would let a quiet skip drain a goal_edited
-// trigger without the planner ever seeing the change.
+// OpenGoalFingerprint returns sorted "id:updated_at_ns" pairs for open goals.
 func (s *ExplorationStore) OpenGoalFingerprint() (string, error) {
-	rows, err := s.db.Query(`SELECT id, updated_at FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='goal' AND state='open' ORDER BY id`, s.expID)
+	parts, err := querySlice(s.db, func(r rowScanner) (string, error) {
+		var id int64
+		var ts time.Time
+		if err := r.Scan(&id, &ts); err != nil {
+			return "", err
+		}
+		return strconv.FormatInt(id, 10) + ":" + strconv.FormatInt(ts.UnixNano(), 10), nil
+	}, `SELECT id, updated_at FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open' ORDER BY id`, s.expID)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id int64
-		var ts time.Time
-		if err := rows.Scan(&id, &ts); err != nil {
-			return "", err
-		}
-		ids = append(ids, strconv.FormatInt(id, 10)+":"+strconv.FormatInt(ts.UnixNano(), 10))
-	}
-	return strings.Join(ids, ","), rows.Err()
+	return strings.Join(parts, ","), nil
 }
 
-// ClaimIntent atomically moves an open intent to running. Returns true if claimed.
+// ClaimIntent atomically moves an open intent to running.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 	token, err := s.ClaimIntentToken(id, owner)
 	return token != "", err
 }
 
-// ClaimIntentToken is ClaimIntent returning the claim's unclaim token ("" when
-// the intent was not claimable). Every claim gets a fresh random token and
-// starts its lease (last_heartbeat_at) in the same statement; the claimer must
-// present the token to HeartbeatIntentClaim and to the SettleIntentClaim* writes.
+// ClaimIntentToken claims an open intent and returns its fresh unclaim token ("" if unavailable).
 func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, error) {
 	token, err := newUnclaimToken()
 	if err != nil {
 		return "", err
 	}
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
-	if err != nil {
+	n, err := execAffected(s.db, `UPDATE exploration_nodes SET state='running', owner=$1, unclaim_token=$4, last_heartbeat_at=now()
+		WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
+	if err != nil || n != 1 {
 		return "", err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return "", nil
 	}
 	return token, nil
 }
 
-// ClaimPausedIntentToken is the paused->running counterpart of ClaimIntentToken
-// (the human-message path, which never goes through 'open'). It applies the same
-// column updates as CompareAndSetIntentState(id, "paused", "running") and starts
-// a claim with a fresh token. Returns "" when the intent is no longer paused.
+// ClaimPausedIntentToken claims a paused intent and returns its fresh unclaim token.
 func (s *ExplorationStore) ClaimPausedIntentToken(id int64) (string, error) {
 	token, err := newUnclaimToken()
 	if err != nil {
 		return "", err
 	}
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL, unclaim_token=$3, last_heartbeat_at=now()
-WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.expID, token)
-	if err != nil {
+	n, err := execAffected(s.db, `UPDATE exploration_nodes
+		SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL, unclaim_token=$3, last_heartbeat_at=now()
+		WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.expID, token)
+	if err != nil || n != 1 {
 		return "", err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return "", nil
 	}
 	return token, nil
 }
 
-// ClaimNextIntentToken atomically claims the highest-priority open intent using
-// FOR UPDATE SKIP LOCKED so concurrent workers do not contend on the frontier.
+// ClaimNextIntentToken atomically claims the highest-priority open intent via SKIP LOCKED.
 func (s *ExplorationStore) ClaimNextIntentToken(owner string) (*Node, string, error) {
 	token, err := newUnclaimToken()
 	if err != nil {
 		return nil, "", err
 	}
-	// Use raw s.db.DB.QueryRow so empty frontier polls (sql.ErrNoRows) do not
-	// bump graphVer and thrash overviewCache across all tasks.
+	// Use raw s.db.DB so empty frontier polls do not bump graphVer.
 	n, err := scanNode(s.db.DB.QueryRow(`UPDATE exploration_nodes
-SET state='running', owner=$1, unclaim_token=$2, last_heartbeat_at=now()
-WHERE id = (
-	SELECT id FROM exploration_nodes
-	WHERE exploration_id=$3 AND kind='intent' AND state='open'
-	ORDER BY priority DESC, id ASC
-	FOR UPDATE SKIP LOCKED
-	LIMIT 1
-)
-RETURNING `+nodeCols, owner, token, s.expID))
+		SET state='running', owner=$1, unclaim_token=$2, last_heartbeat_at=now()
+		WHERE id = (
+			SELECT id FROM exploration_nodes
+			WHERE exploration_id=$3 AND kind='intent' AND state='open'
+			ORDER BY priority DESC, id ASC FOR UPDATE SKIP LOCKED LIMIT 1
+		) RETURNING `+nodeCols, owner, token, s.expID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
 	}
@@ -1470,48 +996,36 @@ RETURNING `+nodeCols, owner, token, s.expID))
 	return n, token, nil
 }
 
-// HeartbeatIntentClaim renews the lease of the claim identified by token. It
-// touches the row only while token is the running intent's current unclaim
-// token; otherwise it returns ErrIntentClaimLost and writes nothing.
+// HeartbeatIntentClaim renews the lease for token or returns ErrIntentClaimLost.
 func (s *ExplorationStore) HeartbeatIntentClaim(id int64, token string) error {
-	// Bypass s.db.Exec so routine lease heartbeats do not invalidate overviewCache
-	// (matching migration 0013_expnodes_updated_at_trigger.sql).
-	res, err := s.db.DB.Exec(`UPDATE exploration_nodes SET last_heartbeat_at=now()
-WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND unclaim_token=$3`, id, s.expID, token)
+	// Bypass s.db.Exec so routine heartbeats do not invalidate overviewCache.
+	n, err := execAffected(s.db.DB, `UPDATE exploration_nodes SET last_heartbeat_at=now()
+		WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND unclaim_token=$3`, id, s.expID, token)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	if n != 1 {
 		return fmt.Errorf("%w: heartbeat for intent %d rejected", ErrIntentClaimLost, id)
 	}
 	return nil
 }
 
-// SettleIntentClaim is the fenced write of a worker's intent result: it moves
-// the running intent to state and releases the claim, but only while token is
-// still the intent's current unclaim token. A worker whose claim was taken over
-// gets ErrIntentClaimLost and nothing is written. ErrIntentStateConflict means
-// the claim is still the caller's but the intent left 'running' concurrently.
+// SettleIntentClaim transitions a running intent under token fencing.
 func (s *ExplorationStore) SettleIntentClaim(id int64, token, state string) error {
-	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, unclaim_token=NULL
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, state, id, s.expID, token, terminal)
+		SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, unclaim_token=NULL
+		WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, state, id, s.expID, token, isTerminalIntentState(state))
 	return s.settleIntentClaimResult(id, token, res, err)
 }
 
-// SettleIntentClaimBlocked is the fenced counterpart of SetIntentBlockedReason:
-// it settles the running intent as blocked with reason under the same token
-// check as SettleIntentClaim.
+// SettleIntentClaimBlocked settles a running intent as blocked with reason under token fencing.
 func (s *ExplorationStore) SettleIntentClaimBlocked(id int64, token, reason string) error {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now(), unclaim_token=NULL
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, reason, id, s.expID, token)
+		SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now(), unclaim_token=NULL
+		WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, reason, id, s.expID, token)
 	return s.settleIntentClaimResult(id, token, res, err)
 }
 
-// settleIntentClaimResult turns a fenced settle that matched no row into the
-// explicit rejection: claim lost unless the token is still the current one.
 func (s *ExplorationStore) settleIntentClaimResult(id int64, token string, res sql.Result, err error) error {
 	if err != nil {
 		return err
@@ -1520,8 +1034,7 @@ func (s *ExplorationStore) settleIntentClaimResult(id int64, token string, res s
 		return nil
 	}
 	var current sql.NullString
-	err = s.db.QueryRow(`SELECT unclaim_token FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).Scan(&current)
-	if err != nil && err != sql.ErrNoRows {
+	if err := s.db.QueryRow(`SELECT unclaim_token FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).Scan(&current); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if current.Valid && current.String == token {
@@ -1530,72 +1043,31 @@ func (s *ExplorationStore) settleIntentClaimResult(id int64, token string, res s
 	return fmt.Errorf("%w: result write for intent %d rejected", ErrIntentClaimLost, id)
 }
 
-// Stats returns node counts grouped by kind (for dashboard).
+// Stats returns node counts grouped by kind.
 func (s *ExplorationStore) Stats() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var k string
-		var c int
-		if err := rows.Scan(&k, &c); err != nil {
-			return nil, err
-		}
-		out[k] = c
-	}
-	return out, rows.Err()
+	return queryMap[string, int](s.db, `SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
 }
 
-// QuickCounts returns active running intents, total goals, and met goals for
-// one exploration using a single SQL aggregation (avoiding full-row scans).
+// QuickCounts returns running intents, total goals, and met goals in one query.
 func (s *ExplorationStore) QuickCounts() (inFlightIntents, goalsTotal, goalsMet int, err error) {
-	rows, err := s.db.Query(
-		`SELECT kind, state, COUNT(*)
-		   FROM exploration_nodes
-		  WHERE exploration_id=$1 AND kind IN ('intent', 'goal')
-		  GROUP BY kind, state`, s.expID)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var kind, state string
-		var cnt int
-		if err := rows.Scan(&kind, &state, &cnt); err != nil {
-			return 0, 0, 0, err
-		}
-		switch kind {
-		case KindIntent:
-			if state == "running" {
-				inFlightIntents += cnt
-			}
-		case KindGoal:
-			goalsTotal += cnt
-			if state == "met" {
-				goalsMet += cnt
-			}
-		}
-	}
-	return inFlightIntents, goalsTotal, goalsMet, rows.Err()
+	err = s.db.QueryRow(`SELECT
+		COUNT(*) FILTER (WHERE kind='intent' AND state='running'),
+		COUNT(*) FILTER (WHERE kind='goal'),
+		COUNT(*) FILTER (WHERE kind='goal' AND state='met')
+		FROM exploration_nodes WHERE exploration_id=$1 AND kind IN ('intent','goal')`, s.expID).Scan(&inFlightIntents, &goalsTotal, &goalsMet)
+	return
 }
 
-// OverviewFingerprint returns a lightweight mutation stamp for this exploration's
-// graph (nodes + edges) so concurrent workers can safely reuse an overview snapshot.
+// OverviewFingerprint returns a lightweight mutation stamp for this exploration's graph.
 func (s *ExplorationStore) OverviewFingerprint() (string, error) {
 	if s == nil {
 		return "", nil
 	}
 	var maxID, nodeCnt, edgeCnt int64
 	var maxUpd sql.NullTime
-	err := s.db.QueryRow(`
-		SELECT COALESCE(MAX(id), 0), COUNT(*), MAX(updated_at),
-		       COALESCE((SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1), 0)
-		  FROM exploration_nodes
-		 WHERE exploration_id=$1`, s.expID).Scan(&maxID, &nodeCnt, &maxUpd, &edgeCnt)
-	if err != nil {
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(id), 0), COUNT(*), MAX(updated_at),
+		COALESCE((SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1), 0)
+		FROM exploration_nodes WHERE exploration_id=$1`, s.expID).Scan(&maxID, &nodeCnt, &maxUpd, &edgeCnt); err != nil {
 		return "", err
 	}
 	var updNs int64
@@ -1605,21 +1077,12 @@ func (s *ExplorationStore) OverviewFingerprint() (string, error) {
 	return fmt.Sprintf("%d:%d:%d:%d", maxID, nodeCnt, updNs, edgeCnt), nil
 }
 
-// --- activity (poll by global id cursor) ---
-
-// queryRower is the subset of *sql.DB and *sql.Tx that AppendActivity needs,
-// so a replay can insert the activity and delete the outbox row together.
-type queryRower interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
 // AppendActivity records one worker step and returns its id.
 func (s *ExplorationStore) AppendActivity(a Activity) (int64, error) {
 	return s.appendActivity(s.db, a)
 }
 
-// AppendActivitiesBatch persists multiple activities in a single multi-row
-// INSERT ... RETURNING id statement, preserving input order.
+// AppendActivitiesBatch persists multiple activities in a single multi-row INSERT.
 func (s *ExplorationStore) AppendActivitiesBatch(items []Activity) ([]int64, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -1645,27 +1108,13 @@ func (s *ExplorationStore) AppendActivitiesBatch(items []Activity) ([]int64, err
 		if len(metadata) == 0 {
 			metadata = json.RawMessage(`{}`)
 		}
-		args = append(args,
-			s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool),
+		args = append(args, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool),
 			utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
-			json.RawMessage(jsonbClean(metadata)), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg,
-		)
+			json.RawMessage(jsonbClean(metadata)), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg)
 	}
 	sb.WriteString(` RETURNING id`)
-	rows, err := s.db.Query(sb.String(), args...)
+	ids, err := queryScalars[int64](s.db, sb.String(), args...)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := make([]int64, 0, len(items))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if len(ids) != len(items) {
@@ -1681,161 +1130,105 @@ type TriggerBatchInfo struct {
 	FactIDs []int64
 }
 
-// BatchTriggerContext loads intent summaries, latest worker output texts, and
-// yielded fact IDs for a set of intent IDs in 3 batched queries instead of 3*N.
+// BatchTriggerContext loads intent summaries, latest worker outputs, and yielded fact IDs in 3 queries.
 func (s *ExplorationStore) BatchTriggerContext(intentIDs []int64) (map[int64]TriggerBatchInfo, error) {
 	out := make(map[int64]TriggerBatchInfo, len(intentIDs))
 	if s == nil || s.db == nil || len(intentIDs) == 0 {
 		return out, nil
 	}
-	// 1. Intent summaries from exploration_nodes
-	if rows, err := s.db.Query(`SELECT id, payload FROM exploration_nodes WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, intentIDs); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			var raw []byte
-			if rows.Scan(&id, &raw) == nil {
-				var p map[string]any
-				if json.Unmarshal(raw, &p) == nil {
-					if sm, ok := p["summary"].(string); ok && sm != "" {
-						info := out[id]
-						info.Summary = sm
-						out[id] = info
-					}
+	if summaries, err := queryMap[int64, []byte](s.db, `SELECT id, payload FROM exploration_nodes WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, intentIDs); err == nil {
+		for id, raw := range summaries {
+			var p map[string]any
+			if json.Unmarshal(raw, &p) == nil {
+				if sm, ok := p["summary"].(string); ok && sm != "" {
+					info := out[id]
+					info.Summary = sm
+					out[id] = info
 				}
 			}
 		}
 	}
-	// 2. Latest worker output text (result preferred over text)
-	if rows, err := s.db.Query(`SELECT DISTINCT ON (node_id) node_id, COALESCE(NULLIF(detail,''), summary)
-		FROM activity
-		WHERE exploration_id=$1 AND node_id = ANY($2::bigint[]) AND kind IN ('result','text')
+	if outputs, err := queryMap[int64, sql.NullString](s.db, `SELECT DISTINCT ON (node_id) node_id, COALESCE(NULLIF(detail,''), summary)
+		FROM activity WHERE exploration_id=$1 AND node_id = ANY($2::bigint[]) AND kind IN ('result','text')
 		ORDER BY node_id, (kind='result') DESC, id DESC`, s.expID, intentIDs); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			var txt sql.NullString
-			if rows.Scan(&id, &txt) == nil && txt.Valid {
+		for id, txt := range outputs {
+			if txt.Valid {
 				info := out[id]
 				info.Output = txt.String
 				out[id] = info
 			}
 		}
 	}
-	// 3. Yielded fact IDs
-	if rows, err := s.db.Query(`SELECT e.src_id, n.id
-		FROM exploration_edges e
+	if pairs, err := querySlice(s.db, func(r rowScanner) ([2]int64, error) {
+		var p [2]int64
+		return p, r.Scan(&p[0], &p[1])
+	}, `SELECT e.src_id, n.id FROM exploration_edges e
 		JOIN exploration_nodes n ON n.id=e.dst_id AND n.exploration_id=e.exploration_id
 		WHERE e.exploration_id=$1 AND e.src_id = ANY($2::bigint[]) AND e.rel=$3 AND n.kind=$4
 		ORDER BY e.src_id, n.id`, s.expID, intentIDs, RelYields, KindFact); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var srcID, factID int64
-			if rows.Scan(&srcID, &factID) == nil {
-				info := out[srcID]
-				info.FactIDs = append(info.FactIDs, factID)
-				out[srcID] = info
-			}
+		for _, p := range pairs {
+			info := out[p[0]]
+			info.FactIDs = append(info.FactIDs, p[1])
+			out[p[0]] = info
 		}
 	}
 	return out, nil
 }
 
-func (s *ExplorationStore) appendActivity(q queryRower, a Activity) (int64, error) {
+func (s *ExplorationStore) appendActivity(q rowQueryer, a Activity) (int64, error) {
 	metadata := a.Metadata
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
-	var id int64
-	err := q.QueryRow(`
-INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14,$15)
-RETURNING id`, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
-		json.RawMessage(jsonbClean(metadata)), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg).Scan(&id)
-	return id, err
+	return queryScalar[int64](q, `INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg)
+		VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14,$15) RETURNING id`,
+		s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
+		json.RawMessage(jsonbClean(metadata)), a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg)
 }
 
-// ExplorationDiag probes, at the moment of an activity FK violation (23503), why the
-// parent row is unreachable. It reports whether the exploration row still exists, how
-// many task rows reference it (a live task should keep exactly 1 — and RESTRICT on
-// tasks.exploration_id means the exploration CANNOT be deleted while that row lives),
-// and the current MAX(explorations.id). Together these tell apart the failure modes:
-//   - expExists=false, taskRefs=0 → the whole row set is gone (DB reset / wrong DB).
-//   - expExists=false, taskRefs=1 → impossible under RESTRICT; would mean a broken FK.
-//   - expExists=true              → the write's expID is NOT this exploration (stale/
-//     wrong id in the in-memory store); compare against Store.ID().
+// ExplorationDiag probes exploration existence, referencing task count, and max exploration id.
 func (d *DB) ExplorationDiag(expID int64) (expExists bool, taskRefs int, maxExpID int64, err error) {
-	err = d.QueryRow(`SELECT
-		EXISTS(SELECT 1 FROM explorations WHERE id=$1),
-		(SELECT COUNT(*) FROM tasks WHERE exploration_id=$1),
-		COALESCE((SELECT MAX(id) FROM explorations),0)`, expID).Scan(&expExists, &taskRefs, &maxExpID)
+	err = d.QueryRow(`SELECT EXISTS(SELECT 1 FROM explorations WHERE id=$1), (SELECT COUNT(*) FROM tasks WHERE exploration_id=$1), COALESCE((SELECT MAX(id) FROM explorations),0)`, expID).Scan(&expExists, &taskRefs, &maxExpID)
 	return
 }
 
-// TokenTotal sums token usage across ALL workers for this exploration (whole-task
-// total). Same source as TokenStatsByWorker (kind='result' rows), just ungrouped.
+// TokenTotal sums token usage across all workers for this exploration.
 func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 	var u TokenUsage
-	err := s.db.QueryRow(`SELECT
-		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'`, s.expID).
-		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
+		FROM activity WHERE exploration_id=$1 AND kind='result'`, s.expID).Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
 	return u, err
 }
 
-// TokenTotalsAll returns the whole-task token total for every exploration in one
-// query (exploration_id → total), so the task list can show per-task consumption
-// without a query per row.
+// TokenTotalsAll returns whole-task token totals per exploration.
 func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
-	rows, err := d.Query(`SELECT exploration_id,
-		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE kind='result' GROUP BY exploration_id`)
+	type row struct {
+		eid int64
+		u   TokenUsage
+	}
+	items, err := querySlice(d, func(r rowScanner) (row, error) {
+		var it row
+		return it, r.Scan(&it.eid, &it.u.InputTokens, &it.u.OutputTokens, &it.u.CacheReadTokens, &it.u.CacheWriteTokens)
+	}, `SELECT exploration_id, COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0) FROM activity WHERE kind='result' GROUP BY exploration_id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64]TokenUsage{}
-	for rows.Next() {
-		var eid int64
-		var u TokenUsage
-		if err := rows.Scan(&eid, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out[eid] = u
+	out := make(map[int64]TokenUsage, len(items))
+	for _, it := range items {
+		out[it.eid] = it.u
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// LastActivityAll returns the unix time of the most recent activity per
-// exploration (exploration_id → max created_at epoch), one query for all tasks.
-// Persisted (unlike Engine.LastActivity's in-memory map), so it survives restarts
-// and gives terminal-state tasks a stable "ran until" time for computing run
-// duration.
+// LastActivityAll returns the latest activity unix epoch per exploration.
 func (d *DB) LastActivityAll() (map[int64]int64, error) {
-	rows, err := d.Query(`SELECT exploration_id, EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity GROUP BY exploration_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]int64{}
-	for rows.Next() {
-		var eid, ts int64
-		if err := rows.Scan(&eid, &ts); err != nil {
-			return nil, err
-		}
-		out[eid] = ts
-	}
-	return out, rows.Err()
+	return queryMap[int64, int64](d, `SELECT exploration_id, EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity GROUP BY exploration_id`)
 }
 
 // GoalCounts is the goal summary for one exploration.
 type GoalCounts struct{ Total, Met int }
 
-// FindingSeverityCounts breaks a task's findings down by severity for the task
-// list (records outside the severity whitelist or with an empty severity are
-// not counted in any bucket).
+// FindingSeverityCounts breaks a task's findings down by severity.
 type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
 
 // TaskListMetrics contains the aggregates rendered in task lists.
@@ -1843,110 +1236,74 @@ type TaskListMetrics struct {
 	Tokens         TokenUsage
 	LastActivity   int64
 	Goals          GoalCounts
-	RunningIntents int                   // number of rows with kind='intent' and state='running', i.e. the number of running Workers
-	Findings       FindingSeverityCounts // this task's vulnerability count in the findings table (bucketed by severity)
+	RunningIntents int
+	Findings       FindingSeverityCounts
 }
 
-// taskListMetricsQuery is the select shared by TaskListMetricsAll and
-// TaskListMetrics; each appends its own WHERE on task. The lateral lookups use
-// the per-exploration indexes instead of grouping the complete activity history
-// on every poll. latest_activity orders by the column activity.created_at, so
-// idx_act_latest (exploration_id, created_at DESC) serves the LIMIT 1; ordering
-// by the output alias would sort every activity row of the task.
 const taskListMetricsQuery = `
 		SELECT task.exploration_id,
-		       COALESCE(token_metrics.input_tokens,0),
-		       COALESCE(token_metrics.output_tokens,0),
-		       COALESCE(token_metrics.cache_read_tokens,0),
-		       COALESCE(token_metrics.cache_write_tokens,0),
+		       COALESCE(token_metrics.input_tokens,0), COALESCE(token_metrics.output_tokens,0),
+		       COALESCE(token_metrics.cache_read_tokens,0), COALESCE(token_metrics.cache_write_tokens,0),
 		       COALESCE(latest_activity.created_at,0),
-		       COALESCE(goal_metrics.total,0),
-		       COALESCE(goal_metrics.met,0),
+		       COALESCE(goal_metrics.total,0), COALESCE(goal_metrics.met,0),
 		       COALESCE(intent_metrics.running,0),
-		       COALESCE(finding_metrics.critical,0),
-		       COALESCE(finding_metrics.high,0),
-		       COALESCE(finding_metrics.medium,0),
-		       COALESCE(finding_metrics.low,0)
+		       COALESCE(finding_metrics.critical,0), COALESCE(finding_metrics.high,0),
+		       COALESCE(finding_metrics.medium,0), COALESCE(finding_metrics.low,0)
 		FROM tasks task
 		LEFT JOIN LATERAL (
-			SELECT SUM(input_tokens) AS input_tokens,
-			       SUM(output_tokens) AS output_tokens,
-			       SUM(cache_read_tokens) AS cache_read_tokens,
-			       SUM(cache_write_tokens) AS cache_write_tokens
-			FROM activity
-			WHERE exploration_id=task.exploration_id AND kind='result'
+			SELECT SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+			       SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens
+			FROM activity WHERE exploration_id=task.exploration_id AND kind='result'
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
 			SELECT EXTRACT(EPOCH FROM activity.created_at)::bigint AS created_at
-			FROM activity
-			WHERE activity.exploration_id=task.exploration_id
-			ORDER BY activity.created_at DESC
-			LIMIT 1
+			FROM activity WHERE activity.exploration_id=task.exploration_id
+			ORDER BY activity.created_at DESC LIMIT 1
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS total,
-			       COUNT(*) FILTER (WHERE state='met') AS met
-			FROM exploration_nodes
-			WHERE exploration_id=task.exploration_id AND kind='goal'
+			SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE state='met') AS met
+			FROM exploration_nodes WHERE exploration_id=task.exploration_id AND kind='goal'
 		) goal_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS running
-			FROM exploration_nodes
+			SELECT COUNT(*) AS running FROM exploration_nodes
 			WHERE exploration_id=task.exploration_id AND kind='intent' AND state='running'
 		) intent_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) FILTER (WHERE severity='critical') AS critical,
-			       COUNT(*) FILTER (WHERE severity='high')     AS high,
-			       COUNT(*) FILTER (WHERE severity='medium')   AS medium,
-			       COUNT(*) FILTER (WHERE severity='low')      AS low
-			FROM findings
-			WHERE task_id=task.id
+			SELECT COUNT(*) FILTER (WHERE severity='critical') AS critical, COUNT(*) FILTER (WHERE severity='high') AS high,
+			       COUNT(*) FILTER (WHERE severity='medium') AS medium, COUNT(*) FILTER (WHERE severity='low') AS low
+			FROM findings WHERE task_id=task.id
 		) finding_metrics ON true
 		WHERE task.deleted_at IS NULL`
 
-// scanTaskListMetrics reads one row of taskListMetricsQuery.
-func scanTaskListMetrics(row interface{ Scan(...any) error }) (int64, TaskListMetrics, error) {
+func scanTaskListMetrics(row rowScanner) (int64, TaskListMetrics, error) {
 	var explorationID int64
-	var metrics TaskListMetrics
-	err := row.Scan(
-		&explorationID,
-		&metrics.Tokens.InputTokens,
-		&metrics.Tokens.OutputTokens,
-		&metrics.Tokens.CacheReadTokens,
-		&metrics.Tokens.CacheWriteTokens,
-		&metrics.LastActivity,
-		&metrics.Goals.Total,
-		&metrics.Goals.Met,
-		&metrics.RunningIntents,
-		&metrics.Findings.Critical,
-		&metrics.Findings.High,
-		&metrics.Findings.Medium,
-		&metrics.Findings.Low,
-	)
-	return explorationID, metrics, err
+	var m TaskListMetrics
+	err := row.Scan(&explorationID, &m.Tokens.InputTokens, &m.Tokens.OutputTokens, &m.Tokens.CacheReadTokens, &m.Tokens.CacheWriteTokens,
+		&m.LastActivity, &m.Goals.Total, &m.Goals.Met, &m.RunningIntents, &m.Findings.Critical, &m.Findings.High, &m.Findings.Medium, &m.Findings.Low)
+	return explorationID, m, err
 }
 
 // TaskListMetricsAll returns list aggregates for every live task in one query.
 func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
-	rows, err := d.Query(taskListMetricsQuery)
+	type row struct {
+		eid int64
+		m   TaskListMetrics
+	}
+	items, err := querySlice(d, func(r rowScanner) (row, error) {
+		eid, m, err := scanTaskListMetrics(r)
+		return row{eid, m}, err
+	}, taskListMetricsQuery)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64]TaskListMetrics{}
-	for rows.Next() {
-		explorationID, metrics, err := scanTaskListMetrics(rows)
-		if err != nil {
-			return nil, err
-		}
-		out[explorationID] = metrics
+	out := make(map[int64]TaskListMetrics, len(items))
+	for _, it := range items {
+		out[it.eid] = it.m
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// TaskListMetrics returns the same aggregates for the one live task of
-// exploration expID, with the same laterals as TaskListMetricsAll. A missing or
-// deleted task gives zero metrics, as a missing key of TaskListMetricsAll does.
+// TaskListMetrics returns list aggregates for the live task of expID.
 func (d *DB) TaskListMetrics(expID int64) (TaskListMetrics, error) {
 	_, metrics, err := scanTaskListMetrics(d.QueryRow(taskListMetricsQuery+` AND task.exploration_id=$1`, expID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1955,181 +1312,150 @@ func (d *DB) TaskListMetrics(expID int64) (TaskListMetrics, error) {
 	return metrics, err
 }
 
-// GoalCountsAll returns goal totals (total / met) per exploration id, one query
-// for all tasks — used by listTasks so the task list shows progress for every task.
+// GoalCountsAll returns goal totals per exploration id.
 func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
-	rows, err := d.Query(`
-		SELECT exploration_id,
-		       COUNT(*) AS total,
-		       COUNT(*) FILTER (WHERE state = 'met') AS met
-		FROM exploration_nodes
-		WHERE kind = 'goal'
-		GROUP BY exploration_id`)
+	type row struct {
+		eid int64
+		gc  GoalCounts
+	}
+	items, err := querySlice(d, func(r rowScanner) (row, error) {
+		var it row
+		return it, r.Scan(&it.eid, &it.gc.Total, &it.gc.Met)
+	}, `SELECT exploration_id, COUNT(*) AS total, COUNT(*) FILTER (WHERE state = 'met') AS met FROM exploration_nodes WHERE kind = 'goal' GROUP BY exploration_id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64]GoalCounts{}
-	for rows.Next() {
-		var eid int64
-		var gc GoalCounts
-		if err := rows.Scan(&eid, &gc.Total, &gc.Met); err != nil {
-			return nil, err
-		}
-		out[eid] = gc
+	out := make(map[int64]GoalCounts, len(items))
+	for _, it := range items {
+		out[it.eid] = it.gc
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// TokenStatsByWorker sums token usage per worker for this exploration (from the
-// kind='result' records that carry usage). Used by the per-agent token display.
+// TokenStatsByWorker sums token usage per worker for this exploration.
 func (s *ExplorationStore) TokenStatsByWorker() ([]TokenUsage, error) {
-	rows, err := s.db.Query(`SELECT COALESCE(worker,''),
-		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE exploration_id=$1 AND kind='result'
-	GROUP BY worker ORDER BY worker`, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TokenUsage{}
-	for rows.Next() {
+	out, err := querySlice(s.db, func(r rowScanner) (TokenUsage, error) {
 		var u TokenUsage
-		if err := rows.Scan(&u.Worker, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, u)
-	}
-	return out, rows.Err()
+		return u, r.Scan(&u.Worker, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
+	}, `SELECT COALESCE(worker,''), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
+		FROM activity WHERE exploration_id=$1 AND kind='result' GROUP BY worker ORDER BY worker`, s.expID)
+	return nonNil(out), err
 }
 
-// TokenStatsBySession aggregates every persisted completed run, independent of
-// activity-history pagination. Main/planner use fixed keys; Worker executions use
-// their intent node id, even when a different work#N process handled a retry.
+// TokenStatsBySession aggregates persisted completed runs per UI session key.
 func (s *ExplorationStore) TokenStatsBySession() ([]SessionTokenUsage, error) {
-	rows, err := s.db.Query(`SELECT
-		CASE
+	out, err := querySlice(s.db, func(r rowScanner) (SessionTokenUsage, error) {
+		var u SessionTokenUsage
+		return u, r.Scan(&u.Session, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
+	}, `SELECT CASE
 			WHEN COALESCE(a.worker,'')='mainagent' THEN 'main:' || COALESCE(a.main_seg,0)::text
 			WHEN COALESCE(a.worker,'')='planner' THEN 'plan'
 			WHEN n.id IS NOT NULL THEN 'intent:' || n.id::text
 			ELSE ''
 		END AS session_key,
-		COALESCE(SUM(a.input_tokens),0), COALESCE(SUM(a.output_tokens),0),
-		COALESCE(SUM(a.cache_read_tokens),0), COALESCE(SUM(a.cache_write_tokens),0)
-	FROM activity a
-	LEFT JOIN exploration_nodes n
-	  ON n.id=a.node_id AND n.exploration_id=a.exploration_id AND n.kind='intent'
-	WHERE a.exploration_id=$1 AND a.kind='result'
-	  AND (COALESCE(a.worker,'') IN ('mainagent','planner') OR n.id IS NOT NULL)
-	GROUP BY session_key
-	ORDER BY session_key`, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []SessionTokenUsage{}
-	for rows.Next() {
-		var u SessionTokenUsage
-		if err := rows.Scan(&u.Session, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, u)
-	}
-	return out, rows.Err()
+		COALESCE(SUM(a.input_tokens),0), COALESCE(SUM(a.output_tokens),0), COALESCE(SUM(a.cache_read_tokens),0), COALESCE(SUM(a.cache_write_tokens),0)
+		FROM activity a LEFT JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id AND n.kind='intent'
+		WHERE a.exploration_id=$1 AND a.kind='result' AND (COALESCE(a.worker,'') IN ('mainagent','planner') OR n.id IS NOT NULL)
+		GROUP BY session_key ORDER BY session_key`, s.expID)
+	return nonNil(out), err
 }
 
-// ActivityList returns steps after sinceID (exclusive), optionally filtered by node.
-// Returns items and the new cursor (max id seen).
+const (
+	activityFullCols     = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), metadata, created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg`
+	activityTerminalCols = `a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), COALESCE(a.tool_use_id,''), a.is_error, COALESCE(a.summary,''), a.created_at, a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens`
+	traceCols            = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,'')`
+	traceAliasCols       = `a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')`
+)
+
+func scanActivityFull(r rowScanner) (Activity, error) {
+	var a Activity
+	err := r.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.Metadata, &a.CreatedAt,
+		&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg)
+	return a, err
+}
+
+func scanActivityTerminal(r rowScanner) (Activity, error) {
+	var a Activity
+	err := r.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.CreatedAt,
+		&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens)
+	return a, err
+}
+
+func scanActivityTrace(r rowScanner) (Activity, error) {
+	var a Activity
+	return a, r.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary)
+}
+
+func scanActivityDetail(r rowScanner) (Activity, error) {
+	var a Activity
+	return a, r.Scan(&a.ID, &a.NodeID, &a.Kind, &a.Tool, &a.IsError, &a.Detail)
+}
+
+func activityCursor(items []Activity, sinceID int64) int64 {
+	cursor := sinceID
+	for _, a := range items {
+		if a.ID > cursor {
+			cursor = a.ID
+		}
+	}
+	return cursor
+}
+
+func reverseActivityPage(desc []Activity, limit int) ([]Activity, bool) {
+	hasMore := len(desc) > limit
+	if hasMore {
+		desc = desc[:limit]
+	}
+	out := make([]Activity, len(desc))
+	for i, a := range desc {
+		out[len(desc)-1-i] = a
+	}
+	return out, hasMore
+}
+
+// ActivityList returns steps after sinceID, optionally filtered by nodeID.
 func (s *ExplorationStore) ActivityList(nodeID *int64, sinceID int64, limit int) ([]Activity, int64, error) {
 	if limit <= 0 {
 		limit = 300
 	}
-	var rows *sql.Rows
-	var err error
-	const cols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), metadata, created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg`
+	var (
+		out []Activity
+		err error
+	)
 	if nodeID != nil {
-		rows, err = s.db.Query(`SELECT `+cols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND id>$3 ORDER BY id LIMIT $4`, s.expID, *nodeID, sinceID, limit)
+		out, err = querySlice(s.db, scanActivityFull, `SELECT `+activityFullCols+` FROM activity WHERE exploration_id=$1 AND node_id=$2 AND id>$3 ORDER BY id LIMIT $4`, s.expID, *nodeID, sinceID, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+cols+`
-FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, sinceID, limit)
+		out, err = querySlice(s.db, scanActivityFull, `SELECT `+activityFullCols+` FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, sinceID, limit)
 	}
 	if err != nil {
 		return nil, sinceID, err
 	}
-	defer rows.Close()
-	out := []Activity{}
-	cursor := sinceID
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.Metadata, &a.CreatedAt,
-			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg); err != nil {
-			return nil, sinceID, err
-		}
-		if a.ID > cursor {
-			cursor = a.ID
-		}
-		out = append(out, a)
-	}
-	return out, cursor, rows.Err()
+	return nonNil(out), activityCursor(out, sinceID), nil
 }
 
-// ActivityListForTerminalIntent is the inherited, incremental-read boundary.
-// The intent state check and activity read happen in one statement so a source
-// intent reopened between API-level checks cannot expose its new in-flight trace.
-// Model reasoning and accounting rows are never inherited.
+// ActivityListForTerminalIntent returns inherited activity rows only while the intent is terminal.
 func (s *ExplorationStore) ActivityListForTerminalIntent(nodeID, sinceID int64, limit int) ([]Activity, int64, error) {
 	if limit <= 0 {
 		limit = 300
 	}
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''),
-		COALESCE(a.tool,''), COALESCE(a.tool_use_id,''), a.is_error, COALESCE(a.summary,''),
-		a.created_at, a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND a.node_id=$2 AND a.id>$3
-	  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	ORDER BY a.id LIMIT $4`, s.expID, nodeID, sinceID, limit)
+	out, err := querySlice(s.db, scanActivityTerminal, `SELECT `+activityTerminalCols+`
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND a.node_id=$2 AND a.id>$3
+		  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped') AND a.kind NOT IN ('thinking','usage')
+		ORDER BY a.id LIMIT $4`, s.expID, nodeID, sinceID, limit)
 	if err != nil {
 		return nil, sinceID, err
 	}
-	defer rows.Close()
-	out := []Activity{}
-	cursor := sinceID
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.CreatedAt,
-			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens); err != nil {
-			return nil, sinceID, err
-		}
-		if a.ID > cursor {
-			cursor = a.ID
-		}
-		out = append(out, a)
-	}
-	return out, cursor, rows.Err()
+	return nonNil(out), activityCursor(out, sinceID), nil
 }
 
-// ActivitySessionFilter selects one UI "session" within a task's activity stream.
-// Exactly one field is meaningful:
-//   - Main == true  → the main-agent session (worker="mainagent") for one segment
-//     (MainSeg; nil/0 = the original segment, which also matches legacy NULL rows).
-//   - Worker != ""  → filter by worker name (Plan = "planner").
-//     The Goal Agent's round-0 decomposition is also persisted with
-//     worker="planner", so the Plan session fully covers Goal+Planner.
-//   - NodeID != nil → a Worker session, filtered by node_id (= intent id).
-//   - System == true → task-level system/audit events (worker="system" or
-//     kind IN ("llm_switch", "llm_failover")).
-//
-// A zero value (all empty) matches the whole task (no session filter).
+// ActivitySessionFilter selects one UI session within a task's activity stream.
 type ActivitySessionFilter struct {
 	Worker  string
 	NodeID  *int64
-	Main    bool // main-agent session
-	MainSeg *int // segment for the main session (nil == current, resolved by caller; 0 == original)
-	System  bool // task-level system/audit events
+	Main    bool
+	MainSeg *int
+	System  bool
 }
 
 func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
@@ -2141,7 +1467,7 @@ func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
 		if f.MainSeg != nil {
 			seg = *f.MainSeg
 		}
-		if seg == 0 { // original segment also owns legacy rows with NULL main_seg
+		if seg == 0 {
 			return " AND worker='mainagent' AND COALESCE(main_seg,0)=0", nil
 		}
 		return fmt.Sprintf(" AND worker='mainagent' AND main_seg=$%d", argStart), []any{seg}
@@ -2154,347 +1480,187 @@ func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
 	}
 }
 
-// ActivityPage returns one page for reverse (newest-first) pagination of a session:
-// up to `limit` steps ending before id `before` (exclusive; before<=0 = the latest
-// page), returned in ASCENDING id order for direct display. hasMore reports whether
-// still-older steps exist before the returned window (so the client can stop loading
-// on scroll-up). Summary-only columns — detail is lazy-loaded via ActivityDetail.
+// ActivityPage returns one reverse-paginated page in ascending id order.
 func (s *ExplorationStore) ActivityPage(f ActivitySessionFilter, before int64, limit int) ([]Activity, bool, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	const cols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), metadata, created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg`
 	args := []any{s.expID}
 	cond, cargs := f.cond(len(args) + 1)
 	args = append(args, cargs...)
 	beforeArg := len(args) + 1
-	args = append(args, before)
-	limitArg := len(args) + 1
-	args = append(args, limit+1) // one extra row to detect older history
-	q := fmt.Sprintf(`SELECT `+cols+`
-FROM activity WHERE exploration_id=$1%s AND ($%d <= 0 OR id < $%d)
-ORDER BY id DESC LIMIT $%d`, cond, beforeArg, beforeArg, limitArg)
-	rows, err := s.db.Query(q, args...)
+	args = append(args, before, limit+1)
+	q := fmt.Sprintf(`SELECT `+activityFullCols+` FROM activity WHERE exploration_id=$1%s AND ($%d <= 0 OR id < $%d) ORDER BY id DESC LIMIT $%d`, cond, beforeArg, beforeArg, beforeArg+1)
+	desc, err := querySlice(s.db, scanActivityFull, q, args...)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-	desc := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.Metadata, &a.CreatedAt,
-			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg); err != nil {
-			return nil, false, err
-		}
-		desc = append(desc, a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(desc) > limit
-	if hasMore {
-		desc = desc[:limit]
-	}
-	// reverse the newest-first window into ascending id order for display.
-	out := make([]Activity, len(desc))
-	for i, a := range desc {
-		out[len(desc)-1-i] = a
-	}
+	out, hasMore := reverseActivityPage(desc, limit)
 	return out, hasMore, nil
 }
 
-// ActivityPageForTerminalIntent is the inherited session-history boundary. It
-// combines ownership, terminal-state and row-kind checks in one query, closing
-// the race where a previously completed source intent is reopened before paging.
+// ActivityPageForTerminalIntent returns reverse-paginated inherited activity for a terminal intent.
 func (s *ExplorationStore) ActivityPageForTerminalIntent(nodeID, before int64, limit int) ([]Activity, bool, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''),
-		COALESCE(a.tool,''), COALESCE(a.tool_use_id,''), a.is_error, COALESCE(a.summary,''),
-		a.created_at, a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND a.node_id=$2
-	  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	  AND ($3 <= 0 OR a.id < $3)
-	ORDER BY a.id DESC LIMIT $4`, s.expID, nodeID, before, limit+1)
+	desc, err := querySlice(s.db, scanActivityTerminal, `SELECT `+activityTerminalCols+`
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND a.node_id=$2
+		  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
+		  AND a.kind NOT IN ('thinking','usage') AND ($3 <= 0 OR a.id < $3)
+		ORDER BY a.id DESC LIMIT $4`, s.expID, nodeID, before, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-	desc := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.CreatedAt,
-			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens); err != nil {
-			return nil, false, err
-		}
-		desc = append(desc, a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(desc) > limit
-	if hasMore {
-		desc = desc[:limit]
-	}
-	out := make([]Activity, len(desc))
-	for i, a := range desc {
-		out[len(desc)-1-i] = a
-	}
+	out, hasMore := reverseActivityPage(desc, limit)
 	return out, hasMore, nil
 }
 
-// ActivityMaxID returns the task's current maximum activity id (0 when empty). It is
-// the task-level snapshot cursor handed to the SSE stream so history (id<=cursor) and
-// the live tail (id>cursor) meet with no gap — deliberately task-level, not per
-// session, since one SSE covers the whole task.
+// ActivityMaxID returns the task's current maximum activity id (0 when empty).
 func (s *ExplorationStore) ActivityMaxID() (int64, error) {
-	var max sql.NullInt64
-	err := s.db.QueryRow(`SELECT MAX(id) FROM activity WHERE exploration_id=$1`, s.expID).Scan(&max)
-	if err != nil {
-		return 0, err
-	}
-	return max.Int64, nil
+	max, err := queryScalar[sql.NullInt64](s.db, `SELECT MAX(id) FROM activity WHERE exploration_id=$1`, s.expID)
+	return max.Int64, err
 }
 
-// MainSession is one resettable main-agent conversation segment of a task. Segment 0
-// is the original session (implicit, never stored); further segments are created by
-// "New conversation" to start the main agent on a clean transcript while the
-// task's graph, assets and goal stay shared.
+// MainSession is one resettable main-agent conversation segment of a task.
 type MainSession struct {
 	Seq       int       `json:"seq"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// CurrentMainSeg returns the highest main-session segment (0 when none created yet).
+// CurrentMainSeg returns the highest main-session segment (0 when none created).
 func (s *ExplorationStore) CurrentMainSeg() (int, error) {
-	var seg int
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM main_sessions WHERE exploration_id=$1`, s.expID).Scan(&seg)
-	return seg, err
+	return queryScalar[int](s.db, `SELECT COALESCE(MAX(seq),0) FROM main_sessions WHERE exploration_id=$1`, s.expID)
 }
 
-// ListMainSessions returns every main-session segment newest-first, always including
-// the implicit original segment 0. Segment 0 carries no stored timestamp.
+// ListMainSessions returns main-session segments newest-first, including implicit segment 0.
 func (s *ExplorationStore) ListMainSessions() ([]MainSession, error) {
-	rows, err := s.db.Query(`SELECT seq, created_at FROM main_sessions WHERE exploration_id=$1 ORDER BY seq DESC`, s.expID)
+	out, err := querySlice(s.db, func(r rowScanner) (MainSession, error) {
+		var m MainSession
+		return m, r.Scan(&m.Seq, &m.CreatedAt)
+	}, `SELECT seq, created_at FROM main_sessions WHERE exploration_id=$1 ORDER BY seq DESC`, s.expID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []MainSession{}
-	for rows.Next() {
-		var m MainSession
-		if err := rows.Scan(&m.Seq, &m.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	out = append(out, MainSession{Seq: 0}) // implicit original session (oldest)
-	return out, nil
+	return append(nonNil(out), MainSession{Seq: 0}), nil
 }
 
-// NewMainSession creates the next main-session segment (seq = current+1) and returns
-// it. It touches only main_sessions — the task's exploration graph/assets/goal are
-// untouched, so the new session starts with a clean transcript over the same task.
+// NewMainSession creates and returns the next main-session segment.
 func (s *ExplorationStore) NewMainSession() (MainSession, error) {
 	var m MainSession
-	err := s.db.QueryRow(`
-INSERT INTO main_sessions(exploration_id, seq)
-VALUES ($1, COALESCE((SELECT MAX(seq) FROM main_sessions WHERE exploration_id=$1),0)+1)
-RETURNING seq, created_at`, s.expID).Scan(&m.Seq, &m.CreatedAt)
+	err := s.db.QueryRow(`INSERT INTO main_sessions(exploration_id, seq)
+		VALUES ($1, COALESCE((SELECT MAX(seq) FROM main_sessions WHERE exploration_id=$1),0)+1)
+		RETURNING seq, created_at`, s.expID).Scan(&m.Seq, &m.CreatedAt)
 	return m, err
 }
 
 // ActivityDetail lazily returns the full detail blob for one step.
 func (s *ExplorationStore) ActivityDetail(id int64) (string, error) {
-	var d sql.NullString
-	err := s.db.QueryRow(`SELECT detail FROM activity WHERE id=$1 AND exploration_id=$2`, id, s.expID).Scan(&d)
+	d, err := queryScalar[sql.NullString](s.db, `SELECT detail FROM activity WHERE id=$1 AND exploration_id=$2`, id, s.expID)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
 	return d.String, err
 }
 
-// scanTrace reads the summary-only column set shared by the worker-trace tools
-// (ActivityTrace / ActivityTraceSearch). Detail is never selected here — it is
-// pulled separately, on demand, via ActivityByIDs.
-func scanTrace(rows *sql.Rows) ([]Activity, error) {
-	out := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.IsError, &a.Summary); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-const traceCols = `id, node_id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(summary,'')`
-
-// ActivityTrace lists one work's steps (by intent/node id) for the trace tools:
-// summaries only (detail is lazy — fetch via ActivityByIDs). thinking/usage rows
-// are dropped so the caller sees the work's actions + observations, not the
-// model's internal reasoning or token-accounting noise.
+// ActivityTrace lists one work's summary steps (excluding thinking/usage).
 func (s *ExplorationStore) ActivityTrace(nodeID int64, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	out, err := querySlice(s.db, scanActivityTrace, `SELECT `+traceCols+` FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage') ORDER BY id LIMIT $3`, s.expID, nodeID, limit)
+	return nonNil(out), err
 }
 
-// ActivityTraceForTerminalIntent returns one inherited work trace only while its
-// source intent is still terminal at query time.
+// ActivityTraceForTerminalIntent returns one inherited work trace only while terminal.
 func (s *ExplorationStore) ActivityTraceForTerminalIntent(nodeID int64, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
-	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	ORDER BY a.id LIMIT $3`, s.expID, nodeID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	out, err := querySlice(s.db, scanActivityTrace, `SELECT `+traceAliasCols+`
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
+		  AND n.state IN ('done','blocked','exhausted','stopped') AND a.kind NOT IN ('thinking','usage')
+		ORDER BY a.id LIMIT $3`, s.expID, nodeID, limit)
+	return nonNil(out), err
 }
 
-// WorkerOutputText returns the latest 'result' (preferred) or 'text' activity
-// text for one intent — detail when present, summary as fallback. One indexed
-// query; "" when the intent produced no output row yet.
+// WorkerOutputText returns the latest result (preferred) or text activity for one intent.
 func (s *ExplorationStore) WorkerOutputText(nodeID int64) (string, error) {
-	var out sql.NullString
-	err := s.db.QueryRow(`SELECT COALESCE(NULLIF(detail,''), summary) FROM activity
-WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('result','text')
-ORDER BY (kind='result') DESC, id DESC LIMIT 1`, s.expID, nodeID).Scan(&out)
+	out, err := queryScalar[sql.NullString](s.db, `SELECT COALESCE(NULLIF(detail,''), summary) FROM activity
+		WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('result','text') ORDER BY (kind='result') DESC, id DESC LIMIT 1`, s.expID, nodeID)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
 	return out.String, err
 }
 
-// TerminalIntentResultSummaries maps intent node id → latest result/text
-// summary for the given terminal intents, in one DISTINCT ON query (the
-// per-intent ActivityPageForTerminalIntent loop it replaces was an N+1). Rows
-// are restricted to intents still terminal at query time, same eligibility as
-// ActivityPageForTerminalIntent.
+// TerminalIntentResultSummaries maps terminal intent ids to their latest result/text summary.
 func (s *ExplorationStore) TerminalIntentResultSummaries(nodeIDs []int64) (map[int64]string, error) {
-	out := map[int64]string{}
 	if len(nodeIDs) == 0 {
-		return out, nil
+		return map[int64]string{}, nil
 	}
-	rows, err := s.db.Query(`SELECT DISTINCT ON (a.node_id) a.node_id, a.summary
-FROM activity a
-JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-WHERE a.exploration_id=$1 AND a.node_id = ANY($2::bigint[])
-  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
-  AND a.kind IN ('result','text')
-ORDER BY a.node_id, (a.kind='result') DESC, a.id DESC`, s.expID, nodeIDs)
+	raw, err := queryMap[int64, sql.NullString](s.db, `SELECT DISTINCT ON (a.node_id) a.node_id, a.summary
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND a.node_id = ANY($2::bigint[])
+		  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped') AND a.kind IN ('result','text')
+		ORDER BY a.node_id, (a.kind='result') DESC, a.id DESC`, s.expID, nodeIDs)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var sum sql.NullString
-		if err := rows.Scan(&id, &sum); err != nil {
-			return nil, err
-		}
+	out := make(map[int64]string, len(raw))
+	for id, sum := range raw {
 		out[id] = sum.String
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// ActivityTraceSearch finds steps whose summary OR detail matches q
-// (case-insensitive), returning summaries only. nodeID != nil scopes to one work;
-// nil searches across ALL works (node_id IS NOT NULL — planner/main steps have no
-// node_id, so this cleanly means "worker traces"). thinking/usage rows dropped.
+// ActivityTraceSearch finds steps whose summary or detail matches q.
 func (s *ExplorationStore) ActivityTraceSearch(nodeID *int64, q string, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	like := "%" + q + "%"
-	var rows *sql.Rows
-	var err error
+	var (
+		out []Activity
+		err error
+	)
 	if nodeID != nil {
-		rows, err = s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit)
+		out, err = querySlice(s.db, scanActivityTrace, `SELECT `+traceCols+` FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage') AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $2 OR detail ILIKE $2) ORDER BY id LIMIT $3`, s.expID, like, limit)
+		out, err = querySlice(s.db, scanActivityTrace, `SELECT `+traceCols+` FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND kind NOT IN ('thinking','usage') AND (summary ILIKE $2 OR detail ILIKE $2) ORDER BY id LIMIT $3`, s.expID, like, limit)
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	return nonNil(out), err
 }
 
-// ActivityTraceSearchForTerminalIntent is the scoped inherited search variant;
-// terminal eligibility is evaluated by the same statement that reads the rows.
+// ActivityTraceSearchForTerminalIntent searches inherited steps for one terminal intent.
 func (s *ExplorationStore) ActivityTraceSearchForTerminalIntent(nodeID int64, q string, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
-	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	  AND (a.summary ILIKE $3 OR a.detail ILIKE $3)
-	ORDER BY a.id LIMIT $4`, s.expID, nodeID, like, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	out, err := querySlice(s.db, scanActivityTrace, `SELECT `+traceAliasCols+`
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
+		  AND n.state IN ('done','blocked','exhausted','stopped') AND a.kind NOT IN ('thinking','usage')
+		  AND (a.summary ILIKE $3 OR a.detail ILIKE $3) ORDER BY a.id LIMIT $4`, s.expID, nodeID, "%"+q+"%", limit)
+	return nonNil(out), err
 }
 
-// ActivityTraceSearchTerminalIntents searches inherited worker history without
-// exposing planner/main rows or work that is still open/running in the source.
+// ActivityTraceSearchTerminalIntents searches inherited worker history across terminal intents.
 func (s *ExplorationStore) ActivityTraceSearchTerminalIntents(q string, limit int) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
-	WHERE a.exploration_id=$1 AND n.kind='intent'
-	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.kind NOT IN ('thinking','usage')
-	  AND (a.summary ILIKE $2 OR a.detail ILIKE $2)
-	ORDER BY a.id LIMIT $3`, s.expID, like, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	out, err := querySlice(s.db, scanActivityTrace, `SELECT `+traceAliasCols+`
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+		WHERE a.exploration_id=$1 AND n.kind='intent'
+		  AND n.state IN ('done','blocked','exhausted','stopped') AND a.kind NOT IN ('thinking','usage')
+		  AND (a.summary ILIKE $2 OR a.detail ILIKE $2) ORDER BY a.id LIMIT $3`, s.expID, "%"+q+"%", limit)
+	return nonNil(out), err
 }
 
-// AssetRef is a compact exploration node (intent/fact/finding) that references an
-// asset via an anchor — for the coverage graph's node drawer.
+// AssetRef is a compact exploration node referencing an asset via an anchor.
 type AssetRef struct {
 	ID           int64  `json:"id"`
 	Kind         string `json:"kind"`
@@ -2504,28 +1670,16 @@ type AssetRef struct {
 	Inherited    bool   `json:"inherited,omitempty"`
 }
 
-// AssetRefs returns the intents / facts / findings in THIS exploration anchored to
-// the given asset id (newest first) — what this task tested / concluded about it.
+// AssetRefs returns intents/facts/findings anchored to assetID in this exploration.
 func (s *ExplorationStore) AssetRefs(assetID int64) ([]AssetRef, error) {
 	if assetID <= 0 {
 		return []AssetRef{}, nil
 	}
-	rows, err := s.db.Query(`
-SELECT en.id, en.kind, en.state, en.payload
-FROM exploration_anchors ea
-JOIN exploration_nodes en ON en.id = ea.node_id
-WHERE ea.asset_id = $1 AND en.exploration_id = $2 AND en.kind IN ('intent','fact','finding')
-ORDER BY en.id DESC`, assetID, s.expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []AssetRef{}
-	for rows.Next() {
+	out, err := querySlice(s.db, func(row rowScanner) (AssetRef, error) {
 		var r AssetRef
 		var payload []byte
-		if err := rows.Scan(&r.ID, &r.Kind, &r.State, &payload); err != nil {
-			return nil, err
+		if err := row.Scan(&r.ID, &r.Kind, &r.State, &payload); err != nil {
+			return r, err
 		}
 		var p map[string]any
 		_ = json.Unmarshal(payload, &p)
@@ -2535,15 +1689,15 @@ ORDER BY en.id DESC`, assetID, s.expID)
 				break
 			}
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		return r, nil
+	}, `SELECT en.id, en.kind, en.state, en.payload FROM exploration_anchors ea
+		JOIN exploration_nodes en ON en.id = ea.node_id
+		WHERE ea.asset_id = $1 AND en.exploration_id = $2 AND en.kind IN ('intent','fact','finding')
+		ORDER BY en.id DESC`, assetID, s.expID)
+	return nonNil(out), err
 }
 
-// ActivityTraceSearchExcluding keyword-searches every node's steps in this
-// exploration EXCEPT one node's own (excludeNodeID) — so a worker's
-// search_all_worker_traces doesn't return its own in-progress trace (which is
-// already in its context). excludeNodeID<=0 → no exclusion (searches all nodes).
+// ActivityTraceSearchExcluding searches all worker traces except excludeNodeID.
 func (s *ExplorationStore) ActivityTraceSearchExcluding(excludeNodeID int64, q string, limit int) ([]Activity, error) {
 	if excludeNodeID <= 0 {
 		return s.ActivityTraceSearch(nil, q, limit)
@@ -2551,93 +1705,40 @@ func (s *ExplorationStore) ActivityTraceSearchExcluding(excludeNodeID int64, q s
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
-	rows, err := s.db.Query(`SELECT `+traceCols+`
-FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND node_id <> $2
-AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, excludeNodeID, like, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanTrace(rows)
+	out, err := querySlice(s.db, scanActivityTrace, `SELECT `+traceCols+`
+		FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND node_id <> $2
+		  AND kind NOT IN ('thinking','usage') AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, excludeNodeID, "%"+q+"%", limit)
+	return nonNil(out), err
 }
 
-// ActivityByIDs loads full detail for specific step ids (the trace drill-down),
-// scoped to this exploration. thinking rows are skipped (never returned, even if
-// their id is asked for). Order is ascending id, not the input order.
+// ActivityByIDs loads full detail for specific non-thinking step ids.
 func (s *ExplorationStore) ActivityByIDs(ids []int64) ([]Activity, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids)+1)
-	args[0] = s.expID
-	for i, id := range ids {
-		ph[i] = fmt.Sprintf("$%d", i+2)
-		args[i+1] = id
-	}
-	rows, err := s.db.Query(`SELECT id, node_id, COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(detail,'')
-FROM activity WHERE exploration_id=$1 AND kind<>'thinking' AND id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Kind, &a.Tool, &a.IsError, &a.Detail); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	out, err := querySlice(s.db, scanActivityDetail, `SELECT id, node_id, COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(detail,'')
+		FROM activity WHERE exploration_id=$1 AND kind<>'thinking' AND id = ANY($2::bigint[]) ORDER BY id`, s.expID, ids)
+	return nonNil(out), err
 }
 
-// ActivityByIDsForTerminalIntents is the inherited-detail read boundary. It
-// deliberately excludes node-less planner/main rows, non-intent activities, live
-// source work, and thinking. Local callers that need legacy behavior use
-// ActivityByIDs instead.
+// ActivityByIDsForTerminalIntents loads full detail for inherited steps of terminal intents.
 func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activity, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids)+1)
-	args[0] = s.expID
-	for i, id := range ids {
-		ph[i] = fmt.Sprintf("$%d", i+2)
-		args[i+1] = id
-	}
-	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.detail,'')
-	FROM activity a
-	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+	out, err := querySlice(s.db, scanActivityDetail, `SELECT a.id, a.node_id, COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.detail,'')
+		FROM activity a JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 		WHERE a.exploration_id=$1 AND a.kind NOT IN ('thinking','usage') AND n.kind='intent'
-	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.id IN (`+strings.Join(ph, ",")+`) ORDER BY a.id`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.NodeID, &a.Kind, &a.Tool, &a.IsError, &a.Detail); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+		  AND n.state IN ('done','blocked','exhausted','stopped') AND a.id = ANY($2::bigint[]) ORDER BY a.id`, s.expID, ids)
+	return nonNil(out), err
 }
 
-// AddStandaloneFinding writes a finding to the standalone findings table, which
-// persists across task deletion (task_id / node_id become NULL when the task or
-// exploration node is deleted). taskID and nodeID may be 0 (stored as NULL).
+// AddStandaloneFinding writes a finding to the standalone findings table.
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
 }
 
-// KBToolCount aggregates secrag calls per tool name (prefix stripped).
+// KBToolCount aggregates secrag calls per tool name.
 type KBToolCount struct {
 	Tool  string `json:"tool"`
 	Calls int    `json:"calls"`
@@ -2655,7 +1756,7 @@ type KBSourceCount struct {
 	Hits   int    `json:"hits"`
 }
 
-// KBTelemetry is a read-only summary of secrag knowledge-base usage in one exploration.
+// KBTelemetry is a read-only summary of secrag KB usage in one exploration.
 type KBTelemetry struct {
 	TotalCalls     int             `json:"total_calls"`
 	ByTool         []KBToolCount   `json:"by_tool"`
@@ -2670,57 +1771,44 @@ var (
 	kbLookupHeadingSrcRE = regexp.MustCompile(`(?m)^### \[\d+\] \[([a-z0-9-]+)\] `)
 )
 
-// KBTelemetry aggregates mcp__secrag__* usage for this exploration directly from
-// the existing indexed activity table without requiring any schema migration.
+// KBTelemetry aggregates mcp__secrag__* usage for this exploration from activity.
 func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
-	out := &KBTelemetry{
-		ByTool:     []KBToolCount{},
-		ByWorker:   []KBWorkerCount{},
-		TopSources: []KBSourceCount{},
+	out := &KBTelemetry{ByTool: []KBToolCount{}, ByWorker: []KBWorkerCount{}, TopSources: []KBSourceCount{}}
+	type kbRow struct {
+		kind, tool, worker, detail string
+		nodeID                     int64
 	}
-	rows, err := s.db.Query(`
-		SELECT COALESCE(kind, ''),
-		       COALESCE(tool, ''),
-		       COALESCE(worker, ''),
-		       COALESCE(node_id, 0),
-		       CASE WHEN kind = 'tool_result' THEN COALESCE(detail, '') ELSE '' END
-		FROM activity
-		WHERE exploration_id = $1
-		  AND kind IN ('tool_use', 'tool_result')
-		  AND tool LIKE 'mcp__secrag__%'`, s.expID)
+	items, err := querySlice(s.db, func(r rowScanner) (kbRow, error) {
+		var k kbRow
+		return k, r.Scan(&k.kind, &k.tool, &k.worker, &k.nodeID, &k.detail)
+	}, `SELECT COALESCE(kind,''), COALESCE(tool,''), COALESCE(worker,''), COALESCE(node_id,0),
+		CASE WHEN kind = 'tool_result' THEN COALESCE(detail,'') ELSE '' END
+		FROM activity WHERE exploration_id = $1 AND kind IN ('tool_use','tool_result') AND tool LIKE 'mcp__secrag__%'`, s.expID)
 	if err != nil {
 		return nil, err
 	}
-	byTool := make(map[string]int)
-	byWorker := make(map[string]int)
-	sourceHits := make(map[string]int)
-	kbNodeSet := make(map[int64]struct{})
-	for rows.Next() {
-		var kind, tool, worker, detail string
-		var nodeID int64
-		if err := rows.Scan(&kind, &tool, &worker, &nodeID, &detail); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if kind == "tool_use" {
+	byTool, byWorker, sourceHits := map[string]int{}, map[string]int{}, map[string]int{}
+	kbNodeSet := map[int64]struct{}{}
+	for _, it := range items {
+		if it.kind == "tool_use" {
 			out.TotalCalls++
-			shortTool := strings.TrimPrefix(tool, "mcp__secrag__")
-			if shortTool == "" {
-				shortTool = tool
+			short := strings.TrimPrefix(it.tool, "mcp__secrag__")
+			if short == "" {
+				short = it.tool
 			}
-			byTool[shortTool]++
-			w := strings.TrimSpace(worker)
+			byTool[short]++
+			w := strings.TrimSpace(it.worker)
 			if w == "" {
 				w = "unknown"
 			}
 			byWorker[w]++
-			if nodeID > 0 {
-				kbNodeSet[nodeID] = struct{}{}
+			if it.nodeID > 0 {
+				kbNodeSet[it.nodeID] = struct{}{}
 			}
-		} else if kind == "tool_result" && detail != "" {
-			matches := kbSourceTagRE.FindAllStringSubmatch(detail, -1)
-			if len(matches) == 0 && tool == "mcp__secrag__kb_lookup_cve" {
-				matches = kbLookupHeadingSrcRE.FindAllStringSubmatch(detail, -1)
+		} else if it.kind == "tool_result" && it.detail != "" {
+			matches := kbSourceTagRE.FindAllStringSubmatch(it.detail, -1)
+			if len(matches) == 0 && it.tool == "mcp__secrag__kb_lookup_cve" {
+				matches = kbLookupHeadingSrcRE.FindAllStringSubmatch(it.detail, -1)
 			}
 			for _, m := range matches {
 				if len(m) >= 2 && m[1] != "" {
@@ -2729,12 +1817,6 @@ func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
 			}
 		}
 	}
-	rowsErr := rows.Err()
-	rows.Close()
-	if rowsErr != nil {
-		return nil, rowsErr
-	}
-
 	for tool, count := range byTool {
 		out.ByTool = append(out.ByTool, KBToolCount{Tool: tool, Calls: count})
 	}
@@ -2744,7 +1826,6 @@ func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
 		}
 		return out.ByTool[i].Tool < out.ByTool[j].Tool
 	})
-
 	for worker, count := range byWorker {
 		out.ByWorker = append(out.ByWorker, KBWorkerCount{Worker: worker, Calls: count})
 	}
@@ -2754,7 +1835,6 @@ func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
 		}
 		return out.ByWorker[i].Worker < out.ByWorker[j].Worker
 	})
-
 	for src, hits := range sourceHits {
 		out.TopSources = append(out.TopSources, KBSourceCount{Source: src, Hits: hits})
 	}
@@ -2767,39 +1847,20 @@ func (s *ExplorationStore) KBTelemetry() (*KBTelemetry, error) {
 	if len(out.TopSources) > 6 {
 		out.TopSources = out.TopSources[:6]
 	}
-
 	if out.TotalCalls == 0 {
 		return out, nil
 	}
-
-	if err := s.db.QueryRow(`
-		SELECT COUNT(*)
-		FROM exploration_nodes
-		WHERE exploration_id = $1
-		  AND kind = 'finding'
-		  AND state != 'dismissed'`, s.expID).Scan(&out.TotalFindings); err != nil {
+	if out.TotalFindings, err = queryScalar[int](s.db, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'finding' AND state != 'dismissed'`, s.expID); err != nil {
 		return nil, err
 	}
 	if out.TotalFindings > 0 && len(kbNodeSet) > 0 {
-		ph := make([]string, 0, len(kbNodeSet))
-		args := make([]any, 0, len(kbNodeSet)+1)
-		args = append(args, s.expID)
-		idx := 2
+		nodeIDs := make([]int64, 0, len(kbNodeSet))
 		for nid := range kbNodeSet {
-			ph = append(ph, fmt.Sprintf("$%d", idx))
-			args = append(args, nid)
-			idx++
+			nodeIDs = append(nodeIDs, nid)
 		}
-		q := `
-			SELECT COUNT(DISTINCT e.dst_id)
-			FROM exploration_edges e
-			JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
-			WHERE e.exploration_id = $1
-			  AND e.rel = 'yields'
-			  AND n.kind = 'finding'
-			  AND n.state != 'dismissed'
-			  AND e.src_id IN (` + strings.Join(ph, ",") + `)`
-		if err := s.db.QueryRow(q, args...).Scan(&out.FindingsWithKB); err != nil {
+		if out.FindingsWithKB, err = queryScalar[int](s.db, `SELECT COUNT(DISTINCT e.dst_id)
+			FROM exploration_edges e JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = e.exploration_id
+			WHERE e.exploration_id = $1 AND e.rel = 'yields' AND n.kind = 'finding' AND n.state != 'dismissed' AND e.src_id = ANY($2::bigint[])`, s.expID, nodeIDs); err != nil {
 			return nil, err
 		}
 	}

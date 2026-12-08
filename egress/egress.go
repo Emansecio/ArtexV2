@@ -145,26 +145,59 @@ func startReporter() {
 const (
 	defaultMaxCachedFlights = 256
 	defaultMaxCachedBytes   = 32 << 20
+	defaultMaxTrackedHosts  = 4096
 )
 
 // Governor holds the per-host state and the per-task response cache.
 type Governor struct {
 	p                Profile
-	global           chan struct{}
 	mu               sync.Mutex
 	hosts            map[string]*hostState
 	flights          map[string]*flight
+	globalInflight   int
+	waiters          []*laneWaiter
+	waitSeq          uint64
+	authAttempts     map[authAttemptKey][]time.Time
 	cachedEntries    int
 	cachedBytes      int
 	maxCachedEntries int
 	maxCachedBytes   int
+	maxTrackedHosts  int
+	aimdCooldown     time.Duration
+	nowFn            func() time.Time
+	sleepFn          func(context.Context, time.Duration) error
+}
+
+func (g *Governor) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
+}
+
+func (g *Governor) sleep(ctx context.Context, d time.Duration) error {
+	if g != nil && g.sleepFn != nil {
+		return g.sleepFn(ctx, d)
+	}
+	return sleep(ctx, d)
 }
 
 type hostState struct {
-	slots     chan struct{}
-	tokens    float64
-	last      time.Time
-	notBefore time.Time // end of a 429/503 backoff
+	tokens           float64
+	last             time.Time
+	touched          time.Time
+	notBefore        time.Time // end of a 429/503 backoff
+	quarantineUntil  time.Time
+	quarantineReason string
+	curLimit         int
+	maxLimit         int
+	waiting          int
+	healthyStreak    int
+	timeoutStreak    int
+	wafBurstStreak   int
+	connFailStreak   int
+	lastHalved       time.Time
+	preArmed         bool
 	// noise counter of the current minute, and the peak per minute so far
 	sent, dupes, inflight, peakInflight, peakRPM int
 }
@@ -179,7 +212,12 @@ type flight struct {
 
 // New builds a Governor for p.
 func New(p Profile) *Governor {
-	return &Governor{p: p, global: make(chan struct{}, max(p.MaxGlobal, 1)), hosts: map[string]*hostState{}, flights: map[string]*flight{}}
+	return &Governor{
+		p:            p,
+		hosts:        map[string]*hostState{},
+		flights:      map[string]*flight{},
+		authAttempts: map[authAttemptKey][]time.Time{},
+	}
 }
 
 func (g *Governor) off() bool { return g.p.RPS <= 0 }
@@ -202,47 +240,85 @@ func (g *Governor) jitterBound() time.Duration {
 
 func (g *Governor) jitter() time.Duration { return rand.N(g.jitterBound() + 1) }
 
-func (g *Governor) host(key string) *hostState {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (g *Governor) maxHosts() int {
+	if g.maxTrackedHosts > 0 {
+		return g.maxTrackedHosts
+	}
+	return defaultMaxTrackedHosts
+}
+
+// evictIdleHostsLocked bounds g.hosts growth by evicting the least-recently-used
+// idle hosts when adding a new host would exceed maxHosts(). Hosts with active
+// inflight requests or occupied slots are never evicted.
+func (g *Governor) evictIdleHostsLocked(now time.Time) {
+	limit := g.maxHosts()
+	if len(g.hosts) < limit {
+		return
+	}
+	toEvict := max(len(g.hosts)-limit+1, max(1, limit/8))
+	type candidate struct {
+		key     string
+		touched time.Time
+	}
+	evictFrom := func(allowBackoff bool) {
+		var cands []candidate
+		for k, h := range g.hosts {
+			if h.inflight > 0 || h.waiting > 0 || h.quarantineUntil.After(now) {
+				continue
+			}
+			if !allowBackoff && (h.notBefore.After(now) || h.curLimit < h.maxLimit) {
+				continue
+			}
+			cands = append(cands, candidate{key: k, touched: h.touched})
+		}
+		if len(cands) == 0 {
+			return
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if !cands[i].touched.Equal(cands[j].touched) {
+				return cands[i].touched.Before(cands[j].touched)
+			}
+			return cands[i].key < cands[j].key
+		})
+		for i := 0; i < len(cands) && toEvict > 0; i++ {
+			delete(g.hosts, cands[i].key)
+			toEvict--
+		}
+	}
+	evictFrom(false)
+	if len(g.hosts) >= limit && toEvict > 0 {
+		evictFrom(true)
+	}
+}
+
+func (g *Governor) hostLocked(key string, now time.Time) *hostState {
 	h := g.hosts[key]
 	if h == nil {
-		h = &hostState{slots: make(chan struct{}, max(g.p.MaxPerHost, 1)), tokens: float64(g.p.Burst), last: time.Now()}
+		g.evictIdleHostsLocked(now)
+		ceiling := g.hostCeiling()
+		h = &hostState{
+			tokens:   float64(g.p.Burst),
+			last:     now,
+			touched:  now,
+			curLimit: ceiling,
+			maxLimit: ceiling,
+		}
 		g.hosts[key] = h
+	} else {
+		h.touched = now
 	}
 	return h
 }
 
-// acquire waits for a host slot, a token of the host's bucket (or the end of
-// its backoff) plus the jitter, then a global slot, taken last so a waiting
-// host holds no global slot. release frees both; it may be called twice.
-func (g *Governor) acquire(ctx context.Context, key string) (release func(), err error) {
-	h := g.host(key)
-	select {
-	case h.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if err = sleep(ctx, g.reserve(h)+g.jitter()); err == nil {
-		select {
-		case g.global <- struct{}{}:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
-	if err != nil {
-		<-h.slots
-		return nil, err
-	}
+func (g *Governor) host(key string) *hostState {
 	g.mu.Lock()
-	h.sent++
-	h.inflight++
-	h.peakInflight = max(h.peakInflight, h.inflight)
-	g.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() { g.mu.Lock(); h.inflight--; g.mu.Unlock(); <-g.global; <-h.slots })
-	}, nil
+	defer g.mu.Unlock()
+	return g.hostLocked(key, g.now())
+}
+
+// acquire admits one active-lane request via the unified governor gate.
+func (g *Governor) acquire(ctx context.Context, key string) (release func(), err error) {
+	return g.Admit(ctx, AdmitReq{Host: key, Lane: LaneActive})
 }
 
 // reserve takes a token from h and returns how long to wait for it.
@@ -252,7 +328,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 func (g *Governor) reserve(h *hostState) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now()
+	now := g.now()
 	base := now
 	if h.notBefore.After(base) {
 		base = h.notBefore
@@ -286,11 +362,28 @@ func (g *Governor) backoff(h http.Header, attempt int) (d time.Duration, ok bool
 			return 0, false
 		}
 		return time.Duration(n) * time.Second, true
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+		return 0, false
 	}
 	if t, err := http.ParseTime(v); err == nil {
-		return max(time.Until(t), 0), time.Until(t) <= g.p.MaxDelay
+		until := t.Sub(g.now())
+		if until > g.p.MaxDelay {
+			return 0, false
+		}
+		return max(until, 0), true
 	}
-	if d = g.p.BaseDelay << attempt; d <= 0 || d > g.p.MaxDelay {
+	if g.p.BaseDelay <= 0 || g.p.MaxDelay <= 0 {
+		return max(g.p.MaxDelay, 0), true
+	}
+	d = g.p.BaseDelay
+	for i := 0; i < attempt && d < g.p.MaxDelay; i++ {
+		if d > g.p.MaxDelay/2 {
+			d = g.p.MaxDelay
+			break
+		}
+		d *= 2
+	}
+	if d > g.p.MaxDelay {
 		d = g.p.MaxDelay
 	}
 	return d, true
@@ -315,7 +408,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 func (g *Governor) report() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.sweepExpiredFlightsLocked(time.Now())
+	g.sweepExpiredFlightsLocked(g.now())
 	var out []string
 	for key, h := range g.hosts {
 		if h.sent == 0 && h.dupes == 0 {
@@ -330,9 +423,10 @@ func (g *Governor) report() []string {
 	return out
 }
 
-// HostNoise is the noise counter of one host: the current minute (RPM,
-// DuplicatesAvoided, PeakInflight), the peak per minute so far, and the
-// requests in flight now.
+// HostNoise is the noise counter and adaptive egress state of one host:
+// the current minute (RPM, DuplicatesAvoided, PeakInflight), the peak per
+// minute so far, current inflight count, dynamic concurrency limit, and any
+// active backoff or quarantine window.
 type HostNoise struct {
 	Host              string `json:"host"`
 	RPM               int    `json:"rpm"`
@@ -340,26 +434,57 @@ type HostNoise struct {
 	PeakInflight      int    `json:"peak_inflight"`
 	Inflight          int    `json:"inflight"`
 	DuplicatesAvoided int    `json:"duplicates_avoided"`
+	CurLimit          int    `json:"cur_limit"`
+	MaxLimit          int    `json:"max_limit"`
+	BackoffUntil      string `json:"backoff_until,omitempty"`
+	Quarantined       bool   `json:"quarantined,omitempty"`
+	QuarantineUntil   string `json:"quarantine_until,omitempty"`
+	QuarantineReason  string `json:"quarantine_reason,omitempty"`
 }
 
-// Snapshot returns the counter of every host that has sent or deduplicated a
-// request, sorted by host. Unlike report it starts no new minute.
+// Snapshot returns the counter and adaptive egress state of every active,
+// throttled, backed-off, or quarantined host, sorted by host. Unlike report it
+// starts no new minute.
 func (g *Governor) Snapshot() []HostNoise {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.now()
 	out := []HostNoise{}
 	for key, h := range g.hosts {
-		if h.sent == 0 && h.dupes == 0 && h.inflight == 0 && h.peakRPM == 0 {
+		quarantined := h.quarantineUntil.After(now)
+		backedOff := h.notBefore.After(now)
+		throttled := h.curLimit < h.maxLimit
+		if h.sent == 0 && h.dupes == 0 && h.inflight == 0 && h.peakRPM == 0 && !quarantined && !backedOff && !throttled {
 			continue
 		}
-		out = append(out, HostNoise{Host: key, RPM: h.sent, PeakRPM: max(h.peakRPM, h.sent),
-			PeakInflight: h.peakInflight, Inflight: h.inflight, DuplicatesAvoided: h.dupes})
+		entry := HostNoise{
+			Host:              key,
+			RPM:               h.sent,
+			PeakRPM:           max(h.peakRPM, h.sent),
+			PeakInflight:      h.peakInflight,
+			Inflight:          h.inflight,
+			DuplicatesAvoided: h.dupes,
+			CurLimit:          h.curLimit,
+			MaxLimit:          h.maxLimit,
+		}
+		if backedOff {
+			entry.BackoffUntil = h.notBefore.UTC().Format(time.RFC3339)
+		}
+		if quarantined {
+			entry.Quarantined = true
+			entry.QuarantineUntil = h.quarantineUntil.UTC().Format(time.RFC3339)
+			entry.QuarantineReason = h.quarantineReason
+		}
+		out = append(out, entry)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out
 }
 
-var errNotShared = errors.New("egress: response not shared")
+var (
+	errNotShared      = errors.New("egress: response not shared")
+	errFlightPanicked = errors.New("egress: shared flight panicked")
+)
 
 func (g *Governor) cacheLimits() (int, int) {
 	entries := g.maxCachedEntries
@@ -428,7 +553,7 @@ func (g *Governor) evictOldestCachedLocked() bool {
 // itself, uncached; fn paces its own send (transport.send goes through
 // acquire), so that request is paced like any other.
 func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, time.Duration, error)) (any, error) {
-	now := time.Now()
+	now := g.now()
 	g.mu.Lock()
 	f := g.flights[key]
 	if f != nil && !f.exp.IsZero() && now.After(f.exp) {
@@ -441,6 +566,9 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 		case <-f.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+		if errors.Is(f.err, errFlightPanicked) {
+			return nil, f.err
 		}
 		if errors.Is(f.err, errNotShared) || errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded) {
 			v, _, err := fn()
@@ -456,11 +584,27 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 	g.sweepExpiredFlightsLocked(now)
 	g.flights[key] = f
 	g.mu.Unlock()
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		// fn panicked: record sentinel error, evict the in-flight entry, and close
+		// f.done so waiting followers unblock immediately while the panic propagates
+		// in the leader.
+		f.err = errFlightPanicked
+		g.mu.Lock()
+		if g.flights[key] == f {
+			delete(g.flights, key)
+		}
+		close(f.done)
+		g.mu.Unlock()
+	}()
 	v, ttl, err := fn()
 	f.val, f.err = v, err
 	g.mu.Lock()
 	if err == nil && ttl > 0 && g.flights[key] == f {
-		doneAt := time.Now()
+		doneAt := g.now()
 		g.sweepExpiredFlightsLocked(doneAt)
 		maxEntries, maxBytes := g.cacheLimits()
 		sz := cachedValueSize(v)
@@ -482,6 +626,7 @@ func (g *Governor) share(ctx context.Context, host, key string, fn func() (any, 
 		delete(g.flights, key)
 	}
 	close(f.done)
+	completed = true
 	g.mu.Unlock()
 	return v, err
 }
@@ -507,7 +652,7 @@ func taskKey(ctx context.Context) string {
 // duplicate request now and then. fn hides the response, so a 429/503 is not
 // retried here. Off, fn just runs.
 func Do[T any](g *Governor, ctx context.Context, u *url.URL, fn func() (T, error)) (T, error) {
-	if g.off() {
+	if g.off() && !g.adaptiveEnabled() {
 		return fn()
 	}
 	release, err := g.acquire(ctx, HostKey(u))
@@ -519,15 +664,15 @@ func Do[T any](g *Governor, ctx context.Context, u *url.URL, fn func() (T, error
 	return fn()
 }
 
-// Transport returns base (nil: http.DefaultTransport) governed by g; off, base
-// itself. namespace names the client (a custom tool's key, "enrich"): it is
-// part of the cache key, so clients with other proxies, gates or pins never
-// share a response.
+// Transport returns base (nil: http.DefaultTransport) governed by g; when both
+// the noise profile and adaptive egress are off, base itself is returned.
+// namespace names the client (a custom tool's key, "enrich"): it is part of the
+// cache key, so clients with other proxies, gates or pins never share a response.
 func (g *Governor) Transport(namespace string, base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if g.off() {
+	if g.off() && !g.adaptiveEnabled() {
 		return base
 	}
 	return &transport{g, namespace, base}
@@ -566,7 +711,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.Header.Set("User-Agent", ua)
 	}
 	task := taskKey(req.Context())
-	if task == "" || req.Method != http.MethodGet || (req.Body != nil && req.Body != http.NoBody) {
+	if t.g.off() || task == "" || req.Method != http.MethodGet || (req.Body != nil && req.Body != http.NoBody) {
 		return t.send(req)
 	}
 	// The key holds the headers: a request with other credentials is its own.
@@ -619,18 +764,26 @@ type stored struct {
 // the response body is closed.
 func (t *transport) send(req *http.Request) (*http.Response, error) {
 	host := HostKey(req.URL)
+	lane := LaneActive
+	if t.namespace == "enrich" {
+		lane = LaneEnrich
+	}
 	for attempt := 0; ; attempt++ {
-		release, err := t.g.acquire(req.Context(), host)
+		release, err := t.g.Admit(req.Context(), AdmitReq{Host: host, Lane: lane})
 		if err != nil {
 			return nil, err
 		}
+		start := time.Now()
 		resp, err := t.base.RoundTrip(req)
+		elapsed := time.Since(start)
 		if err != nil {
 			release()
+			t.g.ObserveResponse(host, 0, nil, elapsed, isTimeoutError(err))
 			return nil, err
 		}
+		t.g.ObserveResponse(host, resp.StatusCode, resp.Header, elapsed, false)
 		resp.Body = &releaseBody{resp.Body, release}
-		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+		if t.g.off() || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) {
 			return resp, nil
 		}
 		d, ok := t.g.backoff(resp.Header, attempt)
@@ -639,9 +792,10 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 			pause = t.g.p.MaxDelay
 		}
 		t.g.mu.Lock()
-		h := t.g.hosts[host]
-		if until := time.Now().Add(min(pause, t.g.p.MaxDelay)); until.After(h.notBefore) {
-			h.notBefore = until
+		if h := t.g.hosts[host]; h != nil {
+			if until := t.g.now().Add(min(pause, t.g.p.MaxDelay)); until.After(h.notBefore) {
+				h.notBefore = until
+			}
 		}
 		t.g.mu.Unlock()
 		idempotent := req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions

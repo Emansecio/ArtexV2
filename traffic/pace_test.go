@@ -123,8 +123,8 @@ func hostRPM(host string) int {
 func TestBashPacingThroughProxy(t *testing.T) {
 	prev := egress.CurrentProfile()
 	t.Cleanup(func() { egress.SetProfile(prev) })
-	// 2 req/s, burst 1, no jitter: from the second request on, each waits 500 ms.
-	egress.SetProfile(egress.Profile{Name: "test", RPS: 2, Burst: 1, MaxPerHost: 1, MaxGlobal: 8})
+	// 10 req/s, burst 1, no jitter: from the second request on, each waits 100 ms.
+	egress.SetProfile(egress.Profile{Name: "test", RPS: 10, Burst: 1, MaxPerHost: 1, MaxGlobal: 8})
 
 	var mu sync.Mutex
 	leaked := map[string]string{}
@@ -154,8 +154,8 @@ func TestBashPacingThroughProxy(t *testing.T) {
 	for range 3 {
 		get(t, bash, marked.URL+"/bash")
 	}
-	if d := time.Since(start); d < 900*time.Millisecond {
-		t.Fatalf("3 marked requests to one host took %v, want >= 1s of pacing", d)
+	if d := time.Since(start); d < 180*time.Millisecond {
+		t.Fatalf("3 marked requests to one host took %v, want >= 180ms of pacing", d)
 	}
 	if n := hostRPM(strings.TrimPrefix(marked.URL, "http://")); n != 3 {
 		t.Fatalf("egress counter for the marked host = %d, want 3", n)
@@ -258,5 +258,58 @@ func TestSinkStripsAndMarks(t *testing.T) {
 	s.ClientDisconnected(conn)
 	if markedCount(s) != 0 {
 		t.Fatal("mark kept after disconnect")
+	}
+}
+
+func TestProxyResponseheadersAndReplayObserveEgressAIMD(t *testing.T) {
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "test", RPS: 100, Burst: 10, MaxPerHost: 4, MaxGlobal: 16})
+	egress.Current().SetAIMDCooldownForTest(25 * time.Millisecond)
+	t.Cleanup(func() { egress.Current().SetAIMDCooldownForTest(0) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/limit" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, "slow down")
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	tr, _, proxyURL := startProxy(t)
+	host := strings.TrimPrefix(srv.URL, "http://")
+	if got := egress.Current().HostLimit(host); got != 4 {
+		t.Fatalf("initial HostLimit(%s) = %d, want 4", host, got)
+	}
+
+	// 1. Marked proxy request hitting 429 triggers Responseheaders -> ObserveResponse -> halves limit to 2.
+	bash := proxyClient(t, tr, egress.MarkProxyURL(proxyURL))
+	resp, err := bash.Get(srv.URL + "/limit")
+	if err != nil {
+		t.Fatalf("bash GET /limit: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := egress.Current().HostLimit(host); got != 2 {
+		t.Fatalf("HostLimit after proxy 429 = %d, want 2", got)
+	}
+
+	// 2. Replay hitting 429 after cooldown triggers Admit + ObserveResponse -> halves limit to 1.
+	time.Sleep(45 * time.Millisecond)
+	res, err := tr.Replay(t.Context(), ReplayRequest{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/limit",
+		TaskID: "99",
+	})
+	if err != nil {
+		t.Fatalf("Replay /limit: %v", err)
+	}
+	if res.Status != http.StatusTooManyRequests {
+		t.Fatalf("Replay status = %d, want 429", res.Status)
+	}
+	if got := egress.Current().HostLimit(host); got != 1 {
+		t.Fatalf("HostLimit after Replay 429 = %d, want 1", got)
 	}
 }

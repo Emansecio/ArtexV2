@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,15 +22,30 @@ const (
 	defaultModelsDevURL        = "https://models.dev/api.json"
 	modelsDevCacheTTL          = 24 * time.Hour
 	modelsDevRetryBackoff      = 5 * time.Minute
-	modelsDevMaxBytes          = 16 << 20 // 16 MiB hard cap
-	providerCatalogMaxBytes    = 4 << 20  // 4 MiB hard cap
+	modelsDevMaxBytes          = 16 << 20
+	providerCatalogMaxBytes    = 4 << 20
 	diskCatalogStaleAfter      = 10 * time.Minute
 	diskProviderCatalogVersion = 3
 )
 
-var catalogTmpNonce atomic.Uint64
+var (
+	catalogTmpNonce        atomic.Uint64
+	modelsDevVendorAliases = map[string][]string{"x-ai": {"xai"}, "moonshotai": {"moonshotai", "moonshot"}, "z-ai": {"zai", "zhipuai"}}
+	modelsDevProviderOrder = map[string][]string{
+		"anthropic": {"anthropic"}, "anthropic-oauth": {"anthropic"}, "claude-cli": {"anthropic"},
+		"openai": {"openai"}, "openai-responses": {"openai"}, "chatgpt": {"openai"},
+		"opencode-zen":    {"opencode", "anthropic", "openai", "google", "deepseek", "xai"},
+		"opencode-go":     {"opencode-go", "opencode", "deepseek", "moonshotai", "zai", "minimax"},
+		"antigravity-cli": {"google", "anthropic", "openai"}, "devin": {"anthropic", "openai", "google"},
+	}
+	modelsDevDefaultOrder       = []string{"openai", "anthropic", "google", "deepseek", "xai"}
+	canonicalModelsDevProviders = map[string]int{
+		"anthropic": 100, "openai": 100, "google": 100, "deepseek": 95, "xai": 95,
+		"opencode": 90, "opencode-go": 90, "mistral": 85, "moonshotai": 85,
+		"alibaba": 80, "qwen": 80, "minimax": 80, "zai": 80, "zhipuai": 75, "groq": 70, "openrouter": 60,
+	}
+)
 
-// modelsDevEntry is our compact normalized projection of one models.dev entry.
 type modelsDevEntry struct {
 	ID                     string   `json:"id"`
 	Name                   string   `json:"name,omitempty"`
@@ -45,60 +62,43 @@ type modelsDevEntry struct {
 	PriceCacheReadPerM     float64  `json:"price_cache_read_per_m,omitempty"`
 	PriceCacheWritePerM    float64  `json:"price_cache_write_per_m,omitempty"`
 }
-
 type modelsDevSnapshot struct {
 	Version    int                                  `json:"version"`
 	FetchedAt  int64                                `json:"fetched_at"`
 	ByProvider map[string]map[string]modelsDevEntry `json:"by_provider"`
 	Global     map[string]modelsDevEntry            `json:"global"`
 }
-
-// modelRegistry maintains a RAM + disk-cached projection of models.dev so
-// ArtexV2 automatically knows specs and pricing for newly released models
-// without requiring a binary rebuild, while staying 100% functional offline.
+type diskProviderCatalog struct {
+	Version   int           `json:"version"`
+	UpdatedAt int64         `json:"updated_at"`
+	Models    []string      `json:"models"`
+	Details   []modelDetail `json:"details"`
+}
 type modelRegistry struct {
-	cacheDir   string
-	url        string
-	httpClient *http.Client
-
-	mu          sync.RWMutex
-	snap        *modelsDevSnapshot
-	diskLoaded  bool
-	refreshing  bool
-	lastAttempt time.Time
-	doneCh      chan struct{}
+	cacheDir, url          string
+	httpClient             *http.Client
+	mu                     sync.RWMutex
+	snap                   *modelsDevSnapshot
+	diskLoaded, refreshing bool
+	lastAttempt            time.Time
+	doneCh                 chan struct{}
 }
 
 func newModelRegistry(cacheDir, overrideURL string) *modelRegistry {
-	u := strings.TrimSpace(overrideURL)
-	if u == "" {
-		u = defaultModelsDevURL
-	}
-	return &modelRegistry{
-		cacheDir:   cacheDir,
-		url:        u,
-		httpClient: &http.Client{Timeout: 12 * time.Second},
-	}
+	return &modelRegistry{cacheDir: cacheDir, url: cmp.Or(strings.TrimSpace(overrideURL), defaultModelsDevURL), httpClient: &http.Client{Timeout: 12 * time.Second}}
 }
-
 func (r *modelRegistry) disabled() bool {
-	if r == nil {
-		return true
-	}
-	// Never hit the public internet from unit tests unless an explicit test URL was injected.
-	if r.url == defaultModelsDevURL && strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_DISABLE_MODELS_DEV")), "1") {
-		return true
-	}
-	return false
+	return r == nil || (r.url == defaultModelsDevURL && strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_DISABLE_MODELS_DEV")), "1"))
 }
-
 func (r *modelRegistry) cachePath() string {
 	if strings.TrimSpace(r.cacheDir) == "" {
 		return ""
 	}
 	return filepath.Join(r.cacheDir, "models-dev.json")
 }
-
+func (r *modelRegistry) isStaleLocked() bool {
+	return r.snap == nil || time.Since(time.Unix(r.snap.FetchedAt, 0)) > modelsDevCacheTTL
+}
 func (r *modelRegistry) ensureDiskLoadedLocked() {
 	if r.diskLoaded {
 		return
@@ -108,30 +108,17 @@ func (r *modelRegistry) ensureDiskLoadedLocked() {
 	if p == "" {
 		return
 	}
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() || info.Size() > modelsDevMaxBytes {
+	if info, err := os.Stat(p); err != nil || info.IsDir() || info.Size() > modelsDevMaxBytes {
 		return
 	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return
+	if raw, err := os.ReadFile(p); err == nil {
+		var snap modelsDevSnapshot
+		if json.Unmarshal(raw, &snap) == nil && snap.Version == 1 && len(snap.Global) > 0 {
+			r.snap = &snap
+		}
 	}
-	var snap modelsDevSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil || snap.Version != 1 || len(snap.Global) == 0 {
-		return
-	}
-	r.snap = &snap
 }
 
-func (r *modelRegistry) isStaleLocked() bool {
-	if r.snap == nil {
-		return true
-	}
-	return time.Since(time.Unix(r.snap.FetchedAt, 0)) > modelsDevCacheTTL
-}
-
-// Refresh fetches models.dev with singleflight deduplication. When force is false,
-// a fresh cached snapshot (within 24h) is returned immediately without network I/O.
 func (r *modelRegistry) Refresh(ctx context.Context, force bool) bool {
 	if r.disabled() {
 		return false
@@ -160,15 +147,12 @@ func (r *modelRegistry) Refresh(ctx context.Context, force bool) bool {
 		r.mu.Unlock()
 		return ok
 	}
-	r.refreshing = true
-	r.lastAttempt = time.Now()
 	ch := make(chan struct{})
-	r.doneCh = ch
-	url := r.url
-	client := r.httpClient
+	r.refreshing, r.lastAttempt, r.doneCh = true, time.Now(), ch
+	endpoint, client := r.url, r.httpClient
 	r.mu.Unlock()
 
-	snap, err := fetchModelsDevSnapshot(ctx, client, url)
+	snap, err := fetchModelsDevSnapshot(ctx, client, endpoint)
 
 	r.mu.Lock()
 	if err == nil && snap != nil && len(snap.Global) > 0 {
@@ -182,8 +166,6 @@ func (r *modelRegistry) Refresh(ctx context.Context, force bool) bool {
 	return ok
 }
 
-// TriggerBackgroundRefresh starts a non-blocking refresh when the cache is
-// missing or older than 24h.
 func (r *modelRegistry) TriggerBackgroundRefresh(parent context.Context) {
 	if r.disabled() {
 		return
@@ -196,94 +178,60 @@ func (r *modelRegistry) TriggerBackgroundRefresh(parent context.Context) {
 		return
 	}
 	go func() {
-		bgCtx := parent
-		if bgCtx == nil {
-			bgCtx = context.Background()
+		if parent == nil {
+			parent = context.Background()
 		}
-		ctx, cancel := context.WithTimeout(bgCtx, 12*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 		defer cancel()
 		r.Refresh(ctx, false)
 	}()
 }
 
-// Lookup resolves a model from the RAM/disk models.dev snapshot without blocking
-// on network I/O. Provider-specific matches win over cross-provider fallbacks.
 func (r *modelRegistry) Lookup(provider, modelID string) (modelDetail, bool) {
 	if r == nil {
 		return modelDetail{}, false
 	}
 	r.mu.RLock()
-	loaded := r.diskLoaded
-	snap := r.snap
+	loaded, snap := r.diskLoaded, r.snap
 	r.mu.RUnlock()
-
 	if !loaded {
 		r.mu.Lock()
 		r.ensureDiskLoadedLocked()
 		snap = r.snap
 		r.mu.Unlock()
 	}
-	if snap == nil {
+	rawLower, norm := strings.ToLower(strings.TrimSpace(modelID)), normalizeModelKey(modelID)
+	if snap == nil || norm == "" {
 		return modelDetail{}, false
 	}
-
-	rawLower := strings.ToLower(strings.TrimSpace(modelID))
-	norm := normalizeModelKey(modelID)
-	if norm == "" {
-		return modelDetail{}, false
-	}
-
 	var hit modelsDevEntry
-	found := false
-	for _, provKey := range modelsDevProviderKeys(provider, rawLower) {
-		pm := snap.ByProvider[provKey]
-		if pm == nil {
-			continue
+	lookupMap := func(m map[string]modelsDevEntry) bool {
+		if e, ok := m[rawLower]; ok {
+			hit = e
+			return true
 		}
-		if e, ok := pm[rawLower]; ok {
-			hit, found = e, true
-			break
+		if e, ok := m[norm]; ok {
+			hit = e
+			return true
 		}
-		if e, ok := pm[norm]; ok {
-			hit, found = e, true
-			break
-		}
+		return false
 	}
-	if !found {
-		if e, ok := snap.Global[rawLower]; ok {
-			hit, found = e, true
-		} else if e, ok := snap.Global[norm]; ok {
-			hit, found = e, true
-		}
-	}
-	if !found {
+	if !slices.ContainsFunc(modelsDevProviderKeys(provider, rawLower), func(pk string) bool { return lookupMap(snap.ByProvider[pk]) }) && !lookupMap(snap.Global) {
 		return modelDetail{}, false
 	}
-
 	d := modelDetail{
-		ID:              modelID,
-		Label:           hit.Name,
-		ContextWindow:   hit.ContextWindow,
-		ContextWindowK:  tokensToK(hit.ContextWindow),
-		MaxOutputTokens: hit.MaxOutputTokens,
-		ReasoningLevels: append([]string(nil), hit.ReasoningLevels...),
-		ReleaseDate:     hit.ReleaseDate,
-		SupportsTools:   hit.SupportsTools,
-		SupportsVision:  hit.SupportsVision,
-		Source:          "models.dev",
+		ID: modelID, Label: hit.Name, ContextWindow: hit.ContextWindow, ContextWindowK: tokensToK(hit.ContextWindow),
+		MaxOutputTokens: hit.MaxOutputTokens, ReasoningLevels: append([]string(nil), hit.ReasoningLevels...),
+		ReleaseDate: hit.ReleaseDate, SupportsTools: hit.SupportsTools, SupportsVision: hit.SupportsVision, Source: "models.dev",
 	}
 	if provider != "ollama" {
-		d.PriceInputPerM = hit.PriceInputPerM
-		d.PriceOutputPerM = hit.PriceOutputPerM
-		d.PriceCacheReadPerM = hit.PriceCacheReadPerM
-		d.PriceCacheWritePerM = hit.PriceCacheWritePerM
+		d.PriceInputPerM, d.PriceOutputPerM, d.PriceCacheReadPerM, d.PriceCacheWritePerM =
+			hit.PriceInputPerM, hit.PriceOutputPerM, hit.PriceCacheReadPerM, hit.PriceCacheWritePerM
 	}
-	if len(d.ReasoningLevels) > 0 {
-		for _, pref := range []string{"high", "medium", "low"} {
-			if containsStr(d.ReasoningLevels, pref) {
-				d.DefaultReasoningEffort = pref
-				break
-			}
+	for _, pref := range []string{"high", "medium", "low"} {
+		if containsStr(d.ReasoningLevels, pref) {
+			d.DefaultReasoningEffort = pref
+			break
 		}
 	}
 	if hit.SupportsThinkingToggle && (provider == "anthropic" || provider == "anthropic-oauth") {
@@ -295,79 +243,23 @@ func (r *modelRegistry) Lookup(provider, modelID string) (modelDetail, bool) {
 	return d, true
 }
 
-func modelsDevProviderKeys(provider, rawLower string) []string {
-	// If the model ID has an explicit vendor prefix (e.g. "anthropic/claude-..."), prefer that vendor first.
-	var out []string
-	if slash := strings.Index(rawLower, "/"); slash > 0 {
-		prefix := rawLower[:slash]
-		switch prefix {
-		case "x-ai":
-			out = append(out, "xai")
-		case "moonshotai":
-			out = append(out, "moonshotai", "moonshot")
-		case "z-ai":
-			out = append(out, "zai", "zhipuai")
-		default:
+func modelsDevProviderKeys(provider, rawLower string) (out []string) {
+	if prefix, _, ok := strings.Cut(rawLower, "/"); ok && prefix != "" {
+		if aliases, ok := modelsDevVendorAliases[prefix]; ok {
+			out = append(out, aliases...)
+		} else {
 			out = append(out, prefix)
 		}
 	}
-	switch provider {
-	case "anthropic", "anthropic-oauth", "claude-cli":
-		out = append(out, "anthropic")
-	case "openai", "openai-responses", "chatgpt":
-		out = append(out, "openai")
-	case "opencode-zen":
-		out = append(out, "opencode", "anthropic", "openai", "google", "deepseek", "xai")
-	case "opencode-go":
-		out = append(out, "opencode-go", "opencode", "deepseek", "moonshotai", "zai", "minimax")
-	case "antigravity-cli":
-		out = append(out, "google", "anthropic", "openai")
-	case "devin":
-		out = append(out, "anthropic", "openai", "google")
-	default:
-		out = append(out, "openai", "anthropic", "google", "deepseek", "xai")
+	if order, ok := modelsDevProviderOrder[provider]; ok {
+		return append(out, order...)
 	}
-	return out
+	return append(out, modelsDevDefaultOrder...)
 }
-
 func openAIUsesMaxCompletionTokens(norm string) bool {
-	return strings.HasPrefix(norm, "gpt-5") ||
-		strings.HasPrefix(norm, "gpt-6") ||
-		strings.HasPrefix(norm, "o1") ||
-		strings.HasPrefix(norm, "o3") ||
-		strings.HasPrefix(norm, "o4") ||
-		strings.HasPrefix(norm, "codex-mini")
+	return slices.ContainsFunc([]string{"gpt-5", "gpt-6", "o1", "o3", "o4", "codex-mini"}, func(p string) bool { return strings.HasPrefix(norm, p) })
 }
-
-func containsStr(list []string, target string) bool {
-	for _, s := range list {
-		if s == target {
-			return true
-		}
-	}
-	return false
-}
-
-// canonicalModelsDevProviders restricts the compact cached projection to
-// high-signal providers so the disk cache stays small (<300 KB instead of 5 MB).
-var canonicalModelsDevProviders = map[string]int{
-	"anthropic":   100,
-	"openai":      100,
-	"google":      100,
-	"deepseek":    95,
-	"xai":         95,
-	"opencode":    90,
-	"opencode-go": 90,
-	"mistral":     85,
-	"moonshotai":  85,
-	"alibaba":     80,
-	"qwen":        80,
-	"minimax":     80,
-	"zai":         80,
-	"zhipuai":     75,
-	"groq":        70,
-	"openrouter":  60,
-}
+func containsStr(list []string, target string) bool { return slices.Contains(list, target) }
 
 func fetchModelsDevSnapshot(ctx context.Context, client *http.Client, endpoint string) (*modelsDevSnapshot, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -391,11 +283,7 @@ func fetchModelsDevSnapshot(ctx context.Context, client *http.Client, endpoint s
 	return parseModelsDevDocument(body)
 }
 
-// modelsDevVariantScore ranks candidate entries that normalize to the same key
-// so unsuffixed/paid canonical entries deterministically beat `:free` or other
-// `:variant` entries regardless of Go map iteration order.
-func modelsDevVariantScore(lowID, normID string, e modelsDevEntry) int {
-	score := 0
+func modelsDevVariantScore(lowID, normID string, e modelsDevEntry) (score int) {
 	if lowID == normID {
 		score += 100
 	}
@@ -412,74 +300,57 @@ func modelsDevVariantScore(lowID, normID string, e modelsDevEntry) int {
 }
 
 func parseModelsDevDocument(body []byte) (*modelsDevSnapshot, error) {
-	// Parse top-level provider map lazily so we skip struct reflection on ~310 non-canonical providers.
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return nil, err
 	}
-
 	type providerDoc struct {
 		Models map[string]struct {
-			ID               string `json:"id"`
-			Name             string `json:"name"`
-			Attachment       *bool  `json:"attachment"`
-			Reasoning        bool   `json:"reasoning"`
+			ID, Name         string
+			Attachment       *bool
+			Reasoning        bool
 			ReasoningOptions []struct {
-				Type   string   `json:"type"`
-				Values []string `json:"values"`
+				Type   string
+				Values []string
 			} `json:"reasoning_options"`
 			ToolCall    *bool  `json:"tool_call"`
 			ReleaseDate string `json:"release_date"`
-			Limit       *struct {
-				Context int `json:"context"`
-				Output  int `json:"output"`
-			} `json:"limit"`
-			Cost *struct {
-				Input      float64 `json:"input"`
-				Output     float64 `json:"output"`
-				CacheRead  float64 `json:"cache_read"`
-				CacheWrite float64 `json:"cache_write"`
-			} `json:"cost"`
-		} `json:"models"`
+			Limit       *struct{ Context, Output int }
+			Cost        *struct {
+				Input, Output float64
+				CacheRead     float64 `json:"cache_read"`
+				CacheWrite    float64 `json:"cache_write"`
+			}
+		}
 	}
-
+	type bestKey struct {
+		rank, score int
+		id          string
+	}
+	better := func(prev bestKey, exists bool, rank, score int, lowID string) bool {
+		return !exists || rank > prev.rank || (rank == prev.rank && (score > prev.score || (score == prev.score && lowID < prev.id)))
+	}
 	snap := &modelsDevSnapshot{
-		Version:    1,
-		FetchedAt:  time.Now().Unix(),
+		Version: 1, FetchedAt: time.Now().Unix(),
 		ByProvider: make(map[string]map[string]modelsDevEntry, len(canonicalModelsDevProviders)),
 		Global:     make(map[string]modelsDevEntry, 512),
 	}
-	globalRank := make(map[string]int, 512)
-	globalScore := make(map[string]int, 512)
-	globalID := make(map[string]string, 512)
-
+	globalBest := make(map[string]bestKey, 512)
 	for provKey, rawProv := range top {
 		pk := strings.ToLower(strings.TrimSpace(provKey))
 		rank, keep := canonicalModelsDevProviders[pk]
-		if !keep || len(rawProv) == 0 {
-			continue
-		}
 		var prov providerDoc
-		if err := json.Unmarshal(rawProv, &prov); err != nil || len(prov.Models) == 0 {
+		if !keep || len(rawProv) == 0 || json.Unmarshal(rawProv, &prov) != nil || len(prov.Models) == 0 {
 			continue
 		}
-		pm := make(map[string]modelsDevEntry, len(prov.Models))
-		pmNormScore := make(map[string]int, len(prov.Models))
-		pmNormID := make(map[string]string, len(prov.Models))
+		pm, pmBest := make(map[string]modelsDevEntry, len(prov.Models)), make(map[string]bestKey, len(prov.Models))
 		for mapID, m := range prov.Models {
-			id := strings.TrimSpace(m.ID)
-			if id == "" {
-				id = strings.TrimSpace(mapID)
-			}
-			if id == "" {
-				continue
-			}
+			id := cmp.Or(strings.TrimSpace(m.ID), strings.TrimSpace(mapID))
 			var ctxWin, outCap int
 			if m.Limit != nil {
-				ctxWin = m.Limit.Context
-				outCap = m.Limit.Output
+				ctxWin, outCap = m.Limit.Context, m.Limit.Output
 			}
-			if ctxWin <= 0 && outCap <= 0 {
+			if id == "" || (ctxWin <= 0 && outCap <= 0) {
 				continue
 			}
 			var levels []string
@@ -490,62 +361,38 @@ func parseModelsDevDocument(body []byte) (*modelsDevSnapshot, error) {
 					toggle = true
 				case "effort":
 					for _, v := range ro.Values {
-						v = strings.ToLower(strings.TrimSpace(v))
-						if v != "" && !containsStr(levels, v) {
+						if v = strings.ToLower(strings.TrimSpace(v)); v != "" && !containsStr(levels, v) {
 							levels = append(levels, v)
 						}
 					}
 				}
 			}
 			entry := modelsDevEntry{
-				ID:                     id,
-				Name:                   strings.TrimSpace(m.Name),
-				ContextWindow:          ctxWin,
-				MaxOutputTokens:        outCap,
-				Reasoning:              m.Reasoning,
-				ReasoningLevels:        levels,
-				SupportsThinkingToggle: toggle,
-				SupportsTools:          m.ToolCall,
-				SupportsVision:         m.Attachment,
-				ReleaseDate:            strings.TrimSpace(m.ReleaseDate),
+				ID: id, Name: strings.TrimSpace(m.Name), ContextWindow: ctxWin, MaxOutputTokens: outCap,
+				Reasoning: m.Reasoning, ReasoningLevels: levels, SupportsThinkingToggle: toggle,
+				SupportsTools: m.ToolCall, SupportsVision: m.Attachment, ReleaseDate: strings.TrimSpace(m.ReleaseDate),
 			}
 			if m.Cost != nil {
-				entry.PriceInputPerM = m.Cost.Input
-				entry.PriceOutputPerM = m.Cost.Output
-				entry.PriceCacheReadPerM = m.Cost.CacheRead
-				entry.PriceCacheWritePerM = m.Cost.CacheWrite
+				entry.PriceInputPerM, entry.PriceOutputPerM, entry.PriceCacheReadPerM, entry.PriceCacheWritePerM =
+					m.Cost.Input, m.Cost.Output, m.Cost.CacheRead, m.Cost.CacheWrite
 			}
-			lowID := strings.ToLower(id)
-			normID := normalizeModelKey(id)
+			lowID, normID := strings.ToLower(id), normalizeModelKey(id)
 			vScore := modelsDevVariantScore(lowID, normID, entry)
 			pm[lowID] = entry
 			if normID != "" {
-				if lowID == normID {
-					pmNormScore[normID] = vScore
-					pmNormID[normID] = lowID
-				} else {
-					prevScore, exists := pmNormScore[normID]
-					if !exists || vScore > prevScore || (vScore == prevScore && lowID < pmNormID[normID]) {
+				if prev, exists := pmBest[normID]; lowID == normID || better(prev, exists, 0, vScore, lowID) {
+					if lowID != normID {
 						pm[normID] = entry
-						pmNormScore[normID] = vScore
-						pmNormID[normID] = lowID
+					}
+					pmBest[normID] = bestKey{0, vScore, lowID}
+				}
+			}
+			for _, key := range []string{lowID, normID} {
+				if key != "" {
+					if prev, exists := globalBest[key]; better(prev, exists, rank, vScore, lowID) {
+						globalBest[key], snap.Global[key] = bestKey{rank, vScore, lowID}, entry
 					}
 				}
-			}
-			putGlobal := func(key string) {
-				prevRank, exists := globalRank[key]
-				if !exists ||
-					rank > prevRank ||
-					(rank == prevRank && (vScore > globalScore[key] || (vScore == globalScore[key] && lowID < globalID[key]))) {
-					globalRank[key] = rank
-					globalScore[key] = vScore
-					globalID[key] = lowID
-					snap.Global[key] = entry
-				}
-			}
-			putGlobal(lowID)
-			if normID != "" && normID != lowID {
-				putGlobal(normID)
 			}
 		}
 		if len(pm) > 0 {
@@ -555,40 +402,23 @@ func parseModelsDevDocument(body []byte) (*modelsDevSnapshot, error) {
 	return snap, nil
 }
 
-// ---------- Provider Disk Catalog Cache (Antigravity / Devin) ----------
-
-type diskProviderCatalog struct {
-	Version   int           `json:"version"`
-	UpdatedAt int64         `json:"updated_at"`
-	Models    []string      `json:"models"`
-	Details   []modelDetail `json:"details"`
-}
-
 func (s *Server) modelCatalogCacheDir() string {
 	if s != nil && strings.TrimSpace(s.dataDir) != "" {
 		return filepath.Join(s.dataDir, "model-catalogs")
 	}
 	return ""
 }
-
 func (s *Server) ensureModelRegistry() *modelRegistry {
 	if s == nil {
 		return nil
 	}
-	s.modelCatalogMu.Lock()
-	defer s.modelCatalogMu.Unlock()
-	if s.modelReg == nil {
-		url := s.modelsDevURL
-		// Bare &Server{} in unit tests has empty dataDir and empty modelsDevURL:
-		// avoid hitting the live internet during isolated tests.
-		if url == "" && strings.TrimSpace(s.dataDir) == "" {
-			return nil
+	return withLockVal(&s.modelCatalogMu, func() *modelRegistry {
+		if s.modelReg == nil && (s.modelsDevURL != "" || strings.TrimSpace(s.dataDir) != "") {
+			s.modelReg = newModelRegistry(s.modelCatalogCacheDir(), s.modelsDevURL)
 		}
-		s.modelReg = newModelRegistry(s.modelCatalogCacheDir(), url)
-	}
-	return s.modelReg
+		return s.modelReg
+	})
 }
-
 func safeCatalogFileKey(provider string) string {
 	var sb strings.Builder
 	for _, r := range strings.ToLower(strings.TrimSpace(provider)) {
@@ -598,53 +428,37 @@ func safeCatalogFileKey(provider string) string {
 	}
 	return sb.String()
 }
-
+func (s *Server) diskCatalogPath(provider string) string {
+	if dir, key := s.modelCatalogCacheDir(), safeCatalogFileKey(provider); dir != "" && key != "" {
+		return filepath.Join(dir, key+".json")
+	}
+	return ""
+}
 func (s *Server) readDiskProviderCatalog(provider string) ([]string, []modelDetail, time.Time, bool) {
-	dir := s.modelCatalogCacheDir()
-	key := safeCatalogFileKey(provider)
-	if dir == "" || key == "" {
+	p := s.diskCatalogPath(provider)
+	if p == "" {
 		return nil, nil, time.Time{}, false
 	}
-	p := filepath.Join(dir, key+".json")
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() || info.Size() > providerCatalogMaxBytes {
+	if info, err := os.Stat(p); err != nil || info.IsDir() || info.Size() > providerCatalogMaxBytes {
 		return nil, nil, time.Time{}, false
 	}
 	raw, err := os.ReadFile(p)
-	if err != nil {
-		return nil, nil, time.Time{}, false
-	}
 	var doc diskProviderCatalog
-	if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != diskProviderCatalogVersion || len(doc.Models) == 0 {
+	if err != nil || json.Unmarshal(raw, &doc) != nil || doc.Version != diskProviderCatalogVersion || len(doc.Models) == 0 {
 		return nil, nil, time.Time{}, false
 	}
 	return doc.Models, doc.Details, time.Unix(doc.UpdatedAt, 0), true
 }
-
 func (s *Server) writeDiskProviderCatalog(provider string, models []string, details []modelDetail) {
-	dir := s.modelCatalogCacheDir()
-	key := safeCatalogFileKey(provider)
-	if dir == "" || key == "" || len(models) == 0 {
-		return
+	if p := s.diskCatalogPath(provider); p != "" && len(models) > 0 {
+		_ = writeJSONAtomic(p, diskProviderCatalog{diskProviderCatalogVersion, time.Now().Unix(), models, details})
 	}
-	doc := diskProviderCatalog{
-		Version:   diskProviderCatalogVersion,
-		UpdatedAt: time.Now().Unix(),
-		Models:    models,
-		Details:   details,
-	}
-	_ = writeJSONAtomic(filepath.Join(dir, key+".json"), doc)
 }
-
 func (s *Server) deleteDiskProviderCatalog(provider string) {
-	dir := s.modelCatalogCacheDir()
-	key := safeCatalogFileKey(provider)
-	if dir == "" || key == "" {
-		return
+	if p := s.diskCatalogPath(provider); p != "" {
+		_ = os.Remove(p)
 	}
-	_ = os.Remove(filepath.Join(dir, key+".json"))
 }
-
 func writeJSONAtomic(dest string, v any) error {
 	if strings.TrimSpace(dest) == "" {
 		return nil
@@ -657,8 +471,7 @@ func writeJSONAtomic(dest string, v any) error {
 	if err != nil {
 		return err
 	}
-	nonce := catalogTmpNonce.Add(1)
-	tmp := filepath.Join(dir, fmt.Sprintf(".%s-%d-%d.tmp", filepath.Base(dest), os.Getpid(), nonce))
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s-%d-%d.tmp", filepath.Base(dest), os.Getpid(), catalogTmpNonce.Add(1)))
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return err
 	}

@@ -12,6 +12,12 @@ import (
 	"strings"
 )
 
+const (
+	defaultGlobHeadLimit = 100
+	maxGlobHeadLimit     = 500
+	maxGrepLineLen       = 600
+)
+
 var skipDirs = map[string]bool{".git": true, "node_modules": true, "vendor": true}
 
 // NewGlob builds the Glob tool: find files by pattern, newest first.
@@ -23,8 +29,9 @@ func NewGlob() CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"pattern": map[string]any{"type": "string", "description": "Glob pattern, e.g. src/**/*.go"},
-				"path":    map[string]any{"type": "string", "description": "Directory to search (default working dir)."},
+				"pattern":    map[string]any{"type": "string", "description": "Glob pattern, e.g. src/**/*.go"},
+				"path":       map[string]any{"type": "string", "description": "Directory to search (default working dir)."},
+				"head_limit": map[string]any{"type": "integer", "description": "Max paths to return (default 100, max 500)."},
 			},
 			"required": []any{"pattern"},
 		},
@@ -40,8 +47,9 @@ func runGlob(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		return Result{}, ctx.Err()
 	}
 	var in struct {
-		Pattern string `json:"pattern"`
-		Path    string `json:"path"`
+		Pattern   string `json:"pattern"`
+		Path      string `json:"path"`
+		HeadLimit int    `json:"head_limit"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
@@ -91,10 +99,23 @@ func runGlob(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	if len(matches) == 0 {
 		return Text("No files found"), nil
 	}
+	headLimit := in.HeadLimit
+	if headLimit <= 0 {
+		headLimit = defaultGlobHeadLimit
+	} else if headLimit > maxGlobHeadLimit {
+		headLimit = maxGlobHeadLimit
+	}
+	total := len(matches)
+	if len(matches) > headLimit {
+		matches = matches[:headLimit]
+	}
 	var b strings.Builder
 	for _, m := range matches {
 		b.WriteString(m.path)
 		b.WriteByte('\n')
+	}
+	if total > len(matches) {
+		fmt.Fprintf(&b, "[showing %d of %d matches; narrow pattern or pass head_limit]\n", len(matches), total)
 	}
 	return Text(Capture(tc, b.String())), nil
 }
@@ -317,6 +338,9 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 		headLimit = *in.HeadLimit
 	}
 	kept, more := applyHeadOffset(lines, headLimit, in.Offset)
+	if mode == "content" {
+		kept = clipGrepLines(kept)
+	}
 	out := strings.Join(kept, "\n")
 	if len(kept) > 0 {
 		out += "\n"
@@ -376,6 +400,27 @@ func matchAnyGlob(globs []string, name string) bool {
 		}
 	}
 	return false
+}
+
+func clipGrepLines(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, ln := range lines {
+		n := 0
+		cut := -1
+		for idx := range ln {
+			if n == maxGrepLineLen {
+				cut = idx
+				break
+			}
+			n++
+		}
+		if cut >= 0 {
+			out[i] = ln[:cut] + "…[line truncated]"
+		} else {
+			out[i] = ln
+		}
+	}
+	return out
 }
 
 // applyHeadOffset skips the first offset entries then keeps at most limit (0 =

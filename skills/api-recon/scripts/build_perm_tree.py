@@ -57,41 +57,71 @@ def find_auth_file(jsdir):
 
 def parse_aliases(chunk):
     aliases = {}
-    for m in re.finditer(r'([a-zA-Z_$][\w$]*)=o\.([A-Z_0-9]+)\b', chunk[:8000]):
+    for m in re.finditer(r'([a-zA-Z_$][\w$]*)=o\.([A-Z_0-9]+)\b', chunk[:16000]):
         aliases[m.group(1)] = m.group(2)
     return aliases
 
 
 def resolve_ref(token, aliases, route_map):
     token = token.strip()
-    if token.startswith('"'):
+    if token.startswith('"') and token.endswith('"'):
         return json.loads(token)
+    if token.startswith("'") and token.endswith("'"):
+        return token[1:-1]
     if token in aliases:
         key = aliases[token]
         return route_map.get(key, {}).get('link', key)
     return token
 
 
+def extract_js_object(txt, open_idx, max_len=200000):
+    if open_idx < 0 or open_idx >= len(txt) or txt[open_idx] != '{':
+        return ''
+    limit = min(len(txt), open_idx + max_len)
+    depth = 0
+    in_str = None
+    escaped = False
+    for i in range(open_idx, limit):
+        ch = txt[i]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", '`'):
+            in_str = ch
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return txt[open_idx:i + 1]
+    body = txt[open_idx:limit]
+    end = body.rfind('}')
+    return body[:end + 1] if end > 0 else body
+
+
 def parse_user_route_auth(txt, route_map):
     m = re.search(r'(?:t\.)?userRouteAuth=(\{MONITOR:.*?\})\},', txt, re.S)
-    if not m:
-        m = re.search(r'userRouteAuth=(\{[A-Z_0-9]+:\{url:', txt)
+    if m:
+        obj_src = m.group(1)
+    else:
+        m = re.search(r'(?:[A-Za-z_$][\w$]*\.)?userRouteAuth\s*=\s*(\{[A-Z_0-9]+:\{url:)', txt)
         if not m:
             return None, {}
-        # greedy fallback — trim at next webpack module
-        body = m.group(1)
-        end = body.rfind('}')
-        obj_src = body[: end + 1] if end > 0 else body
-    else:
-        obj_src = m.group(1)
+        obj_src = extract_js_object(txt, m.start(1))
 
-    chunk_start = txt.find('userRouteAuth')
-    chunk = txt[chunk_start:chunk_start + 35000]
+    chunk_start = max(0, m.start() - 8000)
+    chunk = txt[chunk_start:m.start() + 35000]
     aliases = parse_aliases(chunk)
 
     entries = {}
     for em in re.finditer(
-        r'([A-Z_0-9]+):\{url:([^,}]+)(?:,control:(\[.*?\]|[^,}]+))?\}', obj_src
+        r'([A-Z_0-9]+):\{url:("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^,}]+)(?:,control:(\[.*?\]|[^,}]+))?\}',
+        obj_src,
     ):
         key = em.group(1)
         url = resolve_ref(em.group(2).strip(), aliases, route_map)

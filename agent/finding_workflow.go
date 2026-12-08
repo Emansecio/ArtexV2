@@ -11,23 +11,17 @@ import (
 
 const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the standalone vulnerability record ID; finding_node_id is the exploration node ID. The id returned by list_findings / list_task_findings / node_detail / get_task_node_detail remains the exploration node ID; read the standalone ID from the finding_id in the same response. get_finding_traffic / bind_finding_traffic use the standalone finding_id. The legacy update_finding_report's finding_id parameter still takes finding_node_id. Do not feed the number on the first line of report_finding to the evidence tools, and do not guess other numbers after an ID error."
 
-// The server supplies the persisted setting. A missing setting/host is off.
-// Consulted at assembly and again on writes so an already-running session
-// cannot keep binding after the user switches the feature off.
-// Guarded by a lock for the same reason as the tool hooks.
 var (
 	findingTrafficBindingMu   sync.RWMutex
 	findingTrafficBindingHook func() bool
 )
 
-// SetFindingTrafficBindingEnabled installs (or, with nil, removes) the hook.
 func SetFindingTrafficBindingEnabled(f func() bool) {
 	findingTrafficBindingMu.Lock()
 	findingTrafficBindingHook = f
 	findingTrafficBindingMu.Unlock()
 }
 
-// FindingTrafficBindingEnabled returns the current hook, or nil when none is set.
 func FindingTrafficBindingEnabled() func() bool {
 	findingTrafficBindingMu.RLock()
 	defer findingTrafficBindingMu.RUnlock()
@@ -39,22 +33,18 @@ func findingTrafficBindingEnabled() bool {
 	return f != nil && f()
 }
 
-// Applied after ToolResolve: user descriptions and prompts remain intact, while
-// all actual reporters (including Planner and custom chat agents) see the same
-// API contract. Disabled/unbound tools are never reintroduced here.
 func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
 	if !findingTrafficBindingEnabled() {
 		out := make([]actool.CoreTool, 0, len(tools))
 		for _, tool := range tools {
-			if tool.Name() == "bind_finding_traffic" {
+			switch name := tool.Name(); name {
+			case "bind_finding_traffic":
 				continue
-			}
-			if agentKey == "reporter" && (tool.Name() == "traffic_search" || tool.Name() == "traffic_get" || tool.Name() == "traffic_blob" || tool.Name() == "traffic_messages") {
-				continue
-			}
-			switch tool.Name() {
+			case "traffic_search", "traffic_get", "traffic_blob", "traffic_messages":
+				if agentKey == "reporter" {
+					continue
+				}
 			case "report_finding", "add_hint", "add_task_hint":
-				// Work on a copy: toggling back on must restore the original schema.
 				raw, _ := json.Marshal(tool.InputSchema())
 				var schema map[string]any
 				if json.Unmarshal(raw, &schema) == nil {
@@ -77,9 +67,6 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 		case "add_hint", "add_task_hint":
 			note = "\nWhen handing off a confirmed vulnerability, keep the verified traffic's IDs, purpose, notes, and order in the corresponding hint's traffic_refs (top-level for a single hint, inside the corresponding hints element for a batch), and state in text exactly which vulnerability it proves. The caller must not hand off only text while dropping existing traffic references. Unverified candidates must not be passed as evidence."
 		case "update_finding_report":
-			// One-line note: the full ID conventions live once in the system
-			// guidance below — repeating the paragraph per tool wastes ~150
-			// tokens per duplicated description.
 			note = "\nThe finding_id parameter takes the exploration node ID (finding_node_id), not the standalone finding_id."
 		}
 		if note != "" {

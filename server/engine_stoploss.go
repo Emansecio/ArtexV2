@@ -61,7 +61,7 @@ func (e *Engine) recordStopLossTokens(t *Task, u llm.Usage) {
 }
 
 func (e *Engine) attachUsageSink(ctx context.Context, t *Task, extra func(llm.Usage)) context.Context {
-	if e == nil || t == nil {
+	if e == nil || t == nil || (extra == nil && t.lifecycleSnapshot().StopLoss.Tokens <= 0) {
 		if extra == nil {
 			return ctx
 		}

@@ -105,7 +105,7 @@ VALID_SOURCES = {
     "bugbounty-writeups", "poc-in-github", "sigma-rules", "exploitdb",
     "cvelist-v5", "primus-seed",
     # Phase 3 — Deep Anti-Duplicate Bug Bounty, Research, Mobile, PoC & Advisory Pack
-    "hackerone-disclosed", "portswigger-labs", "bounty-methodology",
+    "hackerone-disclosed", "portswigger-labs", "bounty-methodology", "bughunter-playbooks",
     "web-research", "mobile-security", "artex-playbooks",
     "the-hacker-recipes", "hacking-the-cloud", "vulhub-pocs",
     "metasploit-docs", "trickest-cve", "ghsa-advisories", "semgrep-rules",
@@ -339,12 +339,12 @@ def kb_read_section(
     doc_id: Annotated[int, Field(ge=1, description="Document ID returned by kb_search, kb_lookup_cve, or kb_check_package.")],
     section_id: Annotated[int, Field(ge=0, description="Section ID to read, or 0 for the full document overview and outline.")] = 0,
     offset: Annotated[int, Field(ge=0, description="Character offset for paginated continuation.")] = 0,
-    max_chars: Annotated[int, Field(ge=500, le=6800, description="Maximum characters to return per page (500-6800, default 5500).")] = 5500,
+    max_chars: Annotated[int, Field(ge=500, le=6800, description="Maximum characters to return per page (500-6800, default 4000).")] = 4000,
 ) -> str:
     """Read a section returned by kb_search, kb_lookup_cve, or kb_check_package (paginated).
 
     Pass doc_id + section_id for section text; pass section_id=0 for document overview + outline.
-    For truncated sections, pass offset from the note and optional max_chars (500-6800, default 5500).
+    For truncated sections, pass offset from the note and optional max_chars (500-6800, default 4000).
     """
     sec_arg = int(section_id) if section_id and int(section_id) > 0 else None
     data = _get_store().read_section(int(doc_id), section_id=sec_arg, max_chars=max_chars, offset=offset)

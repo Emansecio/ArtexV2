@@ -56,6 +56,18 @@ func (e DevinCatalogEntry) ChatModelUID(effort string) string {
 func DevinFallbackCatalog() []DevinCatalogEntry {
 	return []DevinCatalogEntry{
 		{
+			ID:              "swe-2",
+			Name:            "SWE-2",
+			ContextWindow:   262_144,
+			MaxOutputTokens: 128_000,
+		},
+		{
+			ID:              "swe-2-flash",
+			Name:            "SWE-2 Flash",
+			ContextWindow:   262_144,
+			MaxOutputTokens: 131_072,
+		},
+		{
 			ID:              "swe-1-6",
 			Name:            "SWE-1.6",
 			ContextWindow:   200_000,

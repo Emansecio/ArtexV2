@@ -44,7 +44,7 @@ func (systemResolver) LookupIPs(ctx context.Context, host string) ([]netip.Addr,
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-const (
+var (
 	// resolveTimeout bounds one lookup.
 	resolveTimeout = 3 * time.Second
 	// resolveCacheTTL is how long a positive answer is reused. It bounds latency

@@ -5,122 +5,42 @@ import (
 	"net"
 	"net/http"
 	"strings"
-
-	"github.com/Autumn-27/artex/db"
 )
 
-// --- asset intercept rule CRUD ---
-//
-// Global asset blocklist: exact/fuzzy domain·ip·url + CIDR. This layer only
-// persists rules; the actual match/enforcement logic lives elsewhere.
+// Global asset blocklist rule CRUD (exact/fuzzy domain·ip·url + CIDR).
 
-func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+func (s *Server) assetInterceptListRules(w http.ResponseWriter, _ *http.Request) {
+	if pg := s.pg(w); pg != nil {
+		rules, err := pg.ListAssetInterceptRules()
+		writeSliceKey(w, "rules", rules, err)
 	}
-	rules, err := pg.ListAssetInterceptRules()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if rules == nil {
-		rules = []db.AssetInterceptRule{}
-	}
-	writeJSON(w, 200, map[string]any{"rules": rules})
 }
 
 func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, req, ok := pgDecode[assetInterceptRuleReq](s, w, r, 0); ok && !checkStatusErr(w, 400, validateAssetInterceptRuleReq(&req)) {
+		rule, err := pg.CreateAssetInterceptRule(req.Kind, req.Pattern, req.Note, req.Enabled)
+		writeJSONOrErr(w, 200, rule, err)
 	}
-	var req assetInterceptRuleReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := validateAssetInterceptRuleReq(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.CreateAssetInterceptRule(req.Kind, req.Pattern, req.Note, req.Enabled)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
 }
 
 func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, req, ok := pgIDDecode[assetInterceptRuleReq](s, w, r, "id", "bad rule id", false, 0); ok && !checkStatusErr(w, 400, validateAssetInterceptRuleReq(&req)) {
+		rule, err := pg.UpdateAssetInterceptRule(id, req.Kind, req.Pattern, req.Note, req.Enabled)
+		writeJSONOrErr(w, 200, rule, err)
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	var req assetInterceptRuleReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := validateAssetInterceptRuleReq(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.UpdateAssetInterceptRule(id, req.Kind, req.Pattern, req.Note, req.Enabled)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
 }
 
 func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, ok := s.pgAndID(w, r, "id", "bad rule id", false); ok {
+		writeJSONOrErr(w, 200, map[string]any{"deleted": id}, pg.DeleteAssetInterceptRule(id))
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	if err := pg.DeleteAssetInterceptRule(id); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
 func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, req, ok := pgIDDecode[toggleEnabledReq](s, w, r, "id", "bad rule id", false, 0); ok {
+		writeJSONOrErr(w, 200, map[string]any{"ok": true, "enabled": req.Enabled}, pg.ToggleAssetInterceptRule(id, req.Enabled))
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := pg.ToggleAssetInterceptRule(id, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }
-
-// --- helpers ---
 
 type assetInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`
@@ -129,18 +49,12 @@ type assetInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
-// pattern and, for the strictly-formatted kinds (exact_ip / cidr), rejects
-// malformed values; fuzzy kinds and domain/url patterns are left as free text
-// (the enforcement layer decides how to interpret them).
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
-	req.Pattern = strings.TrimSpace(req.Pattern)
-	if req.Pattern == "" {
+	if req.Pattern = strings.TrimSpace(req.Pattern); req.Pattern == "" {
 		return fmt.Errorf("pattern cannot be empty")
 	}
 	switch req.Kind {
 	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
-		// free-form, no format check
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
 			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)

@@ -316,7 +316,7 @@ func TestSaveProfileSwitchToOAuthOrOllamaClearsKey(t *testing.T) {
 
 	// Switching an existing API-key profile to any OAuth format or keyless Ollama
 	// must succeed without 400 and clear the stored api_key and api_key_hint.
-	for _, targetFormat := range []string{"chatgpt", "anthropic-oauth", "antigravity-cli", "devin", "claude-cli", "ollama"} {
+	for _, targetFormat := range []string{"chatgpt", "antigravity-cli", "devin", "claude-cli", "ollama"} {
 		t.Run("switch-to-"+targetFormat, func(t *testing.T) {
 			pid, err := m.pg.SaveProfile(&db.LLMProfile{
 				Name: "switch-" + targetFormat, Format: "anthropic", Model: "claude-opus-4-8",

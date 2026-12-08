@@ -8,7 +8,7 @@
 # in-database, compatible with the backend (x/crypto/bcrypt). The running process
 # reads that version only at startup, so ARTEX must be restarted after a reset.
 #
-# Connection info priority: args > --dsn/$ARTEX_PG_DSN > config.json database.*
+# Connection info priority: args > --dsn/$ARTEX_PG_DSN > --config/$ARTEX_CONFIG/config.json database.*
 #
 # Usage examples:
 #   ./reset-password.sh                          # auto-reads config.json/env, prompts for the new password
@@ -72,12 +72,14 @@ for k in ("host","port","user","password","dbname","sslmode"):
         print(k.upper() + "\t" + str(d[k]))
 PY
   else
-    local k
-    for k in host port user password dbname sslmode; do
-      local v
+    local k v k_upper
+    for k in dsn host port user password dbname sslmode; do
       v=$(grep -oE "\"$k\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+)" "$path" 2>/dev/null \
-            | head -1 | sed -E "s/.*:[[:space:]]*//; s/^\"//; s/\"$//") || true
-      [[ -n "$v" ]] && echo -e "${k^^}\t$v"
+            | head -1 | sed -E "s/^\"$k\"[[:space:]]*:[[:space:]]*//; s/^\"//; s/\"$//") || true
+      if [[ -n "$v" ]]; then
+        k_upper=$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')
+        printf '%s\t%s\n' "$k_upper" "$v"
+      fi
     done
   fi
 }
@@ -127,12 +129,43 @@ COMMIT;
 SQL
 )
 
+redact_dsn() {
+  local raw="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$raw" <<'PY'
+import re, sys, urllib.parse
+dsn = sys.argv[1]
+u = urllib.parse.urlsplit(dsn)
+if u.scheme in ("postgres", "postgresql") and u.netloc:
+    netloc = u.netloc
+    if "@" in netloc:
+        userinfo, hostpart = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            netloc = f"{user}:****@{hostpart}"
+    query = u.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        redacted_pairs = [(k, "****" if k.lower() == "password" else v) for k, v in pairs]
+        query = urllib.parse.urlencode(redacted_pairs)
+    print(urllib.parse.urlunsplit((u.scheme, netloc, u.path, query, u.fragment)))
+else:
+    print(re.sub(r"(?i)\b(password)\s*=\s*(?:'[^']*'|\"[^\"]*\"|\S*)", r"\1=****", dsn))
+PY
+  else
+    printf '%s\n' "$raw" | sed -E \
+      -e 's#(postgres(ql)?://[^/@:]+):[^@]*@#\1:****@#g' \
+      -e 's#([?&][Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]=)[^&]*#\1****#g' \
+      -e "s#([[:space:]]|^)([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=[[:space:]]*)('[^']*'|\"[^\"]*\"|[^[:space:]]*)#\\1\\2****#g"
+  fi
+}
+
 # ---- Execute ------------------------------------------------------------------
 if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
   [[ -n "${ARTEX_PG_DSN:-}" ]] && DSN="$ARTEX_PG_DSN"
 fi
 if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
-  cfg="${CONFIG:-config.json}"
+  cfg="${CONFIG:-${ARTEX_CONFIG:-config.json}}"
   if [[ -f "$cfg" ]]; then
     info "reading database config from $cfg"
     apply_config_fields < <(read_config_json "$cfg")
@@ -144,7 +177,7 @@ command -v psql >/dev/null 2>&1 || die "psql not found on this machine (install 
 declare -a PSQL_ARGS=()
 if [[ -n "$DSN" ]]; then
   PSQL_ARGS=("$DSN")
-  target="$DSN"
+  target="$(redact_dsn "$DSN")"
 else
   [[ -n "$USER"   ]] || die "missing database user (-U) or a valid config.json/DSN"
   [[ -n "$DBNAME" ]] || die "missing database name (-d) or a valid config.json/DSN"

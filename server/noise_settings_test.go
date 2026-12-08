@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/egress"
 )
@@ -110,7 +112,7 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 		t.Fatalf("GET noise: %d %v", code, out)
 	}
 	host, _ := hosts[0].(map[string]any)
-	for _, key := range []string{"host", "rpm", "peak_rpm", "peak_inflight", "inflight", "duplicates_avoided"} {
+	for _, key := range []string{"host", "rpm", "peak_rpm", "peak_inflight", "inflight", "duplicates_avoided", "cur_limit", "max_limit"} {
 		if _, ok := host[key]; !ok {
 			t.Errorf("noise host misses %q: %v", key, host)
 		}
@@ -118,8 +120,36 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 	if host["host"] != strings.TrimPrefix(target.URL, "http://") || host["rpm"] != float64(1) || host["inflight"] != float64(0) {
 		t.Fatalf("noise host = %v", host)
 	}
+	if out["adaptive"] != true || out["quarantined_count"] != float64(0) {
+		t.Fatalf("GET noise adaptive/quarantined_count = %v", out)
+	}
 	// A second read does not reset the minute.
 	if _, again := do(http.MethodGet, "/api/settings/noise", ""); again["hosts"].([]any)[0].(map[string]any)["rpm"] != float64(1) {
 		t.Fatalf("second GET noise reset the counter: %v", again)
+	}
+
+	// Quarantined host surfaces in both /api/settings/noise and /api/tasks/{id}/egress.
+	task, err := m.CreateTask("egress telemetry task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = m.pg.DeleteTask(tid) })
+	egress.Current().QuarantineHost("blocked.example", 2*time.Second)
+	t.Cleanup(func() { egress.Current().QuarantineHost("blocked.example", 0) })
+
+	code, taskOut := do(http.MethodGet, "/api/tasks/"+task.ID+"/egress", "")
+	if code != 200 || taskOut["task_id"] != task.ID || taskOut["quarantined_count"] != float64(1) {
+		t.Fatalf("GET task egress: %d %v", code, taskOut)
+	}
+	foundQuarantined := false
+	for _, raw := range taskOut["hosts"].([]any) {
+		h, _ := raw.(map[string]any)
+		if h["host"] == "blocked.example" && h["quarantined"] == true && h["quarantine_reason"] == "manual" {
+			foundQuarantined = true
+		}
+	}
+	if !foundQuarantined {
+		t.Fatalf("quarantined host missing from task egress telemetry: %v", taskOut)
 	}
 }

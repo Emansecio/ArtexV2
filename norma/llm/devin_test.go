@@ -1249,4 +1249,22 @@ func TestDevinCumulativeToolArgsStartingWithSingleBrace(t *testing.T) {
 	t.Run("single_brace_then_cumulative_empty_object", func(t *testing.T) {
 		runCase(t, []string{"{", "{}"}, `{}`)
 	})
+
+	t.Run("many_small_incremental_chunks_preserve_exact_json", func(t *testing.T) {
+		chunks := make([]string, 0, 102)
+		chunks = append(chunks, `{"items":[`)
+		var want strings.Builder
+		want.WriteString(`{"items":[`)
+		for i := 0; i < 100; i++ {
+			frag := fmt.Sprintf(`%d`, i)
+			if i > 0 {
+				frag = "," + frag
+			}
+			chunks = append(chunks, frag)
+			want.WriteString(frag)
+		}
+		chunks = append(chunks, `]}`)
+		want.WriteString(`]}`)
+		runCase(t, chunks, want.String())
+	})
 }

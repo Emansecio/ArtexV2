@@ -3,7 +3,7 @@ on:
   push:
     tags: ["v*"]
   # Dry run: builds, SBOM, attestations and workflow artifacts only. The GitHub
-  # Release and the image push are gated on github.event_name == 'push'.
+  # Release is gated on github.event_name == 'push'.
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,12 @@ jobs:
         working-directory: web
       - run: npm run build:static
         working-directory: web
+      - name: Pre-compress static assets (Brotli + Gzip)
+        run: |
+          if ! command -v brotli >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends brotli || true
+          fi
+          bash scripts/precompress-webui.sh web/out
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
@@ -45,7 +51,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
           cache: true
       - uses: actions/download-artifact@v4
         with:

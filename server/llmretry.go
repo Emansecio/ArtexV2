@@ -10,17 +10,6 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 )
 
-// Server-side resolution of the retry policy; see docs/llm-retry-design.md. Of the five layers:
-//   - connect / empty response / same-provider safe window "follow the endpoint": every LLM
-//     profile can override the global default (an empty profile field inherits the global; if the global is unset too, the built-in default applies);
-//   - circuit breaker / intent re-run are process-wide — there is only one global copy.
-//
-// The global policy reads one settings row from the DB; its call sites are all on low-frequency
-// paths (building providers, work wrap-up, saving profiles), so another cache layer is not worth
-// it. Circuit-breaker parameters are the exception — they are read on every failure path, so applyRetryPolicy pushes them into the Registry.
-
-// retryPolicy reads the global policy; a nil DB yields the zero policy (all
-// layers on their built-in defaults).
 func (s *Server) retryPolicy() db.LLMRetryPolicy {
 	if s.m == nil || s.m.pg == nil {
 		return db.LLMRetryPolicy{}
@@ -28,54 +17,30 @@ func (s *Server) retryPolicy() db.LLMRetryPolicy {
 	return s.m.pg.LLMRetryPolicy()
 }
 
-// resolveRetry layers one profile's override on top of the global policy and
-// converts the result into the form agent.Config carries. Rules combine field by
-// field, so a profile that only pins an interval still inherits the global count.
 func resolveRetry(o db.RetryOverride, pol db.LLMRetryPolicy) agent.RetryConfig {
-	connect := o.Connect.Or(pol.Connect)
-	empty := o.Empty.Or(pol.Empty)
-	stream := o.Stream.Or(pol.Stream)
+	c, e, st := o.Connect.Or(pol.Connect), o.Empty.Or(pol.Empty), o.Stream.Or(pol.Stream)
 	return agent.RetryConfig{
-		// The counts keep their raw "0=default / negative=off" semantics here: the
-		// SDK's MaxRetries / EmptyResponseRetries are fully isomorphic to this — let it parse them itself.
-		ConnectAttempts: connect.Attempts, ConnectInterval: connect.Interval(),
-		EmptyAttempts: empty.Attempts, EmptyInterval: empty.Interval(),
-		StreamAttempts: stream.Attempts, StreamInterval: stream.Interval(),
+		ConnectAttempts: c.Attempts, ConnectInterval: c.Interval(),
+		EmptyAttempts: e.Attempts, EmptyInterval: e.Interval(),
+		StreamAttempts: st.Attempts, StreamInterval: st.Interval(),
 	}
 }
 
-// applyProfileRetry fills cfg.Retry for a profile read from the DB.
 func (s *Server) applyProfileRetry(cfg *agent.Config, p *db.LLMProfile) {
-	if p == nil {
-		return
+	if p != nil {
+		cfg.Retry = resolveRetry(p.Retry, s.retryPolicy())
 	}
-	cfg.Retry = resolveRetry(p.Retry, s.retryPolicy())
 }
 
-// Defaults for circuit breaking (pool cool-down), identical to the llmpool built-ins — overridden here only when the user has set a value.
-// Intent re-run defaults are engine.go's modelErrorRetries / modelErrorRetryBackoff.
-
-// applyRetryPolicy pushes the process-wide layers of the policy into the objects
-// that consume them on a hot path: the circuit-breaker registry. Called at
-// startup and whenever the policy is saved.
 func (s *Server) applyRetryPolicy() {
-	pol := s.retryPolicy()
 	if s.llmHealth != nil {
+		pol := s.retryPolicy()
 		s.llmHealth.SetPolicy(pol.Breaker.Attempts, pol.Breaker.Interval())
 	}
 }
 
-// modelErrorExhaustedBackoff is the progressive wait ladder used when every
-// member of an LLM failover pool is temporarily cooling down and no shorter
-// breaker reopen time is known.
-var modelErrorExhaustedBackoff = []time.Duration{
-	5 * time.Second,
-	20 * time.Second,
-	45 * time.Second,
-}
+var modelErrorExhaustedBackoff = []time.Duration{5 * time.Second, 20 * time.Second, 45 * time.Second}
 
-// modelErrorRetryPolicy resolves the intent-level replay knobs (layer ⑤): how
-// many times a model_error work is re-run and how long to back off between runs.
 func (e *Engine) modelErrorRetryPolicy() (retries int, backoff time.Duration) {
 	retries, backoff, _, _ = e.modelErrorRetryConfig()
 	return retries, backoff
@@ -88,62 +53,34 @@ func (e *Engine) modelErrorRetryConfig() (retries int, backoff time.Duration, cu
 	}
 	rule := e.m.pg.LLMRetryPolicy().Intent
 	if rule.Attempts != 0 {
-		retries = max(rule.Attempts, 0)
-		customAttempts = true
+		retries, customAttempts = max(rule.Attempts, 0), true
 	}
 	if d := rule.Interval(); d > 0 {
-		backoff = d
-		customInterval = true
+		backoff, customInterval = d, true
 	}
 	return retries, backoff, customAttempts, customInterval
 }
 
-// modelErrorRetryWait computes the delay before worker intent rerun attempt
-// (1-based). Explicit operator intervals are honored directly (with half-to-full
-// jitter). When using built-in defaults and the failure is llmpool.ErrExhausted
-// (all providers cooling down), the wait aligns to the earliest breaker reopen
-// within 60s (with small positive jitter to avoid a stampede) or climbs the
-// progressive 5s → 20s → 45s ladder so simultaneous rate limits don't exhaust
-// retries in 6 seconds.
-func (e *Engine) modelErrorRetryWait(attempt int, baseBackoff time.Duration, customInterval bool, err error) time.Duration {
-	if !customInterval && errors.Is(err, llmpool.ErrExhausted) {
-		if e != nil && e.llmHealth != nil {
-			if reopen := e.llmHealth.EarliestReopen(nil); reopen > 0 && reopen <= 60*time.Second {
-				wait := max(reopen+time.Second, 3*time.Second)
-				// Positive jitter [0, 2s) ensures we wake after OpenUntil while
-				// spreading concurrent workers so they don't stampede the half-open probe.
-				return wait + time.Duration(rand.Int64N(int64(2*time.Second)))
-			}
-		}
-		idx := max(attempt-1, 0)
-		if idx >= len(modelErrorExhaustedBackoff) {
-			idx = len(modelErrorExhaustedBackoff) - 1
-		}
-		wait := modelErrorExhaustedBackoff[idx]
-		if half := wait / 2; half > 0 {
-			return half + time.Duration(rand.Int64N(int64(half)+1))
-		}
-		return wait
-	}
-	wait := baseBackoff
+func jitterHalf(wait time.Duration) time.Duration {
 	if half := wait / 2; half > 0 {
-		wait = half + time.Duration(rand.Int64N(int64(half)+1))
+		return half + time.Duration(rand.Int64N(int64(half)+1))
 	}
 	return wait
 }
 
-// emptyTurnNudgeLimit resolves how many empty-turn continuations one work may
-// inject (see steerHooks.Stop). It deliberately reuses layer ②'s knob — "empty-response
-// retry count": the two are two means to the same end. The SDK layer handles "not a single
-// content block" by resending the very same request; this one handles "only thinking, neither
-// body nor tools" by appending an instruction so the model continues from its existing thinking
-// (a verbatim resend is pointless for an idle turn dictated by the shape of the context). The
-// emptiness criteria differ because the SDK goes by "has any event been yielded", and thinking
-// increments are themselves events — but a user configuring "how many empty-response retries" means "retry once more when the model produced nothing substantive", so sharing one count across both layers matches that mental model.
-//
-// Reads the global policy rather than a profile's override: a run may switch profiles
-// mid-way due to failover, while this is the total gate for the whole intent and must not change with the endpoint. Semantics mirror the SDK's emptyRetries():
-// 0 = the default defaultEmptyTurnNudges; -1 (negative) = disable idle-turn continuation; >0 = use that value.
+func (e *Engine) modelErrorRetryWait(attempt int, baseBackoff time.Duration, customInterval bool, err error) time.Duration {
+	if !customInterval && errors.Is(err, llmpool.ErrExhausted) {
+		if e != nil && e.llmHealth != nil {
+			if reopen := e.llmHealth.EarliestReopen(nil); reopen > 0 && reopen <= 60*time.Second {
+				return max(reopen+time.Second, 3*time.Second) + time.Duration(rand.Int64N(int64(2*time.Second)))
+			}
+		}
+		idx := min(max(attempt-1, 0), len(modelErrorExhaustedBackoff)-1)
+		return jitterHalf(modelErrorExhaustedBackoff[idx])
+	}
+	return jitterHalf(baseBackoff)
+}
+
 func (e *Engine) emptyTurnNudgeLimit() int {
 	if e == nil || e.m == nil || e.m.pg == nil {
 		return defaultEmptyTurnNudges

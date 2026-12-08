@@ -5,9 +5,7 @@ import (
 	"strings"
 )
 
-// LLMContext is one opt-in context-size telemetry row written when
-// ARTEX_CONTEXT_TELEMETRY=1. It records only byte sizes, counts, token usage,
-// and call metadata — never any prompt, tool, or message content.
+// LLMContext is one opt-in context-size telemetry row.
 type LLMContext struct {
 	TaskID                 string `json:"task_id"`
 	Worker                 string `json:"worker"`
@@ -30,18 +28,13 @@ type LLMContext struct {
 	Status                 string `json:"status"`
 }
 
-// TotalMeasuredBytes returns the partition sum of request section bytes
-// (excluding ToolResultBytes, which is a subset of MessagesUserBytes).
+// TotalMeasuredBytes returns the partition sum of request section bytes.
 func (c LLMContext) TotalMeasuredBytes() int64 {
 	return c.SystemStaticBytes + c.SystemDynamicBytes + c.ToolsBytes +
 		c.MessagesUserBytes + c.MessagesAssistantBytes + c.MessagesOtherBytes
 }
 
-// LLMContextSectionShares holds the pro-rata share (0..1) of real input_tokens
-// attributed to each request section by byte proportion. The six partition
-// fields (SystemStatic through MessagesOther) sum to 1.0 whenever at least one
-// call has both measured bytes > 0 and input_tokens > 0. ToolResultSubset is an
-// informational sub-share of MessagesUser (not added to the sum).
+// LLMContextSectionShares holds the pro-rata share (0..1) of real input_tokens per section.
 type LLMContextSectionShares struct {
 	SystemStatic     float64 `json:"system_static"`
 	SystemDynamic    float64 `json:"system_dynamic"`
@@ -52,50 +45,36 @@ type LLMContextSectionShares struct {
 	ToolResultSubset float64 `json:"tool_result_subset"`
 }
 
-// ComputeLLMContextShares deterministically allocates each call's real
-// input_tokens across sections proportionally to measured bytes, then divides
-// each section's attributed tokens by the total attributed input tokens.
-// Rows with zero measured bytes or zero input tokens are ignored so they never
-// produce NaN or distort the proportions.
+// ComputeLLMContextShares allocates each call's input_tokens across sections proportionally to bytes.
 func ComputeLLMContextShares(rows []LLMContext) LLMContextSectionShares {
-	var (
-		totInput float64
-		sysStat  float64
-		sysDyn   float64
-		tools    float64
-		msgUser  float64
-		msgAsst  float64
-		msgOther float64
-		toolRes  float64
-	)
+	var totInput float64
+	var s LLMContextSectionShares
 	for _, r := range rows {
-		totalBytes := r.TotalMeasuredBytes()
-		if totalBytes <= 0 || r.InputTokens <= 0 {
+		tb := r.TotalMeasuredBytes()
+		if tb <= 0 || r.InputTokens <= 0 {
 			continue
 		}
-		in := float64(r.InputTokens)
-		tb := float64(totalBytes)
-		totInput += in
-		sysStat += in * (float64(r.SystemStaticBytes) / tb)
-		sysDyn += in * (float64(r.SystemDynamicBytes) / tb)
-		tools += in * (float64(r.ToolsBytes) / tb)
-		msgUser += in * (float64(r.MessagesUserBytes) / tb)
-		msgAsst += in * (float64(r.MessagesAssistantBytes) / tb)
-		msgOther += in * (float64(r.MessagesOtherBytes) / tb)
-		toolRes += in * (float64(r.ToolResultBytes) / tb)
+		w := float64(r.InputTokens) / float64(tb)
+		totInput += float64(r.InputTokens)
+		s.SystemStatic += w * float64(r.SystemStaticBytes)
+		s.SystemDynamic += w * float64(r.SystemDynamicBytes)
+		s.Tools += w * float64(r.ToolsBytes)
+		s.MessagesUser += w * float64(r.MessagesUserBytes)
+		s.MessagesAsst += w * float64(r.MessagesAssistantBytes)
+		s.MessagesOther += w * float64(r.MessagesOtherBytes)
+		s.ToolResultSubset += w * float64(r.ToolResultBytes)
 	}
 	if totInput <= 0 {
 		return LLMContextSectionShares{}
 	}
-	return LLMContextSectionShares{
-		SystemStatic:     sysStat / totInput,
-		SystemDynamic:    sysDyn / totInput,
-		Tools:            tools / totInput,
-		MessagesUser:     msgUser / totInput,
-		MessagesAsst:     msgAsst / totInput,
-		MessagesOther:    msgOther / totInput,
-		ToolResultSubset: toolRes / totInput,
-	}
+	s.SystemStatic /= totInput
+	s.SystemDynamic /= totInput
+	s.Tools /= totInput
+	s.MessagesUser /= totInput
+	s.MessagesAsst /= totInput
+	s.MessagesOther /= totInput
+	s.ToolResultSubset /= totInput
+	return s
 }
 
 // LLMContextGroupStat aggregates llm_context rows for one (worker, model) pair.
@@ -138,75 +117,50 @@ type LLMContextSummary struct {
 
 // LLMContextQuery scopes LLMContextSummary.
 type LLMContextQuery struct {
-	Days     int    // > 0 restricts to ts >= now() - Days; <= 0 = all time
-	TaskID   string // optional exact task_id filter
-	TopTasks int    // max rows in TopTasks (default 20, clamped 1..100)
+	Days     int
+	TaskID   string
+	TopTasks int
 }
 
-// InsertLLMContext appends one context-telemetry row. Best-effort: callers log
-// and continue on error so telemetry never breaks an LLM call.
+// InsertLLMContext appends one context-telemetry row.
 func (d *DB) InsertLLMContext(c *LLMContext) error {
 	status := strings.TrimSpace(c.Status)
 	if status == "" {
 		status = "ok"
 	}
-	_, err := d.Exec(`
+	return execIgnore(d, `
 INSERT INTO llm_context(
-    task_id, worker, model, profile,
-    tool_count, message_count,
+    task_id, worker, model, profile, tool_count, message_count,
     system_static_bytes, system_dynamic_bytes, tools_bytes,
     messages_user_bytes, messages_assistant_bytes, messages_other_bytes,
-    tool_result_bytes, last_message_bytes,
-    input_tokens, output_tokens, cache_read, cache_write, status
-) VALUES (
-    NULLIF($1,''), NULLIF($2,''), NULLIF($3,''), NULLIF($4,''),
-    $5, $6,
-    $7, $8, $9,
-    $10, $11, $12,
-    $13, $14,
-    $15, $16, $17, $18, $19
-)`,
-		c.TaskID, c.Worker, c.Model, c.Profile,
-		c.ToolCount, c.MessageCount,
+    tool_result_bytes, last_message_bytes, input_tokens, output_tokens, cache_read, cache_write, status
+) VALUES (NULLIF($1,''),NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+		c.TaskID, c.Worker, c.Model, c.Profile, c.ToolCount, c.MessageCount,
 		c.SystemStaticBytes, c.SystemDynamicBytes, c.ToolsBytes,
 		c.MessagesUserBytes, c.MessagesAssistantBytes, c.MessagesOtherBytes,
-		c.ToolResultBytes, c.LastMessageBytes,
-		c.InputTokens, c.OutputTokens, c.CacheRead, c.CacheWrite, status)
-	return err
+		c.ToolResultBytes, c.LastMessageBytes, c.InputTokens, c.OutputTokens, c.CacheRead, c.CacheWrite, status)
 }
 
-const llmContextTotalBytesExpr = `(system_static_bytes + system_dynamic_bytes + tools_bytes + messages_user_bytes + messages_assistant_bytes + messages_other_bytes)`
+var llmContextSharesSelect = func() string {
+	const tb = `(system_static_bytes + system_dynamic_bytes + tools_bytes + messages_user_bytes + messages_assistant_bytes + messages_other_bytes)`
+	cols := []string{"system_static_bytes", "system_dynamic_bytes", "tools_bytes", "messages_user_bytes", "messages_assistant_bytes", "messages_other_bytes", "tool_result_bytes"}
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		parts[i] = fmt.Sprintf(
+			"COALESCE(SUM(CASE WHEN %s > 0 AND input_tokens > 0 THEN input_tokens * (%s::double precision / %s::double precision) ELSE 0 END) / NULLIF(SUM(CASE WHEN %s > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0)",
+			tb, c, tb, tb)
+	}
+	return strings.Join(parts, ",\n\t")
+}()
 
-// llmContextSharesSelect produces the 7 pro-rata section-share SQL expressions
-// matching ComputeLLMContextShares.
-const llmContextSharesSelect = `
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (system_static_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (system_dynamic_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (tools_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (messages_user_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (messages_assistant_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (messages_other_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0),
-	COALESCE(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens * (tool_result_bytes::double precision / ` + llmContextTotalBytesExpr + `::double precision) ELSE 0 END)
-	         / NULLIF(SUM(CASE WHEN ` + llmContextTotalBytesExpr + ` > 0 AND input_tokens > 0 THEN input_tokens::double precision ELSE 0 END), 0), 0)`
-
-// LLMContextSummary aggregates llm_context by (worker, model) and returns the
-// top tasks by total input_tokens, with input percentiles (p50/p90/p99),
-// pro-rata section shares over real input_tokens, and cache_read/input ratio.
+// LLMContextSummary aggregates llm_context by (worker, model) and top tasks.
 func (d *DB) LLMContextSummary(q LLMContextQuery) (*LLMContextSummary, error) {
 	topLimit := q.TopTasks
 	if topLimit <= 0 {
 		topLimit = 20
-	}
-	if topLimit > 100 {
+	} else if topLimit > 100 {
 		topLimit = 100
 	}
-
 	var conds []string
 	var args []any
 	addCond := func(expr string, val any) {
@@ -223,94 +177,44 @@ func (d *DB) LLMContextSummary(q LLMContextQuery) (*LLMContextSummary, error) {
 	if len(conds) > 0 {
 		where = " WHERE " + strings.Join(conds, " AND ")
 	}
-
-	out := &LLMContextSummary{
-		ByWorkerModel: []LLMContextGroupStat{},
-		TopTasks:      []LLMContextTaskStat{},
-	}
-
-	groupSQL := `
-SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS w,
-       COALESCE(NULLIF(model,''),'(unknown)')  AS m,
-       COUNT(*),
-       COALESCE(SUM(input_tokens), 0),
-       COALESCE(SUM(output_tokens), 0),
-       COALESCE(SUM(cache_read), 0),
-       COALESCE(SUM(cache_write), 0),
+	groups, err := querySlice(d, func(r rowScanner) (LLMContextGroupStat, error) {
+		var g LLMContextGroupStat
+		return g, r.Scan(
+			&g.Worker, &g.Model, &g.Calls, &g.InputTokensTotal, &g.OutputTokensTotal, &g.CacheReadTotal, &g.CacheWriteTotal,
+			&g.CacheReadRatio, &g.InputP50, &g.InputP90, &g.InputP99, &g.InputMax,
+			&g.AvgToolCount, &g.AvgMessageCount, &g.AvgLastMessageBytes,
+			&g.Shares.SystemStatic, &g.Shares.SystemDynamic, &g.Shares.Tools,
+			&g.Shares.MessagesUser, &g.Shares.MessagesAsst, &g.Shares.MessagesOther, &g.Shares.ToolResultSubset)
+	}, `
+SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS w, COALESCE(NULLIF(model,''),'(unknown)') AS m,
+       COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_write), 0),
        COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
        COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY input_tokens), 0),
        COALESCE(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY input_tokens), 0),
        COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY input_tokens), 0),
-       COALESCE(MAX(input_tokens), 0),
-       COALESCE(AVG(tool_count)::double precision, 0),
-       COALESCE(AVG(message_count)::double precision, 0),
-       COALESCE(AVG(last_message_bytes)::double precision, 0),` + llmContextSharesSelect + `
-FROM llm_context` + where + `
-GROUP BY w, m
-ORDER BY SUM(input_tokens) DESC, w ASC, m ASC`
-
-	rows, err := d.Query(groupSQL, args...)
+       COALESCE(MAX(input_tokens), 0), COALESCE(AVG(tool_count)::double precision, 0),
+       COALESCE(AVG(message_count)::double precision, 0), COALESCE(AVG(last_message_bytes)::double precision, 0),`+llmContextSharesSelect+`
+FROM llm_context`+where+` GROUP BY w, m ORDER BY SUM(input_tokens) DESC, w ASC, m ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var g LLMContextGroupStat
-		if err := rows.Scan(
-			&g.Worker, &g.Model, &g.Calls,
-			&g.InputTokensTotal, &g.OutputTokensTotal, &g.CacheReadTotal, &g.CacheWriteTotal,
-			&g.CacheReadRatio,
-			&g.InputP50, &g.InputP90, &g.InputP99, &g.InputMax,
-			&g.AvgToolCount, &g.AvgMessageCount, &g.AvgLastMessageBytes,
-			&g.Shares.SystemStatic, &g.Shares.SystemDynamic, &g.Shares.Tools,
-			&g.Shares.MessagesUser, &g.Shares.MessagesAsst, &g.Shares.MessagesOther,
-			&g.Shares.ToolResultSubset,
-		); err != nil {
-			return nil, err
-		}
-		out.ByWorkerModel = append(out.ByWorkerModel, g)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	taskConds := append([]string{}, conds...)
-	taskConds = append(taskConds, "COALESCE(task_id,'') <> ''")
-	taskArgs := append([]any{}, args...)
-	taskArgs = append(taskArgs, topLimit)
-	limitPlaceholder := fmt.Sprintf("$%d", len(taskArgs))
-
-	taskSQL := `
-SELECT task_id,
-       COUNT(*),
-       COALESCE(SUM(input_tokens), 0),
-       COALESCE(SUM(cache_read), 0),
-       COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
-       COALESCE(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY input_tokens), 0),
-       COALESCE(MAX(input_tokens), 0),` + llmContextSharesSelect + `
-FROM llm_context
-WHERE ` + strings.Join(taskConds, " AND ") + `
-GROUP BY task_id
-ORDER BY SUM(input_tokens) DESC, task_id ASC
-LIMIT ` + limitPlaceholder
-
-	trows, err := d.Query(taskSQL, taskArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer trows.Close()
-	for trows.Next() {
+	taskConds := append(append([]string{}, conds...), "COALESCE(task_id,'') <> ''")
+	taskArgs := append(append([]any{}, args...), topLimit)
+	tasks, err := querySlice(d, func(r rowScanner) (LLMContextTaskStat, error) {
 		var ts LLMContextTaskStat
-		if err := trows.Scan(
-			&ts.TaskID, &ts.Calls, &ts.InputTokensTotal, &ts.CacheReadTotal,
+		return ts, r.Scan(&ts.TaskID, &ts.Calls, &ts.InputTokensTotal, &ts.CacheReadTotal,
 			&ts.CacheReadRatio, &ts.InputP90, &ts.InputMax,
 			&ts.Shares.SystemStatic, &ts.Shares.SystemDynamic, &ts.Shares.Tools,
-			&ts.Shares.MessagesUser, &ts.Shares.MessagesAsst, &ts.Shares.MessagesOther,
-			&ts.Shares.ToolResultSubset,
-		); err != nil {
-			return nil, err
-		}
-		out.TopTasks = append(out.TopTasks, ts)
+			&ts.Shares.MessagesUser, &ts.Shares.MessagesAsst, &ts.Shares.MessagesOther, &ts.Shares.ToolResultSubset)
+	}, fmt.Sprintf(`
+SELECT task_id, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cache_read), 0),
+       COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
+       COALESCE(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY input_tokens), 0), COALESCE(MAX(input_tokens), 0),%s
+FROM llm_context WHERE %s GROUP BY task_id ORDER BY SUM(input_tokens) DESC, task_id ASC LIMIT $%d`,
+		llmContextSharesSelect, strings.Join(taskConds, " AND "), len(taskArgs)), taskArgs...)
+	if err != nil {
+		return nil, err
 	}
-	return out, trows.Err()
+	return &LLMContextSummary{ByWorkerModel: nonNil(groups), TopTasks: nonNil(tasks)}, nil
 }

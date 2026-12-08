@@ -1,5 +1,5 @@
 #!/bin/sh
-# ARTEX supervisor start script (Linux / macOS / Docker ENTRYPOINT)
+# ARTEX supervisor start script (Linux / macOS)
 #
 # Usage:
 #   ./start.sh                       run in the foreground (Ctrl-C to stop)
@@ -18,15 +18,12 @@ BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] executable $BIN not found" >&2; exit 1; }
 
 MAX_DELAY=60
+HEALTHY_RESET_SECS=60
 
 child=0
 stopping=0
 
-# Forward stop signals to artex itself.
-#
-# Under Docker this is required: docker stop sends SIGTERM only to PID 1 (this script),
-# never to the child. Without forwarding, artex never sees the signal and cannot shut down gracefully; after 10 seconds it gets
-# hard-killed by SIGKILL and any running task is cut off mid-flight.
+# Forward stop signals to artex so running tasks shut down gracefully.
 forward() {
 	stopping=1
 	if [ "$child" -ne 0 ]; then
@@ -37,6 +34,7 @@ trap forward INT TERM
 
 delay=1
 while :; do
+	started=$(date +%s 2>/dev/null || echo 0)
 	"$BIN" "$@" &
 	child=$!
 
@@ -61,6 +59,10 @@ while :; do
 			exit 0
 			;;
 		*)
+			ended=$(date +%s 2>/dev/null || echo 0)
+			if [ "$started" -gt 0 ] && [ "$ended" -ge "$started" ] && [ $((ended - started)) -ge "$HEALTHY_RESET_SECS" ]; then
+				delay=1
+			fi
 			echo "[artex] abnormal exit (code=$code), restarting in ${delay}s" >&2
 			sleep "$delay"
 			delay=$((delay * 2))

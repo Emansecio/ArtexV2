@@ -416,3 +416,74 @@ func TestPreReturnsFlushedMicroCompactWhenAutoCompactFails(t *testing.T) {
 		t.Fatalf("expected flushed microCompact result to be preserved when AutoCompact fails, got %q", out[1].Content[0].Content[0].Text)
 	}
 }
+
+func TestIsOverflowExpandedPatternsAndWindowCalibration(t *testing.T) {
+	for _, msg := range []string{
+		"Input exceeds the model's context limit",
+		"The request exceeds the maximum number of tokens allowed (200000)",
+		"This model's context window is 128000 tokens",
+		"prompt is too large for this endpoint",
+		"prompt is too long: 210000 tokens > 200000 maximum",
+	} {
+		if !IsOverflow(errors.New(msg)) {
+			t.Fatalf("IsOverflow(%q) = false, want true", msg)
+		}
+	}
+
+	// Numeric window parsing calibrates ContextWindow and autoThreshold downward.
+	c := New(Config{ContextWindow: 250000, MaxOutputTokens: 8000}, nil)
+	before := c.autoThreshold()
+	if !c.IsOverflow(errors.New("prompt is too long: 210000 tokens > 200000 maximum")) {
+		t.Fatal("expected IsOverflow to return true")
+	}
+	after := c.autoThreshold()
+	if after >= before {
+		t.Fatalf("expected autoThreshold to recalibrate downward: before=%d after=%d", before, after)
+	}
+	if want := 200000 - 8000 - 13000; after != want {
+		t.Fatalf("autoThreshold after calibration = %d, want %d", after, want)
+	}
+
+	// When error window equals configured ContextWindow, autoThreshold still steps down.
+	cSame := New(Config{ContextWindow: 200000, MaxOutputTokens: 8000}, nil)
+	beforeSame := cSame.autoThreshold()
+	if !cSame.IsOverflow(errors.New("prompt is too long: 210000 tokens > 200000 maximum")) {
+		t.Fatal("expected IsOverflow to return true")
+	}
+	if afterSame := cSame.autoThreshold(); afterSame >= beforeSame {
+		t.Fatalf("expected autoThreshold to step down when overflow hits configured window: before=%d after=%d", beforeSame, afterSame)
+	}
+}
+
+func TestPostCompactRestatementInjected(t *testing.T) {
+	const anchor = "[Anchor] Goal=verify auth; Intent=#7; Facts=2; Sessions=admin"
+	cfg := smallWindow()
+	cfg.RestatementFn = func() string { return anchor }
+
+	c := New(cfg, func(_ context.Context, _ []llm.Message) (string, error) {
+		return "DIGEST", nil
+	})
+	var msgs []llm.Message
+	for i := 0; i < 8; i++ {
+		msgs = append(msgs, bigMsg(llm.RoleUser, 4000))
+	}
+
+	out, ok := c.autoCompact(context.Background(), msgs, 1234, "auto")
+	if !ok {
+		t.Fatal("autoCompact failed")
+	}
+	api := llm.MessagesForAPI(out)
+	if len(api) == 0 || api[len(api)-1].Role != llm.RoleUser || api[len(api)-1].Text() != anchor {
+		t.Fatalf("AutoCompact did not append restatement at tail of API view: %#v", api)
+	}
+
+	// Reactive also injects restatement.
+	outReact, ok := c.Reactive(context.Background(), msgs)
+	if !ok {
+		t.Fatal("Reactive failed")
+	}
+	apiReact := llm.MessagesForAPI(outReact)
+	if len(apiReact) == 0 || apiReact[len(apiReact)-1].Text() != anchor {
+		t.Fatalf("Reactive did not append restatement at tail of API view: %#v", apiReact)
+	}
+}

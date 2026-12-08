@@ -20,11 +20,11 @@ type stubKBReadTool struct {
 	fn    func(json.RawMessage) (actool.Result, error)
 }
 
-func (s *stubKBReadTool) Name() string                      { return kbReadSectionToolName }
-func (s *stubKBReadTool) Description() string               { return "stub kb_read_section" }
-func (s *stubKBReadTool) Prompt() string                    { return "" }
-func (s *stubKBReadTool) InputSchema() map[string]any       { return nil }
-func (s *stubKBReadTool) IsReadOnly(json.RawMessage) bool   { return true }
+func (s *stubKBReadTool) Name() string                    { return kbReadSectionToolName }
+func (s *stubKBReadTool) Description() string             { return "stub kb_read_section" }
+func (s *stubKBReadTool) Prompt() string                  { return "" }
+func (s *stubKBReadTool) InputSchema() map[string]any     { return nil }
+func (s *stubKBReadTool) IsReadOnly(json.RawMessage) bool { return true }
 func (s *stubKBReadTool) IsConcurrencySafe(json.RawMessage) bool {
 	return true
 }

@@ -144,12 +144,14 @@ func tokenize(s string) ([]tok, error) {
 const (
 	dslMaxLen   = 4096
 	dslMaxDepth = 32
+	dslMaxTerms = 64
 )
 
 type dslParser struct {
 	tokens []tok
 	pos    int
 	depth  int
+	terms  int
 }
 
 func (p *dslParser) peek() tok {
@@ -209,6 +211,10 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 	t := p.peek()
 	switch t.kind {
 	case tkField, tkBare:
+		p.terms++
+		if p.terms > dslMaxTerms {
+			return nil, fmt.Errorf("DSL syntax error: too many terms (max %d)", dslMaxTerms)
+		}
 		p.consume()
 		return leafNode(*t.expr), nil
 	case tkLP:
@@ -318,19 +324,27 @@ func (b *whereBuilder) build(node *astNode) (string, error) {
 	return "", fmt.Errorf("unknown node kind: %s", node.kind)
 }
 
+// ilikeEscaper escapes PostgreSQL LIKE/ILIKE metacharacters so user-supplied
+// DSL values are matched literally when wrapped in %...% with ESCAPE '\'.
+var ilikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeILIKE(s string) string {
+	return ilikeEscaper.Replace(s)
+}
+
 func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	f := strings.ToLower(e.Field)
 
 	// bare-text: OR across all text fields + arrays
 	if f == "" {
-		p := b.next("%" + e.Value + "%")
+		p := b.next("%" + escapeILIKE(e.Value) + "%")
 		var parts []string
 		for _, col := range fullTextCols {
-			parts = append(parts, col+" ILIKE "+p)
+			parts = append(parts, col+` ILIKE `+p+` ESCAPE '\'`)
 		}
 		parts = append(parts,
-			"EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE "+p+")",
-			"EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE "+p+")",
+			`EXISTS (SELECT 1 FROM unnest(technologies) t(v) WHERE v ILIKE `+p+` ESCAPE '\')`,
+			`EXISTS (SELECT 1 FROM unnest(bound_domains) t(v) WHERE v ILIKE `+p+` ESCAPE '\')`,
 		)
 		return "(" + strings.Join(parts, " OR ") + ")", nil
 	}
@@ -391,8 +405,8 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "!=":
 			return "NOT (" + b.next(e.Value) + " = ANY(" + col + "))", nil
 		case "=":
-			p := b.next("%" + e.Value + "%")
-			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
+			p := b.next("%" + escapeILIKE(e.Value) + "%")
+			return `EXISTS (SELECT 1 FROM unnest(` + col + `) t(v) WHERE v ILIKE ` + p + ` ESCAPE '\')`, nil
 		default:
 			return "", fmt.Errorf("array field %s does not support operator %s", f, e.Op)
 		}
@@ -402,11 +416,11 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 	if col, ok := knownStringFields[f]; ok {
 		switch e.Op {
 		case "=":
-			return col + " ILIKE " + b.next("%"+e.Value+"%"), nil
+			return col + ` ILIKE ` + b.next("%"+escapeILIKE(e.Value)+"%") + ` ESCAPE '\'`, nil
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			return "(" + col + " IS NULL OR " + col + ` NOT ILIKE ` + b.next("%"+escapeILIKE(e.Value)+"%") + ` ESCAPE '\')`, nil
 		default:
 			return "", fmt.Errorf("string field %s does not support operator %s", f, e.Op)
 		}

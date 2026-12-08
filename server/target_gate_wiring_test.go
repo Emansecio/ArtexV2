@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
@@ -342,27 +345,157 @@ func TestHostToolsDeclareNoTarget(t *testing.T) {
 	tools = append(tools, s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...)
+	tools = append(tools, s.trafficSuiteTools()...)
 	tools = append(tools, traffic.SeedToolMetas()...)
 	if len(tools) < 25 {
 		t.Fatalf("only %d host tools found", len(tools))
 	}
 	// The tools that set up a custom tool, MCP server, or install a remote skill
-	// take an endpoint of the model's choosing. They are scanned like any unknown
-	// tool: that endpoint is a target.
-	scanned := map[string]bool{"create_custom_tool": true, "update_custom_tool": true, "create_mcp": true, "update_mcp": true, "mcp_status": true, "install_skill": true}
+	// are scanned directly. Active traffic tools enforce destination URLs via
+	// typed URL fields and/or runtime GateRenderedURL + PinnedDialer.
+	scanned := map[string]bool{
+		"create_custom_tool": true, "update_custom_tool": true,
+		"create_mcp": true, "update_mcp": true, "mcp_status": true,
+		"install_skill": true,
+	}
+	typedURLTools := map[string][]byte{
+		"traffic_replay":  []byte(`{"from_id":"1-0001","url":"https://app.example.com/api","json_patch":{"ssrf":"http://169.254.169.254/"}}`),
+		"traffic_race":    []byte(`{"requests":[{"from_id":"1-0001","url":"https://app.example.com/race"}]}`),
+		"traffic_session": []byte(`{"action":"upsert","name":"user_a","validity_oracle":{"check_url":"https://app.example.com/me"}}`),
+	}
+	runtimeGatedTools := map[string]bool{
+		"traffic_auth_matrix":   true,
+		"traffic_fuzz":          true,
+		"traffic_ws_send":       true,
+		"traffic_token_entropy": true,
+	}
 	input := []byte(`{"task_id":1,"description":"test https://app.example.com/ and 203.0.113.7:8443","command":"curl https://app.example.com/","q":"host:app.example.com:443"}`)
 	for _, tool := range tools {
-		targets := intercept.ExtractTargets(tool.Name(), input)
-		if scanned[tool.Name()] {
-			if len(targets) == 0 {
-				t.Errorf("%s: no target read", tool.Name())
+		name := tool.Name()
+		if typedIn, ok := typedURLTools[name]; ok {
+			targets := intercept.ExtractTargets(name, typedIn)
+			if len(targets) != 1 || targets[0].Host != "app.example.com" {
+				t.Errorf("%s: typed URL targets = %+v, want [app.example.com]", name, targets)
 			}
-			delete(scanned, tool.Name())
+			delete(typedURLTools, name)
+			continue
+		}
+		if runtimeGatedTools[name] {
+			if targets := intercept.ExtractTargets(name, input); len(targets) != 0 {
+				t.Errorf("%s: expected runtime-gated tool to ignore raw string payload scan, got %+v", name, targets)
+			}
+			delete(runtimeGatedTools, name)
+			continue
+		}
+		targets := intercept.ExtractTargets(name, input)
+		if scanned[name] {
+			if len(targets) == 0 {
+				t.Errorf("%s: no target read", name)
+			}
+			delete(scanned, name)
 		} else if len(targets) != 0 {
-			t.Errorf("%s: the gate reads targets %+v from a platform tool", tool.Name(), targets)
+			t.Errorf("%s: the gate reads targets %+v from a platform tool", name, targets)
 		}
 	}
-	if len(scanned) != 0 {
-		t.Errorf("tools that no longer exist: %v", scanned)
+	if len(scanned) != 0 || len(typedURLTools) != 0 || len(runtimeGatedTools) != 0 {
+		t.Errorf("unmatched tools: scanned=%v typed=%v runtime=%v", scanned, typedURLTools, runtimeGatedTools)
 	}
+}
+
+func TestTargetGateBlocksTrafficSessionAndFromIDReplayAndPreservesTriggerTaskID(t *testing.T) {
+	g := newGateServer(t)
+	tr, err := traffic.Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	g.m.traffic = tr
+	g.m.trafficOn = true
+	g.m.sessions = newSessionManager(g.m.pg, tr, g.m.interceptor)
+
+	var srvHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvHits.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	seed, err := tr.Replay(context.Background(), traffic.ReplayRequest{
+		Method: "GET", URL: srv.URL + "/secret", PreserveRawFraming: true,
+	})
+	if err != nil || seed.ExchangeID == "" {
+		t.Fatalf("seed exchange: %+v err=%v", seed, err)
+	}
+	srvHits.Store(0)
+
+	task := g.newTask(t, db.TaskCreateOptions{})
+	if code, _ := g.do(t, "PATCH", "/api/tasks/"+task.ID, `{"target_gate":true}`); code != 200 {
+		t.Fatalf("enable target_gate failed: %d", code)
+	}
+	var tid int64
+	_, _ = fmt.Sscan(task.ID, &tid)
+	ctx := intercept.WithTargetScope(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: tid}), task.targetScope(0))
+
+	// 1. traffic_session verify to unpinned 127.0.0.1 must fail closed via CheckURL/DialContext.
+	sessTool := g.s.toolTrafficSession()
+	_, _ = sessTool.Call(ctx, json.RawMessage(`{"action":"upsert","name":"u1","validity_oracle":{"check_url":"`+srv.URL+`/me"}}`), nil)
+	vOut, _ := sessTool.Call(ctx, json.RawMessage(`{"action":"verify","name":"u1"}`), nil)
+	if !vOut.IsError || !strings.Contains(vOut.Flatten(), "TARGET_APPROVAL_PENDING") {
+		t.Fatalf("expected TARGET_APPROVAL_PENDING on traffic_session verify, got %s", vOut.Flatten())
+	}
+
+	// 2. from_id-only traffic_replay to unpinned 127.0.0.1 must fail closed via HostTools CheckURL/DialContext.
+	var replayTool actool.CoreTool
+	for _, ht := range g.m.HostTools() {
+		if ht.Name() == "traffic_replay" {
+			replayTool = ht
+			break
+		}
+	}
+	rOut, _ := replayTool.Call(ctx, json.RawMessage(`{"from_id":"`+seed.ExchangeID+`"}`), nil)
+	if !rOut.IsError || !strings.Contains(rOut.Flatten(), "TARGET_APPROVAL_PENDING") {
+		t.Fatalf("expected TARGET_APPROVAL_PENDING on from_id replay, got %s", rOut.Flatten())
+	}
+	if srvHits.Load() != 0 {
+		t.Fatalf("blocked traffic tools reached origin server %d times", srvHits.Load())
+	}
+
+	// 3. mergeAllRuns clears taskID on multi-task merge; single task retains it.
+	single := mergeAllRuns([]triggeredRun{{agentKey: "reporter", taskID: 42, message: "m1"}})
+	if single.taskID != 42 {
+		t.Fatalf("single merge taskID = %d, want 42", single.taskID)
+	}
+	multi := mergeAllRuns([]triggeredRun{
+		{agentKey: "reporter", taskID: 42, message: "m1"},
+		{agentKey: "reporter", taskID: 43, message: "m2"},
+	})
+	if multi.taskID != 0 {
+		t.Fatalf("multi-task merge taskID = %d, want 0", multi.taskID)
+	}
+
+	// 4. HostTools leaves Session/OOB untyped-nil when Manager pointers are nil and is race-free under Close().
+	mNoSess := &Manager{pg: g.m.pg, traffic: g.m.traffic, trafficOn: true}
+	for _, ht := range mNoSess.HostTools() {
+		if ht.Name() == "traffic_fuzz" {
+			fOut, ferr := ht.Call(ctx, json.RawMessage(`{"from_id":"`+seed.ExchangeID+`","mode":"sniper","targets":["query:a"],"payload_sets":[{"type":"list","values":["1"]}],"profile":"u1"}`), nil)
+			if ferr != nil || !fOut.IsError || !strings.Contains(fOut.Flatten(), "session manager is unavailable") {
+				t.Fatalf("expected fail-closed untyped-nil Session message, got err=%v out=%s", ferr, fOut.Flatten())
+			}
+			break
+		}
+	}
+	done := make(chan struct{})
+	mRace := &Manager{traffic: g.m.traffic, trafficOn: true, oob: newOOBManager(g.m.pg)}
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_ = mRace.HostTools()
+		}
+	}()
+	mRace.mu.Lock()
+	oob := mRace.oob
+	mRace.oob = nil
+	mRace.mu.Unlock()
+	oob.Close()
+	<-done
 }

@@ -136,10 +136,7 @@ function ensureSocket() {
     if (subs) {
       for (const s of subs) s.onEvent(event, msg.data);
     }
-    if (ch === "global" && event === "topic") {
-      const tp = msg.data && typeof msg.data === "object" ? (msg.data as { topic?: string }).topic : undefined;
-      notifyDirty(ch, tp);
-    } else if (event === "activity" || event === "status" || event === "side") {
+    if (event === "activity" || event === "status" || event === "side") {
       notifyDirty(ch);
     }
   };

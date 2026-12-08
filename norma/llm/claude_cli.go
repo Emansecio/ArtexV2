@@ -23,7 +23,6 @@ import (
 
 const (
 	claudeCLIStartupTimeout    = 60 * time.Second
-	claudeCLIDefaultEventIdle  = 300 * time.Second
 	claudeCLIDefaultMaxProcs   = 6
 	claudeCLIMaxStderrTail     = 8192
 	claudeCLIMaxStreamedMsgIDs = 512
@@ -552,13 +551,7 @@ func (p *claudeCLIProvider) Complete(ctx context.Context, req CompletionRequest)
 }
 
 func (p *claudeCLIProvider) eventIdleTimeout() time.Duration {
-	if p.cfg.StreamIdleTimeout > 0 {
-		return p.cfg.StreamIdleTimeout
-	}
-	if p.cfg.StreamIdleTimeout < 0 {
-		return 0
-	}
-	return claudeCLIDefaultEventIdle
+	return p.cfg.streamIdleTimeout()
 }
 
 func normalizeClaudeCLIEffort(thinking, effort string) string {
@@ -1222,9 +1215,9 @@ func claudeCLIDriveTurn(
 			switch env.Type {
 			case "stream_event":
 				var ev struct {
-					Type         string `json:"type"`
-					Index        int    `json:"index"`
-					Message      *struct {
+					Type    string `json:"type"`
+					Index   int    `json:"index"`
+					Message *struct {
 						ID    string        `json:"id"`
 						Usage *claudeUsageW `json:"usage"`
 					} `json:"message"`

@@ -117,7 +117,8 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 				Reason: "no address was resolved for " + targetName(t) + ", and an approval never pins an empty address list"}
 		}
 	}
-	if scope.WaitBound <= 0 {
+	unattended, _ := i.UnattendedPolicy()
+	if scope.WaitBound <= 0 || unattended {
 		// A call that never waits cannot own a call-bound row.
 		ask = nil
 	}
@@ -154,8 +155,12 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		res.Code, res.Host, res.Port, res.PendingID, res.Reason = code, w.target.Host, w.target.Port, w.id, reason
 		return res
 	}
-	if scope.WaitBound <= 0 {
-		return blocked(waiters[0], TargetApprovalPending, "this call does not wait for approvals; the request stays open")
+	if scope.WaitBound <= 0 || unattended {
+		reason := "this call does not wait for approvals; the request stays open"
+		if unattended && scope.WaitBound > 0 {
+			reason = "unattended mode does not wait for target approvals; the request stays open"
+		}
+		return blocked(waiters[0], TargetApprovalPending, reason)
 	}
 	bound := time.NewTimer(scope.WaitBound)
 	defer bound.Stop()
@@ -168,7 +173,7 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 			if secs <= 0 {
 				secs = 60
 			}
-			timer := time.NewTimer(time.Duration(secs) * time.Second)
+			timer := time.NewTimer(time.Duration(secs) * i.askUnit())
 			defer timer.Stop()
 			ruleTimeout = timer.C
 		}

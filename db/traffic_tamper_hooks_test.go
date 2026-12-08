@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTrafficTamperHookCRUDSealedAndVersions(t *testing.T) {
@@ -96,5 +97,94 @@ func OnRequest(req *Request) error { req.SetHeader("X-V", "2"); return nil }`
 	}
 	if _, err := d.GetTrafficTamperHook(h.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("after delete err = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestTaskScopedTamperHooksIsolationAndCleanup(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	task1, err := d.CreateTask("hook task 1", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task1.ID) })
+	task2, err := d.CreateTask("hook task 2", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task2.ID) })
+
+	const src = `package hook
+func OnRequest(req *Request) error { req.SetHeader("X-Task", "1"); return nil }`
+
+	globalHook, err := d.CreateTrafficTamperHook(TrafficTamperHook{
+		Name: "t-hook-global", Phase: "request", Matchers: json.RawMessage(`{}`), Source: src,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTrafficTamperHook(globalHook.ID) })
+
+	agentHook, err := d.CreateTaskTamperHook(task1.ID, TrafficTamperHook{
+		Name: "t-hook-task1-agent", Enabled: true, Phase: "request", Matchers: json.RawMessage(`{}`), Source: src,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskTamperHook: %v", err)
+	}
+	if agentHook.TaskID == nil || *agentHook.TaskID != task1.ID || agentHook.CreatedBy != "agent" || !agentHook.Enabled {
+		t.Fatalf("unexpected task hook: %+v", agentHook)
+	}
+
+	userHook, err := d.CreateTaskTamperHook(task1.ID, TrafficTamperHook{
+		Name: "t-hook-task1-user", CreatedBy: "user", Enabled: true, Phase: "request", Matchers: json.RawMessage(`{}`), Source: src,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	past := time.Now().UTC().Add(-1 * time.Minute)
+	if _, err := d.CreateTaskTamperHook(task1.ID, TrafficTamperHook{
+		Name: "t-hook-task1-expired", Enabled: true, Phase: "request", Matchers: json.RawMessage(`{}`), Source: src, ExpiresAt: &past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Global list must not include task-scoped hooks.
+	globals, err := d.ListTrafficTamperHooks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range globals {
+		if g.TaskID != nil {
+			t.Fatalf("ListTrafficTamperHooks returned task-scoped hook: %+v", g)
+		}
+	}
+
+	t1Hooks, err := d.ListTaskTamperHooks(task1.ID)
+	if err != nil || len(t1Hooks) != 2 {
+		t.Fatalf("ListTaskTamperHooks(task1) = %+v err=%v, want 2", t1Hooks, err)
+	}
+	if t2Hooks, err := d.ListTaskTamperHooks(task2.ID); err != nil || len(t2Hooks) != 0 {
+		t.Fatalf("ListTaskTamperHooks(task2) = %+v err=%v, want 0", t2Hooks, err)
+	}
+
+	if err := d.ToggleTaskTamperHook(task2.ID, agentHook.ID, false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-task toggle err=%v, want sql.ErrNoRows", err)
+	}
+	if err := d.DeleteTaskTamperHook(task2.ID, agentHook.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-task delete err=%v, want sql.ErrNoRows", err)
+	}
+
+	deleted, err := d.DeleteTaskAgentTamperHooks(task1.ID)
+	if err != nil || deleted != 2 {
+		t.Fatalf("DeleteTaskAgentTamperHooks = %d err=%v, want 2", deleted, err)
+	}
+	remaining, err := d.ListTaskTamperHooks(task1.ID)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != userHook.ID {
+		t.Fatalf("remaining task1 hooks = %+v err=%v, want only userHook", remaining, err)
 	}
 }

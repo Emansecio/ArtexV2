@@ -17,6 +17,13 @@ import (
 // A Streamable HTTP server whose slow_call tool takes 3s, so the client's
 // per-request timeout can be observed: 1s cuts the call off, 10s lets it finish.
 func TestStreamableClientRequestTimeout(t *testing.T) {
+	if clientTimeoutUnit != time.Second {
+		t.Fatalf("unexpected default clientTimeoutUnit: %v", clientTimeoutUnit)
+	}
+	origUnit := clientTimeoutUnit
+	clientTimeoutUnit = 60 * time.Millisecond
+	t.Cleanup(func() { clientTimeoutUnit = origUnit })
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req rpcRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -29,7 +36,11 @@ func TestStreamableClientRequestTimeout(t *testing.T) {
 		case "tools/list":
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"slow_call","description":"slow","inputSchema":{"type":"object"}}]}}`, req.ID)
 		case "tools/call":
-			time.Sleep(1200 * time.Millisecond)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"done"}]}}`, req.ID)
 		default:
 			http.NotFound(w, r)
@@ -51,7 +62,7 @@ func TestStreamableClientRequestTimeout(t *testing.T) {
 	start := time.Now()
 	if _, err := c.Call(ctx, "slow_call", nil); err == nil {
 		t.Fatal("expected the 1s-timeout call to fail")
-	} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+	} else if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("call not cut off by the timeout: %v", elapsed)
 	}
 	_ = c.Close()

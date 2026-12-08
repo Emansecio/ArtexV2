@@ -142,9 +142,9 @@ func TestExchangeAttributionAndObserver(t *testing.T) {
 		taskID   string
 		isReplay bool
 	}{
-		tlsBase + "/from-task":            {"42", false},
-		tlsBase + "/from-pace":            {"77", false},
-		tlsBase + "/from-proxy-replay":    {"19", true},
+		tlsBase + "/from-task":             {"42", false},
+		tlsBase + "/from-pace":             {"77", false},
+		tlsBase + "/from-proxy-replay":     {"19", true},
 		plainTarget.URL + "/replay-bypass": {"31", true},
 		plainTarget.URL + "/replay-rules":  {"32", true},
 		"http://ext.example.test/api/ext":  {"88", false},

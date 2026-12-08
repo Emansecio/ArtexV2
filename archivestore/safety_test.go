@@ -106,8 +106,11 @@ func TestS3VerificationFailureCleansUploadedVersion(t *testing.T) {
 }
 
 func TestS3CancelledMultipartAbortsWithFreshContext(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 5<<20+1024)
+	source, sum := archiveSource(t, data)
 	for _, denyAbort := range []bool{false, true} {
 		t.Run(strconv.FormatBool(denyAbort), func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var aborted atomic.Bool
@@ -133,9 +136,8 @@ func TestS3CancelledMultipartAbortsWithFreshContext(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			data := bytes.Repeat([]byte("x"), 9<<20)
-			source, sum := archiveSource(t, data)
 			store := testRangeStore(t, srv.URL)
+			store.partSize = 5 << 20
 			err := store.Upload(ctx, store.URI(1, 2, sum), source, sum)
 			if !errors.Is(err, context.Canceled) || !aborted.Load() {
 				t.Fatalf("cancelled upload not aborted: %v", err)

@@ -18,72 +18,31 @@ import (
 )
 
 var (
-	// maxChatUpload caps the combined file data in one attachment upload.
-	maxChatUpload int64 = 512 << 20 // 512 MiB
-	// Allow multipart headers and boundaries in addition to the file data.
-	chatUploadMultipartOverhead int64 = 1 << 20 // 1 MiB
+	maxChatUpload               int64 = 512 << 20 // 512 MiB combined file data cap
+	chatUploadMultipartOverhead int64 = 1 << 20   // 1 MiB multipart framing overhead
+	safeChatID                        = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
 const chatUploadLimitMessage = "files exceed the 512 MiB upload limit"
 
-// safeChatID guards the {id} path segment against traversal — task ids are numeric,
-// session ids are alnum/_/- ; anything with "/" or ".." is rejected.
-var safeChatID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-// chatAttachment is one uploaded file as the frontend + agent see it. Path is relative
-// to the chat's working dir (e.g. "uploads/report.txt"), which is the agent's CWD, so
-// it can Read/Bash the file directly; Name/Size drive the UI card.
 type chatAttachment struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
 	Size int64  `json:"size"`
-	// Abs is the absolute on-disk path (m.dir is already absolute). For pre-task staging
-	// (scope=staging) the frontend uses it to write the prompt into the description; task/session use composeAgentMessage, which builds the path in the backend.
-	Abs string `json:"abs,omitempty"`
+	Abs  string `json:"abs,omitempty"`
 }
 
-// chatUpload implements method-1 file support: it saves one or more files into a chat's
-// working dir under uploads/, so the agent opens them with its existing Read/Bash tools
-// and the sent message carries their paths. No LLM-layer change, no multimodal.
-//
-// POST /api/chat/upload?scope=task|session|staging&id=<id>, multipart field "file"
-// (repeatable). Returns {attachments:[{name,path,size,abs}]}. Target dir mirrors the
-// agent CWD layout (the run directory is created like the agent creates it):
-//
-//	scope=task    → <workDir>/tasks/<id>/main/uploads/   (the main agent's run directory)
-//	scope=session → <workDir>/sessions/<id>/uploads/
-//	scope=staging → <workDir>/drafts/<id>/uploads/   (pre-task staging: the task has no ID yet;
-//	                files land here first and are promoted into <workDir>/tasks/<taskID>/uploads/
-//	                when the task is created so every agent can open them with Read/LS)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
-	var sub string
-	taskScoped := false
-	switch r.URL.Query().Get("scope") {
-	case "task":
-		sub = "tasks"
-		taskScoped = true
-	case "session":
-		sub = "sessions"
-	case "staging":
-		sub = "drafts"
-	default:
-		writeErr(w, 400, "scope must be task / session / staging")
+	q := r.URL.Query()
+	sub := map[string]string{"task": "tasks", "session": "sessions", "staging": "drafts"}[q.Get("scope")]
+	id := q.Get("id")
+	if checkCond(w, 400, sub == "", "scope must be task / session / staging") || checkCond(w, 400, !safeChatID.MatchString(id), "invalid id") {
 		return
 	}
-	id := r.URL.Query().Get("id")
-	if !safeChatID.MatchString(id) {
-		writeErr(w, 400, "invalid id")
-		return
-	}
-	base := filepath.Join(s.m.dir, sub, id) // the directory uploads/ goes in
-	if taskScoped {
+	base := filepath.Join(s.m.dir, sub, id)
+	if sub == "tasks" {
 		t := s.m.ResolveTask(id)
-		if t == nil {
-			writeErr(w, 404, "task not found")
-			return
-		}
-		if !s.engine.beginTaskOperation(t.ID) {
-			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
+		if checkCond(w, 404, t == nil, "task not found") || checkCond(w, http.StatusConflict, !s.engine.beginTaskOperation(t.ID), "Task is being deleted; cannot upload attachments") {
 			return
 		}
 		defer s.engine.decInflight(t.ID)
@@ -92,15 +51,9 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	} else if sub == "sessions" {
 		base = agent.EnsureSessionDir(s.m.dir, id)
 	}
-	dir := filepath.Join(base, "uploads")
-	dirRel, err := filepath.Rel(s.m.dir, dir)
-	if err != nil {
-		writeErr(w, 400, "invalid upload path")
-		return
-	}
+	dirRel, err := filepath.Rel(s.m.dir, filepath.Join(base, "uploads"))
 	dirCP, ok := s.wsResolveConfined(dirRel)
-	if !ok || dirCP.realPath == dirCP.realRoot {
-		writeErr(w, 400, "invalid upload path")
+	if checkCond(w, 400, err != nil || !ok || dirCP.realPath == dirCP.realRoot, "invalid upload path") {
 		return
 	}
 	if err := os.MkdirAll(dirCP.realPath, 0o755); err != nil {
@@ -108,14 +61,9 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dirCP, ok = s.wsResolveConfined(dirRel)
-	if !ok || dirCP.realPath == dirCP.realRoot {
-		writeErr(w, 400, "invalid upload path")
-		return
-	}
-	dir = dirCP.realPath
+	dir := dirCP.realPath
 	dirRel = s.wsRel(dir)
-	if dirRel == "" {
-		writeErr(w, 400, "invalid upload path")
+	if checkCond(w, 400, !ok || dir == dirCP.realRoot || dirRel == "", "invalid upload path") {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
@@ -123,28 +71,26 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) {
 			writeErr(w, http.StatusRequestEntityTooLarge, chatUploadLimitMessage)
-			return
+		} else {
+			writeErr(w, 400, "failed to parse the upload: "+err.Error())
 		}
-		writeErr(w, 400, "failed to parse the upload: "+err.Error())
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
 	files := r.MultipartForm.File["file"]
-	if len(files) == 0 {
-		writeErr(w, 400, "missing upload file (form field file)")
+	if checkCond(w, 400, len(files) == 0, "missing upload file (form field file)") {
 		return
 	}
 	var totalSize int64
 	for _, hdr := range files {
 		totalSize += hdr.Size
 	}
-	if totalSize > maxChatUpload {
-		writeErr(w, http.StatusRequestEntityTooLarge, chatUploadLimitMessage)
+	if checkCond(w, http.StatusRequestEntityTooLarge, totalSize > maxChatUpload, chatUploadLimitMessage) {
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
 	for _, hdr := range files {
-		name := filepath.Base(hdr.Filename) // strip any path component
+		name := filepath.Base(hdr.Filename)
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
@@ -152,33 +98,29 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			if errors.Is(err, errPathEscape) {
 				writeErr(w, 400, "invalid upload path")
-				return
+			} else {
+				writeErr(w, 500, "Save failed: "+err.Error())
 			}
-			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		baseName := filepath.Base(dest)
+		out = append(out, chatAttachment{baseName, "uploads/" + baseName, hdr.Size, dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
 func (s *Server) saveChatUploadFile(dir, dirRel, name string, hdr *multipart.FileHeader) (string, error) {
-	const maxAttempts = 64
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for range 64 {
 		cand := uniqueUploadPath(dir, name)
 		destCP, ok := s.wsResolveConfined(dirRel + "/" + filepath.Base(cand))
 		if !ok || destCP.realPath == destCP.realRoot {
 			return "", errPathEscape
 		}
-		err := saveUploadExclusive(hdr, destCP.realPath)
-		if err == nil {
+		if err := saveUploadExclusive(hdr, destCP.realPath); err == nil {
 			return destCP.realPath, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", err
 		}
-		if errors.Is(err, os.ErrExist) {
-			continue
-		}
-		return "", err
 	}
 	return "", errors.New("could not allocate unique upload filename")
 }
@@ -194,21 +136,14 @@ func saveUploadExclusive(hdr *multipart.FileHeader, dest string) error {
 		return err
 	}
 	_, copyErr := io.Copy(out, src)
-	closeErr := out.Close()
-	if copyErr != nil {
+	if err := firstErr(copyErr, out.Close()); err != nil {
 		_ = os.Remove(dest)
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(dest)
-		return closeErr
+		return err
 	}
 	return nil
 }
 
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment. Uses Lstat so
-// dangling symlinks are treated as occupied rather than followed.
+// uniqueUploadPath avoids clobbering existing files or dangling symlinks (Lstat).
 func uniqueUploadPath(dir, name string) string {
 	dest := filepath.Join(dir, name)
 	if _, err := os.Lstat(dest); os.IsNotExist(err) {
@@ -217,33 +152,26 @@ func uniqueUploadPath(dir, name string) string {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Lstat(cand); os.IsNotExist(err) {
-			return cand
+		if cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext)); true {
+			if _, err := os.Lstat(cand); os.IsNotExist(err) {
+				return cand
+			}
 		}
 	}
 }
 
-// composeAgentMessage appends an attachment manifest to the user's message so the agent
-// knows which files were uploaded and where to Read them. baseDir is the agent's working
-// dir (its CWD); we emit ABSOLUTE paths (baseDir + relative) so the agent can Read/Bash
-// them unambiguously regardless of how it interprets relative paths.
 func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) string {
 	if len(atts) == 0 {
 		return msg
 	}
 	var b strings.Builder
-	b.WriteString(msg)
-	b.WriteString("\n\n[User-uploaded attachments] (absolute paths; use Read/Bash to view them):")
+	b.WriteString(msg + "\n\n[User-uploaded attachments] (absolute paths; use Read/Bash to view them):")
 	for _, a := range atts {
 		fmt.Fprintf(&b, "\n- %s (%s)", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
 	}
 	return b.String()
 }
 
-// userActivityWithAttachments builds the persisted 'user' activity. With attachments,
-// Detail holds JSON {text, attachments} so the transcript renders text + attachment
-// cards; Summary stays the plain text (the list payload omits Detail, lazy-loaded).
 func userActivityWithAttachments(worker, text string, atts []chatAttachment) db.Activity {
 	a := db.Activity{Worker: worker, Kind: "user", Summary: text}
 	if len(atts) > 0 {

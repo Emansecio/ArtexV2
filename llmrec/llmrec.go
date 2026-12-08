@@ -66,6 +66,26 @@ func FlushUsage() {
 	usageWG.Wait()
 }
 
+// FlushUsageContext waits for queued llm_usage writes until completion or ctx expiry.
+func FlushUsageContext(ctx context.Context) error {
+	startUsageDrainer()
+	done := make(chan struct{})
+	go func() {
+		usageWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func enqueueUsage(pg *db.DB, u *db.LLMUsage) {
 	startUsageDrainer()
 	usageWG.Add(1)
@@ -166,10 +186,16 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 
-	// Tracks sessions that already observed a warm prompt-cache hit so a sharp
-	// subsequent drop on a non-trivial prompt is logged once as an anomaly signal.
-	cacheMu    sync.Mutex
-	sessionHit map[string]bool
+	// Tracks per-session prompt-cache state so both sharp hit drops and
+	// persistently cold sessions are logged once as anomaly signals.
+	cacheMu      sync.Mutex
+	sessionCache map[string]sessionCacheState
+}
+
+type sessionCacheState struct {
+	hadHit     bool
+	coldStreak uint8
+	coldWarned bool
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -442,35 +468,53 @@ const (
 	cacheDropMinInputTokens = 4096
 	cacheDropMinRatio       = 0.25
 	cacheDropMaxSessions    = 4096
+	cacheColdStreakLimit    = 3
 )
 
 // checkCacheDrop logs a warning when a session that previously had a warm
-// prompt-cache hit suffers a sharp drop in cache read ratio on a later turn,
-// surfacing accidental prefix instability.
+// prompt-cache hit suffers a sharp drop in cache read ratio, or when a
+// non-trivial session stays persistently cold across consecutive turns.
 func (r *Recorder) checkCacheDrop(session, worker string, usage llm.Usage) {
 	if session == "" || usage.InputTokens < cacheDropMinInputTokens {
 		return
 	}
 	ratio := float64(usage.CacheReadTokens) / float64(usage.InputTokens)
 	dropped := false
+	persistCold := false
+	var streak uint8
 	r.cacheMu.Lock()
-	if r.sessionHit == nil {
-		r.sessionHit = make(map[string]bool)
+	if r.sessionCache == nil {
+		r.sessionCache = make(map[string]sessionCacheState)
 	}
-	prevHit := r.sessionHit[session]
+	st, ok := r.sessionCache[session]
+	if !ok && len(r.sessionCache) >= cacheDropMaxSessions {
+		clear(r.sessionCache)
+	}
 	if ratio >= cacheDropMinRatio {
-		if len(r.sessionHit) >= cacheDropMaxSessions && !prevHit {
-			clear(r.sessionHit)
-		}
-		r.sessionHit[session] = true
-	} else if prevHit {
-		delete(r.sessionHit, session)
+		st.hadHit = true
+		st.coldStreak = 0
+		r.sessionCache[session] = st
+	} else if st.hadHit {
+		delete(r.sessionCache, session)
 		dropped = true
+	} else {
+		if st.coldStreak < 255 {
+			st.coldStreak++
+		}
+		if st.coldStreak >= cacheColdStreakLimit && !st.coldWarned {
+			st.coldWarned = true
+			persistCold = true
+			streak = st.coldStreak
+		}
+		r.sessionCache[session] = st
 	}
 	r.cacheMu.Unlock()
 	if dropped {
 		log.Printf("[llmrec] prompt cache hit drop: session=%s worker=%s model=%s cache_read=%d/%d (%.1f%%) cache_write=%d",
 			session, worker, r.model, usage.CacheReadTokens, usage.InputTokens, ratio*100, usage.CacheWriteTokens)
+	} else if persistCold {
+		log.Printf("[llmrec] prompt cache persistently cold: session=%s worker=%s model=%s streak=%d cache_read=%d/%d (%.1f%%) cache_write=%d",
+			session, worker, r.model, streak, usage.CacheReadTokens, usage.InputTokens, ratio*100, usage.CacheWriteTokens)
 	}
 }
 
@@ -505,11 +549,7 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 	respBody, _ := json.Marshal(resp)
 
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
-	}
-	model = r.model
+	model := r.model
 
 	rec := &db.LLMRecord{
 		SessionID:    session,

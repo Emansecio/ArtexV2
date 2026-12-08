@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"log"
 	"os"
 	"strings"
@@ -9,10 +10,46 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// summaryProv memoizes the resolved provider (keyed by the env tuple that
-// determines it) so every side-question / task-agent build / goal
-// decomposition shares one warm HTTP/2 connection pool instead of paying cold
-// TCP+TLS+HTTP2 handshakes per call — while an env change still rebuilds it.
+// OAuthSource supplies OAuth access tokens for providers that authenticate via OAuth.
+type OAuthSource interface {
+	AccessToken(ctx context.Context, provider string, forceRefresh bool) (string, error)
+}
+
+var (
+	summaryEnvFallbackMu sync.RWMutex
+	summaryEnvFallback   func(string) string
+)
+
+// SetSummaryEnvFallback registers a fallback lookup function used when os.Getenv
+// returns empty for a summary LLM env var (e.g., after startup secret env scrubbing).
+func SetSummaryEnvFallback(fn func(string) string) {
+	summaryEnvFallbackMu.Lock()
+	summaryEnvFallback = fn
+	summaryEnvFallbackMu.Unlock()
+
+	summaryProvMu.Lock()
+	summaryProv = struct {
+		key   string
+		p     llm.Provider
+		model string
+		ok    bool
+	}{}
+	summaryProvMu.Unlock()
+}
+
+func summaryGetenv(k string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	summaryEnvFallbackMu.RLock()
+	fn := summaryEnvFallback
+	summaryEnvFallbackMu.RUnlock()
+	if fn != nil {
+		return strings.TrimSpace(fn(k))
+	}
+	return ""
+}
+
 var summaryProvMu sync.Mutex
 var summaryProv struct {
 	key   string
@@ -22,85 +59,115 @@ var summaryProv struct {
 }
 
 func summaryEnvKey() string {
-	parts := make([]string, 0, 9)
-	for _, k := range []string{
+	var parts [12]string
+	for i, k := range [...]string{
 		"ARTEX_SUMMARY_LLM_MODEL", "ARTEX_SUMMARY_LLM_PROVIDER", "ARTEX_LLM_PROVIDER",
 		"ARTEX_SUMMARY_LLM_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		"OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY",
 		"ARTEX_SUMMARY_LLM_BASE_URL", "ARTEX_SUMMARY_LLM_PROXY", "ARTEX_LLM_PROXY",
 	} {
-		parts = append(parts, os.Getenv(k))
+		parts[i] = summaryGetenv(k)
 	}
-	return strings.Join(parts, "\x00")
+	return strings.Join(parts[:], "\x00")
 }
 
-// SummaryProviderFromEnv resolves an optional dedicated (typically cheaper/faster)
-// LLM provider used exclusively for AutoCompact summarization and cold-digest
-// graph compaction.
-//
-// Environment variables:
-//
-//	ARTEX_SUMMARY_LLM_MODEL    (required to enable; empty = use task's normal model)
-//	ARTEX_SUMMARY_LLM_PROVIDER (anthropic|openai|openai-responses|ollama; default: ARTEX_LLM_PROVIDER or inferred)
-//	ARTEX_SUMMARY_LLM_BASE_URL (optional; defaults to provider endpoint)
-//	ARTEX_SUMMARY_LLM_API_KEY  (optional; falls back to ANTHROPIC_API_KEY / OPENAI_API_KEY)
-//	ARTEX_SUMMARY_LLM_PROXY    (optional; falls back to ARTEX_LLM_PROXY)
+// SummaryProviderFromEnv resolves and memoizes the optional dedicated summary LLM provider.
 func SummaryProviderFromEnv() (llm.Provider, string, bool) {
-	key := summaryEnvKey()
+	return SummaryProviderFromEnvWithOAuth(nil)
+}
+
+// SummaryProviderFromEnvWithOAuth resolves the optional dedicated summary LLM provider,
+// wiring oauthSource when the selected provider authenticates via OAuth.
+func SummaryProviderFromEnvWithOAuth(oauthSource OAuthSource) (llm.Provider, string, bool) {
+	envKey := summaryEnvKey()
+	oauthTag := "noauth"
+	if oauthSource != nil {
+		if checker, ok := oauthSource.(interface{ IsConnected(string) bool }); ok {
+			prov := strings.ToLower(summaryGetenv("ARTEX_SUMMARY_LLM_PROVIDER"))
+			if prov == "" {
+				prov = strings.ToLower(summaryGetenv("ARTEX_LLM_PROVIDER"))
+			}
+			spec := specByName(prov)
+			if spec.oauthProvider != "" {
+				if checker.IsConnected(spec.oauthProvider) {
+					oauthTag = "oauth:" + spec.oauthProvider + ":on"
+				} else {
+					oauthTag = "oauth:" + spec.oauthProvider + ":off"
+				}
+			}
+		} else {
+			oauthTag = "oauth:present"
+		}
+	}
+	key := envKey + "\x00" + oauthTag
 	summaryProvMu.Lock()
 	defer summaryProvMu.Unlock()
-	if summaryProv.key == key {
+	if summaryProv.key == key && (summaryProv.ok || oauthSource == nil) {
 		return summaryProv.p, summaryProv.model, summaryProv.ok
 	}
-	p, model, ok := resolveSummaryProvider()
-	summaryProv = struct {
-		key   string
-		p     llm.Provider
-		model string
-		ok    bool
-	}{key, p, model, ok}
+	p, model, ok := resolveSummaryProvider(oauthSource)
+	if ok || oauthSource == nil {
+		summaryProv = struct {
+			key   string
+			p     llm.Provider
+			model string
+			ok    bool
+		}{key, p, model, ok}
+	}
 	return p, model, ok
 }
 
-func resolveSummaryProvider() (llm.Provider, string, bool) {
-	model := strings.TrimSpace(os.Getenv("ARTEX_SUMMARY_LLM_MODEL"))
+func resolveSummaryProvider(oauthSource OAuthSource) (llm.Provider, string, bool) {
+	env := summaryGetenv
+	model := env("ARTEX_SUMMARY_LLM_MODEL")
 	if model == "" {
 		return nil, "", false
 	}
-	prov := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SUMMARY_LLM_PROVIDER")))
+	prov := strings.ToLower(env("ARTEX_SUMMARY_LLM_PROVIDER"))
 	if prov == "" {
-		prov = strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_LLM_PROVIDER")))
+		prov = strings.ToLower(env("ARTEX_LLM_PROVIDER"))
 	}
-	apiKey := strings.TrimSpace(os.Getenv("ARTEX_SUMMARY_LLM_API_KEY"))
+	if prov == "anthropic-oauth" {
+		log.Printf("[summary-llm] provider %q has been removed; use %q or %q instead; falling back to task provider", prov, "claude-cli", "anthropic")
+		return nil, "", false
+	}
+	apiKey := env("ARTEX_SUMMARY_LLM_API_KEY")
 	if prov == "" {
-		switch {
-		case apiKey != "" && os.Getenv("OPENAI_API_KEY") != "" && os.Getenv("ANTHROPIC_API_KEY") == "":
+		if env("ANTHROPIC_API_KEY") == "" && env("OPENAI_API_KEY") != "" {
 			prov = "openai"
-		case os.Getenv("ANTHROPIC_API_KEY") != "":
-			prov = "anthropic"
-		case os.Getenv("OPENAI_API_KEY") != "":
-			prov = "openai"
-		default:
+		} else {
 			prov = "anthropic"
 		}
 	}
 	if apiKey == "" {
 		switch prov {
 		case "openai", "openai-responses":
-			apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-		case "ollama":
-			// keyless
+			apiKey = env("OPENAI_API_KEY")
+		case "opencode-zen":
+			apiKey = firstNonEmptyEnv("OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY")
+		case "opencode-go":
+			apiKey = firstNonEmptyEnv("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY")
+		case "ollama", "chatgpt", "devin", "antigravity-cli", "claude-cli":
 		default:
-			apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+			apiKey = env("ANTHROPIC_API_KEY")
 		}
 	}
-	baseURL := strings.TrimSpace(os.Getenv("ARTEX_SUMMARY_LLM_BASE_URL"))
-	proxy := strings.TrimSpace(os.Getenv("ARTEX_SUMMARY_LLM_PROXY"))
+	proxy := env("ARTEX_SUMMARY_LLM_PROXY")
 	if proxy == "" {
-		proxy = strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY"))
+		proxy = env("ARTEX_LLM_PROXY")
 	}
-	cfg := ConfigFrom(prov, model, baseURL, apiKey, proxy)
-	cfg.ThinkingType = "disabled"
-	cfg.Stream = false
+	cfg := ConfigFrom(prov, model, env("ARTEX_SUMMARY_LLM_BASE_URL"), apiKey, proxy)
+	cfg.ThinkingType, cfg.Stream = "disabled", false
+	if oauthProv := cfg.OAuthProvider(); oauthProv != "" {
+		if oauthSource == nil {
+			log.Printf("[summary-llm] ARTEX_SUMMARY_LLM_MODEL=%q uses OAuth provider %q without OAuth source; falling back to task provider", model, cfg.Provider())
+			return nil, "", false
+		}
+		if checker, ok := oauthSource.(interface{ IsConnected(string) bool }); ok && !checker.IsConnected(oauthProv) {
+			return nil, "", false
+		}
+		cfg.OAuthSource = oauthSource
+	}
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		log.Printf("[summary-llm] ARTEX_SUMMARY_LLM_MODEL=%q configured without API key for provider %q; falling back to task provider", model, cfg.Provider())
 		return nil, "", false
@@ -111,4 +178,13 @@ func resolveSummaryProvider() (llm.Provider, string, bool) {
 		return nil, "", false
 	}
 	return p, cfg.Model, true
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := summaryGetenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
 }

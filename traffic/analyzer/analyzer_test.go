@@ -458,3 +458,110 @@ func (c *ResultsCollector) HasRoutePath(suffix string) bool {
 	}
 	return false
 }
+
+func TestAuthObservationFilteringAndJWTExp(t *testing.T) {
+	var mu sync.Mutex
+	var all ResultsCollector
+	eng := New(Config{Workers: 2}, all.Collect(&mu))
+	eng.Start()
+
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	pl := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u1","exp":1893456000}`))
+	goodJWT := hdr + "." + pl + ".sig"
+
+	// 1. Valid authenticated 200 non-stale exchange with TaskID emits AuthObservation (and no raw token in Signals).
+	eng.Observe(traffic.ObservedExchange{
+		ID:          "auth-ok",
+		TaskID:      "17",
+		Host:        "spa.example",
+		Method:      "GET",
+		URL:         "https://spa.example/api/me",
+		Status:      200,
+		ContentType: "application/json",
+		ReqHeader: http.Header{
+			"Authorization": {"Bearer " + goodJWT},
+			"Cookie":        {"session=sess-123"},
+		},
+		RespHeader: http.Header{
+			"Set-Cookie": {"session=sess-456; Path=/; HttpOnly"},
+		},
+		RespBody: []byte(`{"id":1,"name":"alice"}`),
+	})
+
+	// 2. TaskID == "" MUST NOT emit AuthObservation.
+	eng.Observe(traffic.ObservedExchange{
+		ID:          "auth-no-task",
+		TaskID:      "",
+		Host:        "spa.example",
+		Method:      "GET",
+		URL:         "https://spa.example/api/me",
+		Status:      200,
+		ContentType: "application/json",
+		ReqHeader:   http.Header{"Authorization": {"Bearer " + goodJWT}},
+		RespBody:    []byte(`{"ok":true}`),
+	})
+
+	// 3. 401 MUST NOT emit AuthObservation.
+	eng.Observe(traffic.ObservedExchange{
+		ID:          "auth-401",
+		TaskID:      "17",
+		Host:        "spa.example",
+		Method:      "GET",
+		URL:         "https://spa.example/api/me",
+		Status:      401,
+		ContentType: "application/json",
+		ReqHeader:   http.Header{"Authorization": {"Bearer " + goodJWT}},
+		RespBody:    []byte(`{"error":"unauthorized"}`),
+	})
+
+	// 4. Stale 200 login form MUST NOT emit AuthObservation.
+	eng.Observe(traffic.ObservedExchange{
+		ID:          "auth-stale",
+		TaskID:      "17",
+		Host:        "spa.example",
+		Method:      "GET",
+		URL:         "https://spa.example/dashboard",
+		Status:      200,
+		ContentType: "text/html",
+		ReqHeader:   http.Header{"Cookie": {"session=stale"}},
+		RespBody:    []byte(`<html><body><form action="/login"><input type="password"/></form>Sign in</body></html>`),
+	})
+
+	// 5. IsReplay MUST NOT emit AuthObservation.
+	eng.Observe(traffic.ObservedExchange{
+		ID:          "auth-replay",
+		TaskID:      "17",
+		Host:        "spa.example",
+		Method:      "GET",
+		URL:         "https://spa.example/api/me",
+		Status:      200,
+		IsReplay:    true,
+		ContentType: "application/json",
+		ReqHeader:   http.Header{"Authorization": {"Bearer " + goodJWT}},
+		RespBody:    []byte(`{"ok":true}`),
+	})
+
+	eng.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	var obs []AuthObservation
+	for _, it := range all.items {
+		obs = append(obs, it.AuthObservations...)
+		for _, s := range it.Signals {
+			if strings.Contains(s.Detail, goodJWT) || strings.Contains(s.EvidencePreview, goodJWT) {
+				t.Fatalf("raw JWT leaked into signal: %+v", s)
+			}
+		}
+	}
+	if len(obs) != 1 {
+		t.Fatalf("expected exactly 1 AuthObservation, got %d (%+v)", len(obs), obs)
+	}
+	got := obs[0]
+	if got.TaskID != "17" || got.ExchangeID != "auth-ok" || got.JWTExp != 1893456000 {
+		t.Fatalf("unexpected AuthObservation: %+v", got)
+	}
+	if got.Cookies["session"] != "sess-456" || got.Headers["Authorization"] != "Bearer "+goodJWT {
+		t.Fatalf("unexpected cookies/headers in AuthObservation: %+v", got)
+	}
+}

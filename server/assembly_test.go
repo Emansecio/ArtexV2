@@ -38,6 +38,9 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		db.SkipPGUnavailable(t, err)
 	}
 	defer pg.Close()
+	if err := pg.InitSecrets(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 
 	// Filesystem skill fixture: <skillDir>/t-assemble/SKILL.md. The directory name
 	// (t-assemble) is the visibility key matched against AgentSkillNames.
@@ -112,6 +115,9 @@ func TestDirectVisibleOverridesSkillGatedAndPropagatesInstructions(t *testing.T)
 		db.SkipPGUnavailable(t, err)
 	}
 	defer pg.Close()
+	if err := pg.InitSecrets(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 
 	ag, _ := pg.GetAgentByKey("planner")
 	if ag == nil {

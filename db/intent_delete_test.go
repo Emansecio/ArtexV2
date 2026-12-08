@@ -179,11 +179,11 @@ func TestHardDeletePreservesSharedAndGoal(t *testing.T) {
 }
 
 // TestCancelIntentEvidenceLockAndAnchorLockOrder verifies DB-002:
-// 1. CancelIntent runs inside WithEvidenceTx so finding deletion serializes
-//    with concurrent evidence transactions.
-// 2. CancelIntent acquires LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE
-//    before row-locking exploration_nodes, avoiding AB-BA deadlocks with
-//    DeleteTaskCascadePrepared / CompleteTaskArchive.
+//  1. CancelIntent runs inside WithEvidenceTx so finding deletion serializes
+//     with concurrent evidence transactions.
+//  2. CancelIntent acquires LOCK TABLE exploration_anchors IN ROW EXCLUSIVE MODE
+//     before row-locking exploration_nodes, avoiding AB-BA deadlocks with
+//     DeleteTaskCascadePrepared / CompleteTaskArchive.
 func TestCancelIntentEvidenceLockAndAnchorLockOrder(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

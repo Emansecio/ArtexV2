@@ -125,3 +125,33 @@ func TestDoJSONRejectsOversizedResponse(t *testing.T) {
 		t.Errorf("oversized responses should be read length-capped and truncated, error message length %d", len(err.Error()))
 	}
 }
+
+func TestNotifyTransportDisablesProxyAndEnforcesBlockInternalDial(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv(AllowLocalTargetsEnv, "")
+
+	for _, tc := range []struct {
+		name string
+		tr   *http.Transport
+	}{
+		{"default", notifyTransport},
+		{"fallback_nil", newNotifyTransport(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.tr.Proxy != nil {
+				t.Fatalf("Proxy must be nil so HTTP_PROXY env cannot break or bypass SSRF policy")
+			}
+			if tc.tr.DialContext == nil {
+				t.Fatal("DialContext must be configured with blockInternalDial")
+			}
+			conn, err := tc.tr.DialContext(context.Background(), "tcp", "127.0.0.1:80")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "loopback/link-local") {
+				t.Fatalf("expected loopback dial refusal, got conn=%v err=%v", conn, err)
+			}
+		})
+	}
+}

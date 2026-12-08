@@ -130,6 +130,13 @@ func TestReadyClosedDatabaseReturnsUnavailable(t *testing.T) {
 }
 
 func TestReadyPingTimeout(t *testing.T) {
+	if readyPingTimeout != time.Second {
+		t.Fatalf("unexpected default readyPingTimeout: %v", readyPingTimeout)
+	}
+	orig := readyPingTimeout
+	readyPingTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { readyPingTimeout = orig })
+
 	var cache readyCache
 	started := make(chan struct{})
 	start := time.Now()

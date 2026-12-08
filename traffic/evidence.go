@@ -13,9 +13,6 @@ import (
 	"strings"
 )
 
-// EvidenceExchange exposes complete captured bodies only during the callback.
-// Readers are closed before releasing the writer lock, so host deletion cannot
-// remove a blob between its index lookup and its evidence copy.
 type EvidenceExchange struct {
 	ID, URL, Method, ContentType string
 	TS                           int64
@@ -69,12 +66,10 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 			return err
 		}
 		defer p.Close()
-		e.ReqHead, e.Request, err = splitLegacyEvidence(r)
-		if err != nil {
+		if e.ReqHead, e.Request, err = splitLegacyEvidence(r); err != nil {
 			return err
 		}
-		e.RespHead, e.Response, err = splitLegacyEvidence(p)
-		if err != nil {
+		if e.RespHead, e.Response, err = splitLegacyEvidence(p); err != nil {
 			return err
 		}
 		return consume(e)
@@ -82,25 +77,20 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	if err != nil {
 		return err
 	}
-	e.Request = bytes.NewReader(req)
-	e.Response = bytes.NewReader(resp)
-	if reqBlob.Valid && reqBlob.String != "" {
-		f, _, err := t.Blob(reqBlob.String)
-		if err != nil {
-			return err
+	e.Request, e.Response = bytes.NewReader(req), bytes.NewReader(resp)
+	for _, part := range []struct {
+		blob sql.NullString
+		dst  *io.Reader
+		hash *string
+	}{{reqBlob, &e.Request, &e.ReqHash}, {respBlob, &e.Response, &e.RespHash}} {
+		if part.blob.Valid && part.blob.String != "" {
+			f, _, err := t.Blob(part.blob.String)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			*part.dst, *part.hash = f, part.blob.String
 		}
-		defer f.Close()
-		e.Request = f
-		e.ReqHash = reqBlob.String
-	}
-	if respBlob.Valid && respBlob.String != "" {
-		f, _, err := t.Blob(respBlob.String)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		e.Response = f
-		e.RespHash = respBlob.String
 	}
 	return consume(e)
 }

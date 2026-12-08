@@ -209,6 +209,52 @@ func SanitizeClaudeCLIEnv(base []string, opts ClaudeCLIEnvOptions) []string {
 	return out
 }
 
+// ApplyProxyEnv injects proxy environment variables while preserving loopback
+// addresses in NO_PROXY so in-process bridges are never routed via proxy.
+func ApplyProxyEnv(base []string, proxy string) []string {
+	proxy = strings.TrimSpace(proxy)
+	out := make([]string, 0, len(base)+8)
+	var existingNoProxy string
+	hasAmbientProxy := false
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if upper == "NO_PROXY" {
+			if existingNoProxy == "" {
+				existingNoProxy = v
+			}
+			continue
+		}
+		if upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "ALL_PROXY" {
+			if proxy != "" {
+				continue
+			}
+			if strings.TrimSpace(v) != "" {
+				hasAmbientProxy = true
+			}
+		}
+		out = append(out, entry)
+	}
+	if proxy != "" {
+		out = append(out,
+			"HTTP_PROXY="+proxy,
+			"HTTPS_PROXY="+proxy,
+			"ALL_PROXY="+proxy,
+			"http_proxy="+proxy,
+			"https_proxy="+proxy,
+			"all_proxy="+proxy,
+		)
+	}
+	if proxy != "" || hasAmbientProxy || existingNoProxy != "" {
+		noProxy := ensureLoopbackInNoProxy(existingNoProxy)
+		out = append(out, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
+	}
+	return out
+}
+
 func shouldStripClaudeCLIEnvKey(upper string) bool {
 	return upper == "CLAUDECODE" ||
 		upper == "AWS_BEARER_TOKEN_BEDROCK" ||

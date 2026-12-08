@@ -24,7 +24,7 @@ const (
 	archiveDirMode  = 0o700
 	archiveFileMode = 0o600
 	maxArchiveFiles = 1_000_000
-	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
+	maxArchiveBytes = int64(64) << 30 // 64 GiB safety ceiling for corrupt/tarbomb headers.
 )
 
 type archiveFileMove struct {
@@ -138,10 +138,10 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	}
 	prefix := fmt.Sprintf("exp%d-", explorationID)
 	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || (!entry.IsDir() && !strings.HasSuffix(name, ".jsonl")) {
+		if !matchesTranscriptEntry(entry, prefix) {
 			continue
 		}
+		name := entry.Name()
 		targets = append(targets, archiveFileMove{
 			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
 		})
@@ -633,10 +633,11 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			// The archive format supports only regular files and directories end to end (the
-			// unpacker errors out on other types), so symlinks cannot be restored. Skip rather
-			// than fail the whole package: the link target is not read (lstat, never leaves the tree) and no symlink entry is written; when a link points inside the tree, the target file itself is still walked and archived separately.
 			log.Printf("[task-archive] skipping symlink (unsupported by the archive, other files unaffected): %s", current)
+			return nil
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			log.Printf("[task-archive] skipping special non-regular file (mode=%v): %s", info.Mode(), current)
 			return nil
 		}
 		header, err := tar.FileInfoHeader(info, "")
@@ -731,7 +732,7 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
+		if entries > maxArchiveFiles || header.Size < 0 || header.Size > maxArchiveBytes-total {
 			return errors.New("task archive exceeds extraction safety limits")
 		}
 		total += header.Size

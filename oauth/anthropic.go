@@ -1,12 +1,7 @@
 package oauth
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -28,94 +23,30 @@ const (
 const AnthropicOAuthBetaHeader = "oauth-2025-04-20"
 
 func (m *Manager) buildAnthropicAuthURL(redirectURI, verifier string) string {
-	q := url.Values{
-		"code":                  {"true"},
-		"client_id":             {anthropicClientID},
-		"response_type":         {"code"},
-		"redirect_uri":          {redirectURI},
-		"scope":                 {anthropicScopes},
-		"code_challenge":        {PKCEChallenge(verifier)},
-		"code_challenge_method": {"S256"},
-		"state":                 {verifier},
-	}
-	return anthropicAuthorizeURL + "?" + q.Encode()
+	return buildPKCEAuthURL(anthropicAuthorizeURL, url.Values{
+		"code": {"true"}, "client_id": {anthropicClientID},
+		"redirect_uri": {redirectURI}, "scope": {anthropicScopes}, "state": {verifier},
+	}, verifier)
 }
 
 func (m *Manager) exchangeAnthropic(ctx context.Context, payload map[string]any, prev *Credential) (*Credential, error) {
-	tokenURL := m.anthropicTokenURL
-	if tokenURL == "" {
-		tokenURL = anthropicTokenURL
-	}
-	encoded, err := json.Marshal(payload)
+	body, err := m.exchangeOAuth(ctx, m.anthropicTokenURL, anthropicTokenURL, "anthropic oauth", payload)
 	if err != nil {
 		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, bytes.NewReader(encoded))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := m.httpClient().Do(req)
-	if err != nil {
-		return nil, &TransientError{Err: err}
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-
-	var body struct {
-		AccessToken      string `json:"access_token"`
-		RefreshToken     string `json:"refresh_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		Account          *struct {
-			EmailAddress string `json:"email_address"`
-		} `json:"account"`
-	}
-	_ = json.Unmarshal(raw, &body)
-
-	if resp.StatusCode != http.StatusOK || body.AccessToken == "" {
-		if isTransientHTTPStatus(resp.StatusCode) {
-			return nil, transientHTTPError("anthropic oauth", resp, body.ErrorDescription, body.Error)
-		}
-		if body.Error == "invalid_grant" || body.Error == "invalid_client" {
-			return nil, ErrSessionRevoked
-		}
-		msg := body.ErrorDescription
-		if msg == "" {
-			msg = body.Error
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("anthropic oauth rejected: %s", msg)
-	}
-
-	refresh := body.RefreshToken
-	if refresh == "" && prev != nil {
-		refresh = prev.RefreshToken
 	}
 	hint := ""
-	if body.Account != nil && strings.TrimSpace(body.Account.EmailAddress) != "" {
+	if body.Account != nil {
 		hint = strings.TrimSpace(body.Account.EmailAddress)
-	} else if prev != nil {
-		hint = prev.AccountHint
-	}
-	expIn := body.ExpiresIn
-	if expIn <= 0 {
-		expIn = 3600
 	}
 	now := time.Now().Unix()
 	return &Credential{
 		Provider:     ProviderAnthropic,
 		ClientID:     anthropicClientID,
 		AccessToken:  body.AccessToken,
-		RefreshToken: refresh,
-		AccountHint:  hint,
+		RefreshToken: fallbackStr(body.RefreshToken, prev, func(c *Credential) string { return c.RefreshToken }),
+		AccountHint:  fallbackStr(hint, prev, func(c *Credential) string { return c.AccountHint }),
 		Scopes:       anthropicScopes,
-		ExpiresAt:    now + expIn,
+		ExpiresAt:    now + defaultExpiresIn(body.ExpiresIn),
 		UpdatedAt:    now,
 	}, nil
 }

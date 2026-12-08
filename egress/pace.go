@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // Bash commands reach targets through the recording proxy, outside the clients
@@ -159,11 +160,45 @@ func Wait(ctx context.Context, hostKey string) error { return Current().Wait(ctx
 // at once and counts nothing. An error means ctx ended first; the request is
 // counted either way, since the caller sends it regardless.
 func (g *Governor) Wait(ctx context.Context, hostKey string) error {
+	norm := normalizeHost(hostKey)
 	if g.off() {
+		g.mu.Lock()
+		h := g.hosts[norm]
+		var quarantineUntil, notBefore time.Time
+		if h != nil {
+			quarantineUntil = h.quarantineUntil
+			notBefore = h.notBefore
+		}
+		g.mu.Unlock()
+		now := g.now()
+		if quarantineUntil.After(now) {
+			return ErrHostQuarantined
+		}
+		if g.adaptiveEnabled() {
+			if wait := notBefore.Sub(now); wait > 0 {
+				return g.sleep(ctx, wait)
+			}
+		}
 		return nil
 	}
-	h := g.host(hostKey)
-	err := sleep(ctx, g.reserve(h)+g.jitter())
+	h := g.host(norm)
+	g.mu.Lock()
+	quarantined := h.quarantineUntil.After(g.now())
+	g.mu.Unlock()
+	if quarantined {
+		return ErrHostQuarantined
+	}
+	err := g.sleep(ctx, g.reserve(h)+g.jitter())
+	if err == nil {
+		g.mu.Lock()
+		if h.quarantineUntil.After(g.now()) {
+			g.mu.Unlock()
+			return ErrHostQuarantined
+		}
+		h.sent++
+		g.mu.Unlock()
+		return nil
+	}
 	g.mu.Lock()
 	h.sent++
 	g.mu.Unlock()

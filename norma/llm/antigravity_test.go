@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -129,8 +130,8 @@ func TestAntigravityFakeAgyProbeToolParkingAndPoolReuse(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake agy test is unix-only")
 	}
-	if !HasNCOnPath() {
-		t.Skip("nc not available on PATH")
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available on PATH")
 	}
 
 	tmp := t.TempDir()
@@ -138,7 +139,7 @@ func TestAntigravityFakeAgyProbeToolParkingAndPoolReuse(t *testing.T) {
 	pidFile := filepath.Join(tmp, "pids.log")
 
 	// Fake `agy` binary speaking ACP NDJSON on stdin/stdout and talking to the
-	// loopback MCP bridge via `nc` when prompted with "use-tool".
+	// loopback MCP bridge when prompted with "use-tool".
 	script := `#!/bin/sh
 set -eu
 MCP_PORT=""
@@ -169,7 +170,7 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       if printf '%s' "$line" | grep -q "use-tool"; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"planning tool"}}}}\n'
-        tool_resp=$( (printf '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"ping"}}}\n'; sleep 3) | nc 127.0.0.1 "$MCP_PORT" | head -n 1 )
+        tool_resp=$(python3 -c 'import socket, sys; s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5); s.sendall(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"ping\"}}}\n"); f = s.makefile("r"); sys.stdout.write(f.readline()); s.close()' "$MCP_PORT")
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"tool-done:%s"}}}}\n' "$(printf '%s' "$tool_resp" | grep -o 'pong' || echo none)"
         printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       else
@@ -272,8 +273,8 @@ func TestAntigravityParallelToolCallsAndCompactionRestart(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake agy test is unix-only")
 	}
-	if !HasNCOnPath() {
-		t.Skip("nc not available on PATH")
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available on PATH")
 	}
 
 	tmp := t.TempDir()
@@ -312,7 +313,7 @@ while IFS= read -r line; do
       printf '%s\n' "$line" >> "` + promptLog + `"
       if printf '%s' "$line" | grep -q "parallel-tools"; then
         # Send TWO parallel tools/call requests on the same MCP connection.
-        (printf '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"first"}}}\n{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"second"}}}\n'; sleep 3) | nc 127.0.0.1 "$MCP_PORT" | head -n 2 >/dev/null
+        python3 -c 'import socket, sys; s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5); s.sendall(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"first\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"second\"}}}\n"); f = s.makefile("r"); f.readline(); f.readline(); s.close()' "$MCP_PORT"
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"both-done"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       else
@@ -960,5 +961,43 @@ done
 	}
 	if slot.lastUsed.Sub(turnStart) < 100*time.Millisecond {
 		t.Fatalf("expected slot.lastUsed to be refreshed on turn end; delta from turnStart=%v", slot.lastUsed.Sub(turnStart))
+	}
+}
+
+func TestAgyDriveTurnWithTimeoutHonorsZeroDisabledAndPositiveTimeout(t *testing.T) {
+	// 1. Positive idleTimeout fires HTTP 504 GatewayTimeout when idle.
+	proc1 := &agyProcess{
+		bridge:         &agyMCPBridge{callCh: make(chan agyParkedToolCall)},
+		msgCh:          make(chan agyACPMessage),
+		activePromptID: 1,
+		parked:         map[string]chan agyMCPToolOutput{},
+	}
+	_, err := agyDriveTurnWithTimeout(context.Background(), proc1, 25*time.Millisecond, func(StreamEvent, error) bool { return true })
+	if err == nil || StatusCodeOf(err) != 504 {
+		t.Fatalf("expected 504 idle timeout, got err=%v", err)
+	}
+
+	// 2. idleTimeout == 0 (produced by Config.streamIdleTimeout() when StreamIdleTimeout < 0
+	// or NORMA_STREAM_IDLE_TIMEOUT_SEC=0) disables the idle timer instead of defaulting to 300s.
+	proc2 := &agyProcess{
+		bridge:         &agyMCPBridge{callCh: make(chan agyParkedToolCall)},
+		msgCh:          make(chan agyACPMessage, 1),
+		activePromptID: 2,
+		parked:         map[string]chan agyMCPToolOutput{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	_, err = agyDriveTurnWithTimeout(ctx, proc2, 0, func(StreamEvent, error) bool { return true })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded with disabled idle timeout, got %v", err)
+	}
+
+	// 3. Config.streamIdleTimeout() honors NORMA_STREAM_IDLE_TIMEOUT_SEC when StreamIdleTimeout == 0.
+	t.Setenv("NORMA_STREAM_IDLE_TIMEOUT_SEC", "42")
+	if got := (Config{}).streamIdleTimeout(); got != 42*time.Second {
+		t.Fatalf("streamIdleTimeout() with env=42 = %v, want 42s", got)
+	}
+	if got := (Config{StreamIdleTimeout: -1}).streamIdleTimeout(); got != 0 {
+		t.Fatalf("streamIdleTimeout() with StreamIdleTimeout<0 = %v, want 0", got)
 	}
 }

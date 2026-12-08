@@ -200,8 +200,8 @@ func detailedReportLimit(body, heading string, limit int) string {
 		// truncation note — and every section after it, other findings included — into
 		// the stale code block. Close the fence before the note so the rest of the
 		// document still parses as the document.
-		if unbalancedFence(cut) {
-			cut += "\n```"
+		if openChar, openLen := unbalancedFence(cut); openLen > 0 {
+			cut += "\n" + strings.Repeat(string(openChar), openLen)
 		}
 		return heading + "\n\n" + cut +
 			fmt.Sprintf("\n\n_Detailed report truncated at %d KiB; read the full text from the finding record._\n\n", limit>>10)
@@ -209,11 +209,12 @@ func detailedReportLimit(body, heading string, limit int) string {
 	return heading + "\n\n" + s + "\n\n"
 }
 
-// unbalancedFence reports whether s ends inside an open fenced code block, i.e.
-// whether it holds an odd number of fence delimiters. A delimiter is a line whose
-// first non-space content is ``` — an opening fence with an info string and a bare
-// closing fence both count, which is exactly what a Markdown renderer pairs up.
-func unbalancedFence(s string) bool {
+// unbalancedFence reports whether s ends inside an open fenced code block,
+// returning the opening fence character ('`' or '~') and run length (0 if
+// balanced). A delimiter is a line whose first non-space content is 3+ of the
+// same fence character — an opening fence with an info string and a bare
+// closing fence of at least the same length and character pair up per CommonMark.
+func unbalancedFence(s string) (byte, int) {
 	openLen := 0
 	var openChar byte
 	for _, line := range strings.Split(s, "\n") {
@@ -242,7 +243,7 @@ func unbalancedFence(s string) bool {
 			openChar = 0
 		}
 	}
-	return openLen > 0
+	return openChar, openLen
 }
 
 // verificationLabel renders a verification state for a human-readable document.

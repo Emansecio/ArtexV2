@@ -9,6 +9,8 @@ import (
 
 const maxSleepSeconds = 300
 
+var sleepUnit = time.Second
+
 // NewSleep returns a tool that waits N seconds, interruptible via context. It pairs
 // with background task execution: after spawning long-running work (e.g. a Bash
 // command with run_in_background), an agent can sleep, then read partial output with
@@ -46,7 +48,7 @@ func runSleep(ctx context.Context, in json.RawMessage, _ *ToolContext) (Result, 
 		a.Seconds = maxSleepSeconds
 	}
 	select {
-	case <-time.After(time.Duration(a.Seconds) * time.Second):
+	case <-time.After(time.Duration(a.Seconds) * sleepUnit):
 		return Text(fmt.Sprintf("slept %ds", a.Seconds)), nil
 	case <-ctx.Done():
 		return Text("sleep interrupted"), nil

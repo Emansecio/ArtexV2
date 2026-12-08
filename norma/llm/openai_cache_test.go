@@ -174,25 +174,76 @@ func TestStripOldReasoningAcrossToolLoop(t *testing.T) {
 		{Role: RoleUser, Content: []ContentBlock{ToolResultText("c3", "3", false)}},
 	}
 
-	p := &openaiProvider{cfg: Config{
-		Format:            FormatOpenAI,
-		Model:             "deepseek-reasoner",
-		ThinkingType:      "enabled",
-		StripOldReasoning: true,
-	}}
-	raw, err := p.buildBody(CompletionRequest{Messages: msgs}, false)
-	if err != nil {
-		t.Fatalf("buildBody: %v", err)
+	t.Run("uncached_strips_inside_tool_loop", func(t *testing.T) {
+		off := false
+		p := &openaiProvider{cfg: Config{
+			Format:             FormatOpenAI,
+			Model:              "deepseek-reasoner",
+			ThinkingType:       "enabled",
+			StripOldReasoning:  true,
+			PromptCacheEnabled: &off,
+		}}
+		raw, err := p.buildBody(CompletionRequest{Messages: msgs}, false)
+		if err != nil {
+			t.Fatalf("buildBody: %v", err)
+		}
+		s := string(raw)
+		if strings.Contains(s, "step 1 huge reasoning") || strings.Contains(s, "step 2 huge reasoning") {
+			t.Fatalf("old reasoning inside uncached tool loop should be stripped: %s", s)
+		}
+		if !strings.Contains(s, "step 3 active reasoning") {
+			t.Fatalf("latest assistant turn reasoning should be preserved: %s", s)
+		}
+		if !strings.Contains(s, reasoningElidedPlaceholder) {
+			t.Fatalf("strict thinking tool_calls should carry elided placeholder: %s", s)
+		}
+	})
+
+	t.Run("cached_preserves_tool_loop_prefix", func(t *testing.T) {
+		p := &openaiProvider{cfg: Config{
+			Format:            FormatOpenAI,
+			Model:             "deepseek-reasoner",
+			ThinkingType:      "enabled",
+			StripOldReasoning: true,
+		}}
+		raw, err := p.buildBody(CompletionRequest{Messages: msgs}, false)
+		if err != nil {
+			t.Fatalf("buildBody: %v", err)
+		}
+		s := string(raw)
+		for _, want := range []string{"step 1 huge reasoning", "step 2 huge reasoning", "step 3 active reasoning"} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("cached tool loop must preserve %q for KV prefix reuse: %s", want, s)
+			}
+		}
+	})
+}
+
+func TestToOAWireMessagesTwoSlidingBreakpoints(t *testing.T) {
+	msgs := []oaMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "u1"},
+		{Role: "assistant", Content: "a1"},
+		{Role: "tool", Content: "t1", ToolCallID: "1"},
+		{Role: "assistant", Content: "a2"},
+		{Role: "tool", Content: "t2", ToolCallID: "2"},
 	}
-	s := string(raw)
-	if strings.Contains(s, "step 1 huge reasoning") || strings.Contains(s, "step 2 huge reasoning") {
-		t.Fatalf("old reasoning inside tool loop should be stripped: %s", s)
+	ccStable := map[string]any{"type": "ephemeral", "ttl": "1h"}
+	ccTail := map[string]any{"type": "ephemeral"}
+	out := toOAWireMessages(msgs, ccStable, ccTail, nil)
+
+	marked := 0
+	for i, wm := range out {
+		parts, ok := wm.Content.([]oaContentPart)
+		if !ok || len(parts) == 0 || parts[0].CacheControl == nil {
+			continue
+		}
+		if i == 3 || i == 5 {
+			marked++
+		}
 	}
-	if !strings.Contains(s, "step 3 active reasoning") {
-		t.Fatalf("latest assistant turn reasoning should be preserved: %s", s)
-	}
-	if !strings.Contains(s, reasoningElidedPlaceholder) {
-		t.Fatalf("strict thinking tool_calls should carry elided placeholder: %s", s)
+	if marked != 2 {
+		t.Fatalf("expected 2 sliding tail breakpoints at indices 3 and 5, got %d (%+v)", marked, out)
 	}
 }
 
@@ -277,5 +328,30 @@ func TestPerRequestReasoningEffortOverride(t *testing.T) {
 	}
 	if strings.Contains(string(rawDisabledR), `"reasoning"`) {
 		t.Fatalf("thinking-disabled responses profile should not emit reasoning: %s", rawDisabledR)
+	}
+}
+
+func TestStripOldOAReasoningPreservesCachedPrefix(t *testing.T) {
+	msgs := []Message{
+		UserText("turn 1"),
+		{Role: RoleAssistant, Content: []ContentBlock{
+			{Type: BlockThinking, Thinking: "turn 1 reasoning"},
+			TextBlock("turn 1 answer"),
+		}},
+		UserText("turn 2"),
+	}
+	p := &openaiProvider{cfg: Config{
+		Format:                  FormatOpenAI,
+		Model:                   "deepseek-reasoner",
+		ThinkingType:            "enabled",
+		StripOldReasoning:       true,
+		PreserveCachedReasoning: true,
+	}}
+	raw, err := p.buildBody(CompletionRequest{Messages: msgs, PromptCacheKey: "sess-ds-1"}, false)
+	if err != nil {
+		t.Fatalf("buildBody: %v", err)
+	}
+	if !strings.Contains(string(raw), "turn 1 reasoning") {
+		t.Fatalf("expected PreserveCachedReasoning + PromptCacheKey to retain prior user-turn reasoning_content: %s", raw)
 	}
 }

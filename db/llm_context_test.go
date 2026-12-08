@@ -83,6 +83,11 @@ func TestLLMContextMigration0009AndSummaryAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open pre-0009: %v", err)
 	}
+	// Simulate a genuine pre-0009 install where schema.sql predated llm_context.
+	if _, err := d0.Exec(`DROP TABLE IF EXISTS llm_context`); err != nil {
+		d0.Close()
+		t.Fatalf("drop llm_context for pre-0009 fixture: %v", err)
+	}
 	var existsBefore bool
 	if err := d0.QueryRow(`SELECT to_regclass('llm_context') IS NOT NULL`).Scan(&existsBefore); err != nil || existsBefore {
 		d0.Close()

@@ -4,36 +4,29 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
-// paceWaitMax bounds the pacing wait of one request. Past it the request is
-// sent unpaced: pacing never blocks a command indefinitely.
 const paceWaitMax = 30 * time.Second
 
-// Requestheaders runs for every request the proxy sees: the CONNECT that opens
-// a tunnel, each request inside an intercepted tunnel, and each plain-HTTP
-// request. The recording proxy takes no credentials, so a Proxy-Authorization
-// header is only ever meant for it (clients send the proxy URL's userinfo
-// there): it is dropped here, before anything is forwarded, and never reaches
-// the target or the recording. When it carries the pace marker
-// (egress.PaceUser), the client connection is marked; every request on it,
-// including those inside its tunnel, is then paced by the current noise
-// profile before it goes upstream. Unmarked connections are not paced here.
+type paceLease struct {
+	release func()
+	done    <-chan struct{}
+}
+
+// Requestheaders strips X-ARTEX-Replay-Nonce and Proxy-Authorization before any
+// body buffering/streaming, tracks connection attribution/pacing, and paces marked clients.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
 	}
-	// Strip the internal replay bypass header unconditionally before any body
-	// buffering or streaming: go-mitmproxy skips Request when the request body
-	// reaches StreamLargeBodies (5 MiB), so stripping only in Request would
-	// leak live nonces or forged headers on 5-8 MiB requests.
 	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.Method != http.MethodConnect && f.Request.URL != nil {
 		if entry, ok := consumeReplayNonceMeta(nonce); ok {
-			s.markFlowMeta(f, entry.taskID, true)
+			s.markFlowMeta(f, entry.taskID, true, entry.sourceTool, entry.notifier)
 			if entry.bypassRules {
 				s.markBypass(f)
 			}
@@ -55,37 +48,103 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		return
 	}
 	if _, marked := s.paced.Load(id); marked {
-		pace(f)
+		s.pace(f)
 	}
 }
 
-// ClientDisconnected forgets a closed connection's mark, cleans up any
-// finished streams whose End hook never fired, and asks for a sweep of the
-// request snapshots its flows may have left (rewrite_flow.go).
+// Responseheaders releases any admitted egress slot for f and feeds non-replay
+// responses into the adaptive egress governor.
+func (s *sink) Responseheaders(f *mproxy.Flow) {
+	if s == nil || f == nil {
+		return
+	}
+	s.releasePace(f)
+	if f.Request == nil || f.Request.URL == nil || f.Response == nil {
+		return
+	}
+	if s.isFlowReplay(f) {
+		return
+	}
+	var latency time.Duration
+	if !f.StartTime.IsZero() {
+		latency = time.Since(f.StartTime)
+	}
+	host := egress.HostKey(f.Request.URL)
+	egress.Current().ObserveResponse(host, f.Response.StatusCode, f.Response.Header, latency, false)
+}
+
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	if c != nil {
 		s.paced.Delete(c.Id)
 		s.connMeta.Delete(c.Id)
 	}
-	s.sweepFinishedStreams()
-	s.sweepFinishedBypass()
-	s.sweepFinishedFlowMeta()
+	s.sweepFinished()
 	if s.t != nil {
 		s.t.snaps.requestSweep()
 	}
 }
 
-// pace waits for the request's host under the current noise profile, bounded
-// by paceWaitMax and by the request's own context. Off returns at once.
-func pace(f *mproxy.Flow) {
+func (s *sink) pace(f *mproxy.Flow) {
 	ctx := context.Background()
 	if raw := f.Request.Raw(); raw != nil {
 		ctx = raw.Context()
 	}
 	ctx, cancel := context.WithTimeout(ctx, paceWaitMax)
 	defer cancel()
+	gov := egress.Current()
 	host := egress.HostKey(f.Request.URL)
-	if err := egress.Wait(ctx, host); err != nil {
-		log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
+	if gov.Profile().RPS <= 0 {
+		// Preserve off-profile zero-count behavior while still honoring adaptive backoff/quarantine.
+		if err := gov.Wait(ctx, host); err != nil {
+			log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
+		}
+		return
 	}
+	taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(s.peekTaskID(f)), 10, 64)
+	release, err := gov.Admit(ctx, egress.AdmitReq{
+		Host:   host,
+		TaskID: taskID,
+		Lane:   egress.LaneActive,
+	})
+	if err != nil {
+		log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
+		return
+	}
+	if release != nil {
+		if prev, loaded := s.paceRelease.Swap(keyOf(f), paceLease{release: release, done: f.Done()}); loaded {
+			if lease, ok := prev.(paceLease); ok && lease.release != nil {
+				lease.release()
+			}
+		}
+	}
+}
+
+func (s *sink) releasePace(f *mproxy.Flow) {
+	if s == nil || f == nil {
+		return
+	}
+	if v, loaded := s.paceRelease.LoadAndDelete(keyOf(f)); loaded {
+		if lease, ok := v.(paceLease); ok && lease.release != nil {
+			lease.release()
+		}
+	}
+}
+
+func (s *sink) isFlowReplay(f *mproxy.Flow) bool {
+	if s == nil || f == nil {
+		return false
+	}
+	if v, ok := s.flowMeta.Load(keyOf(f)); ok {
+		if fa, ok := v.(flowAttribution); ok && fa.isReplay {
+			return true
+		}
+	}
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+		if v, ok := s.connMeta.Load(f.ConnContext.ClientConn.Id); ok {
+			if ca, ok := v.(connAttribution); ok && ca.isReplay {
+				return true
+			}
+		}
+	}
+	return false
 }

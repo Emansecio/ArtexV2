@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -19,206 +18,131 @@ type taskCategoryRequest struct {
 }
 
 func decodeTaskCategoryRequest(w http.ResponseWriter, r *http.Request) (*taskCategoryRequest, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
-	var request taskCategoryRequest
-	if err := decode(w, r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	req, ok := decodeJSON[taskCategoryRequest](w, r, maxTaskCategoryRequestBytes)
+	if !ok {
 		return nil, false
 	}
-	if request.Name == nil || strings.TrimSpace(*request.Name) == "" {
-		writeErr(w, http.StatusBadRequest, "category name cannot be empty")
+	trimmed := strings.TrimSpace(stringValue(req.Name))
+	if checkCond(w, 400, req.Name == nil || trimmed == "", "category name cannot be empty") ||
+		checkCond(w, 400, utf8.RuneCountInString(trimmed) > db.MaxTaskCategoryNameRunes, "category name must be at most 80 characters") {
 		return nil, false
 	}
-	if utf8.RuneCountInString(strings.TrimSpace(*request.Name)) > db.MaxTaskCategoryNameRunes {
-		writeErr(w, http.StatusBadRequest, "category name must be at most 80 characters")
-		return nil, false
-	}
-	return &request, true
+	return &req, true
 }
 
 func writeTaskCategoryError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, db.ErrTaskCategoryInvalid):
-		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, db.ErrTaskCategoryNameConflict):
-		writeErr(w, http.StatusConflict, "category name already exists")
-	case errors.Is(err, db.ErrTaskCategoryNotFound), errors.Is(err, db.ErrTaskCategoryTaskNotFound):
-		writeErr(w, http.StatusNotFound, err.Error())
-	default:
-		writeErr(w, http.StatusInternalServerError, err.Error())
-	}
+	writeMappedErr(w, err, 500,
+		errRule{db.ErrTaskCategoryInvalid, 400, ""},
+		errRule{db.ErrTaskCategoryNameConflict, 409, "category name already exists"},
+		errRule{db.ErrTaskCategoryNotFound, 404, ""},
+		errRule{db.ErrTaskCategoryTaskNotFound, 404, ""},
+	)
 }
 
 func (s *Server) pgListTaskCategories(w http.ResponseWriter, _ *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg := s.pg(w); pg != nil {
+		categories, err := pg.ListTaskCategories()
+		writeJSONOrErr(w, 200, map[string]any{"categories": categories}, err)
 	}
-	categories, err := pg.ListTaskCategories()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"categories": categories})
 }
 
 func (s *Server) pgCreateTaskCategory(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg := s.pg(w); pg != nil {
+		if req, ok := decodeTaskCategoryRequest(w, r); ok {
+			if cat, err := pg.CreateTaskCategory(*req.Name); err != nil {
+				writeTaskCategoryError(w, err)
+			} else {
+				writeJSON(w, http.StatusCreated, cat)
+			}
+		}
 	}
-	request, ok := decodeTaskCategoryRequest(w, r)
-	if !ok {
-		return
-	}
-	category, err := pg.CreateTaskCategory(*request.Name)
-	if err != nil {
-		writeTaskCategoryError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, category)
 }
 
 func (s *Server) pgRenameTaskCategory(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "bad task category id")
-		return
+	if id, ok := requirePathID(w, r, "id", "task category id"); ok {
+		if req, ok := decodeTaskCategoryRequest(w, r); ok {
+			if cat, err := s.m.RenameTaskCategory(id, *req.Name); err != nil {
+				writeTaskCategoryError(w, err)
+			} else {
+				writeJSON(w, 200, cat)
+			}
+		}
 	}
-	request, ok := decodeTaskCategoryRequest(w, r)
-	if !ok {
-		return
-	}
-	category, err := s.m.RenameTaskCategory(id, *request.Name)
-	if err != nil {
-		writeTaskCategoryError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, category)
 }
 
 func (s *Server) pgDeleteTaskCategory(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "bad task category id")
-		return
+	if id, ok := requirePathID(w, r, "id", "task category id"); ok {
+		if deleted, err := s.m.DeleteTaskCategory(id); err != nil {
+			writeTaskCategoryError(w, err)
+		} else if !checkCond(w, 404, !deleted, "task category not found") {
+			writeJSON(w, 200, map[string]any{"deleted": id})
+		}
 	}
-	deleted, err := s.m.DeleteTaskCategory(id)
-	if err != nil {
-		writeTaskCategoryError(w, err)
-		return
-	}
-	if !deleted {
-		writeErr(w, http.StatusNotFound, "task category not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
 
-// parseCategoryIDField reads the category_id field shared by the single-task and
-// batch endpoints. The field is required but may be null — that clears the
-// category — so it arrives as RawMessage instead of *int64, which cannot tell
-// an explicit null from an omitted key.
 func parseCategoryIDField(w http.ResponseWriter, raw json.RawMessage) (*int64, bool) {
-	if len(raw) == 0 {
-		writeErr(w, http.StatusBadRequest, "category_id is required")
+	if checkCond(w, 400, len(raw) == 0, "category_id is required") {
 		return nil, false
 	}
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, true
 	}
 	var id int64
-	if err := json.Unmarshal(raw, &id); err != nil || id <= 0 {
-		writeErr(w, http.StatusBadRequest, "invalid task category id")
+	if checkCond(w, 400, json.Unmarshal(raw, &id) != nil || id <= 0, "invalid task category id") {
 		return nil, false
 	}
 	return &id, true
 }
 
 func (s *Server) updateTaskCategory(w http.ResponseWriter, r *http.Request) {
-	taskID := r.PathValue("id")
-	if _, ok := s.m.Task(taskID); !ok {
-		writeErr(w, http.StatusNotFound, "task not found")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
-	var request struct {
+	t, req, ok := taskDecode[struct {
 		CategoryID json.RawMessage `json:"category_id"`
-	}
-	if err := decode(w, r, &request); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	categoryID, ok := parseCategoryIDField(w, request.CategoryID)
+	}](s, w, r, maxTaskCategoryRequestBytes)
 	if !ok {
 		return
 	}
-	if _, err := s.m.SetTaskCategory(taskID, categoryID); err != nil {
+	categoryID, ok := parseCategoryIDField(w, req.CategoryID)
+	if !ok {
+		return
+	}
+	if _, err := s.m.SetTaskCategory(t.ID, categoryID); err != nil {
 		writeTaskCategoryError(w, err)
-		return
+	} else if task, ok := s.m.Task(t.ID); !checkCond(w, 404, !ok || task == nil, "task not found") {
+		writeJSON(w, 200, s.taskDTO(task))
 	}
-	task, ok := s.m.Task(taskID)
-	if !ok || task == nil {
-		writeErr(w, http.StatusNotFound, "task not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, s.taskDTO(task))
 }
 
-// batchCategoryItem reports one requested task. Unlike batch pause/resume there
-// is no per-task runtime outcome, so only the failure reason is carried.
 type batchCategoryItem struct {
 	ID    string `json:"id"`
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 }
 
-// updateTasksCategoryBatch moves every selected task into one category, or
-// clears it when category_id is null. The database write is atomic; per-task
-// entries only distinguish ids that never resolved to a live task, so a partial
-// success here means those tasks were deleted, not that the move half-applied.
 func (s *Server) updateTasksCategoryBatch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
-	var request struct {
+	req, ok := decodeJSON[struct {
 		TaskIDs    []string        `json:"task_ids"`
 		CategoryID json.RawMessage `json:"category_id"`
-	}
-	if err := decode(w, r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
-		return
-	}
-	categoryID, ok := parseCategoryIDField(w, request.CategoryID)
+	}](w, r, maxTaskCategoryRequestBytes)
 	if !ok {
 		return
 	}
-	taskIDs := normalizeBatchTaskIDs(request.TaskIDs)
-	if len(taskIDs) == 0 || len(taskIDs) > db.MaxTaskCategoryBatchSize {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("task_ids count must be 1-%d", db.MaxTaskCategoryBatchSize))
+	categoryID, ok := parseCategoryIDField(w, req.CategoryID)
+	if !ok {
 		return
 	}
-	items := make([]batchCategoryItem, 0, len(taskIDs))
-	pending := make([]string, 0, len(taskIDs))
-	for _, parsed := range taskIDs {
-		item := batchCategoryItem{ID: parsed.id}
-		switch {
-		case !parsed.valid:
+	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
+	if checkCond(w, 400, len(taskIDs) == 0 || len(taskIDs) > db.MaxTaskCategoryBatchSize, fmt.Sprintf("task_ids count must be 1-%d", db.MaxTaskCategoryBatchSize)) {
+		return
+	}
+	items, pending := make([]batchCategoryItem, 0, len(taskIDs)), make([]string, 0, len(taskIDs))
+	for _, p := range taskIDs {
+		item := batchCategoryItem{ID: p.id}
+		if !p.valid {
 			item.Error = "bad task id"
-		default:
-			if _, live := s.m.Task(parsed.id); live {
-				pending = append(pending, parsed.id)
-			} else {
-				item.Error = "task not found"
-			}
+		} else if _, live := s.m.Task(p.id); live {
+			pending = append(pending, p.id)
+		} else {
+			item.Error = "task not found"
 		}
 		items = append(items, item)
 	}
@@ -241,5 +165,5 @@ func (s *Server) updateTasksCategoryBatch(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "category": category})
+	writeJSON(w, 200, map[string]any{"items": items, "category": category})
 }

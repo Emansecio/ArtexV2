@@ -56,6 +56,8 @@ type SessionPrefix struct {
 	DynamicBoundary int
 	PromptCacheKey  string
 	PromptCacheTTL  string
+	Thinking        string
+	ReasoningEffort string
 	SystemReminder  string
 }
 
@@ -129,6 +131,8 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		req.Tools = fork.Tools
 		req.PromptCacheKey = fork.PromptCacheKey
 		req.PromptCacheTTL = fork.PromptCacheTTL
+		req.Thinking = fork.Thinking
+		req.ReasoningEffort = fork.ReasoningEffort
 	}
 	var lastErr error
 	for range maxStreamingRetries {

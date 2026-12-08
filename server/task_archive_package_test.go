@@ -274,3 +274,58 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
 	}
 }
+
+func TestTaskArchiveExcludesReferenceDirsAndWarnsOnMissingRestore(t *testing.T) {
+	dataDir := t.TempDir()
+	refDir := t.TempDir()
+	refSecret := filepath.Join(refDir, "local-source.go")
+	if err := os.WriteFile(refSecret, []byte("package local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	taskID := "88"
+	taskFile := filepath.Join(dataDir, "tasks", taskID, "main", "notes.txt")
+	if err := os.MkdirAll(filepath.Dir(taskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskFile, []byte("task notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 1, taskID)
+	snapshot := &pgdb.TaskArchiveSnapshot{
+		FormatVersion: pgdb.TaskArchiveFormatVersion,
+		TaskID:        88,
+		ExplorationID: 99,
+	}
+	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.commit(); err != nil {
+		t.Fatal(err)
+	}
+	extracted := filepath.Join(dataDir, "restore")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(extracted, "files", "local-source.go")); !os.IsNotExist(err) {
+		t.Fatalf("reference dir file should not be packaged: %v", err)
+	}
+	if _, err := os.Stat(refSecret); err != nil {
+		t.Fatalf("reference dir original file must remain untouched: %v", err)
+	}
+
+	missingDir := filepath.Join(t.TempDir(), "removed-repo")
+	warnings := missingReferenceDirWarnings([]pgdb.ReferenceDir{
+		{Alias: "present", HostPath: refDir, RealPath: refDir, ReadOnly: true},
+		{Alias: "gone", HostPath: missingDir, RealPath: missingDir, ReadOnly: true},
+	})
+	if len(warnings) != 1 || !os.IsNotExist(func() error { _, err := os.Stat(missingDir); return err }()) {
+		t.Fatalf("expected 1 warning for missing ref dir, got %v", warnings)
+	}
+}

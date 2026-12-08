@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,6 +105,13 @@ func (s *sseScanner) readLine() ([]byte, error) {
 // next returns the next event's (type, data). event is "" for bare-data streams.
 // Returns io.EOF at end of stream.
 func (s *sseScanner) next() (event, data string, err error) {
+	ev, b, err := s.nextBytes()
+	return ev, string(b), err
+}
+
+// nextBytes returns the next event's (type, raw data bytes) without copying into a string.
+// The returned slice aliases s.buf and is valid only until the next call to nextBytes.
+func (s *sseScanner) nextBytes() (event string, data []byte, err error) {
 	s.buf.Reset()
 	for {
 		s.touchWatchdog()
@@ -118,7 +124,7 @@ func (s *sseScanner) next() (event, data string, err error) {
 					if rerr != nil {
 						s.Close()
 					}
-					return event, strings.TrimRight(s.buf.String(), "\n"), nil
+					return event, bytes.TrimRight(s.buf.Bytes(), "\n"), nil
 				}
 			} else {
 				switch {
@@ -137,14 +143,14 @@ func (s *sseScanner) next() (event, data string, err error) {
 		if rerr != nil {
 			if s.timed.Load() {
 				s.Close()
-				return "", "", ErrStreamIdleTimeout
+				return "", nil, ErrStreamIdleTimeout
 			}
 			if rerr == io.EOF && (s.buf.Len() > 0 || event != "") {
 				s.Close()
-				return event, strings.TrimRight(s.buf.String(), "\n"), nil
+				return event, bytes.TrimRight(s.buf.Bytes(), "\n"), nil
 			}
 			s.Close()
-			return "", "", rerr
+			return "", nil, rerr
 		}
 	}
 }

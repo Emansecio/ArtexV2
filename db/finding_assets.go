@@ -8,43 +8,19 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// Finding asset tree — the "by asset" view of the global findings list.
-//
-// The hierarchy shares its source with BuildCoverageGraph (company →
-// root_domain/ip/app → subdomain → service → endpoint), but that one is a
-// force-directed graph of "in-scope assets of one task", while this one is a
-// tree of "assets with findings across the whole DB": it only collects assets
-// that have findings plus their ancestor chains, and nodes carry subtree
-// aggregate counts. The parent-child priority rules of the two must stay
-// consistent; when changing one, mirror the other in task_scope.go.
-// ---------------------------------------------------------------------------
+const (
+	FindingUnassignedAsset   = "__none__"
+	findingAssetTreeMaxNodes = 3000
+)
 
-// FindingUnassignedAsset is the node key of the "unlinked assets" bucket, and
-// also the filter sentinel for the list API: it matches findings whose
-// asset_ids is empty, or whose referenced assets have been deleted.
-const FindingUnassignedAsset = "__none__"
-
-// findingAssetTreeMaxNodes is the node cap returned to the frontend. Beyond it,
-// whole levels are dropped bottom-up (endpoint first, then service): their
-// counts have already been accumulated into the parent nodes, so nodes are
-// dropped without losing numbers.
-const findingAssetTreeMaxNodes = 3000
-
-// FindingAssetNode is a node of the asset tree. Key is isomorphic to the
-// coverage graph: an asset row is "a:<id>", a company is "c:<id>", a root
-// domain without an asset row is a synthesized "r:<domain>", and the unlinked
-// bucket is "__none__".
+// FindingAssetNode is a node in the global findings-by-asset tree (isomorphic to coverage graph keys).
 type FindingAssetNode struct {
-	Key       string `json:"key"`
-	Parent    string `json:"parent,omitempty"`
-	Kind      string `json:"kind"` // company|root_domain|subdomain|ip|service|app|endpoint|none
-	Label     string `json:"label"`
-	AssetID   int64  `json:"asset_id,omitempty"`
-	CompanyID int64  `json:"company_id,omitempty"`
-	// Self is the number of findings attached directly to this asset; Total
-	// includes all descendants, deduplicated by finding (a finding attached to
-	// multiple assets is counted only once, on the common ancestor).
+	Key         string    `json:"key"`
+	Parent      string    `json:"parent,omitempty"`
+	Kind        string    `json:"kind"`
+	Label       string    `json:"label"`
+	AssetID     int64     `json:"asset_id,omitempty"`
+	CompanyID   int64     `json:"company_id,omitempty"`
 	Self        int       `json:"self"`
 	Total       int       `json:"total"`
 	Critical    int       `json:"critical"`
@@ -54,29 +30,18 @@ type FindingAssetNode struct {
 	LastFoundAt time.Time `json:"last_found_at"`
 }
 
-// FindingAssetTree is a one-shot snapshot of the whole tree. Nodes are already
-// sorted: under the same parent, by finding count descending then label
-// ascending; "unlinked assets" is always last.
+// FindingAssetTree is a snapshot of the findings asset hierarchy.
 type FindingAssetTree struct {
 	Nodes        []FindingAssetNode `json:"nodes"`
 	FindingTotal int                `json:"finding_total"`
-	// Truncated=true means the levels in DroppedKinds were dropped to control size.
-	Truncated    bool     `json:"truncated"`
-	DroppedKinds []string `json:"dropped_kinds,omitempty"`
+	Truncated    bool               `json:"truncated"`
+	DroppedKinds []string           `json:"dropped_kinds,omitempty"`
 }
 
-// assetRow is the subset of asset fields needed to build the tree.
 type assetRow struct {
-	id          int64
-	kind        string
-	companyID   int64
-	domain      string
-	rootDomain  string
-	ip          string
-	url         string
-	port        int
-	serviceType string
-	appName     string
+	id, companyID                                           int64
+	port                                                    int
+	kind, domain, rootDomain, ip, url, serviceType, appName string
 }
 
 func (a *assetRow) coverageNode() CoverageGraphNode {
@@ -86,11 +51,6 @@ func (a *assetRow) coverageNode() CoverageGraphNode {
 	}
 }
 
-// label reuses the coverage graph's label rule (URL > domain > ip > app_name >
-// root_domain), but services without a URL (SMB, non-HTTP ports, etc.) get the
-// port appended: otherwise their label would be identical to the host
-// IP/domain row, and the parent-child pair would look fully duplicated on the
-// tree.
 func (a *assetRow) label() string {
 	if a.kind == "service" && a.url == "" {
 		if host, port := a.hostPort(); host != "" && port > 0 {
@@ -102,118 +62,73 @@ func (a *assetRow) label() string {
 	return coverageNodeLabel(&n)
 }
 
-// hostPort matches the coverage graph: domain first, then the host in the URL,
-// then ip.
 func (a *assetRow) hostPort() (string, int) {
 	n := a.coverageNode()
 	return hostPortOf(&n)
 }
 
-const findingAssetSelectCols = `a.id, a.type, COALESCE(a.company_id,0),
-       COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''),
-       COALESCE(a.url,''), COALESCE(a.port,0), COALESCE(a.service_type,''),
-       COALESCE(a.app_name,'')`
+const findingAssetSelectCols = `a.id, a.type, COALESCE(a.company_id,0), COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), COALESCE(a.port,0), COALESCE(a.service_type,''), COALESCE(a.app_name,'')`
 
-func scanAssetRows(rows interface {
-	Next() bool
-	Scan(...any) error
-	Err() error
-	Close() error
-}) ([]*assetRow, error) {
-	defer rows.Close()
-	var out []*assetRow
-	for rows.Next() {
-		a := &assetRow{}
-		if err := rows.Scan(&a.id, &a.kind, &a.companyID, &a.domain, &a.rootDomain,
-			&a.ip, &a.url, &a.port, &a.serviceType, &a.appName); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+func scanAssetRow(r rowScanner) (*assetRow, error) {
+	a := &assetRow{}
+	return a, r.Scan(&a.id, &a.kind, &a.companyID, &a.domain, &a.rootDomain, &a.ip, &a.url, &a.port, &a.serviceType, &a.appName)
 }
 
-// findingAssetHit is the minimal information one finding needs during tree
-// building.
 type findingAssetHit struct {
 	severity string
 	ts       time.Time
 	assetIDs []int64
 }
 
-// BuildFindingAssetTree builds the asset tree under the current filter.
-// AssetScope itself does not participate (otherwise the tree would collapse
-// into a single chain around the selected node).
+// BuildFindingAssetTree builds the asset tree under f (ignoring f.AssetScope).
 func (d *DB) BuildFindingAssetTree(f FindingFilter) (*FindingAssetTree, error) {
 	return d.buildFindingAssetTree(f, findingAssetTreeMaxNodes)
 }
 
-// buildFindingAssetTree is the internal implementation with a node cap.
-// maxNodes<=0 means no truncation — this mode must be used when resolving
-// AssetScope, otherwise dropped endpoints would leave the subtree id set
-// incomplete.
 func (d *DB) buildFindingAssetTree(f FindingFilter, maxNodes int) (*FindingAssetTree, error) {
-	f.AssetScope = ""
-	f.assetIDs, f.assetNone, f.assetMiss = nil, false, false
+	f.AssetScope, f.assetIDs, f.assetNone, f.assetMiss = "", nil, false, false
 	where, args := f.where()
-
-	rows, err := d.Query(`SELECT COALESCE(f.severity,''), f.created_at,
-       COALESCE(f.asset_ids::text,'[]')
-FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
+	hits, err := querySlice(d, func(r rowScanner) (findingAssetHit, error) {
+		var h findingAssetHit
+		var aidsJSON string
+		if err := r.Scan(&h.severity, &h.ts, &aidsJSON); err != nil {
+			return h, err
+		}
+		_ = json.Unmarshal([]byte(aidsJSON), &h.assetIDs)
+		return h, nil
+	}, `SELECT COALESCE(f.severity,''), f.created_at, COALESCE(f.asset_ids::text,'[]') FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 	if err != nil {
 		return nil, err
 	}
-	hits := []findingAssetHit{}
 	assetIDs := map[int64]bool{}
-	for rows.Next() {
-		var h findingAssetHit
-		var aidsJSON string
-		if err := rows.Scan(&h.severity, &h.ts, &aidsJSON); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(aidsJSON), &h.assetIDs)
+	for _, h := range hits {
 		for _, id := range h.assetIDs {
 			if id > 0 {
 				assetIDs[id] = true
 			}
 		}
-		hits = append(hits, h)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
 	tree := &FindingAssetTree{Nodes: []FindingAssetNode{}, FindingTotal: len(hits)}
 	byID, err := d.loadFindingAssetRows(assetIDs)
 	if err != nil {
 		return nil, err
 	}
-
 	nodes, parentOf := d.assembleFindingAssetNodes(byID)
 	if err := d.attachCompanyNodes(nodes, parentOf); err != nil {
 		return nil, err
 	}
 
-	// Counting: a finding walks up the ancestor chain of each of its assets,
-	// collecting a deduplicated set of keys before incrementing each by 1, so a
-	// parent node is never double-counted when one finding hangs off multiple
-	// child assets.
 	unassigned := &FindingAssetNode{Key: FindingUnassignedAsset, Kind: "none", Label: "Unlinked assets"}
 	touched := map[string]bool{}
 	for _, h := range hits {
 		clear(touched)
 		var direct []*FindingAssetNode
 		for _, id := range h.assetIDs {
-			node := nodes[assetKey(id)]
-			if node == nil {
-				continue
-			}
-			direct = append(direct, node)
-			for key := node.Key; key != ""; key = parentOf[key] {
-				touched[key] = true
+			if node := nodes[assetKey(id)]; node != nil {
+				direct = append(direct, node)
+				for key := node.Key; key != ""; key = parentOf[key] {
+					touched[key] = true
+				}
 			}
 		}
 		if len(direct) == 0 {
@@ -228,7 +143,6 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 			countFinding(nodes[key], h)
 		}
 	}
-
 	for _, node := range nodes {
 		if node.Total > 0 {
 			tree.Nodes = append(tree.Nodes, *node)
@@ -242,8 +156,6 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 	return tree, nil
 }
 
-// countFinding accumulates one finding onto a node (total / severity buckets /
-// most recent finding time).
 func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	if n == nil {
 		return
@@ -264,9 +176,6 @@ func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	}
 }
 
-// loadFindingAssetRows reads the matched asset rows and fills in ancestors round
-// by round (a service's host domain/IP, a subdomain's root domain). An ancestor
-// may itself have no findings, but the tree needs it to take shape.
 func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, error) {
 	byID := map[int64]*assetRow{}
 	if len(ids) == 0 {
@@ -276,59 +185,35 @@ func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, erro
 	for id := range ids {
 		idList = append(idList, id)
 	}
-	rows, err := d.Query(`SELECT `+findingAssetSelectCols+` FROM assets a WHERE a.id = ANY($1::bigint[])`, idList)
-	if err != nil {
-		return nil, err
-	}
-	found, err := scanAssetRows(rows)
+	found, err := querySlice(d, scanAssetRow, `SELECT `+findingAssetSelectCols+` FROM assets a WHERE a.id = ANY($1::bigint[])`, idList)
 	if err != nil {
 		return nil, err
 	}
 	for _, a := range found {
 		byID[a.id] = a
 	}
-
-	// Each round finds the host identifiers still missing a parent node and
-	// backfills one layer in bulk; the number of layers is fixed
-	// (endpoint→service→subdomain/ip→root_domain), so 4 rounds are enough to
-	// converge.
 	for range 4 {
 		want := missingParents(byID)
 		if want.empty() {
 			break
 		}
-		added, err := d.loadAssetsByHost(want, byID)
-		if err != nil {
+		if added, err := d.loadAssetsByHost(want, byID); err != nil {
 			return nil, err
-		}
-		if added == 0 {
+		} else if added == 0 {
 			break
 		}
 	}
 	return byID, nil
 }
 
-// missingHosts holds the host identifiers to look up in one backfill round,
-// separated by the target asset kind.
-type missingHosts struct {
-	services []string // endpoint hosts (looking for service rows)
-	domains  []string // host domains of services/endpoints (looking for subdomain rows)
-	ips      []string // host IPs of services/endpoints (looking for ip rows)
-	roots    []string // root domains of subdomains (looking for root_domain rows)
-}
+type missingHosts struct{ services, domains, ips, roots []string }
 
 func (m missingHosts) empty() bool {
 	return len(m.services) == 0 && len(m.domains) == 0 && len(m.ips) == 0 && len(m.roots) == 0
 }
 
-// missingParents collects the hosts not yet loaded: services (for endpoints to
-// attach to), subdomains/IPs (for services and endpoints to attach to), and
-// root domains (for subdomains to attach to).
 func missingParents(byID map[int64]*assetRow) missingHosts {
-	haveService := map[string]bool{}
-	haveDomain := map[string]bool{}
-	haveIP := map[string]bool{}
-	haveRoot := map[string]bool{}
+	haveService, haveDomain, haveIP, haveRoot := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, a := range byID {
 		switch a.kind {
 		case "service":
@@ -343,17 +228,11 @@ func missingParents(byID map[int64]*assetRow) missingHosts {
 			haveRoot[a.domain] = true
 		}
 	}
-	wantService := map[string]bool{}
-	wantDomain := map[string]bool{}
-	wantIP := map[string]bool{}
-	wantRoot := map[string]bool{}
+	wantService, wantDomain, wantIP, wantRoot := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, a := range byID {
 		switch a.kind {
 		case "service", "endpoint":
 			host, _ := a.hostPort()
-			// An endpoint first looks for a service on the same host; a service
-			// whose port does not match ends up with Total=0 and is filtered out
-			// at the end, so it never pollutes the tree.
 			if a.kind == "endpoint" && host != "" && !haveService[host] {
 				wantService[host] = true
 			}
@@ -373,12 +252,7 @@ func missingParents(byID map[int64]*assetRow) missingHosts {
 			}
 		}
 	}
-	return missingHosts{
-		services: keysOf(wantService),
-		domains:  keysOf(wantDomain),
-		ips:      keysOf(wantIP),
-		roots:    keysOf(wantRoot),
-	}
+	return missingHosts{keysOf(wantService), keysOf(wantDomain), keysOf(wantIP), keysOf(wantRoot)}
 }
 
 func keysOf(m map[string]bool) []string {
@@ -392,89 +266,55 @@ func keysOf(m map[string]bool) []string {
 	return out
 }
 
-// isIPLiteral roughly judges whether a host is an IP literal (used to decide
-// whether to look up the host in the ip or the subdomain table).
 func isIPLiteral(host string) bool {
 	if strings.Contains(host, ":") {
-		return true // IPv6
+		return true
 	}
-	if host == "" {
+	if host == "" || strings.Count(host, ".") != 3 {
 		return false
 	}
 	for _, part := range strings.Split(host, ".") {
-		if part == "" {
-			return false
-		}
 		if _, err := strconv.Atoi(part); err != nil {
 			return false
 		}
 	}
-	return strings.Count(host, ".") == 3
+	return true
 }
 
-// loadAssetsByHost backfills asset rows in bulk by host identifier, returning
-// the number of rows added in this round.
 func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int, error) {
 	added := 0
-	load := func(q string, arg []string) error {
-		if len(arg) == 0 {
-			return nil
+	for _, q := range []struct {
+		where string
+		arg   []string
+	}{
+		{`a.type='service' AND (a.domain = ANY($1::text[]) OR a.ip = ANY($1::text[]))`, want.services},
+		{`a.type='subdomain' AND a.domain = ANY($1::text[])`, want.domains},
+		{`a.type='ip' AND a.ip = ANY($1::text[])`, want.ips},
+		{`a.type='root_domain' AND a.domain = ANY($1::text[])`, want.roots},
+	} {
+		if len(q.arg) == 0 {
+			continue
 		}
-		rows, err := d.Query(q, arg)
+		found, err := querySlice(d, scanAssetRow, `SELECT `+findingAssetSelectCols+` FROM assets a WHERE `+q.where, q.arg)
 		if err != nil {
-			return err
-		}
-		found, err := scanAssetRows(rows)
-		if err != nil {
-			return err
+			return 0, err
 		}
 		for _, a := range found {
-			if _, ok := byID[a.id]; ok {
-				continue
+			if _, ok := byID[a.id]; !ok {
+				byID[a.id] = a
+				added++
 			}
-			byID[a.id] = a
-			added++
 		}
-		return nil
-	}
-	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
-WHERE a.type='service' AND (a.domain = ANY($1::text[]) OR a.ip = ANY($1::text[]))`, want.services); err != nil {
-		return 0, err
-	}
-	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
-WHERE a.type='subdomain' AND a.domain = ANY($1::text[])`, want.domains); err != nil {
-		return 0, err
-	}
-	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
-WHERE a.type='ip' AND a.ip = ANY($1::text[])`, want.ips); err != nil {
-		return 0, err
-	}
-	if err := load(`SELECT `+findingAssetSelectCols+` FROM assets a
-WHERE a.type='root_domain' AND a.domain = ANY($1::text[])`, want.roots); err != nil {
-		return 0, err
 	}
 	return added, nil
 }
 
-// assembleFindingAssetNodes turns asset rows into nodes and wires up the
-// parent-child relations. When the parent is absent (the DB simply has no such
-// root-domain asset), a "r:<domain>" placeholder node is synthesized, matching
-// how the coverage graph handles it.
 func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*FindingAssetNode, map[string]string) {
-	nodes := map[string]*FindingAssetNode{}
-	parentOf := map[string]string{}
-	rootByDomain := map[string]string{}
-	subByDomain := map[string]string{}
-	ipByAddr := map[string]string{}
-	svcByHost := map[string]string{}
-	svcByHostPort := map[string]string{}
-
+	nodes, parentOf := map[string]*FindingAssetNode{}, map[string]string{}
+	rootByDomain, subByDomain, ipByAddr, svcByHost, svcByHostPort := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
 	for _, a := range byID {
 		key := assetKey(a.id)
-		nodes[key] = &FindingAssetNode{
-			Key: key, Kind: a.kind, Label: a.label(),
-			AssetID: a.id, CompanyID: a.companyID,
-		}
+		nodes[key] = &FindingAssetNode{Key: key, Kind: a.kind, Label: a.label(), AssetID: a.id, CompanyID: a.companyID}
 		switch a.kind {
 		case "root_domain":
 			if a.domain != "" {
@@ -495,27 +335,19 @@ func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*Fi
 			}
 		}
 	}
-
-	// When a subdomain's root domain has no asset row in the DB, synthesize a
-	// placeholder root so subdomains do not scatter into top-level nodes.
 	for _, a := range byID {
-		if a.kind != "subdomain" || a.rootDomain == "" {
-			continue
+		if a.kind == "subdomain" && a.rootDomain != "" {
+			if _, ok := rootByDomain[a.rootDomain]; !ok {
+				key := "r:" + a.rootDomain
+				nodes[key] = &FindingAssetNode{Key: key, Kind: "root_domain", Label: a.rootDomain}
+				rootByDomain[a.rootDomain] = key
+			}
 		}
-		if _, ok := rootByDomain[a.rootDomain]; ok {
-			continue
-		}
-		key := "r:" + a.rootDomain
-		nodes[key] = &FindingAssetNode{Key: key, Kind: "root_domain", Label: a.rootDomain}
-		rootByDomain[a.rootDomain] = key
 	}
-
 	firstOf := func(keys ...string) string {
 		for _, k := range keys {
-			if k != "" {
-				if _, ok := nodes[k]; ok {
-					return k
-				}
+			if k != "" && nodes[k] != nil {
+				return k
 			}
 		}
 		return ""
@@ -528,34 +360,22 @@ func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*Fi
 			parent = firstOf(rootByDomain[a.rootDomain])
 		case "service":
 			host, _ := a.hostPort()
-			parent = firstOf(subByDomain[a.domain], subByDomain[host],
-				ipByAddr[a.ip], ipByAddr[host], rootByDomain[a.rootDomain], rootByDomain[host])
+			parent = firstOf(subByDomain[a.domain], subByDomain[host], ipByAddr[a.ip], ipByAddr[host], rootByDomain[a.rootDomain], rootByDomain[host])
 		case "endpoint":
 			host, port := a.hostPort()
-			parent = firstOf(svcByHostPort[host+"|"+strconv.Itoa(port)], svcByHost[host],
-				subByDomain[host], subByDomain[a.domain], ipByAddr[host], ipByAddr[a.ip],
-				rootByDomain[a.rootDomain], rootByDomain[host])
+			parent = firstOf(svcByHostPort[host+"|"+strconv.Itoa(port)], svcByHost[host], subByDomain[host], subByDomain[a.domain], ipByAddr[host], ipByAddr[a.ip], rootByDomain[a.rootDomain], rootByDomain[host])
 		}
 		if parent != "" && parent != key {
-			parentOf[key] = parent
-			nodes[key].Parent = parent
+			parentOf[key], nodes[key].Parent = parent, parent
 		}
 	}
 	return nodes, parentOf
 }
 
-// attachCompanyNodes adds company parent nodes for top-level assets (root
-// domains / IPs / apps) — the company layer only appears when an asset is
-// actually attributed to a company; unattributed assets stay top-level
-// themselves.
 func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map[string]string) error {
 	want := map[int64]bool{}
 	for _, n := range nodes {
-		if n.Parent != "" || n.CompanyID <= 0 {
-			continue
-		}
-		switch n.Kind {
-		case "root_domain", "ip", "app":
+		if n.Parent == "" && n.CompanyID > 0 && (n.Kind == "root_domain" || n.Kind == "ip" || n.Kind == "app") {
 			want[n.CompanyID] = true
 		}
 	}
@@ -566,21 +386,8 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 	for id := range want {
 		ids = append(ids, id)
 	}
-	rows, err := d.Query(`SELECT id, COALESCE(name,'') FROM companies WHERE id = ANY($1::bigint[])`, ids)
+	names, err := queryMap[int64, string](d, `SELECT id, COALESCE(name,'') FROM companies WHERE id = ANY($1::bigint[])`, ids)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	names := map[int64]string{}
-	for rows.Next() {
-		var id int64
-		var name string
-		if err := rows.Scan(&id, &name); err != nil {
-			return err
-		}
-		names[id] = name
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for id, name := range names {
@@ -594,25 +401,15 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 		nodes[key] = &FindingAssetNode{Key: key, Kind: "company", Label: name, CompanyID: id}
 	}
 	for _, n := range nodes {
-		if n.Parent != "" || n.CompanyID <= 0 || n.Kind == "company" {
-			continue
-		}
-		switch n.Kind {
-		case "root_domain", "ip", "app":
-			key := companyKey(n.CompanyID)
-			if _, ok := nodes[key]; !ok {
-				continue
+		if n.Parent == "" && n.CompanyID > 0 && (n.Kind == "root_domain" || n.Kind == "ip" || n.Kind == "app") {
+			if key := companyKey(n.CompanyID); nodes[key] != nil {
+				n.Parent, parentOf[n.Key] = key, key
 			}
-			n.Parent = key
-			parentOf[n.Key] = key
 		}
 	}
 	return nil
 }
 
-// sortFindingAssetNodes sorts: more findings first, ties broken by label;
-// "unlinked assets" is always last. The frontend attaches children in array
-// order, so only the relative order under the same parent needs to be correct.
 func sortFindingAssetNodes(nodes []FindingAssetNode) {
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
@@ -626,9 +423,6 @@ func sortFindingAssetNodes(nodes []FindingAssetNode) {
 	})
 }
 
-// truncateFindingAssetTree drops whole levels when there are too many nodes
-// (endpoint first, then service). Counts have already been accumulated into
-// parent nodes; only the expandable detail levels are dropped.
 func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	if maxNodes <= 0 || len(tree.Nodes) <= maxNodes {
 		return
@@ -636,10 +430,9 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	for _, kind := range []string{"endpoint", "service"} {
 		kept := tree.Nodes[:0]
 		for _, n := range tree.Nodes {
-			if n.Kind == kind {
-				continue
+			if n.Kind != kind {
+				kept = append(kept, n)
 			}
-			kept = append(kept, n)
 		}
 		tree.Nodes = kept
 		tree.Truncated = true
@@ -650,9 +443,6 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	}
 }
 
-// applyAssetScope resolves AssetScope (a node key) into a set of asset ids
-// usable in SQL. Selecting a node means selecting its whole subtree, so the
-// tree must be built first and then the descendants collected.
 func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	scope := strings.TrimSpace(f.AssetScope)
 	f.assetIDs, f.assetNone, f.assetMiss = nil, false, false
@@ -663,8 +453,6 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 		f.assetNone = true
 		return f, nil
 	}
-	// No truncation: dropped endpoints must still take part in id collection,
-	// otherwise the list would lose rows.
 	tree, err := d.buildFindingAssetTree(f, 0)
 	if err != nil {
 		return f, err
@@ -676,13 +464,10 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 		children[n.Parent] = append(children[n.Parent], n)
 	}
 	if _, ok := byKey[scope]; !ok {
-		// The selected node no longer exists under the current filter; the result
-		// should be empty rather than degrade into no filtering.
 		f.assetMiss = true
 		return f, nil
 	}
-	seen := map[string]bool{scope: true}
-	queue := []string{scope}
+	seen, queue := map[string]bool{scope: true}, []string{scope}
 	for len(queue) > 0 {
 		key := queue[0]
 		queue = queue[1:]
@@ -690,11 +475,10 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 			f.assetIDs = append(f.assetIDs, id)
 		}
 		for _, child := range children[key] {
-			if seen[child.Key] {
-				continue
+			if !seen[child.Key] {
+				seen[child.Key] = true
+				queue = append(queue, child.Key)
 			}
-			seen[child.Key] = true
-			queue = append(queue, child.Key)
 		}
 	}
 	if len(f.assetIDs) == 0 {
@@ -703,9 +487,6 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	return f, nil
 }
 
-// assetIDContainments turns asset ids into the right-hand operand set of a
-// jsonb containment check, used with idx_findings_asset_ids (GIN
-// jsonb_path_ops).
 func assetIDContainments(ids []int64) []string {
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {

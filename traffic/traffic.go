@@ -1,13 +1,11 @@
-// Package traffic implements the request-recording subsystem (docs §10): an
-// embedded go-mitmproxy proxy whose addon writes every target HTTP exchange into
-// a human-browsable file tree, with a sidecar SQLite index for paged queries.
-// Full capture, plaintext (no redaction), target HTTP only.
+// Package traffic implements the MITM capture proxy, SQLite/blob exchange index,
+// full-text search, rewrite/hook pipeline, replay, HAR, and raw TCP/UDP capture.
 package traffic
 
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -40,372 +38,185 @@ import (
 )
 
 const indexSchema = `
-CREATE TABLE IF NOT EXISTS exchanges (
-  id           TEXT PRIMARY KEY,
-  ts           INTEGER,
-  host         TEXT,
-  method       TEXT,
-  url_template TEXT,
-  url          TEXT,
-  status       INTEGER,
-  content_type TEXT,
-  req_len      INTEGER,
-  resp_len     INTEGER,
-  path         TEXT,
-  task_id      TEXT NOT NULL DEFAULT '',
-  is_replay    INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
-CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
-CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
+CREATE TABLE IF NOT EXISTS exchanges (id TEXT PRIMARY KEY, ts INTEGER, host TEXT, method TEXT, url_template TEXT, url TEXT, status INTEGER, content_type TEXT, req_len INTEGER, resp_len INTEGER, path TEXT, task_id TEXT NOT NULL DEFAULT '', is_replay INTEGER NOT NULL DEFAULT 0, headers_only INTEGER NOT NULL DEFAULT 0, source_tool TEXT NOT NULL DEFAULT 'proxy');
+CREATE INDEX IF NOT EXISTS idx_ex_host   ON exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_ex_tmpl   ON exchanges(host, url_template);
+CREATE INDEX IF NOT EXISTS idx_ex_ts     ON exchanges(ts);
+CREATE INDEX IF NOT EXISTS idx_ex_ts_id  ON exchanges(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
 CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
-
-CREATE TABLE IF NOT EXISTS exchange_bodies (
-  id        TEXT PRIMARY KEY,
-  req_head  TEXT NOT NULL DEFAULT '',
-  req_body  BLOB,
-  req_blob  TEXT,
-  resp_head TEXT NOT NULL DEFAULT '',
-  resp_body BLOB,
-  resp_blob TEXT
-);
-
-CREATE TABLE IF NOT EXISTS blob_refs (
-  hash        TEXT NOT NULL,
-  exchange_id TEXT NOT NULL,
-  PRIMARY KEY (hash, exchange_id)
-);
+CREATE TABLE IF NOT EXISTS exchange_bodies (id TEXT PRIMARY KEY, req_head TEXT NOT NULL DEFAULT '', req_body BLOB, req_blob TEXT, resp_head TEXT NOT NULL DEFAULT '', resp_body BLOB, resp_blob TEXT);
+CREATE TABLE IF NOT EXISTS blob_refs (hash TEXT NOT NULL, exchange_id TEXT NOT NULL, PRIMARY KEY (hash, exchange_id));
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
-
--- WebSocket messages and SSE events of a stream exchange, in arrival order.
-CREATE TABLE IF NOT EXISTS stream_messages (
-  exchange_id  TEXT NOT NULL,
-  seq          INTEGER NOT NULL,
-  ts           INTEGER NOT NULL,            -- unix seconds, like exchanges.ts
-  direction    TEXT NOT NULL,               -- 'c2s' | 's2c' | 'meta'
-  kind         INTEGER NOT NULL,            -- WebSocket opcode (1 text, 2 binary), 0 for SSE and meta
-  event        TEXT NOT NULL DEFAULT '',
-  event_id     TEXT NOT NULL DEFAULT '',
-  retry        INTEGER NOT NULL DEFAULT 0,
-  size         INTEGER NOT NULL,            -- original payload size
-  payload      BLOB,                        -- inline payload, or a preview when spilled
-  payload_blob TEXT,                        -- sha256 of the spilled payload
-  truncated    INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (exchange_id, seq)
-);
+CREATE TABLE IF NOT EXISTS stream_messages (exchange_id TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, direction TEXT NOT NULL, kind INTEGER NOT NULL, event TEXT NOT NULL DEFAULT '', event_id TEXT NOT NULL DEFAULT '', retry INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL, payload BLOB, payload_blob TEXT, truncated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (exchange_id, seq));
 CREATE INDEX IF NOT EXISTS idx_stream_messages_ex ON stream_messages(exchange_id, seq);
-
--- Rewrite-rule trace of an exchange, in order. The exchange row keeps what the
--- client sent and what the target answered; these rows say what the rules
--- changed on the way. An exchange is rewritten when it has an 'applied' row.
-CREATE TABLE IF NOT EXISTS exchange_rewrites (
-  exchange_id   TEXT NOT NULL,
-  seq           INTEGER NOT NULL,
-  phase         TEXT NOT NULL,              -- 'request' | 'response'
-  source_kind   TEXT NOT NULL DEFAULT 'rule', -- 'rule' | 'hook'
-  rule_id       INTEGER,                    -- NULL on a global or hook line
-  hook_id       INTEGER,                    -- NULL on a rule or global line
-  hook_version  INTEGER,                    -- NULL on a rule or global line
-  rule_snapshot TEXT,                       -- JSON, no sensitive action value
-  action        TEXT,
-  field         TEXT,                       -- 'method' | 'url' | 'header:<Name>' | 'body' | 'status'
-  outcome       TEXT NOT NULL,              -- 'applied' | 'skipped' | 'error'
-  reason        TEXT NOT NULL DEFAULT '',
-  before_hash   TEXT,
-  after_hash    TEXT,
-  after_inline  BLOB,
-  after_blob    TEXT,
-  PRIMARY KEY (exchange_id, seq)
-);
-
--- Raw TCP streams relayed through the opt-in SOCKS5 CONNECT listener (P4.1a).
--- Stored separately from HTTP exchanges: a raw TCP stream never creates a row
--- in exchanges. Oversized directional payloads spill to _blobs/sha256 and
--- register their hashes in blob_refs under the stream's tcp-* id.
-CREATE TABLE IF NOT EXISTS raw_tcp_streams (
-  id          TEXT PRIMARY KEY,
-  protocol    TEXT NOT NULL DEFAULT 'tcp',
-  host        TEXT NOT NULL,
-  port        INTEGER NOT NULL,
-  started_at  INTEGER NOT NULL,             -- unix milliseconds
-  ended_at    INTEGER NOT NULL,             -- unix milliseconds
-  duration_ms INTEGER NOT NULL,
-  c2s_bytes   INTEGER NOT NULL DEFAULT 0,
-  s2c_bytes   INTEGER NOT NULL DEFAULT 0,
-  truncated   INTEGER NOT NULL DEFAULT 0,
-  c2s_preview BLOB,
-  c2s_blob    TEXT,
-  s2c_preview BLOB,
-  s2c_blob    TEXT
-);
+CREATE TABLE IF NOT EXISTS exchange_rewrites (exchange_id TEXT NOT NULL, seq INTEGER NOT NULL, phase TEXT NOT NULL, source_kind TEXT NOT NULL DEFAULT 'rule', rule_id INTEGER, hook_id INTEGER, hook_version INTEGER, rule_snapshot TEXT, action TEXT, field TEXT, outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', before_hash TEXT, after_hash TEXT, after_inline BLOB, after_blob TEXT, PRIMARY KEY (exchange_id, seq));
+CREATE INDEX IF NOT EXISTS idx_er_applied ON exchange_rewrites(exchange_id) WHERE outcome='applied';
+CREATE TABLE IF NOT EXISTS raw_tcp_streams (id TEXT PRIMARY KEY, protocol TEXT NOT NULL DEFAULT 'tcp', host TEXT NOT NULL, port INTEGER NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL, duration_ms INTEGER NOT NULL, c2s_bytes INTEGER NOT NULL DEFAULT 0, s2c_bytes INTEGER NOT NULL DEFAULT 0, truncated INTEGER NOT NULL DEFAULT 0, c2s_preview BLOB, c2s_blob TEXT, s2c_preview BLOB, s2c_blob TEXT);
 CREATE INDEX IF NOT EXISTS idx_raw_tcp_host    ON raw_tcp_streams(host);
 CREATE INDEX IF NOT EXISTS idx_raw_tcp_started ON raw_tcp_streams(started_at DESC, id DESC);
-
--- Raw UDP datagrams relayed through opt-in SOCKS5 UDP ASSOCIATE (P4.1c).
--- Stored separately from HTTP exchanges: a UDP datagram never creates a row
--- in exchanges. No fragmentation reassembly is performed: each forwarded
--- datagram is recorded individually as it arrives. Oversized payloads spill
--- atomically to _blobs/sha256 and register their hashes in blob_refs under
--- the datagram's udp-* id.
-CREATE TABLE IF NOT EXISTS raw_udp_datagrams (
-  id             TEXT PRIMARY KEY,
-  association_id TEXT NOT NULL,
-  protocol       TEXT NOT NULL DEFAULT 'udp',
-  host           TEXT NOT NULL,
-  port           INTEGER NOT NULL,
-  direction      TEXT NOT NULL,              -- 'c2s' | 's2c'
-  ts             INTEGER NOT NULL,           -- unix milliseconds
-  size           INTEGER NOT NULL DEFAULT 0, -- datagram payload bytes
-  preview        BLOB,
-  blob           TEXT
-);
+CREATE TABLE IF NOT EXISTS raw_udp_datagrams (id TEXT PRIMARY KEY, association_id TEXT NOT NULL, protocol TEXT NOT NULL DEFAULT 'udp', host TEXT NOT NULL, port INTEGER NOT NULL, direction TEXT NOT NULL, ts INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0, preview BLOB, blob TEXT);
 CREATE INDEX IF NOT EXISTS idx_raw_udp_assoc ON raw_udp_datagrams(association_id, ts);
 CREATE INDEX IF NOT EXISTS idx_raw_udp_host  ON raw_udp_datagrams(host);
 CREATE INDEX IF NOT EXISTS idx_raw_udp_ts    ON raw_udp_datagrams(ts DESC, id DESC);
 `
 
-// ftsSchema is applied separately from indexSchema: a driver build without FTS5
-// must degrade to "no full-text search" rather than take the whole recorder down.
-// trigram (not the default unicode61) is required for two reasons this subsystem
-// depends on: it matches arbitrary substrings — "ssw0r" finds "P@ssw0rd" — and it
-// handles CJK, which unicode61 does not tokenize. Contentless (content=”) keeps
-// only the index, since the text itself lives in exchange_bodies; contentless_delete
-// lets rows be deleted without replaying the original text back in.
-const ftsSchema = `CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(
-  content, tokenize='trigram', content='', contentless_delete=1
-);`
+const ftsSchema = `CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(content, tokenize='trigram', content='', contentless_delete=1);`
 
 const (
-	// maxInlineBody is the cutoff between a body stored inline (SQLite column) and
-	// one spilled to the content-addressed blob store.
-	maxInlineBody = 256 * 1024
-	// maxStreamPayload is how much of one WebSocket message or SSE event is kept.
-	// A longer payload keeps its prefix, with truncated=1 and its original size.
-	maxStreamPayload = 1024 * 1024
-	// maxStreamMessages and maxStreamBytes bound one stream exchange (bytes as
-	// stored, after truncation). Past either, storing stops and a single 'meta'
-	// row records how many messages and bytes were dropped.
-	maxStreamMessages = 10000
-	maxStreamBytes    = 32 * 1024 * 1024
-	// blobPreview is how much of a spilled body stays inline so readers can tell
-	// what it is (JSON shape, SQL dump header, ZIP magic) without fetching it.
-	blobPreview = 8 * 1024
-	// maxIndexBody caps a single body's contribution to the full-text index. Text
-	// is indexed in full below this; binary never reaches the index at all.
-	maxIndexBody = 4 * 1024 * 1024
-	// minTrigram is the shortest term the trigram tokenizer can match; shorter
-	// queries fall back to metadata LIKE.
-	minTrigram = 3
-	// maxBlobRead caps one traffic_blob read so paging through a large body never
-	// floods the agent's context.
-	maxBlobRead = 8 * 1024
-	// autoVacuumIncremental is SQLite's numeric value for auto_vacuum=incremental.
+	maxInlineBody         = 256 * 1024
+	maxStreamPayload      = 1024 * 1024
+	maxStreamMessages     = 10000
+	maxStreamBytes        = 32 * 1024 * 1024
+	blobPreview           = 8 * 1024
+	maxIndexBody          = 4 * 1024 * 1024
+	minTrigram            = 3
+	maxBlobRead           = 8 * 1024
 	autoVacuumIncremental = 2
-	// reclaimChunkPages bounds how much index space one locked step returns to the
-	// filesystem (pages are 4KiB, so ~32MB). Reclamation holds the write lock, and
-	// record() runs before go-mitmproxy replies to the client, so an unbounded
-	// pass would stall the very requests being recorded.
-	reclaimChunkPages = 8192
-	// reclaimMergePages bounds the full-text merge done alongside each chunk.
-	// Deleting from a contentless_delete index only writes tombstones; merging is
-	// what discards them, and left undone the index grows on every deletion.
-	reclaimMergePages = 256
-	// reclaimMergeSteps bounds how many merges one reclamation performs. fts5
-	// offers no way to ask whether an index has settled — its special INSERT
-	// registers a row change of its own, so change counting cannot tell a real
-	// merge from a no-op — so the budget is simply spent down, and whatever is
-	// left over falls to the next deletion.
-	reclaimMergeSteps = 16
-	// reclaimMaxSteps backstops the loop. Both merging and incremental_vacuum are
-	// documented to stop making progress eventually, but a reclamation that cannot
-	// converge must give up rather than spin holding the write lock.
-	reclaimMaxSteps = 512
-	// reclaimBudget caps one background reclamation. Deleting a busy host can free
-	// gigabytes, and the next deletion resumes wherever this one stopped.
-	reclaimBudget = 5 * time.Minute
+	reclaimChunkPages     = 8192
+	reclaimMergePages     = 256
+	reclaimMergeSteps     = 16
+	reclaimMaxSteps       = 512
+	reclaimBudget         = 5 * time.Minute
+	passthroughTTL        = time.Minute
+	unavailableMarker     = "[original request unavailable]\n"
+	recordQueueSize       = 512
+	recordBatchMax        = 32
 )
 
-// TrafficSearchDescription is persisted into the tool catalog for new and
-// upgraded installations. Keep it in the traffic package so the runtime tool
-// and the catalog migration cannot drift apart.
-const TrafficSearchDescription = "Query the target traffic the recording proxy has captured (host is required; accepts a bare host, host:port, or full URL, optionally filtered further by URL substring or body keyword). When a port is specified, only that service's traffic is returned, avoiding cross-talk between different ports on the same IP. body_contains runs a full-text search over the captured request/response headers and bodies, supporting any substring including Chinese (at least 3 characters). Returns only an ultra-light index (id/method/url/status/resp_len) with no response content; once results are non-empty, use traffic_get to verify the request/response of each one, then hand the IDs that actually support the current vulnerability to bind_finding_traffic. Returns 3 by default, at most 10 per page; use page to paginate when there are more results."
+const TrafficSearchDescription = "Query captured target traffic with structured filters (host is required unless task_only=true; accepts bare host, host:port, or full URL). Supports method, status (exact '403', class '5xx', or comma list '200,302'), content_type, resp_min/resp_max, rewritten, source_tool, exclude_static (default true), task_only, contains (URL/template substring), and body_contains (FTS5 trigram >=3 chars). Returns a compact index with total_matched; inspect candidates with traffic_get or replay with traffic_replay, then bind supporting IDs with bind_finding_traffic. Default limit 10, max 25."
 
-// TrafficGetDescription is the traffic_get description, kept here for the same
-// reason as TrafficSearchDescription.
-const TrafficGetDescription = "Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages. When proxy rewrite rules changed the exchange, the result starts with a REWRITTEN line naming the rule ids, and shows the request as the client sent it and the response as the target sent it. traffic_search searches only these original values: it never finds a value a rewrite rule wrote."
+const TrafficGetDescription = "Fetch one captured traffic record by id. Supports view='compact' (default: strips noisy infra headers and collapses long JSON arrays while preserving auth/security headers), view='distilled' (schema-distilled JSON and form/route/reflection-context-tagged HTML, preserving @blob sha256 pointers; optional reflect_query tags exact reflection context), view='full' (up to 8KB per section), view='headers_only', and server-side grep_regex (searches full body/blob and returns context_chars snippets). WebSocket (101) and SSE records show only their handshake here; use traffic_messages for frames. When proxy rewrite rules changed the exchange, the result starts with a REWRITTEN line naming the rule ids and shows original client request / target response values."
 
-// Traffic runs the recording proxy and owns the file tree + index.
+const TrafficSitemapDescription = "List deduplicated endpoints captured by the proxy grouped by (host, method, url_template), showing observed statuses, hit counts, min/max response lengths, content type, and most recent sample_id. Call this first on any web host to map the attack surface without static asset noise (exclude_static defaults to true)."
+
+const TrafficReplayDescription = "Replay a captured HTTP exchange (from_id) with structured mutations (method, url, set_query, drop_query, set_headers, drop_headers, json_patch with dot-paths, form_patch, body_replace, raw_body, preserve_raw_framing), optional auth profile injection, CSRF refresh, and automatic Content-Length recalculation. Records the new exchange and returns its traffic_id, auth_stale flag, and a structured ReplayDiff against the baseline."
+
+// Traffic runs the recording proxy and owns the blob store and SQLite index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
-	// fts reports whether the full-text index is available. False on a driver
-	// build without FTS5: recording and metadata search still work, body search
-	// degrades to unsupported rather than erroring.
-	fts bool
-	// reaping tracks background reclamation of legacy trees and index space, so
-	// shutdown and tests can wait for it instead of racing it.
-	reaping sync.WaitGroup
-	// incrementalVacuum reports whether the index can return freed pages to the
-	// filesystem on its own. False on a database created before this was the
-	// default: PRAGMA incremental_vacuum is a silent no-op there, so deletions
-	// reclaim nothing until an explicit full compaction converts the file.
-	incrementalVacuum bool
-	// reclaiming keeps a single background reclamation in flight. Concurrent ones
-	// would only contend for wmu, never finish sooner.
-	reclaiming atomic.Bool
-	// closed is shut by Close so a reclamation abandons its remaining budget
-	// instead of holding shutdown open for minutes. Nil on the zero value, which
-	// stopping() treats as "not closing".
-	closed    chan struct{}
-	closeOnce sync.Once
-	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
-	// reason; connections to them are tunneled transparently (fail-open) so the
-	// request still reaches the target, unrecorded, instead of being killed.
-	// The value is the time the mark expires. After that, interception is tried again.
-	pass sync.Map // hostname(string) -> time.Time
-	// upstream is the global egress proxy every captured request is forwarded
-	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
-	// rewriteRules is the compiled snapshot of the rewrite rules, replaced as a
-	// whole by SetRewriteRules and applied by the sink (rewrite_flow.go).
-	rewriteRules atomic.Pointer[rewrite.Set]
-	// tamperHooks is the compiled snapshot of enabled Go tampering hooks (P4.2),
-	// replaced by SetTamperHooks. Nil when ARTEX_TAMPER_HOOKS_ENABLED is off or
-	// no hooks are enabled.
-	tamperHooks atomic.Pointer[HookSet]
-	// snaps keeps the original of each request a rule rewrote until its
-	// exchange is recorded (rewrite_flow.go). Nil on the zero value.
-	snaps *snapTable
-	// sweeping tracks the snapshot sweeper, which runs until Close. It is kept
-	// apart from reaping, which only ever holds work that finishes on its own.
-	sweeping sync.WaitGroup
-	// socks holds the opt-in SOCKS5 CONNECT listener when started via StartSOCKS5.
-	socksMu sync.Mutex
-	socks   *socks5Server
-	// transparent holds the opt-in Linux transparent TCP listener when started
-	// via StartTransparentTCP (P4.1b).
-	transparentMu sync.Mutex
-	transparent   *transparentServer
-
-	// sink is the go-mitmproxy addon registered on proxy; held so sweepSnapshots
-	// can clean up finished streams whose End hook never fired.
-	sink *sink
-
-	// Async batched exchange writer (decouples SQLite/blob I/O from proxy response path).
-	// recMu synchronizes recordViews enqueueing (RLock) with Close closing t.closed (Lock)
-	// so no producer can enqueue after recordLoop drains or write after Close begins.
-	recMu         sync.RWMutex
-	recCh         chan recItem
-	recPending    atomic.Int64
-	recWg         sync.WaitGroup
-	exchangeCount atomic.Int64
-	observer      atomic.Pointer[ExchangeObserver]
+	dir, addr                                   string
+	db                                          *sql.DB
+	wmu, socksMu, transparentMu, upstreamGateMu sync.Mutex // wmu serializes writes vs DeleteHost/blob GC
+	seq, recPending, exchangeCount              atomic.Int64
+	proxy                                       *mproxy.Proxy
+	fts, incrementalVacuum                      bool
+	reaping, sweeping, recWg                    sync.WaitGroup
+	reclaiming, rawDBUsed, hasAppliedRewrites   atomic.Bool
+	closed                                      chan struct{}
+	closeOnce                                   sync.Once
+	pass                                        sync.Map // host -> expiry time.Time (fail-open passthrough)
+	upstream                                    atomic.Pointer[url.URL]
+	upstreamGate                                *mitmUpstreamGate
+	upstreamGateURL                             atomic.Pointer[url.URL]
+	rewriteRules                                atomic.Pointer[rewrite.Set]
+	tamperHooks                                 atomic.Pointer[HookSet]
+	taskOverlayMu                               sync.Mutex
+	taskOverlays                                atomic.Pointer[taskRewriteSnapshot]
+	snaps                                       *snapTable
+	socks                                       *socks5Server
+	transparent                                 *transparentServer
+	sink                                        *sink
+	recMu                                       sync.RWMutex // RLock for recordViews enqueue, Lock in Close
+	recCh                                       chan recItem
+	indexGen                                    atomic.Uint64
+	pageCacheMu                                 sync.RWMutex
+	pageCache                                   pageCacheEntry
+	stmtPageNoRW, stmtPageRW                    *sql.Stmt
+	observer                                    atomic.Pointer[ExchangeObserver]
+	replayClientMu                              sync.Mutex
+	replayHTTPTr                                *http.Transport
+	replayHTTPCli                               *http.Client
+	replayRootCAs                               *x509.CertPool
+	maxStreamMsgs                               int
 }
 
-// Open initializes the traffic tree, blob store and SQLite index under dir.
+func (t *Traffic) streamMessageLimit() int {
+	if t != nil && t.maxStreamMsgs > 0 {
+		return t.maxStreamMsgs
+	}
+	return maxStreamMessages
+}
+
+type pageCacheEntry struct {
+	gen               uint64
+	page, size, total int
+	rows              []ExchangeMeta
+}
+
+var (
+	testPreseedCA func(caDir string) error
+	disableTestCA atomic.Bool
+)
+
 func Open(dir, addr string) (*Traffic, error) {
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
 	}
-	// busy_timeout is a per-connection setting, so it belongs in the DSN rather
-	// than in a one-off Exec: the pool opens connections on demand, and an Exec
-	// only configures whichever one happened to serve it — leaving every other
-	// connection to fail instantly the moment a writer holds the database.
-	// The driver splits the DSN at the first '?', so a data directory containing
-	// one would silently name a different file; that path falls back to a bare
-	// DSN, where initIndex still applies the pragmas to its own connection.
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
 		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)&_pragma=mmap_size(67108864)"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// Cap SQLite pool size so each connection's 8 MiB page cache stays bounded
-	// while mmap_size shares hot pages via the OS page cache.
-	db.SetMaxOpenConns(3)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxIdleTime(2 * time.Minute)
+	sqldb.SetMaxOpenConns(3)
+	sqldb.SetMaxIdleConns(2)
+	sqldb.SetConnMaxIdleTime(2 * time.Minute)
 	t := &Traffic{
-		dir:    dir,
-		addr:   addr,
-		db:     db,
-		closed: make(chan struct{}),
-		snaps:  newSnapTable(),
-		recCh:  make(chan recItem, recordQueueSize),
+		dir: dir, addr: addr, db: sqldb, closed: make(chan struct{}),
+		snaps: newSnapTable(), recCh: make(chan recItem, recordQueueSize),
 	}
+	t.indexGen.Store(1)
 	if err := t.initIndex(); err != nil {
-		db.Close()
+		sqldb.Close()
 		return nil, err
 	}
-
-	p, err := mproxy.NewProxy(&mproxy.Options{
-		Addr:        addr,
-		SslInsecure: true,
-		CaRootPath:  filepath.Join(dir, "_ca"),
-	})
+	caDir := filepath.Join(dir, "_ca")
+	if testPreseedCA != nil && !disableTestCA.Load() {
+		_ = testPreseedCA(caDir)
+	}
+	p, err := mproxy.NewProxy(&mproxy.Options{Addr: addr, SslInsecure: true, CaRootPath: caDir})
 	if err != nil {
-		db.Close()
+		sqldb.Close()
 		return nil, err
 	}
-	// go-mitmproxy writes the CA private key with os.Create (0666 less the umask),
-	// readable by every local user, the agents' executor included. Only the proxy
-	// in this process needs it. The certificate beside it (CACertPath) stays
-	// readable: the agents' tools trust it.
-	if err := os.Chmod(filepath.Join(dir, "_ca", "mitmproxy-ca.pem"), 0o600); err != nil {
-		db.Close()
+	if err := os.Chmod(filepath.Join(caDir, "mitmproxy-ca.pem"), 0o600); err != nil {
+		sqldb.Close()
 		return nil, fmt.Errorf("restrict the MITM CA key: %w", err)
 	}
-	// Upstream selection. By default (no global egress proxy set) targets are
-	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
-	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
-	// (a VPN/system proxy) would make it forward target requests through that
-	// external proxy — which can't reach the target → 502. Returning nil forces
-	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
-	// every captured request — intercepted AND transparently tunneled — is
-	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
-	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
-	// can't intercept without breaking (see maybePassthrough). Those are tunneled
-	// transparently so the request still reaches the target instead of being killed.
-	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		return !t.tunneling(hostOnly(req.Host))
+	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) {
+		if g := t.upstreamGateURL.Load(); g != nil {
+			return g, nil
+		}
+		return t.upstream.Load(), nil
 	})
-	sk := &sink{t: t}
-	t.sink = sk
-	p.AddAddon(sk)
+	p.SetShouldInterceptRule(func(req *http.Request) bool { return !t.tunneling(hostOnly(req.Host)) })
+	t.sink = &sink{t: t}
+	p.AddAddon(t.sink)
 	t.proxy = p
 	t.recWg.Go(t.recordLoop)
-	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
+	t.sweeping.Go(t.sweepSnapshots)
 	return t, nil
 }
 
-// initIndex applies the schema on a single pinned connection. Pinning is what
-// makes auto_vacuum reliable: it can only be set while the database still holds
-// no tables, and only the VACUUM that follows writes it into the file header —
-// two steps a pooled *sql.DB is free to route to different connections, which
-// would silently drop the setting.
-//
-// auto_vacuum=incremental is what lets a deletion hand freed pages back to the
-// filesystem. Without it SQLite merely chains them onto its freelist, so the
-// index file never shrinks no matter how much traffic is deleted — and since
-// every body below maxInlineBody lives in that file, plus a trigram index
-// roughly twice the size of the text it covers, a capture-heavy install ends up
-// holding gigabytes for traffic it no longer has. On a database that already has
-// tables the pragma is a documented no-op, so installs created before this keep
-// auto_vacuum=0 until a full compaction converts the file; incrementalVacuum
-// records that so reclaim can say so instead of pretending to reclaim.
+func execAll(ctx context.Context, conn *sql.Conn, stmts ...string) error {
+	for _, s := range stmts {
+		if _, err := conn.ExecContext(ctx, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func queryInt64(ctx context.Context, conn *sql.Conn, q string) (n int64, err error) {
+	return n, conn.QueryRowContext(ctx, q).Scan(&n)
+}
+
+// initIndex applies schema on one pinned connection so auto_vacuum=incremental sticks.
 func (t *Traffic) initIndex() error {
 	ctx := context.Background()
 	conn, err := t.db.Conn(ctx)
@@ -413,47 +224,64 @@ func (t *Traffic) initIndex() error {
 		return err
 	}
 	defer conn.Close()
-	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
-	// still correct: journal_mode persists in the file header, which is what every
-	// later connection reads.
-	for _, p := range []string{
-		`PRAGMA journal_mode=WAL`,
-		`PRAGMA synchronous=NORMAL`,
-		`PRAGMA temp_store=MEMORY`,
-		`PRAGMA cache_size=-8000`,
-		`PRAGMA mmap_size=67108864`,
-		`PRAGMA busy_timeout=5000`,
-	} {
-		if _, err := conn.ExecContext(ctx, p); err != nil {
+	pageCount, err := queryInt64(ctx, conn, `PRAGMA page_count`)
+	if err != nil {
+		return err
+	}
+	if pageCount == 0 {
+		if err := execAll(ctx, conn, `PRAGMA auto_vacuum=incremental`); err != nil {
 			return err
 		}
 	}
-	var tables int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&tables); err != nil {
+	if err := execAll(ctx, conn,
+		`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA temp_store=MEMORY`,
+		`PRAGMA cache_size=-8000`, `PRAGMA mmap_size=67108864`, `PRAGMA busy_timeout=5000`,
+	); err != nil {
 		return err
 	}
-	if tables == 0 {
-		for _, p := range []string{`PRAGMA auto_vacuum=incremental`, `VACUUM`} {
-			if _, err := conn.ExecContext(ctx, p); err != nil {
+	mode, err := queryInt64(ctx, conn, `PRAGMA auto_vacuum`)
+	if err != nil {
+		return err
+	}
+	if mode != autoVacuumIncremental {
+		tables, err := queryInt64(ctx, conn, `SELECT count(*) FROM sqlite_master WHERE type='table'`)
+		if err != nil {
+			return err
+		}
+		if tables == 0 {
+			if err := execAll(ctx, conn, `PRAGMA auto_vacuum=incremental`, `VACUUM`); err != nil {
+				return err
+			}
+			if mode, err = queryInt64(ctx, conn, `PRAGMA auto_vacuum`); err != nil {
 				return err
 			}
 		}
 	}
-	var mode int
-	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		return err
-	}
-	t.incrementalVacuum = mode == autoVacuumIncremental
-	if !t.incrementalVacuum {
+	if t.incrementalVacuum = mode == autoVacuumIncremental; !t.incrementalVacuum {
 		log.Printf("[traffic] index database does not have incremental vacuum enabled (auto_vacuum=%d): deleting traffic will not shrink index.sqlite; run one storage compaction to convert it", mode)
 	}
-	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
+	if err := execAll(ctx, conn, indexSchema); err != nil {
 		return err
 	}
-	if err := ensureExchangeAttributionColumns(ctx, conn); err != nil {
+	if err := ensureTableColumns(ctx, conn, "exchanges", [][2]string{
+		{"task_id", `ALTER TABLE exchanges ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
+		{"is_replay", `ALTER TABLE exchanges ADD COLUMN is_replay INTEGER NOT NULL DEFAULT 0`},
+		{"headers_only", `ALTER TABLE exchanges ADD COLUMN headers_only INTEGER NOT NULL DEFAULT 0`},
+		{"source_tool", `ALTER TABLE exchanges ADD COLUMN source_tool TEXT NOT NULL DEFAULT 'proxy'`},
+	}); err != nil {
 		return err
 	}
-	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
+	if err := ensureTableColumns(ctx, conn, "exchange_rewrites", [][2]string{
+		{"source_kind", `ALTER TABLE exchange_rewrites ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'rule'`},
+		{"hook_id", `ALTER TABLE exchange_rewrites ADD COLUMN hook_id INTEGER`},
+		{"hook_version", `ALTER TABLE exchange_rewrites ADD COLUMN hook_version INTEGER`},
+	}); err != nil {
+		return err
+	}
+	if err := execAll(ctx, conn,
+		`CREATE INDEX IF NOT EXISTS idx_ex_task ON exchanges(task_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ex_task_template ON exchanges(task_id, host, method, url_template)`,
+	); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
@@ -461,23 +289,44 @@ func (t *Traffic) initIndex() error {
 	} else {
 		t.fts = true
 	}
-	var cnt int64
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM exchanges`).Scan(&cnt); err == nil {
+	if cnt, err := queryInt64(ctx, conn, `SELECT COUNT(*) FROM exchanges`); err == nil {
 		t.exchangeCount.Store(cnt)
+	}
+	if hasRW, err := queryInt64(ctx, conn, `SELECT EXISTS(SELECT 1 FROM exchange_rewrites WHERE outcome='applied')`); err == nil && hasRW != 0 {
+		t.hasAppliedRewrites.Store(true)
+	}
+	t.stmtPageNoRW, _ = t.db.Prepare(`SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,0,task_id,is_replay!=0,source_tool,headers_only!=0 FROM exchanges ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`)
+	t.stmtPageRW, _ = t.db.Prepare(`SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + `,task_id,is_replay!=0,source_tool,headers_only!=0 FROM exchanges ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`)
+	return nil
+}
+
+func ensureTableColumns(ctx context.Context, conn *sql.Conn, table string, cols [][2]string) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	names, err := scanRows(rows, err, func(sc rowScanner) (string, error) {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		return name, sc.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk)
+	})
+	if err != nil {
+		return err
+	}
+	for _, col := range cols {
+		if !slices.Contains(names, col[0]) {
+			if err := execAll(ctx, conn, col[1]); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-// SetTamperHooks atomically swaps the compiled tampering-hook snapshot used by
-// the capture proxy. Passing nil disables hook execution (baseline fast path).
 func (t *Traffic) SetTamperHooks(hs *HookSet) {
-	if t == nil {
-		return
+	if t != nil {
+		t.tamperHooks.Store(hs)
 	}
-	t.tamperHooks.Store(hs)
 }
 
-// TamperHooks returns the currently active HookSet, or nil when disabled.
 func (t *Traffic) TamperHooks() *HookSet {
 	if t == nil {
 		return nil
@@ -485,82 +334,6 @@ func (t *Traffic) TamperHooks() *HookSet {
 	return t.tamperHooks.Load()
 }
 
-func ensureExchangeAttributionColumns(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`)
-	if err != nil {
-		return err
-	}
-	existing := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt any
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, col := range []struct{ name, ddl string }{
-		{"task_id", `ALTER TABLE exchanges ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
-		{"is_replay", `ALTER TABLE exchanges ADD COLUMN is_replay INTEGER NOT NULL DEFAULT 0`},
-	} {
-		if existing[col.name] {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
-			return err
-		}
-	}
-	_, err = conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ex_task ON exchanges(task_id)`)
-	return err
-}
-
-func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchange_rewrites)`)
-	if err != nil {
-		return err
-	}
-	existing := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt any
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, col := range []struct{ name, ddl string }{
-		{"source_kind", `ALTER TABLE exchange_rewrites ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'rule'`},
-		{"hook_id", `ALTER TABLE exchange_rewrites ADD COLUMN hook_id INTEGER`},
-		{"hook_version", `ALTER TABLE exchange_rewrites ADD COLUMN hook_version INTEGER`},
-	} {
-		if existing[col.name] {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// hostOnly strips an optional :port, so passthrough keys match whether the host
-// arrives as "example.com:443" (CONNECT) or "example.com" (request URL).
 func hostOnly(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h
@@ -568,8 +341,6 @@ func hostOnly(hostport string) string {
 	return hostport
 }
 
-// ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
-// ":port" means "bind all interfaces" (legacy default), so map it to loopback.
 func (t *Traffic) ProxyAddr() string {
 	if strings.HasPrefix(t.addr, ":") {
 		return "http://127.0.0.1" + t.addr
@@ -577,11 +348,6 @@ func (t *Traffic) ProxyAddr() string {
 	return "http://" + t.addr
 }
 
-// SetUpstreamProxy points every captured request at a global egress proxy
-// (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
@@ -595,17 +361,9 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
-// SetRewriteRules publishes a compiled snapshot of the rewrite rules. The swap
-// is atomic; nil clears the rules. A flow already rewritten keeps the snapshot
-// its request saw for its response as well.
 func (t *Traffic) SetRewriteRules(s *rewrite.Set) { t.rewriteRules.Store(s) }
+func (t *Traffic) RewriteRules() *rewrite.Set     { return t.rewriteRules.Load() }
 
-// RewriteRules returns the snapshot last published, nil when there is none.
-func (t *Traffic) RewriteRules() *rewrite.Set { return t.rewriteRules.Load() }
-
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
 func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -625,53 +383,50 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
-// the MITM proxy (go-mitmproxy writes it here on first start).
-func (t *Traffic) CACertPath() string {
-	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+func (t *Traffic) CACertPath() string { return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem") }
+func (t *Traffic) Start() error       { return t.proxy.Start() }
+
+func closeGuarded[T interface {
+	comparable
+	io.Closer
+}](mu *sync.Mutex, p *T) {
+	mu.Lock()
+	v := *p
+	var zero T
+	*p = zero
+	mu.Unlock()
+	if v != zero {
+		_ = v.Close()
+	}
 }
 
-// Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
-
-// Close waits for background tree reclamation to finish before closing the
-// index, so shutdown never leaves a goroutine unlinking files out from under a
-// removed data directory. Index-space reclamation is signalled to stop first:
-// it holds a whole minutes-long budget, and finishing it is never worth delaying
-// shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
 	if t.proxy != nil {
 		_ = t.proxy.Close()
 	}
 	if t.closed != nil {
-		t.closeOnce.Do(func() {
-			t.recMu.Lock()
-			close(t.closed)
-			t.recMu.Unlock()
-		})
+		t.closeOnce.Do(func() { t.recMu.Lock(); close(t.closed); t.recMu.Unlock() })
 	}
-	t.socksMu.Lock()
-	srv := t.socks
-	t.socks = nil
-	t.socksMu.Unlock()
-	if srv != nil {
-		_ = srv.Close()
-	}
-	t.transparentMu.Lock()
-	tsrv := t.transparent
-	t.transparent = nil
-	t.transparentMu.Unlock()
-	if tsrv != nil {
-		_ = tsrv.Close()
-	}
+	closeGuarded(&t.socksMu, &t.socks)
+	closeGuarded(&t.transparentMu, &t.transparent)
+	t.upstreamGateURL.Store(nil)
+	closeGuarded(&t.upstreamGateMu, &t.upstreamGate)
 	t.recWg.Wait()
 	t.reaping.Wait()
 	t.sweeping.Wait()
+	t.replayClientMu.Lock()
+	if t.replayHTTPTr != nil {
+		t.replayHTTPTr.CloseIdleConnections()
+	}
+	t.replayClientMu.Unlock()
+	for _, st := range []*sql.Stmt{t.stmtPageNoRW, t.stmtPageRW} {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
 	return t.db.Close()
 }
 
-// stopping reports whether Close has been called. A nil channel (the zero value)
-// is never ready, so this reads as "not closing" without a separate guard.
 func (t *Traffic) stopping() bool {
 	select {
 	case <-t.closed:
@@ -680,82 +435,86 @@ func (t *Traffic) stopping() bool {
 		return false
 	}
 }
+
 func (t *Traffic) DB() *sql.DB {
 	t.flushPending()
+	t.rawDBUsed.Store(true)
 	return t.db
 }
 
-// sink is the go-mitmproxy addon that records completed exchanges, and paces
-// the requests of client connections marked for pacing (see pace.go).
 type sink struct {
 	mproxy.BaseAddon
-	t        *Traffic
-	paced    sync.Map // ClientConn.Id of a marked connection -> struct{}
-	connMeta sync.Map // ClientConn.Id -> connAttribution
-	flowMeta sync.Map // flowKey -> flowAttribution
-	streams  sync.Map // *mproxy.Flow of a live WebSocket/SSE stream -> *streamState (stream.go)
-	bypass   sync.Map // flowKey of a replay flow bypassing rewrite rules -> <-chan struct{} (f.Done())
+	t                                                       *Traffic
+	paced, paceRelease, connMeta, flowMeta, streams, bypass sync.Map
 }
 
-type connAttribution struct {
-	taskID   string
-	isReplay bool
+type recordResultNotifier struct {
+	once sync.Once
+	ch   chan string
 }
 
-type flowAttribution struct {
-	taskID   string
-	isReplay bool
-	done     <-chan struct{}
+func newRecordResultNotifier() *recordResultNotifier {
+	return &recordResultNotifier{ch: make(chan string, 1)}
 }
 
-type recordMeta struct {
-	taskID   string
-	isReplay bool
+func (n *recordResultNotifier) Resolve(id string) {
+	if n == nil {
+		return
+	}
+	n.once.Do(func() {
+		if id != "" {
+			n.ch <- id
+		}
+		close(n.ch)
+	})
 }
 
-// maybePassthrough marks a host to be tunneled transparently on the next
-// connection, but only for errors the proxy itself caused — a target that is
-// simply down/filtered would fail without us too, and must stay MITM'd+recorded.
+type (
+	connAttribution struct {
+		taskID   string
+		isReplay bool
+	}
+	flowAttribution struct {
+		taskID     string
+		isReplay   bool
+		sourceTool string
+		notifier   *recordResultNotifier
+		done       <-chan struct{}
+	}
+	recordMeta struct {
+		taskID      string
+		isReplay    bool
+		sourceTool  string
+		headersOnly bool
+		notifier    *recordResultNotifier
+	}
+)
+
 func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
 		return
 	}
 	host := f.Request.URL.Hostname()
-	if host == "" {
+	if host == "" || t.tunneling(host) {
 		return
 	}
-	if t.tunneling(host) {
-		return
-	}
-	until := time.Now().Add(passthroughTTL)
-	if _, loaded := t.pass.LoadOrStore(host, until); !loaded {
-		log.Printf("[traffic] MITM with %s failed, falling back to passthrough for %s (this request failed; the host connects straight to the target and is not recorded until then; the first request after the window fails again if interception still cannot handle it): %v", host, passthroughTTL, err)
+	if _, loaded := t.pass.LoadOrStore(host, time.Now().Add(passthroughTTL)); !loaded {
+		log.Printf("[traffic] MITM with %s failed, falling back to passthrough for %s: %v", host, passthroughTTL, err)
 	}
 }
 
-// passthroughTTL is how long a host stays tunneled after a proxy-caused MITM
-// failure. A host whose interception always fails pays one lost request per
-// window: one per host per minute, where a mark that never expired cost one
-// per process. The window is what lets a stale bypass end.
-const passthroughTTL = time.Minute
-
-// tunneling reports whether host is inside an unexpired passthrough mark.
-// An expired mark is removed so the next connection tries interception again.
 func (t *Traffic) tunneling(host string) bool {
 	v, ok := t.pass.Load(host)
 	if !ok {
 		return false
 	}
-	until, ok := v.(time.Time)
-	if !ok || !time.Now().Before(until) {
+	if until, ok := v.(time.Time); !ok || !time.Now().Before(until) {
 		t.pass.CompareAndDelete(host, v)
 		return false
 	}
 	return true
 }
 
-// proxyCausedErr reports whether err indicates the interception layer (not the
-// target) is at fault — HTTP/2 handling, HEAD-with-body, or a protocol violation.
 func proxyCausedErr(err error) bool {
 	s := strings.ToLower(err.Error())
 	for _, p := range []string{"head request", "http2", "http/2", "protocol error", "protocol_error", "malformed"} {
@@ -766,33 +525,20 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
-	t.recordWithMeta(f, recordMeta{})
-}
+func (t *Traffic) record(f *mproxy.Flow) { t.recordWithMeta(f, recordMeta{}) }
 
 func (t *Traffic) recordWithMeta(f *mproxy.Flow, meta recordMeta) {
 	t.recordViewsWithMeta(flowRequestView(f.Request), flowResponseView(f.Response), nil, meta)
 }
 
-// requestView is the request an exchange records: what the client sent, which
-// is not the flow's request once a rule rewrote it.
 type requestView struct {
-	method string
-	url    *url.URL // nil when the original request is unavailable and Raw() is nil
-	proto  string
-	header http.Header
-	// rawHost is the client's Host header (Raw().Host), "" when unknown.
-	rawHost string
-	body    []byte
-	// unavailable marks a request rewritten by a rule whose original was not
-	// kept: only its method, URL and Host are known.
-	unavailable bool
+	method, proto, rawHost string
+	url                    *url.URL
+	header                 http.Header
+	body                   []byte
+	unavailable            bool
 }
 
-// responseView is the response an exchange records: what the target answered.
 type responseView struct {
 	status int
 	header http.Header
@@ -811,15 +557,6 @@ func flowResponseView(r *mproxy.Response) responseView {
 	return responseView{status: r.StatusCode, header: r.Header, body: r.Body}
 }
 
-// unavailableMarker stands for the headers and body of a request whose
-// original was not kept (see rewrite_flow.go).
-const unavailableMarker = "[original request unavailable]\n"
-
-const (
-	recordQueueSize = 512
-	recordBatchMax  = 32
-)
-
 type pendingRecord struct {
 	rq    requestView
 	rs    responseView
@@ -834,26 +571,14 @@ type recItem struct {
 }
 
 type preparedRecord struct {
-	id        string
-	ts        int64
-	host      string
-	method    string
-	tmpl      string
-	url       string
-	status    int
-	ct        string
-	reqLen    int
-	respLen   int
-	taskID    string
-	isReplay  bool
-	reqHead   string
-	respHead  string
-	reqB      storedBody
-	respB     storedBody
-	lines     []rewrite.TraceLine
-	trace     []storedBody
-	rewritten bool
-	ruleIDs   []int64
+	id, host, method, tmpl, url, ct, taskID, sourceTool, reqHead, respHead string
+	ts                                                                     int64
+	status, reqLen, respLen                                                int
+	isReplay, headersOnly, rewritten                                       bool
+	reqB, respB                                                            storedBody
+	lines                                                                  []rewrite.TraceLine
+	trace                                                                  []storedBody
+	ruleIDs                                                                []int64
 }
 
 func cloneRequestView(rq requestView) requestView {
@@ -865,42 +590,27 @@ func cloneRequestView(rq requestView) requestView {
 	return rq
 }
 
-func cloneResponseView(rs responseView) responseView {
-	rs.header = rs.header.Clone()
-	return rs
-}
+func cloneResponseView(rs responseView) responseView { rs.header = rs.header.Clone(); return rs }
 
-// recordViews enqueues one exchange to the background batch writer when the proxy
-// store is open, keeping SQLite transactions and blob writes off the MITM response path.
 func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.TraceLine) {
 	t.recordViewsWithMeta(rq, rs, lines, recordMeta{})
 }
 
 func (t *Traffic) recordViewsWithMeta(rq requestView, rs responseView, lines []rewrite.TraceLine, meta recordMeta) {
 	meta.taskID = sanitizeTaskIDAttr(meta.taskID)
+	rec := pendingRecord{cloneRequestView(rq), cloneResponseView(rs), slices.Clone(lines), meta, time.Now()}
 	if t.recCh == nil {
-		t.writeBatch([]pendingRecord{{
-			rq:    cloneRequestView(rq),
-			rs:    cloneResponseView(rs),
-			lines: slices.Clone(lines),
-			meta:  meta,
-			now:   time.Now(),
-		}})
+		t.writeBatch([]pendingRecord{rec})
 		return
 	}
 	if t.stopping() {
+		meta.notifier.Resolve("")
 		return
-	}
-	rec := pendingRecord{
-		rq:    cloneRequestView(rq),
-		rs:    cloneResponseView(rs),
-		lines: slices.Clone(lines),
-		meta:  meta,
-		now:   time.Now(),
 	}
 	t.recMu.RLock()
 	defer t.recMu.RUnlock()
 	if t.stopping() {
+		meta.notifier.Resolve("")
 		return
 	}
 	t.recPending.Add(1)
@@ -926,19 +636,23 @@ func (t *Traffic) flushPending() {
 }
 
 func (t *Traffic) recordLoop() {
+	drain := func() {
+		for {
+			select {
+			case item := <-t.recCh:
+				t.drainAndWrite(item)
+			default:
+				return
+			}
+		}
+	}
 	for {
 		select {
 		case item := <-t.recCh:
 			t.drainAndWrite(item)
 		case <-t.closed:
-			for {
-				select {
-				case item := <-t.recCh:
-					t.drainAndWrite(item)
-				default:
-					return
-				}
-			}
+			drain()
+			return
 		}
 	}
 }
@@ -976,34 +690,32 @@ drainLoop:
 func (t *Traffic) prepareRecord(rec pendingRecord) preparedRecord {
 	var host, tmpl, rawURL, uri string
 	if rec.rq.url != nil {
-		host = rec.rq.url.Hostname()
-		tmpl = db.TemplatePath(rec.rq.url.EscapedPath())
-		rawURL = rec.rq.url.String()
-		uri = rec.rq.url.RequestURI()
+		host, tmpl, rawURL, uri = rec.rq.url.Hostname(), db.TemplatePath(rec.rq.url.EscapedPath()), rec.rq.url.String(), rec.rq.url.RequestURI()
 	}
 	ct := rec.rs.header.Get("Content-Type")
 	rewritten, ruleIDs := appliedRules(rec.lines)
+	sourceTool := strings.TrimSpace(rec.meta.sourceTool)
+	if sourceTool == "" {
+		if rec.meta.isReplay {
+			sourceTool = "replay"
+		} else {
+			sourceTool = "proxy"
+		}
+	}
+	var reqB, respB storedBody
+	if !rec.meta.headersOnly {
+		reqB = t.spill(rec.rq.body, rec.rq.header.Get("Content-Type"))
+		respB = t.spill(rec.rs.body, ct)
+	}
 	return preparedRecord{
-		id:        t.newExchangeID(rec.now),
-		ts:        rec.now.Unix(),
-		host:      host,
-		method:    rec.rq.method,
-		tmpl:      tmpl,
-		url:       rawURL,
-		status:    rec.rs.status,
-		ct:        ct,
-		reqLen:    len(rec.rq.body),
-		respLen:   len(rec.rs.body),
-		taskID:    sanitizeTaskIDAttr(rec.meta.taskID),
-		isReplay:  rec.meta.isReplay,
-		reqHead:   requestHead(rec.rq, uri),
-		respHead:  fmt.Sprintf("HTTP %d\n%s", rec.rs.status, headerLines(rec.rs.header)),
-		reqB:      t.spill(rec.rq.body, rec.rq.header.Get("Content-Type")),
-		respB:     t.spill(rec.rs.body, ct),
-		lines:     rec.lines,
-		trace:     t.spillTrace(rec.lines),
-		rewritten: rewritten,
-		ruleIDs:   ruleIDs,
+		id: t.newExchangeID(rec.now), ts: rec.now.Unix(), host: host, method: rec.rq.method,
+		tmpl: tmpl, url: rawURL, status: rec.rs.status, ct: ct,
+		reqLen: len(rec.rq.body), respLen: len(rec.rs.body),
+		taskID: sanitizeTaskIDAttr(rec.meta.taskID), isReplay: rec.meta.isReplay,
+		headersOnly: rec.meta.headersOnly, sourceTool: sourceTool,
+		reqHead: requestHead(rec.rq, uri), respHead: fmt.Sprintf("HTTP %d\n%s", rec.rs.status, headerLines(rec.rs.header)),
+		reqB: reqB, respB: respB,
+		lines: rec.lines, trace: t.spillTrace(rec.lines), rewritten: rewritten, ruleIDs: ruleIDs,
 	}
 }
 
@@ -1011,47 +723,30 @@ func logBatchFail(items []preparedRecord, step string, err error) {
 	for _, it := range items {
 		if it.rewritten {
 			log.Printf("[traffic] failed to record a rewritten exchange of %s (%s; rules %v)", it.host, step, it.ruleIDs)
-			continue
+		} else {
+			log.Printf("[traffic] failed to record %s (%s): %v", it.url, step, err)
 		}
-		log.Printf("[traffic] failed to record %s (%s): %v", it.url, step, err)
 	}
 }
 
-// writeBatch writes one batch of exchanges in a single SQLite transaction under
-// wmu. Blob spills happen under wmu together with blob_refs insertion so
-// DeleteHost/gcBlobs can never remove a newly spilled blob before its ref is
-// committed. If the batch transaction fails, falls back to item-by-item inserts
-// so 1 bad row never drops the rest of the batch.
 func (t *Traffic) writeBatch(batch []pendingRecord) {
-	observed := t.writeBatchLocked(batch)
-	for _, ex := range observed {
+	for _, ex := range t.writeBatchLocked(batch) {
 		t.emitObserved(ex)
 	}
 }
 
 func buildObservedExchange(it preparedRecord, rec pendingRecord) ObservedExchange {
 	return ObservedExchange{
-		ID:          it.id,
-		TS:          it.ts,
-		Host:        it.host,
-		Method:      it.method,
-		URLTemplate: it.tmpl,
-		URL:         it.url,
-		Status:      it.status,
-		ContentType: it.ct,
-		TaskID:      it.taskID,
-		IsReplay:    it.isReplay,
-		ReqHeader:   rec.rq.header.Clone(),
-		ReqBody:     boundedBodyCopy(rec.rq.body, maxObserverReqBody),
-		RespHeader:  rec.rs.header.Clone(),
-		RespBody:    boundedBodyCopy(rec.rs.body, maxObserverRespBody),
+		ID: it.id, TS: it.ts, Host: it.host, Method: it.method, URLTemplate: it.tmpl, URL: it.url,
+		Status: it.status, ContentType: it.ct, TaskID: it.taskID, SourceTool: it.sourceTool, IsReplay: it.isReplay,
+		ReqHeader: rec.rq.header.Clone(), ReqBody: boundedBodyCopy(rec.rq.body, maxObserverReqBody),
+		RespHeader: rec.rs.header.Clone(), RespBody: boundedBodyCopy(rec.rs.body, maxObserverRespBody),
 	}
 }
 
 func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-
 	items := make([]preparedRecord, 0, len(batch))
 	for _, rec := range batch {
 		items = append(items, t.prepareRecord(rec))
@@ -1061,6 +756,9 @@ func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	tx, err := t.db.Begin()
 	if err != nil {
 		logBatchFail(items, "beginning transaction", err)
+		for i := range batch {
+			batch[i].meta.notifier.Resolve("")
+		}
 		return nil
 	}
 	batchOK := true
@@ -1070,6 +768,7 @@ func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 			batchOK = false
 			if len(items) == 1 {
 				logBatchFail([]preparedRecord{item}, step, err)
+				batch[0].meta.notifier.Resolve("")
 				return nil
 			}
 			break
@@ -1078,6 +777,10 @@ func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	if batchOK {
 		if err := tx.Commit(); err == nil {
 			t.exchangeCount.Add(int64(len(items)))
+			t.indexGen.Add(1)
+			for i, item := range items {
+				batch[i].meta.notifier.Resolve(item.id)
+			}
 			if !wantObs {
 				return nil
 			}
@@ -1094,21 +797,12 @@ func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	var okCount int64
 	var out []ObservedExchange
 	for i, item := range items {
-		itx, err := t.db.Begin()
-		if err != nil {
-			logBatchFail([]preparedRecord{item}, "beginning transaction", err)
-			continue
-		}
-		if step, err := t.insertPreparedRecord(itx, item); err != nil {
-			_ = itx.Rollback()
+		if step, err := t.commitOnePrepared(item); err != nil {
 			logBatchFail([]preparedRecord{item}, step, err)
+			batch[i].meta.notifier.Resolve("")
 			continue
 		}
-		if err := itx.Commit(); err != nil {
-			_ = itx.Rollback()
-			logBatchFail([]preparedRecord{item}, "committing", err)
-			continue
-		}
+		batch[i].meta.notifier.Resolve(item.id)
 		okCount++
 		if wantObs {
 			out = append(out, buildObservedExchange(item, batch[i]))
@@ -1116,13 +810,27 @@ func (t *Traffic) writeBatchLocked(batch []pendingRecord) []ObservedExchange {
 	}
 	if okCount > 0 {
 		t.exchangeCount.Add(okCount)
+		t.indexGen.Add(1)
 	}
 	return out
 }
 
+func (t *Traffic) commitOnePrepared(item preparedRecord) (string, error) {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return "beginning transaction", err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if step, err := t.insertPreparedRecord(tx, item); err != nil {
+		return step, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "committing", err
+	}
+	return "", nil
+}
+
 func (t *Traffic) insertPreparedRecord(tx *sql.Tx, it preparedRecord) (string, error) {
-	// An id can repeat (seconds plus a rolling counter); clear any prior rewrite
-	// trace and orphaned FTS5 row before INSERT OR REPLACE assigns a new rowid.
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, it.id); err != nil {
 		return "clearing rewrite trace", err
 	}
@@ -1132,12 +840,14 @@ func (t *Traffic) insertPreparedRecord(tx *sql.Tx, it preparedRecord) (string, e
 			_, _ = tx.Exec(`DELETE FROM ex_fts WHERE rowid=?`, oldRowID)
 		}
 	}
-	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
-	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,is_replay)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
+	sourceTool := strings.TrimSpace(it.sourceTool)
+	if sourceTool == "" {
+		sourceTool = "proxy"
+	}
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,is_replay,headers_only,source_tool)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`,
 		it.id, it.ts, it.host, it.method, it.tmpl, it.url, it.status, it.ct,
-		it.reqLen, it.respLen, it.taskID, boolToSQLiteInt(it.isReplay))
+		it.reqLen, it.respLen, it.taskID, boolInt(it.isReplay), boolInt(it.headersOnly), sourceTool)
 	if err != nil {
 		return "writing index", err
 	}
@@ -1145,18 +855,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 	if err != nil {
 		return "fetching rowid", err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`,
-		it.id, it.reqHead, it.reqB.inline, nullIfEmpty(it.reqB.hash), it.respHead, it.respB.inline, nullIfEmpty(it.respB.hash)); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob) VALUES(?,?,?,?,?,?,?)`,
+		it.id, it.reqHead, it.reqB.inline, nullIfZero(it.reqB.hash), it.respHead, it.respB.inline, nullIfZero(it.respB.hash)); err != nil {
 		return "writing body", err
 	}
-	for _, h := range []string{it.reqB.hash, it.respB.hash} {
-		if h == "" {
-			continue
-		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, it.id); err != nil {
-			return "registering blob reference", err
-		}
+	if err := insertBlobRefs(tx, it.id, it.reqB.hash, it.respB.hash); err != nil {
+		return "registering blob reference", err
 	}
 	if err := writeTrace(tx, it.id, it.lines, it.trace); err != nil {
 		var re *recordError
@@ -1165,23 +869,18 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 		return "writing rewrite trace", err
 	}
+	if it.rewritten {
+		t.hasAppliedRewrites.Store(true)
+	}
 	if t.fts {
-		// The index is fed from memory, so a body that spilled to _blobs is still
-		// fully searchable even though only its preview is stored inline. Only the
-		// recorded views are indexed, never a value a rule wrote.
-		idx := strings.Join([]string{it.url, it.reqHead, it.reqB.index, it.respHead, it.respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, strings.Join([]string{it.url, it.reqHead, it.reqB.index, it.respHead, it.respB.index}, "\n")); err != nil {
 			return "writing full-text index", err
 		}
 	}
 	return "", nil
 }
 
-// appliedRules reports whether a trace rewrote its exchange, with the ids of
-// the rules that did, in order of first appearance.
-func appliedRules(lines []rewrite.TraceLine) (bool, []int64) {
-	rewritten := false
-	var ids []int64
+func appliedRules(lines []rewrite.TraceLine) (rewritten bool, ids []int64) {
 	for _, l := range lines {
 		if l.Outcome != rewrite.OutcomeApplied {
 			continue
@@ -1194,90 +893,42 @@ func appliedRules(lines []rewrite.TraceLine) (bool, []int64) {
 	return rewritten, ids
 }
 
-// newExchangeID names a recorded exchange: unix seconds plus a rolling sequence.
 func (t *Traffic) newExchangeID(now time.Time) string {
-	n := t.seq.Add(1)
-	return fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	return fmt.Sprintf("%d-%04d", now.Unix(), t.seq.Add(1)%10000)
 }
 
-// storedBody is one body after the inline/spill decision: inline is what goes in
-// the SQLite column (the whole body, or a preview when spilled), hash names the
-// blob when it spilled, and index is the text handed to FTS (empty for binary).
 type storedBody struct {
 	inline []byte
 	hash   string
 	index  string
 }
 
-// spill decides where one body lives. Small bodies stay inline. Large ones are
-// written to the content-addressed store and keep a readable preview inline so a
-// reader can identify them without fetching the blob. Either way, text bodies
-// are handed to the full-text index in full (up to maxIndexBody) — indexing is
-// independent of where the bytes end up.
 func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	return t.spillAt(body, contentType, maxInlineBody, true)
 }
 
-// spillNoIndex is like spill but skips building FTS index text for bodies that
-// are never inserted into ex_fts (e.g. rewrite trace values).
 func (t *Traffic) spillNoIndex(body []byte, contentType string) storedBody {
 	return t.spillAt(body, contentType, maxInlineBody, false)
 }
 
-// spillAt is spill with the inline threshold and FTS indexing toggle as
-// parameters: bodies up to maxInline stay inline, and wantIndex controls
-// whether collapseIndexRuns builds FTS index text. Stream messages use a much
-// lower threshold (maxStreamInline) and do not index into ex_fts.
 func (t *Traffic) spillAt(body []byte, contentType string, maxInline int, wantIndex bool) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
 	}
-	if len(body) <= maxInline {
-		if !wantIndex || isBinaryBody(contentType, body) {
-			return storedBody{inline: body}
-		}
-		return storedBody{inline: body, index: collapseIndexRuns(clipBytes(body, maxIndexBody))}
-	}
 	text := !isBinaryBody(contentType, body)
-	indexText := func() string {
-		if !wantIndex || !text {
-			return ""
-		}
-		return collapseIndexRuns(clipBytes(body, maxIndexBody))
+	indexText := ""
+	if wantIndex && text {
+		indexText = collapseIndexRuns(clipBytes(body, maxIndexBody))
 	}
-
-	sum := sha256.Sum256(body)
-	h := hex.EncodeToString(sum[:])
-	// One bucket level (256 buckets) is enough to keep any single directory small;
-	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
-	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
-	if err := os.MkdirAll(blobDir, 0o755); err != nil {
-		log.Printf("[traffic] failed to create blob directory: %v", err)
-		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+	if len(body) <= maxInline {
+		return storedBody{inline: body, index: indexText}
 	}
-	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		// Atomic temp-file + rename so concurrent readers or crashes never see a truncated blob.
-		tmp, err := os.CreateTemp(blobDir, ".blob-*")
-		if err != nil {
-			log.Printf("[traffic] failed to create temp blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
-		}
-		tmpName := tmp.Name()
-		_, werr := tmp.Write(body)
-		cerr := tmp.Close()
-		if werr != nil || cerr != nil {
-			_ = os.Remove(tmpName)
-			log.Printf("[traffic] failed to write blob %s: %v", h, firstErr(werr, cerr))
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
-		}
-		if err := os.Rename(tmpName, blobPath); err != nil {
-			_ = os.Remove(tmpName)
-			log.Printf("[traffic] failed to rename blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
-		}
+	h, err := t.writeContentBlob(body)
+	if err != nil {
+		log.Printf("[traffic] failed to spill blob: %v", err)
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText}
 	}
-	sb := storedBody{hash: h, index: indexText()}
+	sb := storedBody{hash: h, index: indexText}
 	if text {
 		sb.inline = []byte(truncateUTF8(body, blobPreview))
 	} else {
@@ -1286,97 +937,54 @@ func (t *Traffic) spillAt(body []byte, contentType string, maxInline int, wantIn
 	return sb
 }
 
-func firstErr(errs ...error) error {
-	for _, e := range errs {
-		if e != nil {
-			return e
-		}
-	}
-	return nil
-}
-
-// collapseIndexRuns caps consecutive identical bytes at 256 when feeding SQLite
-// FTS5 trigram indexing. Real search terms up to 256 repeated characters still
-// match, while pathological multi-megabyte repeated-byte blobs (e.g. padding or
-// 2 MiB of 'A') avoid O(N^2) trigram poslist intersection stalls.
+// collapseIndexRuns caps consecutive identical bytes at 256 to prevent FTS5 trigram stalls.
 func collapseIndexRuns(b []byte) string {
 	if len(b) <= 256 {
 		return string(b)
 	}
-	const maxRun = 256
 	out := make([]byte, 0, len(b))
 	var prev byte
 	run := 0
 	for i, c := range b {
 		if i > 0 && c == prev {
-			run++
-			if run >= maxRun {
+			if run++; run >= 256 {
 				continue
 			}
 		} else {
-			prev = c
-			run = 0
+			prev, run = c, 0
 		}
 		out = append(out, c)
 	}
 	return string(out)
 }
 
-// binaryTypes are content-type prefixes whose bodies are never worth indexing or
-// previewing as text. Anything not listed is treated as text (with a NUL-byte
-// check as backstop), so unusual-but-searchable types like application/sql or a
-// bare text/* are not silently dropped from the index.
 var binaryTypes = []string{
-	"image/", "audio/", "video/", "font/",
-	"application/octet-stream", "application/zip", "application/gzip",
-	"application/x-gzip", "application/x-tar", "application/x-7z-compressed",
-	"application/x-rar", "application/pdf", "application/x-msdownload",
-	"application/vnd.android.package-archive", "application/java-archive",
-	"application/wasm", "application/x-shockwave-flash",
+	"image/", "audio/", "video/", "font/", "application/octet-stream", "application/zip", "application/gzip",
+	"application/x-gzip", "application/x-tar", "application/x-7z-compressed", "application/x-rar", "application/pdf",
+	"application/x-msdownload", "application/vnd.android.package-archive", "application/java-archive", "application/wasm", "application/x-shockwave-flash",
 }
 
 func isBinaryBody(contentType string, body []byte) bool {
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = strings.TrimSpace(ct[:i])
-	}
-	for _, p := range binaryTypes {
-		if strings.HasPrefix(ct, p) {
-			return true
-		}
-	}
-	// Backstop for mislabeled or absent content types: real text does not carry
-	// NUL bytes, so a NUL in the head of the body means binary regardless.
-	return bytes.IndexByte(clipBytes(body, 512), 0) >= 0
+	ct, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
+	ct = strings.TrimSpace(ct)
+	return slices.ContainsFunc(binaryTypes, func(p string) bool { return strings.HasPrefix(ct, p) }) || bytes.IndexByte(clipBytes(body, 512), 0) >= 0
 }
 
-// binaryTag describes a spilled binary body in one line, including the leading
-// magic bytes so a reader can recognize the format without downloading it.
 func binaryTag(contentType string, body []byte) string {
 	ct := strings.TrimSpace(contentType)
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	magic := hex.EncodeToString(clipBytes(body, 4))
-	return fmt.Sprintf("[binary %s, %d bytes, magic=%s]", ct, len(body), magic)
+	return fmt.Sprintf("[binary %s, %d bytes, magic=%s]", ct, len(body), hex.EncodeToString(clipBytes(body, 4)))
 }
 
-func clipBytes(b []byte, n int) []byte {
-	if len(b) <= n {
-		return b
-	}
-	return b[:n]
-}
+func clipBytes(b []byte, n int) []byte { return b[:min(len(b), n)] }
 
-// truncateUTF8 cuts b to at most n bytes without splitting a multi-byte rune,
-// so a preview never ends in half a CJK character.
 func truncateUTF8(b []byte, n int) string {
 	if len(b) <= n {
 		return string(b)
 	}
 	b = b[:n]
-	// A rune is at most 4 bytes, so backing off 3 bytes always finds the boundary
-	// (unless the input was already invalid UTF-8, in which case we keep the cut).
 	for i := 0; i < utf8.UTFMax-1 && len(b) > 0; i++ {
 		if r, size := utf8.DecodeLastRune(b); r != utf8.RuneError || size != 1 {
 			break
@@ -1384,13 +992,6 @@ func truncateUTF8(b []byte, n int) string {
 		b = b[:len(b)-1]
 	}
 	return string(b)
-}
-
-func nullIfEmpty(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }
 
 func headerLines(h map[string][]string) string {
@@ -1406,14 +1007,11 @@ func headerLines(h map[string][]string) string {
 	return b.String()
 }
 
-// requestHeaderLines is requestHeaderLinesOf for a flow's request.
 func requestHeaderLines(req *mproxy.Request) string {
 	v := flowRequestView(req)
 	return requestHeaderLinesOf(v.header, req.URL.Host, v.rawHost)
 }
 
-// requestHead is the head an exchange records for a request view: request
-// line and headers, or only the Host when the original request is unavailable.
 func requestHead(rq requestView, target string) string {
 	urlHost := ""
 	if rq.url != nil {
@@ -1425,10 +1023,6 @@ func requestHead(rq requestView, target string) string {
 	return fmt.Sprintf("%s %s %s\n%s", rq.method, target, rq.proto, requestHeaderLinesOf(rq.header, urlHost, rq.rawHost))
 }
 
-// requestHeaderLinesOf restores the HTTP Host header, which net/http stores on
-// Request.Host rather than in Header. Keeping it in request.http makes the raw
-// capture complete and directly replayable. rawHost is the client's Host
-// header (Raw().Host); urlHost stands in when it is empty.
 func requestHeaderLinesOf(header http.Header, urlHost, rawHost string) string {
 	headers := header.Clone()
 	headers.Del("Host")
@@ -1446,27 +1040,20 @@ func requestHeaderLinesOf(header http.Header, urlHost, rawHost string) string {
 	return b.String()
 }
 
+var sanitizeReplacer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+
 func sanitize(s string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
-	out := r.Replace(s)
+	out := sanitizeReplacer.Replace(s)
 	if out == "" || out == "_" {
 		return "root"
 	}
-	if len(out) > 120 {
-		out = out[:120]
-	}
-	return out
+	return out[:min(len(out), 120)]
 }
 
 var blobHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// blobPath locates a stored blob. Current writes use one bucket level; blobs
-// written before that change used two, so both layouts are probed rather than
-// migrated.
 func (t *Traffic) blobPath(hash string) (string, error) {
 	hash = strings.ToLower(strings.TrimSpace(hash))
-	// Validated as pure hex before touching the filesystem, so a crafted hash can
-	// never traverse out of the blob directory.
 	if !blobHashRe.MatchString(hash) {
 		return "", fmt.Errorf("invalid blob hash")
 	}
@@ -1481,9 +1068,6 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 	return "", fmt.Errorf("blob %s does not exist", hash)
 }
 
-// Blob opens a spilled body for streaming; the caller must close the file.
-// Streaming matters here: the driver exposes no incremental BLOB API, so keeping
-// large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	p, err := t.blobPath(hash)
 	if err != nil {
@@ -1501,10 +1085,7 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 	return f, st.Size(), nil
 }
 
-// BlobRange reads at most length bytes of a blob from offset, and reports the
-// blob's total size. Used by the agent tool to page through a large body without
-// pulling all of it into the model's context.
-func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, total int64, err error) {
+func (t *Traffic) BlobRange(hash string, offset, length int64) ([]byte, int64, error) {
 	f, size, err := t.Blob(hash)
 	if err != nil {
 		return nil, 0, err
@@ -1522,13 +1103,8 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 	return buf[:n], size, nil
 }
 
-// clampBlobRange returns a safe (offset, length) for a blob of size bytes.
-// length > size-offset is used instead of offset+length > size so a huge
-// length cannot wrap int64 and skip the cap.
 func clampBlobRange(offset, length, size int64) (off, n int64, empty bool) {
-	if offset < 0 {
-		offset = 0
-	}
+	offset = max(offset, 0)
 	if size <= 0 || offset >= size {
 		return offset, 0, true
 	}
@@ -1539,7 +1115,6 @@ func clampBlobRange(offset, length, size int64) (off, n int64, empty bool) {
 	return offset, length, false
 }
 
-// ExchangeMeta is one row of the index (returned by Search and Page).
 type ExchangeMeta struct {
 	ID          string `json:"id"`
 	TS          int64  `json:"ts"`
@@ -1554,45 +1129,31 @@ type ExchangeMeta struct {
 	Rewritten   bool   `json:"rewritten"`
 	TaskID      string `json:"task_id,omitempty"`
 	IsReplay    bool   `json:"is_replay,omitempty"`
+	SourceTool  string `json:"source_tool,omitempty"`
+	HeadersOnly bool   `json:"headers_only,omitempty"`
 }
 
 const rewrittenExistsSQL = `EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=exchanges.id AND r.outcome='applied')`
 
-// Search returns paged exchange metadata (never bodies).
+func scanExchangeMeta(sc rowScanner) (ExchangeMeta, error) {
+	var m ExchangeMeta
+	return m, sc.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay, &m.SourceTool, &m.HeadersOnly)
+}
+
 func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	t.flushPending()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + `,task_id,is_replay!=0 FROM exchanges`
-	args := []any{}
+	q, args := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,`+rewrittenExistsSQL+`,task_id,is_replay!=0,source_tool,headers_only!=0 FROM exchanges`, []any{}
 	if host != "" {
-		q += ` WHERE host=?`
-		args = append(args, host)
+		q, args = q+` WHERE host=?`, append(args, host)
 	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
-	args = append(args, size, page*size)
-	rows, err := t.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ExchangeMeta
-	for rows.Next() {
-		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	rows, err := t.db.Query(q+` ORDER BY ts DESC LIMIT ? OFFSET ?`, append(args, size, page*size)...)
+	return scanRows(rows, err, scanExchangeMeta)
 }
 
-// ftsFilter builds the SQL condition restricting rows to those whose indexed
-// text matches term. ok is false when full-text search cannot serve the term —
-// no FTS index on this build, or fewer than three characters, which the trigram
-// tokenizer cannot match — leaving callers to fall back to metadata matching.
-func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
+func (t *Traffic) ftsFilter(term string) (string, any, bool) {
 	term = strings.TrimSpace(term)
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
@@ -1600,12 +1161,7 @@ func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
 }
 
-// ftsQuote wraps a term as an FTS5 string literal so that punctuation and query
-// operators inside it (quotes, AND/OR/NEAR, *, ^) are matched literally instead
-// of being parsed as query syntax.
-func ftsQuote(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
-}
+func ftsQuote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 const (
 	RewriteFilterAll       = "all"
@@ -1613,50 +1169,30 @@ const (
 	RewriteFilterOriginal  = "original"
 )
 
-// PageQuery bundles the optional filters and sort order for Page. Every filter
-// is combined with AND; an empty string skips that filter, and RespMin/RespMax
-// of -1 skip the response-size bounds. An empty Sort/Order defaults to
-// newest-first by timestamp.
 type PageQuery struct {
-	Host      string // host substring
-	Method    string // exact method (case-insensitive)
-	Query     string // broad search box: metadata columns OR captured text
-	Body      string // content box: captured request/response text only (full-text)
-	Path      string // url_template substring — the vulnerability's path
-	Status    string // exact code ("404") or class bucket ("4xx")
-	Rewritten string // all (default) | rewritten (or true) | original (or false)
-	RespMin   int64  // minimum resp_len, or -1 when unset
-	RespMax   int64  // maximum resp_len, or -1 when unset
-	Sort      string // ts | status | resp_len (default ts)
-	Order     string // asc | desc (default desc)
+	Host, Method, Query, Body, Path, Status, Rewritten string
+	RespMin, RespMax                                   int64
+	Sort, Order                                        string
 }
 
-// rewriteFilterSQL turns a rewritten filter token into a SQL condition over
-// exchange_rewrites. Empty, "all", or unrecognized values default to no filter.
-func rewriteFilterSQL(s string) (cond string, ok bool) {
+func rewriteFilterSQL(s string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case RewriteFilterRewritten, "true", "1":
 		return rewrittenExistsSQL, true
 	case RewriteFilterOriginal, "false", "0":
 		return "NOT " + rewrittenExistsSQL, true
-	default:
-		return "", false
 	}
+	return "", false
 }
 
-// sortColumns whitelists the columns Page may order by, so the caller-supplied
-// Sort can never reach the SQL as anything but one of these fixed names.
 var sortColumns = map[string]string{"ts": "ts", "status": "status", "resp_len": "resp_len"}
 
-// statusFilter turns a status token into a SQL condition: an exact code ("404")
-// matches that status, an "Nxx" class ("4xx") matches the whole hundreds band.
-// ok is false for an empty or unrecognized token.
-func statusFilter(s string) (cond string, args []any, ok bool) {
+func statusFilter(s string) (string, []any, bool) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
 		return "", nil, false
 	}
-	if len(s) == 3 && s[0] >= '1' && s[0] <= '5' && s[1] == 'x' && s[2] == 'x' {
+	if len(s) == 3 && s[0] >= '1' && s[0] <= '5' && s[1:] == "xx" {
 		base := int(s[0]-'0') * 100
 		return "status>=? AND status<?", []any{base, base + 100}, true
 	}
@@ -1666,17 +1202,13 @@ func statusFilter(s string) (cond string, args []any, ok bool) {
 	return "", nil, false
 }
 
-// pageWhere builds the SQL WHERE clause and bound arguments for PageQuery.
-// Page and ExportHAR share this so list queries and HAR exports honor the exact
-// same filter semantics.
 func (t *Traffic) pageWhere(f PageQuery) (where string, args []any) {
 	add := func(cond string, vs ...any) {
 		if where == "" {
-			where = " WHERE "
+			where = " WHERE " + cond
 		} else {
-			where += " AND "
+			where += " AND " + cond
 		}
-		where += cond
 		args = append(args, vs...)
 	}
 	if h := strings.TrimSpace(f.Host); h != "" {
@@ -1703,51 +1235,30 @@ func (t *Traffic) pageWhere(f PageQuery) (where string, args []any) {
 	if s := strings.TrimSpace(f.Query); s != "" {
 		like := "%" + s + "%"
 		const meta = "host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
-		// Metadata match OR full-text match: one search box, widest recall. Terms
-		// too short for trigram silently fall back to metadata only.
 		if cond, arg, ok := t.ftsFilter(s); ok {
 			add("(("+meta+") OR "+cond+")", like, like, like, like, like, like, arg)
 		} else {
 			add("("+meta+")", like, like, like, like, like, like)
 		}
 	}
-	// Body is the dedicated content box: it only searches captured request/response
-	// text, so it goes straight to the full-text index with no metadata fallback. A
-	// term too short for the trigram tokenizer cannot be served and is skipped
-	// rather than guessed at — the UI hints at the three-character minimum.
-	if b := strings.TrimSpace(f.Body); b != "" {
-		if cond, arg, ok := t.ftsFilter(b); ok {
-			add(cond, arg)
-		}
+	if cond, arg, ok := t.ftsFilter(f.Body); ok {
+		add(cond, arg)
 	}
 	return where, args
 }
 
-// Page returns one page of exchange metadata for the traffic list, filtered by
-// the criteria in f (all optional, combined with AND) and ordered by the
-// requested column. Query is the broad search box (metadata columns OR, when the
-// term is long enough for the trigram index, captured request/response text);
-// Body narrows to exchanges whose captured text matches, via that same index.
-// Also returns the total number of rows matching the filter (for the UI's
-// pagination). Bodies are never included in the rows.
-func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
+func (t *Traffic) Page(f PageQuery, page, size int) ([]ExchangeMeta, int, error) {
 	t.flushPending()
 	return t.PageFast(f, page, size)
 }
 
-// PageFast queries recorded exchanges without blocking behind pending batch
-// writer flushes (ideal for UI polling; at most ~50ms behind live writes).
 func (t *Traffic) PageFast(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	if page < 0 {
-		page = 0
-	}
+	page = max(page, 0)
 	where, args := t.pageWhere(f)
-	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
+	rawDB := t.rawDBUsed.Load()
 	col := sortColumns[strings.ToLower(strings.TrimSpace(f.Sort))]
 	if col == "" {
 		col = "ts"
@@ -1756,30 +1267,78 @@ func (t *Traffic) PageFast(f PageQuery, page, size int) (rows []ExchangeMeta, to
 	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
 		dir = "ASC"
 	}
-	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
-	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + `,task_id,is_replay!=0 FROM exchanges` +
-		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
-	qargs := append(append([]any{}, args...), size, page*size)
-	rs, err := t.db.Query(sel, qargs...)
+	cacheable := where == "" && col == "ts" && dir == "DESC" && !rawDB
+	var curGen uint64
+	if cacheable {
+		curGen = t.indexGen.Load()
+		t.pageCacheMu.RLock()
+		if t.pageCache.gen == curGen && curGen != 0 && t.pageCache.page == page && t.pageCache.size == size {
+			cachedTotal := t.pageCache.total
+			var out []ExchangeMeta
+			if len(t.pageCache.rows) > 0 {
+				out = make([]ExchangeMeta, len(t.pageCache.rows))
+				copy(out, t.pageCache.rows)
+			}
+			t.pageCacheMu.RUnlock()
+			return out, cachedTotal, nil
+		}
+		t.pageCacheMu.RUnlock()
+	}
+	if where == "" && !rawDB {
+		total = max(int(t.exchangeCount.Load()), 0)
+	} else if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	var rs *sql.Rows
+	if where == "" && col == "ts" && dir == "DESC" {
+		if !rawDB && !t.hasAppliedRewrites.Load() && t.stmtPageNoRW != nil {
+			rs, err = t.stmtPageNoRW.Query(size, page*size)
+		} else if t.stmtPageRW != nil {
+			rs, err = t.stmtPageRW.Query(size, page*size)
+		}
+	}
+	if rs == nil && err == nil {
+		rwExpr := rewrittenExistsSQL
+		if !rawDB && !t.hasAppliedRewrites.Load() {
+			rwExpr = "0"
+		}
+		sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rwExpr + `,task_id,is_replay!=0,source_tool,headers_only!=0 FROM exchanges` +
+			where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
+		rs, err = t.db.Query(sel, append(append([]any{}, args...), size, page*size)...)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rs.Close()
+	rows = make([]ExchangeMeta, 0, size)
 	for rs.Next() {
 		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay); err != nil {
+		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten, &m.TaskID, &m.IsReplay, &m.SourceTool, &m.HeadersOnly); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, m)
 	}
-	return rows, total, rs.Err()
+	if err := rs.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(rows) == 0 {
+		rows = nil
+	}
+	if cacheable && curGen != 0 && t.indexGen.Load() == curGen {
+		var cached []ExchangeMeta
+		if len(rows) > 0 {
+			cached = make([]ExchangeMeta, len(rows))
+			copy(cached, rows)
+		}
+		t.pageCacheMu.Lock()
+		if t.indexGen.Load() == curGen {
+			t.pageCache = pageCacheEntry{curGen, page, size, total, cached}
+		}
+		t.pageCacheMu.Unlock()
+	}
+	return rows, total, nil
 }
 
-// Get returns the full request/response text of one exchange. Bodies come from
-// the database; rows recorded before bodies moved into SQLite carry a non-empty
-// path and are read from the legacy on-disk tree instead, so history stays
-// readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
 	t.flushPending()
 	var reqHead, respHead string
@@ -1795,7 +1354,6 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
 	}
-
 	var rel string
 	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
 		return "", "", err
@@ -1808,9 +1366,6 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	return string(rb), string(pb), nil
 }
 
-// assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
-// that spilled to the blob store shows its inline preview followed by the blob
-// pointer, so the reader can see what it is and fetch the rest by hash.
 func assembleRaw(head string, body []byte, blob sql.NullString, total int) string {
 	var b strings.Builder
 	b.WriteString(head)
@@ -1822,39 +1377,25 @@ func assembleRaw(head string, body []byte, blob sql.NullString, total int) strin
 	return b.String()
 }
 
-// HostCount is one distinct recorded host plus its exchange count.
 type HostCount struct {
 	Host  string `json:"host"`
 	Count int    `json:"count"`
 }
 
-// Hosts returns distinct recorded hosts with exchange counts, most recent
-// activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
 	t.flushPending()
 	return t.HostsFast()
 }
 
-// HostsFast returns distinct recorded hosts without blocking on flushPending.
 func (t *Traffic) HostsFast() ([]HostCount, error) {
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []HostCount
-	for rows.Next() {
+	return scanRows(rows, err, func(sc rowScanner) (HostCount, error) {
 		var h HostCount
 		var last int64
-		if err := rows.Scan(&h.Host, &h.Count, &last); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
+		return h, sc.Scan(&h.Host, &h.Count, &last)
+	})
 }
 
-// Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
 	t.flushPending()
 	var n int
@@ -1865,59 +1406,56 @@ func (t *Traffic) Count() (int, error) {
 	return n, err
 }
 
-// CountFast returns the approximate exchange count in O(1) without touching SQLite.
 func (t *Traffic) CountFast() int {
 	if t == nil {
 		return 0
 	}
-	n := t.exchangeCount.Load()
-	if n < 0 {
-		return 0
-	}
-	return int(n)
+	return max(int(t.exchangeCount.Load()), 0)
 }
 
-// DeleteHost removes every recorded exchange whose host contains the given
-// substring — mirroring the UI's host filter, so what you filtered is what gets
-// deleted. Everything lives in SQLite, so the deletion is one transaction across
-// the index, bodies, full-text index and blob references. Content-addressed
-// blobs are shared across hosts and so are garbage-collected afterwards rather
-// than deleted by host. Returns rows deleted.
+func (t *Traffic) decrementExchangeCount(n int64) {
+	if n <= 0 {
+		return
+	}
+	if t.exchangeCount.Add(-n) < 0 {
+		t.exchangeCount.Store(0)
+	}
+	t.indexGen.Add(1)
+}
+
+func (t *Traffic) deleteStagedLocked(trees []string, where string, args ...any) (n, rawN int64, stageDir string, err error) {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if n, rawN, err = t.deleteWhere(tx, where, args...); err != nil {
+		return 0, 0, "", err
+	}
+	var moves []stagedTrafficPath
+	if stageDir, moves, err = t.stageTrees(trees); err != nil {
+		return 0, 0, "", errors.Join(err, restoreTrees(stageDir, moves))
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, 0, "", errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
+	}
+	return n, rawN, stageDir, nil
+}
+
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	t.flushPending()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	// Resolved before the rows go away: with a substring match, the index is the
-	// only record of which host directories the filter actually hit.
 	legacy, err := t.hostTrees(`host LIKE ?`, like)
 	if err != nil {
 		return 0, err
 	}
-	tx, err := t.db.Begin()
+	n, rawN, stageDir, err := t.deleteStagedLocked(legacy, `host LIKE ?`, like)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, rawN, err := t.deleteWhere(tx, `host LIKE ?`, like)
-	if err != nil {
-		return 0, err
-	}
-	// Staged before the commit so a filesystem failure can still abort the whole
-	// deletion, and before gcBlobs so reference collection sees the correct live
-	// set — a staged tree is invisible to it.
-	stageDir, moves, err := t.stageTrees(legacy)
-	if err != nil {
-		return 0, errors.Join(err, restoreTrees(stageDir, moves))
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
-	}
-	if n > 0 {
-		if t.exchangeCount.Add(-n) < 0 {
-			t.exchangeCount.Store(0)
-		}
-	}
+	t.decrementExchangeCount(n)
 	t.reapStage(stageDir)
 	if n > 0 || rawN > 0 {
 		t.reclaim()
@@ -1928,21 +1466,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	return n, nil
 }
 
-// DeleteAll removes every recorded exchange — the page's clear-everything
-// action. It differs from the host-scoped deletions in two ways. It sweeps host
-// directories without consulting the index, because "clear everything" should
-// leave nothing behind and a directory whose rows are already gone would
-// otherwise survive. And it ends with a full compaction: VACUUM costs what it
-// keeps, so an emptied index is the one moment it is free, and it is also the
-// only way to switch on auto_vacuum for a database created without it.
-//
-// Evidence already bound to a finding is untouched. Those bodies were copied
-// into the evidence store when they were bound, precisely so that disposable
-// traffic could be cleared without taking proof with it.
-//
-// Returns the number of exchanges deleted and how many bytes of index the
-// compaction handed back.
-func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
+func (t *Traffic) DeleteAll() (deleted, reclaimed int64, err error) {
 	t.flushPending()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -1951,41 +1475,26 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	tx, err := t.db.Begin()
-	if err != nil {
+	var stageDir string
+	if deleted, _, stageDir, err = t.deleteStagedLocked(trees, `1=1`); err != nil {
 		return 0, 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	if deleted, _, err = t.deleteWhere(tx, `1=1`); err != nil {
-		return 0, 0, err
-	}
-	// Staged before the commit so a filesystem failure can still abort the whole
-	// deletion, exactly as in DeleteHost.
-	stageDir, moves, err := t.stageTrees(trees)
-	if err != nil {
-		return 0, 0, errors.Join(err, restoreTrees(stageDir, moves))
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.exchangeCount.Store(0)
+	t.indexGen.Add(1)
+	t.pageCacheMu.Lock()
+	t.pageCache = pageCacheEntry{}
+	t.pageCacheMu.Unlock()
 	t.reapStage(stageDir)
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
 	}
 	if err := t.compactIndex(); err != nil {
-		// The deletion is already durable; compaction is disk space, not
-		// correctness, so it must not turn a completed purge into a failed one.
 		log.Printf("[traffic] failed to compact index: %v", err)
 		return deleted, 0, nil
 	}
 	return deleted, before - t.indexBytesLocked(), nil
 }
 
-// allHostTrees lists every host directory left by the pre-SQLite layout. Unlike
-// hostTrees it does not go through the index, so it also finds directories whose
-// rows are already gone. Underscore-prefixed entries are the store's own
-// (_index, _blobs, _ca, _delete_staging) and are never hosts.
 func (t *Traffic) allHostTrees() ([]string, error) {
 	entries, err := os.ReadDir(t.dir)
 	if err != nil {
@@ -2000,13 +1509,7 @@ func (t *Traffic) allHostTrees() ([]string, error) {
 	return dirs, nil
 }
 
-// compactIndex rewrites the index into a fresh file, which is what actually
-// returns its pages to the filesystem. VACUUM's runtime and temporary space
-// scale with the content it keeps, so this is only reached right after DeleteAll
-// has emptied the index — never as a routine step. It doubles as the conversion
-// path for a database created before auto_vacuum=incremental: that pragma only
-// takes effect through the VACUUM that follows it, and both must run on the same
-// connection. Callers must hold wmu.
+// compactIndex runs optimize + incremental auto_vacuum + VACUUM + WAL truncate. Caller holds wmu.
 func (t *Traffic) compactIndex() error {
 	ctx := context.Background()
 	conn, err := t.db.Conn(ctx)
@@ -2015,108 +1518,212 @@ func (t *Traffic) compactIndex() error {
 	}
 	defer conn.Close()
 	if t.fts {
-		// A full merge, not the bounded one reclaim uses: with the index emptied
-		// there is nothing left to merge, so this only discards the tombstones.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('optimize')`); err != nil {
 			return fmt.Errorf("merge full-text index: %w", err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum=incremental`); err != nil {
+	if err := execAll(ctx, conn, `PRAGMA auto_vacuum=incremental`); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
+	if err := execAll(ctx, conn, `VACUUM`); err != nil {
 		return fmt.Errorf("compact index: %w", err)
 	}
 	var mode int
 	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
 		return err
 	}
-	// A legacy database has just been converted, so later deletions can reclaim
-	// space on their own instead of waiting for another purge.
 	t.incrementalVacuum = mode == autoVacuumIncremental
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+	if err := execAll(ctx, conn, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		return fmt.Errorf("truncate WAL: %w", err)
 	}
 	return nil
 }
 
-// deleteWhere removes every trace of the exchanges matching the condition:
-// full-text index rows, bodies, blob references, and finally the index rows.
-// Order matters — each sub-select reads exchanges, so that table is emptied last.
-func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, int64, error) {
+func (t *Traffic) deleteExchangeRows(tx *sql.Tx, where string, args ...any) (int64, error) {
 	if t.fts {
-		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
 		if _, err := tx.Exec(`DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
-			return 0, 0, fmt.Errorf("delete full-text index: %w", err)
+			return 0, fmt.Errorf("delete full-text index: %w", err)
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete bodies: %w", err)
-	}
-	if _, err := tx.Exec(`DELETE FROM stream_messages WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete stream messages: %w", err)
-	}
-	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete rewrite trace: %w", err)
-	}
-	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete blob references: %w", err)
+	for _, q := range []struct {
+		table, label, col string
+	}{
+		{"exchange_bodies", "bodies", "id"},
+		{"stream_messages", "stream messages", "exchange_id"},
+		{"exchange_rewrites", "rewrite trace", "exchange_id"},
+		{"blob_refs", "blob references", "exchange_id"},
+	} {
+		if _, err := tx.Exec(`DELETE FROM `+q.table+` WHERE `+q.col+` IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+			return 0, fmt.Errorf("delete %s: %w", q.label, err)
+		}
 	}
 	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {
-		return 0, 0, fmt.Errorf("delete index rows: %w", err)
+		return 0, fmt.Errorf("delete index rows: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	return n, nil
+}
 
+func (t *Traffic) deleteRawWhere(tx *sql.Tx, table, label, where string, args ...any) (int64, error) {
+	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM `+table+` WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("delete %s blob references: %w", label, err)
+	}
+	r, err := tx.Exec(`DELETE FROM `+table+` WHERE `+where, args...)
+	if err != nil {
+		return 0, fmt.Errorf("delete %s: %w", table, err)
+	}
+	rn, _ := r.RowsAffected()
+	return rn, nil
+}
+
+func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, int64, error) {
+	n, err := t.deleteExchangeRows(tx, where, args...)
+	if err != nil {
+		return 0, 0, err
+	}
 	var rawDeleted int64
-	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM raw_tcp_streams WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete raw tcp blob references: %w", err)
-	}
-	if tcpRes, err := tx.Exec(`DELETE FROM raw_tcp_streams WHERE `+where, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete raw tcp streams: %w", err)
-	} else {
-		rn, _ := tcpRes.RowsAffected()
-		rawDeleted += rn
-	}
-	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM raw_udp_datagrams WHERE `+where+`)`, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete raw udp blob references: %w", err)
-	}
-	if udpRes, err := tx.Exec(`DELETE FROM raw_udp_datagrams WHERE `+where, args...); err != nil {
-		return 0, 0, fmt.Errorf("delete raw udp datagrams: %w", err)
-	} else {
-		rn, _ := udpRes.RowsAffected()
+	for _, raw := range [][2]string{{"raw_tcp_streams", "raw tcp"}, {"raw_udp_datagrams", "raw udp"}} {
+		rn, err := t.deleteRawWhere(tx, raw[0], raw[1], where, args...)
+		if err != nil {
+			return 0, 0, err
+		}
 		rawDeleted += rn
 	}
 	return n, rawDeleted, nil
 }
 
-// hostTrees returns the on-disk directory of every host matching the condition.
-// Exchanges recorded since bodies moved into SQLite have no directory at all, so
-// most of these paths simply will not exist — staging skips those. The lookup is
-// deliberately not restricted to rows with a path: a host whose index rows are
-// already gone can still have an orphaned directory, and deleting the host should
-// take that with it.
-func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
-	rows, err := t.db.Query(`SELECT DISTINCT host FROM exchanges WHERE `+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var dirs []string
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			return nil, err
+func (t *Traffic) totalDiskBytesLocked() int64 {
+	total := t.indexBytesLocked()
+	_ = filepath.WalkDir(filepath.Join(t.dir, "_blobs"), func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
 		}
-		dirs = append(dirs, filepath.Join(t.dir, sanitize(h)))
-	}
-	return dirs, rows.Err()
+		if info, ierr := d.Info(); ierr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
-type stagedTrafficPath struct {
-	source string
-	staged string
+func (t *Traffic) flushIncrementalVacuumLocked() {
+	ctx := context.Background()
+	conn, err := t.db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if t.incrementalVacuum {
+		_, _ = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages))
+	}
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 }
+
+// PruneExpired deletes HTTP exchanges (and raw captures) older than maxAge,
+// and if maxBytes > 0 and total traffic storage exceeds maxBytes, deletes oldest
+// exchanges in batches until under budget or empty, then runs blob GC and reclaim.
+func (t *Traffic) PruneExpired(maxAge time.Duration, maxBytes int64) (int64, error) {
+	if t == nil || t.db == nil {
+		return 0, nil
+	}
+	t.flushPending()
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+
+	var (
+		removed      int64
+		rawRemoved   int64
+		blobsCleaned bool
+	)
+
+	if maxAge > 0 {
+		cutoff := time.Now().Add(-maxAge).Unix()
+		tx, err := t.db.Begin()
+		if err != nil {
+			return 0, err
+		}
+		n, err := t.deleteExchangeRows(tx, `ts < ?`, cutoff)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		rTCP, err := t.deleteRawWhere(tx, "raw_tcp_streams", "raw tcp", `started_at < ?`, cutoff)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		rUDP, err := t.deleteRawWhere(tx, "raw_udp_datagrams", "raw udp", `ts < ?`, cutoff)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		removed += n
+		rawRemoved += rTCP + rUDP
+		t.decrementExchangeCount(n)
+	}
+
+	if maxBytes > 0 {
+		if removed > 0 || rawRemoved > 0 {
+			if err := t.gcBlobs(); err != nil {
+				return removed, err
+			}
+			blobsCleaned = true
+			t.flushIncrementalVacuumLocked()
+		}
+		for t.totalDiskBytesLocked() > maxBytes {
+			tx, err := t.db.Begin()
+			if err != nil {
+				return removed, err
+			}
+			n, err := t.deleteExchangeRows(tx, `id IN (SELECT id FROM exchanges ORDER BY ts ASC, id ASC LIMIT 500)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return removed, err
+			}
+			if err := tx.Commit(); err != nil {
+				return removed, err
+			}
+			if n == 0 {
+				break
+			}
+			removed += n
+			t.decrementExchangeCount(n)
+			if err := t.gcBlobs(); err != nil {
+				return removed, err
+			}
+			blobsCleaned = true
+			t.flushIncrementalVacuumLocked()
+		}
+	}
+
+	if removed > 0 || rawRemoved > 0 {
+		t.pageCacheMu.Lock()
+		t.pageCache = pageCacheEntry{}
+		t.pageCacheMu.Unlock()
+		if !blobsCleaned {
+			if err := t.gcBlobs(); err != nil {
+				return removed, err
+			}
+		}
+		t.reclaim()
+	}
+	return removed, nil
+}
+
+func (t *Traffic) hostTrees(where string, args ...any) ([]string, error) {
+	rows, err := t.db.Query(`SELECT DISTINCT host FROM exchanges WHERE `+where, args...)
+	return scanRows(rows, err, func(sc rowScanner) (string, error) {
+		var h string
+		err := sc.Scan(&h)
+		return filepath.Join(t.dir, sanitize(h)), err
+	})
+}
+
+type stagedTrafficPath struct{ source, staged string }
 
 type hostDeleteStageJournal struct {
 	Version   int                   `json:"version"`
@@ -2133,19 +1740,12 @@ type hostDeleteStageMove struct {
 
 const hostDeleteStageJournalName = "journal.json"
 
-// stageTrees moves host directories aside onto the same filesystem. The rename is
-// atomic and instant, which buys two things the unlink cannot: the deletion stays
-// reversible until the transaction commits, and the tree stops being visible to
-// blob reference collection right away (legacyBlobRefs skips underscore-prefixed
-// directories, so anything under _delete_staging is already out of the live set).
-// An empty stageDir is returned when there was nothing to stage.
-func (t *Traffic) stageTrees(dirs []string) (stageDir string, moves []stagedTrafficPath, err error) {
+func (t *Traffic) stageTrees(dirs []string) (string, []stagedTrafficPath, error) {
 	return t.stageTreesForArchive(dirs, nil, 0, 0)
 }
 
 func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID int64) (stageDir string, moves []stagedTrafficPath, err error) {
-	seen := make(map[string]struct{}, len(dirs))
-	planned := make([]stagedTrafficPath, 0, len(dirs))
+	seen, planned := make(map[string]struct{}, len(dirs)), make([]stagedTrafficPath, 0, len(dirs))
 	for _, source := range dirs {
 		if _, dup := seen[source]; dup {
 			continue
@@ -2159,10 +1759,6 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 		}
 		planned = append(planned, stagedTrafficPath{source: source})
 	}
-	// The archive path must leave a journal behind even when there is not a single legacy host directory (a fresh install's traffic lands only in SQLite + _blobs):
-	// if the crash lands between the PostgreSQL commit and the SQLite commit, the SQLite transaction is rolled back on restart,
-	// and only this journal lets recovery finish deleting the host rows. Without it,
-	// traffic exclusively owned by already-cold tasks would stay in the hot store forever.
 	uniqueHosts := uniqueArchiveHosts(hosts)
 	if len(planned) == 0 && len(uniqueHosts) == 0 {
 		return "", nil, nil
@@ -2177,18 +1773,17 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	journal := hostDeleteStageJournal{Version: 1, ArchiveID: archiveID, TaskID: taskID, Hosts: uniqueHosts}
 	for i := range planned {
 		planned[i].staged = filepath.Join(stageDir, fmt.Sprintf("%d-%s", i, filepath.Base(planned[i].source)))
-		journal.Moves = append(journal.Moves, hostDeleteStageMove{Source: planned[i].source, Staged: planned[i].staged})
+		journal.Moves = append(journal.Moves, hostDeleteStageMove{planned[i].source, planned[i].staged})
 	}
 	if err := writeHostDeleteStageJournal(filepath.Join(stageDir, hostDeleteStageJournalName), journal); err != nil {
 		_ = os.RemoveAll(stageDir)
 		return "", nil, err
 	}
 	for _, move := range planned {
-		source, staged := move.source, move.staged
-		if err := os.Rename(source, staged); err != nil {
-			return stageDir, moves, fmt.Errorf("move out legacy traffic directory %s: %w", source, err)
+		if err := os.Rename(move.source, move.staged); err != nil {
+			return stageDir, moves, fmt.Errorf("move out legacy traffic directory %s: %w", move.source, err)
 		}
-		moves = append(moves, stagedTrafficPath{source: source, staged: staged})
+		moves = append(moves, move)
 	}
 	return stageDir, moves, nil
 }
@@ -2198,23 +1793,16 @@ func writeHostDeleteStageJournal(path string, journal hostDeleteStageJournal) er
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
-		return err
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
+	return errors.Join(err, f.Close())
 }
 
-// restoreTrees puts staged directories back where they came from, newest move
-// first, and drops the staging directory once everything is home.
 func restoreTrees(stageDir string, moves []stagedTrafficPath) error {
 	var errs []error
 	for i := len(moves) - 1; i >= 0; i-- {
@@ -2238,12 +1826,6 @@ func restoreTrees(stageDir string, moves []stagedTrafficPath) error {
 	return errors.Join(errs...)
 }
 
-// reapStage unlinks a committed staging directory in the background. This is the
-// step that used to stall the recorder: a legacy tree mirrors the URL path per
-// request and can hold hundreds of thousands of small files, and the whole unlink
-// ran while the write lock was held. The rows are already gone by now, so losing
-// this to a shutdown leaves garbage under _delete_staging, never inconsistent
-// state.
 func (t *Traffic) reapStage(stageDir string) {
 	if stageDir == "" {
 		return
@@ -2255,29 +1837,15 @@ func (t *Traffic) reapStage(stageDir string) {
 	})
 }
 
-// DeleteHostsExact removes recorded exchanges for a set of EXACT hosts (the
-// batch path for the page's multi-select delete): index rows + each host's file
-// tree, then one blob-GC pass. Exact match — unlike DeleteHost's substring —
-// so picking "api.example.com" never sweeps "api.example.com.cn". Returns rows
-// deleted. Duplicate hosts are harmless (idempotent deletes, single tree pass).
 func (t *Traffic) DeleteHostsExact(hosts []string) (int64, error) {
 	stage, err := t.StageDeleteHostsExact(hosts)
 	if err != nil {
 		return 0, err
 	}
 	deleted := stage.Deleted()
-	if err := stage.Commit(); err != nil {
-		return deleted, err
-	}
-	return deleted, nil
+	return deleted, stage.Commit()
 }
 
-// HostDeleteStage keeps the SQLite delete transaction open so a task deletion
-// can be coordinated with PostgreSQL: the traffic side is staged here and only
-// committed once the caller's own transaction has succeeded. The Traffic write
-// lock is held until Commit or Rollback, so no recorder can add rows or a blob
-// reference for a host that is mid-deletion. Rolling back is just a transaction
-// rollback now that nothing is moved on disk.
 type HostDeleteStage struct {
 	traffic  *Traffic
 	tx       *sql.Tx
@@ -2287,7 +1855,6 @@ type HostDeleteStage struct {
 	done     bool
 }
 
-// Deleted reports the number of exchange rows selected by this stage.
 func (s *HostDeleteStage) Deleted() int64 {
 	if s == nil {
 		return 0
@@ -2295,15 +1862,10 @@ func (s *HostDeleteStage) Deleted() int64 {
 	return s.deleted
 }
 
-// StageDeleteHostsExact prepares a reversible exact-host deletion. Callers must
-// finish every successful stage with Commit or Rollback.
 func (t *Traffic) StageDeleteHostsExact(hosts []string) (*HostDeleteStage, error) {
 	return t.stageDeleteHostsExact(hosts, 0, 0)
 }
 
-// StageDeleteHostsExactForArchive ties the reversible traffic deletion to a
-// persistent task archive. Startup recovery uses archiveCommitted to decide
-// whether an interrupted stage must be completed or rolled back.
 func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
 	if archiveID <= 0 || taskID <= 0 {
 		return nil, errors.New("archive and task ids must be positive")
@@ -2316,38 +1878,24 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
-		if rollbackErr := stage.rollbackLocked(); rollbackErr != nil {
-			return nil, errors.Join(cause, fmt.Errorf("roll back traffic deletion: %w", rollbackErr))
+		if rerr := stage.rollbackLocked(); rerr != nil {
+			return nil, errors.Join(cause, fmt.Errorf("roll back traffic deletion: %w", rerr))
 		}
 		return nil, cause
 	}
-	abort := func(cause error) (*HostDeleteStage, error) {
-		t.wmu.Unlock()
-		stage.done = true
-		return nil, cause
-	}
-
-	unique := make([]string, 0, len(hosts))
-	seen := make(map[string]struct{}, len(hosts))
-	for _, host := range hosts {
-		if _, ok := seen[host]; ok {
-			continue
+	unique, seen := make([]string, 0, len(hosts)), make(map[string]struct{}, len(hosts))
+	var legacy []string
+	for _, h := range hosts {
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
+			unique, legacy = append(unique, h), append(legacy, filepath.Join(t.dir, sanitize(h)))
 		}
-		seen[host] = struct{}{}
-		unique = append(unique, host)
 	}
-
-	// Exact hosts are known up front, so their directories are derived directly
-	// rather than looked up: a host whose index rows are already gone can still
-	// own an orphaned directory that this deletion should take with it.
-	legacy := make([]string, 0, len(unique))
-	for _, h := range unique {
-		legacy = append(legacy, filepath.Join(t.dir, sanitize(h)))
-	}
-
 	tx, err := t.db.Begin()
 	if err != nil {
-		return abort(err)
+		t.wmu.Unlock()
+		stage.done = true
+		return nil, err
 	}
 	stage.tx = tx
 	for _, h := range unique {
@@ -2357,17 +1905,12 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		}
 		stage.deleted += n
 	}
-
-	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
-	if err != nil {
+	if stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID); err != nil {
 		return fail(err)
 	}
 	return stage, nil
 }
 
-// RecoverHostDeleteStages resolves filesystem moves left by a process exit.
-// SQLite rolls open transactions back on restart, while the supplied callback
-// identifies task archives whose PostgreSQL compaction already committed.
 func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (bool, error)) error {
 	if t == nil {
 		return nil
@@ -2388,77 +1931,12 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		if !entry.IsDir() {
 			continue
 		}
-		stageDir := filepath.Join(parent, entry.Name())
-		raw, err := os.ReadFile(filepath.Join(stageDir, hostDeleteStageJournalName))
-		if os.IsNotExist(err) {
-			// Older versions did not persist enough information for lossless
-			// recovery. Keep the directory for manual inspection.
-			continue
-		}
+		gc, err := t.recoverOneStage(filepath.Join(parent, entry.Name()), archiveCommitted)
 		if err != nil {
 			errs = append(errs, err)
-			continue
+		} else if gc {
+			needsGC = true
 		}
-		var journal hostDeleteStageJournal
-		if err := json.Unmarshal(raw, &journal); err != nil {
-			errs = append(errs, fmt.Errorf("read traffic staging journal %s: %w", stageDir, err))
-			continue
-		}
-		if journal.Version != 1 {
-			errs = append(errs, fmt.Errorf("traffic staging journal %s has unsupported version %d", stageDir, journal.Version))
-			continue
-		}
-		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
-		for _, move := range journal.Moves {
-			if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
-				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
-				moves = nil
-				break
-			}
-			if _, err := os.Lstat(move.Staged); err == nil {
-				moves = append(moves, stagedTrafficPath{source: move.Source, staged: move.Staged})
-			} else if !os.IsNotExist(err) {
-				errs = append(errs, err)
-				moves = nil
-				break
-			}
-		}
-		if moves == nil {
-			continue
-		}
-		committed := false
-		if journal.ArchiveID > 0 {
-			if archiveCommitted == nil {
-				errs = append(errs, fmt.Errorf("no state resolver for traffic archive %d", journal.ArchiveID))
-				continue
-			}
-			committed, err = archiveCommitted(journal.ArchiveID, journal.TaskID)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		} else if len(journal.Hosts) > 0 {
-			committed, err = t.hostsHaveNoExchanges(journal.Hosts)
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
-		if !committed {
-			if err := restoreTrees(stageDir, moves); err != nil {
-				errs = append(errs, err)
-			}
-			continue
-		}
-		if err := t.deleteArchivedHosts(journal.Hosts); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if err := os.RemoveAll(stageDir); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		needsGC = true
 	}
 	if needsGC {
 		t.reclaim()
@@ -2467,6 +1945,54 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (t *Traffic) recoverOneStage(stageDir string, archiveCommitted func(int64, int64) (bool, error)) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(stageDir, hostDeleteStageJournalName))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var journal hostDeleteStageJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return false, fmt.Errorf("read traffic staging journal %s: %w", stageDir, err)
+	}
+	if journal.Version != 1 {
+		return false, fmt.Errorf("traffic staging journal %s has unsupported version %d", stageDir, journal.Version)
+	}
+	moves := make([]stagedTrafficPath, 0, len(journal.Moves))
+	for _, move := range journal.Moves {
+		if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
+			return false, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir)
+		}
+		if _, err := os.Lstat(move.Staged); err == nil {
+			moves = append(moves, stagedTrafficPath{move.Source, move.Staged})
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	committed := false
+	if journal.ArchiveID > 0 {
+		if archiveCommitted == nil {
+			return false, fmt.Errorf("no state resolver for traffic archive %d", journal.ArchiveID)
+		}
+		if committed, err = archiveCommitted(journal.ArchiveID, journal.TaskID); err != nil {
+			return false, err
+		}
+	} else if len(journal.Hosts) > 0 {
+		if committed, err = t.hostsHaveNoExchanges(journal.Hosts); err != nil {
+			return false, err
+		}
+	}
+	if !committed {
+		return false, restoreTrees(stageDir, moves)
+	}
+	if err := t.deleteArchivedHosts(journal.Hosts); err != nil {
+		return false, err
+	}
+	return true, os.RemoveAll(stageDir)
 }
 
 func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {
@@ -2499,28 +2025,22 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if total > 0 {
-		if t.exchangeCount.Add(-total) < 0 {
-			t.exchangeCount.Store(0)
-		}
-	}
+	t.decrementExchangeCount(total)
 	return nil
 }
 
 func pathWithin(root, candidate string) bool {
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
+	rootAbs, err1 := filepath.Abs(root)
+	candidateAbs, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil {
 		return false
 	}
-	candidateAbs, err := filepath.Abs(candidate)
-	if err != nil {
-		return false
-	}
-	relative, err := filepath.Rel(rootAbs, candidateAbs)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+	rel, err := filepath.Rel(rootAbs, candidateAbs)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// Rollback discards the staged deletion, leaving the traffic store untouched.
+func (s *HostDeleteStage) finish() { s.done = true; s.traffic.wmu.Unlock() }
+
 func (s *HostDeleteStage) Rollback() error {
 	if s == nil || s.done {
 		return nil
@@ -2532,6 +2052,7 @@ func (s *HostDeleteStage) rollbackLocked() error {
 	if s == nil || s.done {
 		return nil
 	}
+	defer s.finish()
 	var errs []error
 	if s.tx != nil {
 		if err := s.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
@@ -2541,47 +2062,26 @@ func (s *HostDeleteStage) rollbackLocked() error {
 	if err := restoreTrees(s.stageDir, s.moves); err != nil {
 		errs = append(errs, err)
 	}
-	s.done = true
-	s.traffic.wmu.Unlock()
 	return errors.Join(errs...)
 }
 
-// Commit makes the staged deletion permanent. SQLite is committed only after
-// the caller has committed its PostgreSQL task deletion.
 func (s *HostDeleteStage) Commit() error {
 	if s == nil || s.done {
 		return nil
 	}
+	defer s.finish()
 	if err := s.tx.Commit(); err != nil {
-		// A failed SQLite commit normally rolls the transaction back. Restore the
-		// trees so the traffic store remains internally consistent and recoverable.
-		restoreErr := restoreTrees(s.stageDir, s.moves)
-		s.done = true
-		s.traffic.wmu.Unlock()
-		return errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreErr)
+		return errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(s.stageDir, s.moves))
 	}
-	if s.deleted > 0 {
-		if s.traffic.exchangeCount.Add(-s.deleted) < 0 {
-			s.traffic.exchangeCount.Store(0)
-		}
-	}
-	// Unlinking the staged trees is what used to hold the write lock for hours;
-	// it now runs in the background, while collection below only needs them to be
-	// out of the live tree — which the staging rename already guaranteed.
+	s.traffic.decrementExchangeCount(s.deleted)
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
-	var errs []error
 	if err := s.traffic.gcBlobs(); err != nil {
-		errs = append(errs, fmt.Errorf("reclaim traffic blob: %w", err))
+		return fmt.Errorf("reclaim traffic blob: %w", err)
 	}
-	s.done = true
-	s.traffic.wmu.Unlock()
-	return errors.Join(errs...)
+	return nil
 }
 
-// indexBytes is the index's real footprint on disk: the database plus its
-// write-ahead log and shared-memory file, since those are what an operator sees
-// the data directory holding.
 func (t *Traffic) indexBytes() int64 {
 	t.flushPending()
 	return t.indexBytesLocked()
@@ -2598,31 +2098,12 @@ func (t *Traffic) indexBytesLocked() int64 {
 	return total
 }
 
-// reclaim hands space freed by a deletion back to the filesystem. Deleting rows
-// only makes them invisible: SQLite chains their pages onto a freelist, and
-// deleting from the contentless_delete full-text index writes tombstones rather
-// than removing the postings they hide. Neither shrinks a single byte on disk,
-// and since bodies below maxInlineBody live in that same file, an install that
-// captures heavily ends up holding far more than the traffic it still has.
-//
-// The work is done in the background, in bounded steps that drop the write lock
-// between them, because it is proportional to what was deleted — freeing several
-// gigabytes under one lock would stall record(), which go-mitmproxy calls before
-// it replies to the client, and so would stall the requests being recorded.
-// Safe to call with wmu held: the background pass simply waits for it.
-//
-// Best-effort throughout. Failing to reclaim costs disk space, never
-// correctness, so errors are logged and the next deletion resumes the work.
 func (t *Traffic) reclaim() {
 	if !t.reclaiming.CompareAndSwap(false, true) {
-		return // one pass at a time; a second would only contend for the lock
+		return
 	}
 	t.reaping.Go(func() {
 		defer t.reclaiming.Store(false)
-		// One pinned connection for the whole pass: a long reclamation issues
-		// hundreds of statements, and letting the pool hand each one a different
-		// connection would both churn connections and split the freelist readings
-		// that decide when to stop away from the vacuum they measure.
 		ctx := context.Background()
 		conn, err := t.db.Conn(ctx)
 		if err != nil {
@@ -2630,8 +2111,7 @@ func (t *Traffic) reclaim() {
 			return
 		}
 		defer conn.Close()
-		deadline := time.Now().Add(reclaimBudget)
-		merges := reclaimMergeSteps
+		deadline, merges := time.Now().Add(reclaimBudget), reclaimMergeSteps
 		for step := 0; ; step++ {
 			t.wmu.Lock()
 			progressed, err := t.reclaimChunk(ctx, conn, &merges)
@@ -2644,20 +2124,13 @@ func (t *Traffic) reclaim() {
 				break
 			}
 			if t.stopping() {
-				return // shutdown must not wait out the remaining budget
-			}
-			if step+1 >= reclaimMaxSteps {
-				log.Printf("[traffic] index space reclamation unfinished (used up the %d-step limit); will continue on the next deletion", reclaimMaxSteps)
 				return
 			}
-			if time.Now().After(deadline) {
-				log.Printf("[traffic] index space reclamation unfinished (used up the %s budget); will continue on the next deletion", reclaimBudget)
+			if step+1 >= reclaimMaxSteps || time.Now().After(deadline) {
+				log.Printf("[traffic] index space reclamation unfinished (used up step/time budget); will continue on the next deletion")
 				return
 			}
 		}
-		// Truncating the log is what makes the reclamation visible on disk: in WAL
-		// mode the freed pages are recorded there first, and a PASSIVE checkpoint
-		// would leave the log itself sitting at its high-water mark.
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
 		if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
@@ -2666,13 +2139,9 @@ func (t *Traffic) reclaim() {
 	})
 }
 
-// reclaimChunk does one bounded step and reports whether it made progress, which
-// is what the caller loops on. merges carries the remaining full-text merge
-// budget and is spent down here. Callers must hold wmu.
 func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int) (bool, error) {
 	progressed := false
 	if t.fts && *merges > 0 {
-		// A negative rank is fts5's page budget for one incremental merge.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)`, -reclaimMergePages); err != nil {
 			return false, fmt.Errorf("merge full-text index: %w", err)
 		}
@@ -2680,61 +2149,34 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 		progressed = true
 	}
 	if !t.incrementalVacuum {
-		// incremental_vacuum is a silent no-op on a database created with
-		// auto_vacuum=0; only a full compaction can convert one. Merging the
-		// full-text index above still pays off, so stop here rather than earlier.
 		return progressed, nil
 	}
-	var before, after int
-	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&before); err != nil {
-		return false, err
+	before, err := queryInt64(ctx, conn, `PRAGMA freelist_count`)
+	if err != nil || before == 0 {
+		return progressed, err
 	}
-	if before == 0 {
-		return progressed, nil
-	}
-	// The budget is a constant and PRAGMA arguments cannot be bound as parameters.
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages)); err != nil {
+	if err := execAll(ctx, conn, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages)); err != nil {
 		return false, fmt.Errorf("reclaim free index pages: %w", err)
 	}
-	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&after); err != nil {
-		return false, err
-	}
-	// Progress, not an empty freelist, is the right stopping condition:
-	// incremental_vacuum can only release pages it manages to move to the end of
-	// the file, so a residual freelist it cannot shrink is a normal outcome.
-	return progressed || after < before, nil
+	after, err := queryInt64(ctx, conn, `PRAGMA freelist_count`)
+	return progressed || after < before, err
 }
 
-// gcBlobs removes blobs that no remaining exchange references. Live references
-// come from blob_refs, so collection is one query plus a sweep of the blob
-// directory — no exchange body is ever read. Emptied bucket directories are
-// removed as well; the previous file-scanning collector deleted only files and
-// left the buckets behind permanently. Best-effort: walk errors only skip the
-// affected entries. Callers must hold wmu so this never races a concurrent
-// record() writing a fresh blob + reference.
+// gcBlobs removes unreferenced blobs and empty bucket directories. Caller holds wmu.
 func (t *Traffic) gcBlobs() error {
 	globalTrafficBlobCache.clearPrefix(t.dir + ":")
-	refs := make(map[string]struct{})
 	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
+	hashes, err := scanRows(rows, err, func(sc rowScanner) (string, error) { var h string; return h, sc.Scan(&h) })
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			rows.Close()
-			return err
-		}
+	refs := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
 		refs[h] = struct{}{}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	if err := t.legacyBlobRefs(refs); err != nil {
 		return err
 	}
-
 	root := filepath.Join(t.dir, "_blobs", "sha256")
 	var buckets []string
 	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -2751,17 +2193,13 @@ func (t *Traffic) gcBlobs() error {
 		if strings.HasPrefix(name, ".blob-") || strings.HasSuffix(name, ".tmp") {
 			return nil
 		}
-		h := strings.TrimSuffix(name, ".bin")
-		if _, ok := refs[h]; !ok {
+		if _, ok := refs[strings.TrimSuffix(name, ".bin")]; !ok {
 			os.Remove(p)
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	// Deepest first, so a two-level bucket left by the old layout collapses fully.
-	// Remove fails harmlessly on a non-empty directory — exactly the guard needed
-	// to avoid deleting a bucket that still holds live blobs.
 	sort.Slice(buckets, func(i, j int) bool { return len(buckets[i]) > len(buckets[j]) })
 	for _, b := range buckets {
 		os.Remove(b)
@@ -2769,26 +2207,18 @@ func (t *Traffic) gcBlobs() error {
 	return nil
 }
 
-// legacyBlobRefs adds hashes referenced by pre-SQLite exchanges, whose bodies are
-// still .http files on disk holding "@blob sha256:<hex>" pointers. Without this
-// the first collection after the upgrade would delete blobs that history still
-// points at. Skipped entirely once no legacy rows remain — the steady state — so
-// the tree walk is transitional rather than a permanent cost.
+var legacyBlobPtrRe = regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
+
 func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 	var n int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&n); err != nil {
+	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE path<>''`).Scan(&n); err != nil || n == 0 {
 		return err
 	}
-	if n == 0 {
-		return nil
-	}
-	blobRe := regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 	return filepath.WalkDir(t.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
-			return nil // skip unreadable entries
+			return nil
 		}
 		if d.IsDir() {
-			// _blobs/_index/_ca never contain references; skip their subtrees.
 			if p != t.dir && strings.HasPrefix(d.Name(), "_") {
 				return filepath.SkipDir
 			}
@@ -2797,51 +2227,29 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 		if nm := d.Name(); nm != "request.http" && nm != "response.http" {
 			return nil
 		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return nil
-		}
-		for _, m := range blobRe.FindAllSubmatch(b, -1) {
-			refs[string(m[1])] = struct{}{}
+		if b, err := os.ReadFile(p); err == nil {
+			for _, m := range legacyBlobPtrRe.FindAllSubmatch(b, -1) {
+				refs[string(m[1])] = struct{}{}
+			}
 		}
 		return nil
 	})
 }
 
-// query returns one page of exchange metadata filtered by host and/or a url
-// substring. Default page size is intentionally small (3) to keep tool results
-// lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	t.flushPending()
-	if limit <= 0 {
-		limit = 3
-	}
-	if limit > 10 {
-		limit = 10
-	}
-	if page < 0 {
-		page = 0
-	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
-	args := []any{}
+	limit, page = clampLimitOffset(limit, page, 3, 10)
+	q, args := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`, []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
 			return nil, err
 		}
-		q += ` AND host=?`
-		args = append(args, hostName)
+		q, args = q+` AND host=?`, append(args, hostName)
 		if port != "" {
-			// Recorded rows historically store URL.Hostname() (without the port),
-			// so constrain the original URL authority as a compatibility fallback.
-			// New and old captures therefore share the same search contract.
 			authority := net.JoinHostPort(hostName, port)
 			q += ` AND (url LIKE ? OR url LIKE ? OR url LIKE ?)`
-			args = append(args,
-				"%://"+authority+"/%",
-				"%://"+authority+"?%",
-				"%://"+authority,
-			)
+			args = append(args, "%://"+authority+"/%", "%://"+authority+"?%", "%://"+authority)
 		}
 	}
 	if contains != "" {
@@ -2856,51 +2264,35 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 			}
 			return nil, fmt.Errorf("body search keyword needs at least %d characters (currently %d)", minTrigram, utf8.RuneCountInString(b))
 		}
-		q += ` AND ` + cond
-		args = append(args, arg)
+		q, args = q+` AND `+cond, append(args, arg)
 	}
-	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, page*limit)
-	rows, err := t.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ExchangeMeta
-	for rows.Next() {
+	rows, err := t.db.Query(q+` ORDER BY ts DESC LIMIT ? OFFSET ?`, append(args, limit, page*limit)...)
+	return scanRows(rows, err, func(sc rowScanner) (ExchangeMeta, error) {
 		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+		return m, sc.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path)
+	})
 }
 
-// normalizeSearchHost accepts the forms agents commonly have at hand while
-// keeping the stored host (URL.Hostname()) as the canonical host key. A port,
-// when supplied, is applied to the URL authority so captures from different
-// services on the same IP cannot be mixed.
 func normalizeSearchHost(raw string) (host, port string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", "", errors.New("host is a required parameter")
 	}
-	if strings.Contains(raw, "://") {
+	switch {
+	case strings.Contains(raw, "://"):
 		u, parseErr := url.Parse(raw)
 		if parseErr != nil || u.Host == "" {
 			return "", "", fmt.Errorf("cannot parse host: %q", raw)
 		}
 		host, port = u.Hostname(), u.Port()
-	} else if h, p, splitErr := net.SplitHostPort(raw); splitErr == nil {
-		host, port = h, p
-	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		host = strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
-	} else {
-		host = raw
+	default:
+		if h, p, splitErr := net.SplitHostPort(raw); splitErr == nil {
+			host, port = h, p
+		} else {
+			host = strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
+		}
 	}
-	host = strings.Trim(strings.TrimSpace(host), "[]")
-	if host == "" {
+	if host = strings.Trim(strings.TrimSpace(host), "[]"); host == "" {
 		return "", "", fmt.Errorf("cannot parse host: %q", raw)
 	}
 	if port != "" {
@@ -2913,225 +2305,205 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 	return strings.ToLower(host), port, nil
 }
 
-// Tools exposes traffic lookup to work agents so they query already-captured
-// traffic instead of re-curling the same resource (token + dedup win).
+func decodeToolArgs[T any](in json.RawMessage) (a T, err error) {
+	trimmed := bytes.TrimSpace(in)
+	if len(trimmed) == 0 {
+		return a, nil
+	}
+	if err := json.Unmarshal(trimmed, &a); err != nil {
+		return a, err
+	}
+	return a, nil
+}
+
+// SessionInjector bridges task-scoped auth session profiles into traffic tools
+// without coupling package traffic to package server.
+type SessionInjector interface {
+	ApplyProfile(ctx context.Context, taskID int64, profileName string, req *ReplayRequest) error
+	RefreshIfStale(ctx context.Context, taskID int64, profileName string, respStatus int, respHeaders []ReplayHeader, respBody []byte) (refreshed bool, err error)
+}
+
+// OOBInteraction represents an out-of-band callback matched to a correlation ID.
+type OOBInteraction struct {
+	CorrID          string `json:"corr_id"`
+	Protocol        string `json:"protocol"`
+	RemoteAddr      string `json:"remote_addr,omitempty"`
+	OriginTrafficID string `json:"origin_traffic_id,omitempty"`
+	Param           string `json:"param,omitempty"`
+	VulnClass       string `json:"vuln_class,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	ReceivedAt      string `json:"received_at,omitempty"`
+}
+
+// OOBProvider bridges out-of-band / Interactsh mint & poll capabilities into
+// traffic tools without coupling package traffic to package server.
+type OOBProvider interface {
+	Mint(ctx context.Context, taskID, intentID int64, tag, originTrafficID, param, vulnClass string) (corrID, fqdn string, err error)
+	Poll(ctx context.Context, taskID int64, corrID string, onlyUnconsumed bool) ([]OOBInteraction, error)
+}
+
+// RouteRealityWarning is an advisory warning returned when a replay or fuzz
+// target path has not been observed in captured traffic or discovered assets.
+type RouteRealityWarning struct {
+	Known   bool     `json:"known"`
+	Closest []string `json:"closest,omitempty"`
+	Message string   `json:"message,omitempty"`
+}
+
+// ToolOptions configures runtime dependencies injected into Traffic tools.
+type ToolOptions struct {
+	RunContextFrom    func(context.Context) (taskID, intentID int64)
+	DialContext       func(context.Context, string, string) (net.Conn, error)
+	CheckURL          func(ctx context.Context, toolName, rawURL string) error
+	CheckRouteReality func(ctx context.Context, taskID int64, toolName, method, rawURL string) *RouteRealityWarning
+	IsDiscoveryIntent func(ctx context.Context) bool
+	OnFuzzComplete    func(ctx context.Context, taskID, intentID int64, spec FuzzSpec, method, urlTemplate string, report FuzzReport)
+	Session           SessionInjector
+	OOB               OOBProvider
+}
+
+func (o ToolOptions) resolveTaskID(ctx context.Context, fallback string) (int64, string) {
+	if o.RunContextFrom != nil && ctx != nil {
+		if taskID, _ := o.RunContextFrom(ctx); taskID > 0 {
+			return taskID, strconv.FormatInt(taskID, 10)
+		}
+	}
+	clean := sanitizeTaskIDAttr(fallback)
+	if clean == "" {
+		return 0, ""
+	}
+	id, _ := strconv.ParseInt(clean, 10, 64)
+	return id, clean
+}
+
 func (t *Traffic) Tools() []actool.CoreTool {
+	return t.ToolsWithOptions(ToolOptions{})
+}
+
+func (t *Traffic) ToolsWithOptions(opts ToolOptions) []actool.CoreTool {
 	allow := func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 		return permission.Allowed()
 	}
 	ro := func(json.RawMessage) bool { return true }
+	prop := func(typ, desc string) map[string]any { return map[string]any{"type": typ, "description": desc} }
+	build := func(name, desc string, props map[string]any, req []any, run func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error)) actool.CoreTool {
+		return actool.Build(actool.Spec{
+			Name: name, Description: desc,
+			Schema:   map[string]any{"type": "object", "properties": props, "required": req},
+			ReadOnly: ro, Concurrent: ro, Permissions: allow, Run: run,
+		})
+	}
 
-	search := actool.Build(actool.Spec{
-		Name:        "traffic_search",
-		Description: TrafficSearchDescription,
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"host":          map[string]any{"type": "string", "description": "Filter by host (required; e.g. '107.172.96.177', '107.172.96.177:8082', or 'http://107.172.96.177:8082/path')"},
-				"contains":      map[string]any{"type": "string", "description": "URL substring filter (optional, e.g. 'api' / 'login')"},
-				"body_contains": map[string]any{"type": "string", "description": "Full-text body search (optional, at least 3 characters); matches request/response headers and bodies, e.g. 'password' / 'root:x:0' / 'internal test'"},
-				"limit":         map[string]any{"type": "integer", "description": "Page size, default 3, max 10"},
-				"page":          map[string]any{"type": "integer", "description": "Page number starting at 0, default 0 (paginated by ts descending)"},
-			},
-			"required": []any{"host"},
-		},
-		ReadOnly:    ro,
-		Concurrent:  ro,
-		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var a struct {
-				Host, Contains string
-				BodyContains   string `json:"body_contains"`
-				Limit          int
-				Page           int
+	search := t.buildSearchTool(opts)
+	sitemap := t.buildSitemapTool(opts)
+	get := t.buildGetTool()
+	replay := t.buildReplayTool(opts)
+	blob := build("traffic_blob", "Read oversized request/response bodies in segments. Anything traffic_get shows as '…[truncated] @blob sha256:<hash>' lives here; pass that hash in to fetch the full content. Returns at most 8KB per call; use offset to keep reading further (the result reports the total length). Suited to browsing backup files, source-code leaks, large JSON exports, and other responses beyond the inline threshold.", map[string]any{
+		"hash":   prop("string", "the 64-character hex value after @blob sha256: in traffic_get"),
+		"offset": prop("integer", "starting byte offset, default 0"),
+		"length": prop("integer", "bytes to read this call, default capped to output limit, max 8192"),
+	}, []any{"hash"}, func(_ context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+		a, err := decodeToolArgs[struct {
+			Hash           string
+			Offset, Length int64
+		}](in)
+		if err != nil {
+			return actool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+		if a.Length <= 0 {
+			defaultChunk := int64(maxBlobRead)
+			if tc != nil && tc.MaxOutputChars > 0 {
+				defaultChunk = min(defaultChunk, max(int64(1024), int64(tc.MaxOutputChars-256)))
 			}
-			_ = json.Unmarshal(in, &a)
-			if strings.TrimSpace(a.Host) == "" {
-				return actool.Errorf("host is a required parameter: specify a bare host, host:port, or full URL to avoid a full-database scan."), nil
-			}
-			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if len(rows) == 0 {
-				return actool.Text("No matching traffic."), nil
-			}
-			// Trimmed to a minimal index: only the fields needed to locate records + status/length, with no response content.
-			type liteRow struct {
-				ID      string `json:"id"`
-				Method  string `json:"method"`
-				URL     string `json:"url"`
-				Status  int    `json:"status"`
-				RespLen int    `json:"resp_len"`
-			}
-			lite := make([]liteRow, 0, len(rows))
-			for _, r := range rows {
-				lite = append(lite, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
-			}
-			b, _ := json.Marshal(lite)
-			return actool.Text(string(b)), nil
-		},
+			a.Length = defaultChunk
+		} else if a.Length > maxBlobRead {
+			a.Length = maxBlobRead
+		}
+		blobKey := fmt.Sprintf("%s:%s:%d:%d", t.dir, a.Hash, a.Offset, a.Length)
+		if cached, ok := globalTrafficBlobCache.get(blobKey); ok {
+			return actool.Text(cached), nil
+		}
+		data, total, err := t.BlobRange(a.Hash, a.Offset, a.Length)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		if len(data) == 0 {
+			return actool.Text(fmt.Sprintf("Offset %d is beyond the content length (total %d bytes).", a.Offset, total)), nil
+		}
+		head := fmt.Sprintf("[offset=%d chunk=%d total=%d]\n", a.Offset, len(data), total)
+		rendered := head + truncateUTF8(data, len(data))
+		if isBinaryBody("", data) {
+			rendered = head + "Binary content; first 512 bytes shown as hex:\n" + hex.EncodeToString(clipBytes(data, 512))
+		}
+		globalTrafficBlobCache.set(blobKey, rendered)
+		return actool.Text(rendered), nil
 	})
-
-	get := actool.Build(actool.Spec{
-		Name:        "traffic_get",
-		Description: TrafficGetDescription,
-		Schema: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "the id returned by traffic_search"}},
-			"required":   []any{"id"},
-		},
-		ReadOnly:    ro,
-		Concurrent:  ro,
-		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var a struct{ ID string }
-			_ = json.Unmarshal(in, &a)
-			req, resp, err := t.Get(a.ID)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+	messages := build("traffic_messages", "List the messages of one captured WebSocket or SSE (Server-Sent Events) record in order: direction (c2s client→server, s2c server→client), type (text/binary/event, or meta when the recorder dropped messages past its limits), size and a preview of at most 1KB (binary as hex). A payload stored as a blob carries its hash; read the rest with traffic_blob. Set direction to c2s or s2c to list only one side of the conversation (the meta row is kept). Optionally pass contains for a case-insensitive substring filter on payload or SSE event name. Returns 20 messages by default, at most 50; use offset to page.", map[string]any{
+		"id":        prop("string", "the record id from traffic_search (a WebSocket status-101 or SSE record)"),
+		"direction": map[string]any{"type": "string", "enum": []any{"c2s", "s2c"}, "description": "only messages in this direction: c2s (client→server) or s2c (server→client); omit for both"},
+		"contains":  prop("string", "optional case-insensitive substring filter on message payload or SSE event name"),
+		"offset":    prop("integer", "number of messages to skip within the (filtered) list, default 0"),
+		"limit":     prop("integer", "messages to return, default 20, max 50"),
+	}, []any{"id"}, func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		a, err := decodeToolArgs[struct {
+			ID, Direction, Contains string
+			Offset, Limit           int
+		}](in)
+		if err != nil {
+			return actool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+		if strings.TrimSpace(a.ID) == "" {
+			return actool.Errorf("id is a required parameter"), nil
+		}
+		a.Limit, a.Offset = clampLimitOffset(a.Limit, a.Offset, 20, 50)
+		a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
+		a.Contains = strings.TrimSpace(a.Contains)
+		msgs, total, err := t.StreamMessagesFiltered(a.ID, a.Direction, a.Contains, a.Offset, a.Limit)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		if total == 0 {
+			if a.Contains != "" {
+				return actool.Text(fmt.Sprintf("No stream messages matching %q recorded for this id.", a.Contains)), nil
 			}
-			rewritten, ruleIDs, err := t.RewriteInfo(a.ID)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+			if a.Direction != "" {
+				return actool.Text(fmt.Sprintf("No %s stream messages recorded for this id (not a WebSocket/SSE record, or no message was sent in that direction).", a.Direction)), nil
 			}
-			head := ""
-			if rewritten {
-				head = fmt.Sprintf("=== REWRITTEN === rewrite rules %v changed this exchange in the proxy. Shown below: the request as the client sent it and the response as the target sent it, not the rewritten values.\n\n", ruleIDs)
+			return actool.Text("No stream messages recorded for this id (not a WebSocket/SSE record, or no message was exchanged)."), nil
+		}
+		type liteMsg struct {
+			Seq       int64  `json:"seq"`
+			Direction string `json:"direction"`
+			Type      string `json:"type"`
+			Event     string `json:"event,omitempty"`
+			Size      int    `json:"size"`
+			Preview   string `json:"preview"`
+			Blob      string `json:"blob,omitempty"`
+			Truncated bool   `json:"truncated,omitempty"`
+		}
+		lite := make([]liteMsg, len(msgs))
+		for i, m := range msgs {
+			l := liteMsg{m.Seq, m.Direction, m.Type, m.Event, m.Size, streamToolPreview(m), "", m.Truncated}
+			if m.Blob != "" {
+				l.Blob = "@blob sha256:" + m.Blob
 			}
-			return actool.Text(head + "=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
-		},
+			lite[i] = l
+		}
+		b, _ := json.Marshal(lite)
+		return actool.Text(fmt.Sprintf("[messages %d-%d of %d]\n", a.Offset+1, a.Offset+len(msgs), total) + string(b)), nil
 	})
-
-	blob := actool.Build(actool.Spec{
-		Name:        "traffic_blob",
-		Description: "Read oversized request/response bodies in segments. Anything traffic_get shows as '…[truncated] @blob sha256:<hash>' lives here; pass that hash in to fetch the full content. Returns at most 8KB per call; use offset to keep reading further (the result reports the total length). Suited to browsing backup files, source-code leaks, large JSON exports, and other responses beyond the inline threshold.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"hash":   map[string]any{"type": "string", "description": "the 64-character hex value after @blob sha256: in traffic_get"},
-				"offset": map[string]any{"type": "integer", "description": "starting byte offset, default 0"},
-				"length": map[string]any{"type": "integer", "description": "bytes to read this call, default and max 8192"},
-			},
-			"required": []any{"hash"},
-		},
-		ReadOnly:    ro,
-		Concurrent:  ro,
-		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var a struct {
-				Hash   string
-				Offset int64
-				Length int64
-			}
-			_ = json.Unmarshal(in, &a)
-			if a.Length <= 0 || a.Length > maxBlobRead {
-				a.Length = maxBlobRead
-			}
-			blobKey := fmt.Sprintf("%s:%s:%d:%d", t.dir, a.Hash, a.Offset, a.Length)
-			if cached, ok := globalTrafficBlobCache.get(blobKey); ok {
-				return actool.Text(cached), nil
-			}
-			data, total, err := t.BlobRange(a.Hash, a.Offset, a.Length)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if len(data) == 0 {
-				return actool.Text(fmt.Sprintf("Offset %d is beyond the content length (total %d bytes).", a.Offset, total)), nil
-			}
-			head := fmt.Sprintf("[offset=%d chunk=%d total=%d]\n", a.Offset, len(data), total)
-			var rendered string
-			if isBinaryBody("", data) {
-				rendered = head + "Binary content; first 512 bytes shown as hex:\n" + hex.EncodeToString(clipBytes(data, 512))
-			} else {
-				rendered = head + truncateUTF8(data, len(data))
-			}
-			globalTrafficBlobCache.set(blobKey, rendered)
-			return actool.Text(rendered), nil
-		},
-	})
-
-	messages := actool.Build(actool.Spec{
-		Name:        "traffic_messages",
-		Description: "List the messages of one captured WebSocket or SSE (Server-Sent Events) record in order: direction (c2s client→server, s2c server→client), type (text/binary/event, or meta when the recorder dropped messages past its limits), size and a preview of at most 1KB (binary as hex). A payload stored as a blob carries its hash; read the rest with traffic_blob. Set direction to c2s or s2c to list only one side of the conversation (the meta row is kept). Returns 20 messages by default, at most 50; use offset to page.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"id":        map[string]any{"type": "string", "description": "the record id from traffic_search (a WebSocket status-101 or SSE record)"},
-				"direction": map[string]any{"type": "string", "enum": []any{"c2s", "s2c"}, "description": "only messages in this direction: c2s (client→server) or s2c (server→client); omit for both"},
-				"offset":    map[string]any{"type": "integer", "description": "number of messages to skip within the (filtered) list, default 0"},
-				"limit":     map[string]any{"type": "integer", "description": "messages to return, default 20, max 50"},
-			},
-			"required": []any{"id"},
-		},
-		ReadOnly:    ro,
-		Concurrent:  ro,
-		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			var a struct {
-				ID        string
-				Direction string
-				Offset    int
-				Limit     int
-			}
-			_ = json.Unmarshal(in, &a)
-			if strings.TrimSpace(a.ID) == "" {
-				return actool.Errorf("id is a required parameter"), nil
-			}
-			if a.Limit <= 0 {
-				a.Limit = 20
-			}
-			if a.Limit > 50 {
-				a.Limit = 50
-			}
-			if a.Offset < 0 {
-				a.Offset = 0
-			}
-			a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
-			msgs, total, err := t.StreamMessagesByDirection(a.ID, a.Direction, a.Offset, a.Limit)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if total == 0 {
-				if a.Direction != "" {
-					return actool.Text(fmt.Sprintf("No %s stream messages recorded for this id (not a WebSocket/SSE record, or no message was sent in that direction).", a.Direction)), nil
-				}
-				return actool.Text("No stream messages recorded for this id (not a WebSocket/SSE record, or no message was exchanged)."), nil
-			}
-			type liteMsg struct {
-				Seq       int64  `json:"seq"`
-				Direction string `json:"direction"`
-				Type      string `json:"type"`
-				Event     string `json:"event,omitempty"`
-				Size      int    `json:"size"`
-				Preview   string `json:"preview"`
-				Blob      string `json:"blob,omitempty"`
-				Truncated bool   `json:"truncated,omitempty"`
-			}
-			lite := make([]liteMsg, 0, len(msgs))
-			for _, m := range msgs {
-				l := liteMsg{Seq: m.Seq, Direction: m.Direction, Type: m.Type, Event: m.Event, Size: m.Size, Preview: streamToolPreview(m), Truncated: m.Truncated}
-				if m.Blob != "" {
-					l.Blob = "@blob sha256:" + m.Blob
-				}
-				lite = append(lite, l)
-			}
-			b, _ := json.Marshal(lite)
-			return actool.Text(fmt.Sprintf("[messages %d-%d of %d]\n", a.Offset+1, a.Offset+len(msgs), total) + string(b)), nil
-		},
-	})
-
-	return []actool.CoreTool{search, get, blob, messages}
+	race := t.buildRaceTool(opts)
+	wsSend := t.buildWSSendTool(opts)
+	entropy := t.buildEntropyTool(opts)
+	fuzz := t.buildFuzzTool(opts)
+	return []actool.CoreTool{search, sitemap, get, replay, blob, messages, race, wsSend, entropy, fuzz}
 }
 
-// SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the
-// tools catalog (metadata only — Name/Description/InputSchema). The handlers close
-// over the nil receiver but are never invoked on this instance, so it is safe.
 func SeedToolMetas() []actool.CoreTool { return (&Traffic{}).Tools() }
 
-func clip(s string, max int) string {
-	if len(s) <= max {
+func clip(s string, maxLen int) string {
+	if len(s) <= maxLen {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n... [truncated, %d bytes total; full content in the traffic file tree] ...", len(s))
+	return s[:maxLen] + fmt.Sprintf("\n... [truncated, %d bytes total; full content in the traffic file tree] ...", len(s))
 }

@@ -526,3 +526,29 @@ func TestConnCallDrainsResponseOnImmediateClose(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPCallToolSkipsDuplicateStructuredContentResult(t *testing.T) {
+	dupRaw, _ := json.Marshal(map[string]any{
+		"content":           []map[string]any{{"type": "text", "text": "# Heading\nhello world"}},
+		"structuredContent": map[string]any{"result": "# Heading\nhello world"},
+	})
+	dupOut, _, err := formatMCPToolResultWithDir(dupRaw, "")
+	if err != nil {
+		t.Fatalf("dup formatMCPToolResultWithDir: %v", err)
+	}
+	if strings.Contains(dupOut, "[structuredContent]") || dupOut != "# Heading\nhello world" {
+		t.Fatalf("duplicate FastMCP structuredContent should be suppressed, got: %q", dupOut)
+	}
+
+	diffRaw, _ := json.Marshal(map[string]any{
+		"content":           []map[string]any{{"type": "text", "text": "# Heading\nhello world"}},
+		"structuredContent": map[string]any{"result": "# Heading\nhello world", "extra": 42},
+	})
+	diffOut, _, err := formatMCPToolResultWithDir(diffRaw, "")
+	if err != nil {
+		t.Fatalf("extra formatMCPToolResultWithDir: %v", err)
+	}
+	if !strings.Contains(diffOut, "[structuredContent]") || !strings.Contains(diffOut, `"extra":42`) {
+		t.Fatalf("distinct structuredContent should be preserved, got: %q", diffOut)
+	}
+}

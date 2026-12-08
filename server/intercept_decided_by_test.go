@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -42,6 +43,7 @@ func TestInterceptDecidedByHTTP(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	m.interceptor.SetAskTimeoutUnitForTest(30 * time.Millisecond)
 	s := &Server{m: m, jwtKey: []byte("approval-decided-by-test-key")}
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)

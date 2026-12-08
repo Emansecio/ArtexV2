@@ -460,7 +460,7 @@ func IsRetryableStatus(code int) bool {
 		http.StatusServiceUnavailable,  // 503
 		http.StatusGatewayTimeout,      // 504
 		520, 522, 524,                  // Cloudflare origin/timeout transient codes
-		529:                            // Anthropic overloaded_error
+		529: // Anthropic overloaded_error
 		return true
 	}
 	return false

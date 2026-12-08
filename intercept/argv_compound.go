@@ -3,6 +3,7 @@ package intercept
 import (
 	"path"
 	"strings"
+	"sync"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -27,6 +28,91 @@ type callWord struct {
 	AssignLike bool
 }
 
+type pooledBashParser struct {
+	p *syntax.Parser
+	r strings.Reader
+}
+
+var bashParserPool = sync.Pool{
+	New: func() any {
+		return &pooledBashParser{
+			p: syntax.NewParser(syntax.Variant(syntax.LangBash)),
+		}
+	},
+}
+
+func fastPathBase(s string) string {
+	if s != "" && strings.IndexByte(s, '/') < 0 {
+		return s
+	}
+	return path.Base(s)
+}
+
+func progBloomMask(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 10995911628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return (uint64(1) << (h & 63)) |
+		(uint64(1) << ((h >> 16) & 63)) |
+		(uint64(1) << ((h >> 32) & 63))
+}
+
+type extractedCmd struct {
+	base string
+	argv []callWord
+}
+
+// compoundIndex holds all effective commands flattened once from a Bash tool
+// call (including stripped wrappers and nested eval/shell -c/env -S/flock -c/
+// parallel payloads up to argvMaxNestedPayloads).
+type compoundIndex struct {
+	bloom  uint64
+	cmds   []extractedCmd
+	byProg map[string][][]callWord
+}
+
+func (ci *compoundIndex) add(base string, argv []callWord) {
+	ci.bloom |= progBloomMask(base)
+	ci.cmds = append(ci.cmds, extractedCmd{base: base, argv: argv})
+}
+
+func (ci *compoundIndex) finalize() {
+	if len(ci.cmds) <= 16 {
+		return
+	}
+	m := make(map[string][][]callWord, len(ci.cmds))
+	for _, c := range ci.cmds {
+		m[c.base] = append(m[c.base], c.argv)
+	}
+	ci.byProg = m
+}
+
+func (ci *compoundIndex) matches(rule []string, base string, hasSep bool, bloom uint64) bool {
+	if len(rule) == 0 || ci.bloom&bloom != bloom {
+		return false
+	}
+	if ci.byProg != nil {
+		for _, argv := range ci.byProg[base] {
+			if argvMatchesRulePrefixFast(rule, argv, hasSep) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range ci.cmds {
+		if c.base == base && argvMatchesRulePrefixFast(rule, c.argv, hasSep) {
+			return true
+		}
+	}
+	return false
+}
+
 // argvCompoundMatches reports whether any command executed within a Bash tool
 // call matches the deny/ask prefix rule tokens. It parses the entire Bash line,
 // walks every *syntax.CallExpr in the AST, strips known wrapper programs, and
@@ -40,118 +126,367 @@ func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
 	return st.cmd != "" && st.compoundMatches(tokens)
 }
 
-func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
-	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+type compoundExtractor struct {
+	bp          *pooledBashParser
+	wordBuf     []callWord
+	idx         compoundIndex
+	disableFast bool // test-only oracle mode to bypass extractSimpleListFast at every depth
+}
+
+func buildCompoundIndex(command string) compoundIndex {
+	return buildCompoundIndexInto(command, make([]extractedCmd, 0, 8), make([]callWord, 0, 32))
+}
+
+func buildCompoundIndexInto(command string, cmdsBuf []extractedCmd, wordBuf []callWord) compoundIndex {
+	if command == "" {
+		return compoundIndex{}
+	}
+	ex := compoundExtractor{
+		wordBuf: wordBuf,
+		idx: compoundIndex{
+			cmds: cmdsBuf,
+		},
+	}
+	defer func() {
+		if ex.bp != nil {
+			bashParserPool.Put(ex.bp)
+		}
+	}()
+	ex.extractCommand(command, 0)
+	ex.idx.finalize()
+	return ex.idx
+}
+
+func (ex *compoundExtractor) extractCommand(command string, depth int) {
+	if !ex.disableFast && ex.extractSimpleListFast(command, depth) {
+		return
+	}
+	if ex.bp == nil {
+		ex.bp = bashParserPool.Get().(*pooledBashParser)
+	}
+	ex.bp.r.Reset(command)
+	f, err := ex.bp.p.Parse(&ex.bp.r, "")
 	if err != nil {
-		return false
+		return
 	}
-	return bashFileMatchesArgv(rule, f, depth)
+	ex.extractFile(f, depth)
 }
 
-func bashFileMatchesArgv(rule []string, f *syntax.File, depth int) bool {
-	matched := false
-	syntax.Walk(f, func(n syntax.Node) bool {
-		if matched {
-			return false
-		}
-		call, ok := n.(*syntax.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		words := make([]callWord, len(call.Args))
-		for i, w := range call.Args {
-			words[i] = callWordOf(w)
-		}
-		if callMatchesArgv(rule, words, depth) {
-			matched = true
-			return false
-		}
-		return true
-	})
-	return matched
-}
+// extractSimpleListFast is a sound, zero-allocation fast path for flat Bash
+// command lists composed solely of simple commands separated by |, ||, &&, ;
+// with plain words, single-quoted strings, and expansion-free double-quoted
+// strings. On ANY complex syntax (expansions, substitutions, redirections,
+// subshells, keywords, newlines, comments, prefix assignments, mixed-part
+// words, or syntax errors), it rolls back ex.wordBuf and returns false so
+// extractCommand falls back to mvdan.cc/sh/v3/syntax.Parser with 100%
+// identical semantics.
+func (ex *compoundExtractor) extractSimpleListFast(s string, depth int) bool {
+	n := len(s)
+	savedWordLen := len(ex.wordBuf)
+	var cmdBounds [16][2]int
+	var extraBounds [][2]int
+	cmdCount := 0
 
-// callMatchesArgv checks a single call's argv against rule, stripping known
-// wrappers repeatedly and recursing into nested Bash payloads up to
-// argvMaxNestedPayloads deep.
-func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
-	if len(argv) == 0 {
-		return false
+	i := 0
+	for i < n && (s[i] == ' ' || s[i] == '\t') {
+		i++
 	}
-	if argvMatchesRulePrefix(rule, argv) {
+	if i >= n {
 		return true
 	}
-	if !argv[0].Literal || argv[0].Value == "" {
-		return false
-	}
-	prog := path.Base(argv[0].Value)
-	rest := argv[1:]
 
-	switch {
-	case prog == "eval":
-		if depth >= argvMaxNestedPayloads {
-			return false
-		}
-		payload, ok := evalPayload(rest)
-		if !ok {
-			return false
-		}
-		return bashCommandMatchesArgv(rule, payload, depth+1)
+	for {
+		cmdStart := len(ex.wordBuf)
+		for i < n {
+			// Skip horizontal spaces between words.
+			for i < n && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			c := s[i]
+			// Check list/pipe separator.
+			if c == '|' || c == '&' || c == ';' {
+				break
+			}
+			switch c {
+			case '\'':
+				// Single-quoted word (must stand alone, not concatenated with adjacent parts).
+				valStart := i + 1
+				j := valStart
+				for j < n && s[j] != '\'' {
+					j++
+				}
+				if j >= n {
+					// Unterminated single quote -> bail to mvdan.
+					ex.wordBuf = ex.wordBuf[:savedWordLen]
+					return false
+				}
+				if j+1 < n && !isFastWordDelim(s[j+1]) {
+					ex.wordBuf = ex.wordBuf[:savedWordLen]
+					return false
+				}
+				val := s[valStart:j]
+				ex.wordBuf = append(ex.wordBuf, callWord{
+					Value:      val,
+					Literal:    true,
+					AssignLike: hasAssignPrefix(val),
+				})
+				i = j + 1
 
-	case isShellWrapper(prog):
-		if depth >= argvMaxNestedPayloads {
-			return false
-		}
-		payload, ok := shellDashCPayload(rest)
-		if !ok {
-			return false
-		}
-		return bashCommandMatchesArgv(rule, payload, depth+1)
+			case '"':
+				// Double-quoted word without expansions (must stand alone).
+				valStart := i + 1
+				j := valStart
+				hasEscape := false
+				for j < n && s[j] != '"' {
+					ch := s[j]
+					if ch == '$' || ch == '`' || ch == '\n' || ch == '\r' {
+						ex.wordBuf = ex.wordBuf[:savedWordLen]
+						return false
+					}
+					if ch == '\\' {
+						hasEscape = true
+						j++
+						if j >= n || s[j] == '\n' || s[j] == '\r' {
+							ex.wordBuf = ex.wordBuf[:savedWordLen]
+							return false
+						}
+					}
+					j++
+				}
+				if j >= n {
+					ex.wordBuf = ex.wordBuf[:savedWordLen]
+					return false
+				}
+				if j+1 < n && !isFastWordDelim(s[j+1]) {
+					ex.wordBuf = ex.wordBuf[:savedWordLen]
+					return false
+				}
+				raw := s[valStart:j]
+				val := raw
+				if hasEscape {
+					val = unescapeDblQuotedLit(raw)
+				}
+				ex.wordBuf = append(ex.wordBuf, callWord{
+					Value:      val,
+					Literal:    true,
+					AssignLike: hasAssignPrefix(val),
+				})
+				i = j + 1
 
-	case prog == "env":
-		return envMatchesArgv(rule, rest, depth)
-
-	case prog == "find":
-		return findExecMatches(rule, rest, depth)
-
-	case prog == "flock":
-		return flockMatchesArgv(rule, rest, depth)
-
-	case prog == "parallel":
-		return parallelMatchesArgv(rule, rest, depth)
-	}
-
-	for _, next := range stripOneWrapperCandidates(prog, rest) {
-		if len(next) > 0 && len(next) < len(argv) {
-			if callMatchesArgv(rule, next, depth) {
-				return true
+			default:
+				// Unquoted bare word.
+				wStart := i
+				literal := true
+				for i < n && !isFastWordDelim(s[i]) {
+					ch := s[i]
+					switch ch {
+					case '\'', '"', '$', '`', '(', ')', '{', '}', '<', '>', '\\', '#', '!', '\n', '\r':
+						ex.wordBuf = ex.wordBuf[:savedWordLen]
+						return false
+					case '*', '?', '[', ']', '~':
+						literal = false
+					}
+					i++
+				}
+				raw := s[wStart:i]
+				if raw == "" {
+					ex.wordBuf = ex.wordBuf[:savedWordLen]
+					return false
+				}
+				// Bail on arg-0 assignment prefixes (FOO=1 cmd) or Bash reserved keywords.
+				if len(ex.wordBuf) == cmdStart {
+					if strings.IndexByte(raw, '=') >= 0 || isBashKeyword(raw) {
+						ex.wordBuf = ex.wordBuf[:savedWordLen]
+						return false
+					}
+				}
+				if !literal {
+					ex.wordBuf = append(ex.wordBuf, callWord{
+						Literal:    false,
+						AssignLike: hasAssignPrefix(raw),
+					})
+				} else {
+					ex.wordBuf = append(ex.wordBuf, callWord{
+						Value:      raw,
+						Literal:    true,
+						AssignLike: hasAssignPrefix(raw),
+					})
+				}
 			}
 		}
+
+		cmdEnd := len(ex.wordBuf)
+		if cmdEnd == cmdStart {
+			// Empty command before separator -> syntax error, bail to mvdan.
+			ex.wordBuf = ex.wordBuf[:savedWordLen]
+			return false
+		}
+		if cmdCount < len(cmdBounds) {
+			cmdBounds[cmdCount] = [2]int{cmdStart, cmdEnd}
+		} else {
+			extraBounds = append(extraBounds, [2]int{cmdStart, cmdEnd})
+		}
+		cmdCount++
+
+		if i >= n {
+			break
+		}
+		// Consume exactly one separator: &&, ||, |, or ;
+		switch s[i] {
+		case '&':
+			if i+1 >= n || s[i+1] != '&' {
+				ex.wordBuf = ex.wordBuf[:savedWordLen]
+				return false
+			}
+			i += 2
+		case '|':
+			if i+1 < n && s[i+1] == '&' {
+				ex.wordBuf = ex.wordBuf[:savedWordLen]
+				return false
+			}
+			if i+1 < n && s[i+1] == '|' {
+				i += 2
+			} else {
+				i++
+			}
+		case ';':
+			if i+1 < n && (s[i+1] == ';' || s[i+1] == '&') {
+				ex.wordBuf = ex.wordBuf[:savedWordLen]
+				return false
+			}
+			i++
+		default:
+			ex.wordBuf = ex.wordBuf[:savedWordLen]
+			return false
+		}
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			// Trailing operator -> bail to mvdan (syntax error for &&/||/|).
+			ex.wordBuf = ex.wordBuf[:savedWordLen]
+			return false
+		}
+	}
+
+	// Snapshot the slice backing ex.wordBuf before recursive calls append to it.
+	baseWords := ex.wordBuf
+	inlineCount := cmdCount
+	if inlineCount > len(cmdBounds) {
+		inlineCount = len(cmdBounds)
+	}
+	for k := 0; k < inlineCount; k++ {
+		b := cmdBounds[k]
+		ex.extractCall(baseWords[b[0]:b[1]:b[1]], depth)
+	}
+	for _, b := range extraBounds {
+		ex.extractCall(baseWords[b[0]:b[1]:b[1]], depth)
+	}
+	return true
+}
+
+func isFastWordDelim(c byte) bool {
+	return c == ' ' || c == '\t' || c == '|' || c == '&' || c == ';'
+}
+
+func isBashKeyword(w string) bool {
+	switch w {
+	case "if", "then", "else", "elif", "fi",
+		"for", "while", "until", "do", "done",
+		"case", "esac", "in", "select", "function",
+		"time", "coproc", "[[", "]]", "{", "}", "!":
+		return true
 	}
 	return false
 }
 
-// argvMatchesRulePrefix compares rule against the first len(rule) tokens of
-// argv. For token 0, a rule token without a path separator matches the basename
-// of the actual program; a rule token with a separator must match verbatim.
-func argvMatchesRulePrefix(rule []string, argv []callWord) bool {
-	if len(rule) == 0 || len(argv) < len(rule) {
+func (ex *compoundExtractor) extractFile(f *syntax.File, depth int) {
+	syntax.Walk(f, func(n syntax.Node) bool {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		start := len(ex.wordBuf)
+		for _, w := range call.Args {
+			ex.wordBuf = append(ex.wordBuf, callWordOf(w))
+		}
+		end := len(ex.wordBuf)
+		ex.extractCall(ex.wordBuf[start:end:end], depth)
+		return true
+	})
+}
+
+// extractCall records argv and recursively extracts all unwrapped commands and
+// nested Bash payloads up to argvMaxNestedPayloads deep.
+func (ex *compoundExtractor) extractCall(argv []callWord, depth int) {
+	if len(argv) == 0 || !argv[0].Literal || argv[0].Value == "" {
+		return
+	}
+	prog := fastPathBase(argv[0].Value)
+	ex.idx.add(prog, argv)
+	rest := argv[1:]
+	if len(rest) == 0 {
+		return
+	}
+
+	switch {
+	case prog == "eval":
+		if depth >= argvMaxNestedPayloads {
+			return
+		}
+		if payload, ok := evalPayload(rest); ok {
+			ex.extractCommand(payload, depth+1)
+		}
+		return
+
+	case isShellWrapper(prog):
+		if depth >= argvMaxNestedPayloads {
+			return
+		}
+		if payload, ok := shellDashCPayload(rest); ok {
+			ex.extractCommand(payload, depth+1)
+		}
+		return
+
+	case prog == "env":
+		ex.extractEnv(rest, depth)
+		return
+
+	case prog == "find":
+		ex.extractFindExec(rest, depth)
+		return
+
+	case prog == "flock":
+		ex.extractFlock(rest, depth)
+		return
+
+	case prog == "parallel":
+		ex.extractParallel(rest, depth)
+		return
+	}
+
+	stripOneWrapper(prog, rest, func(next []callWord) {
+		if len(next) > 0 && len(next) < len(argv) {
+			ex.extractCall(next, depth)
+		}
+	})
+}
+
+// argvMatchesRulePrefixFast compares rule against the first len(rule) tokens of
+// argv, assuming argv[0].Literal && argv[0].Value != "" and (when !hasSep)
+// fastPathBase(argv[0].Value) == rule[0] has already been verified.
+func argvMatchesRulePrefixFast(rule []string, argv []callWord, hasSep bool) bool {
+	if len(argv) < len(rule) {
 		return false
 	}
-	for i, want := range rule {
-		if !argv[i].Literal {
-			return false
-		}
-		got := argv[i].Value
-		if i == 0 {
-			if got == "" {
-				return false
-			}
-			if !strings.ContainsAny(want, "/\\") {
-				got = path.Base(got)
-			}
-		}
-		if got != want {
+	if hasSep && argv[0].Value != rule[0] {
+		return false
+	}
+	for i := 1; i < len(rule); i++ {
+		if !argv[i].Literal || argv[i].Value != rule[i] {
 			return false
 		}
 	}
@@ -166,6 +501,39 @@ func callWordOf(w *syntax.Word) callWord {
 	if w == nil || len(w.Parts) == 0 {
 		return callWord{}
 	}
+	// Fast path: single-part words (the vast majority of shell arguments) avoid
+	// allocating a strings.Builder completely.
+	if len(w.Parts) == 1 {
+		switch p := w.Parts[0].(type) {
+		case *syntax.Lit:
+			s, ok := unescapeBareLit(p.Value)
+			if !ok {
+				return callWord{Literal: false, AssignLike: hasAssignPrefix(p.Value)}
+			}
+			return callWord{Value: s, Literal: true, AssignLike: hasAssignPrefix(s)}
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return callWord{}
+			}
+			return callWord{Value: p.Value, Literal: true, AssignLike: hasAssignPrefix(p.Value)}
+		case *syntax.DblQuoted:
+			if p.Dollar {
+				return callWord{}
+			}
+			if len(p.Parts) == 0 {
+				return callWord{Value: "", Literal: true}
+			}
+			if len(p.Parts) == 1 {
+				lit, ok := p.Parts[0].(*syntax.Lit)
+				if !ok {
+					return callWord{}
+				}
+				s := unescapeDblQuotedLit(lit.Value)
+				return callWord{Value: s, Literal: true, AssignLike: hasAssignPrefix(s)}
+			}
+		}
+	}
+
 	assignLike := false
 	if firstLit, ok := w.Parts[0].(*syntax.Lit); ok && hasAssignPrefix(firstLit.Value) {
 		assignLike = true
@@ -216,10 +584,33 @@ func callWordOf(w *syntax.Word) callWord {
 }
 
 func unescapeBareLit(s string) (string, bool) {
-	var sb strings.Builder
-	sb.Grow(len(s))
+	hasEscape := false
 	hasOpenBrace := false
 	hasCloseBrace := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			hasEscape = true
+			i = len(s) // break into slow path
+		case '*', '?', '[', ']', '~':
+			return "", false
+		case '{':
+			hasOpenBrace = true
+		case '}':
+			hasCloseBrace = true
+		}
+	}
+	if !hasEscape {
+		if hasOpenBrace && hasCloseBrace && (strings.Contains(s, ",") || strings.Contains(s, "..")) {
+			return "", false
+		}
+		return s, true
+	}
+
+	var sb strings.Builder
+	sb.Grow(len(s))
+	hasOpenBrace = false
+	hasCloseBrace = false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '\\' {
@@ -250,6 +641,9 @@ func unescapeBareLit(s string) (string, bool) {
 }
 
 func unescapeDblQuotedLit(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
 	var sb strings.Builder
 	sb.Grow(len(s))
 	for i := 0; i < len(s); i++ {
@@ -414,6 +808,12 @@ func evalPayload(args []callWord) (string, bool) {
 	if len(args) == 0 {
 		return "", false
 	}
+	if len(args) == 1 {
+		if args[0].Literal {
+			return args[0].Value, true
+		}
+		return "", false
+	}
 	parts := make([]string, 0, len(args))
 	hasLiteral := false
 	for _, a := range args {
@@ -430,40 +830,47 @@ func evalPayload(args []callWord) (string, bool) {
 	return strings.Join(parts, " "), true
 }
 
-// envMatchesArgv handles env's options (including -S/--split-string, whose
-// value is re-parsed as a Bash line at depth+1), NAME=VALUE assignments, and
-// any trailing wrapped command. Unknown options are over-approximated (tried
-// as 0-arg and, when applicable, 1-arg) up to argvMaxWrapperCandidates.
-func envMatchesArgv(rule []string, args []callWord, depth int) bool {
+// extractEnv handles env's options (including -S/--split-string, whose value is
+// re-parsed as a Bash line at depth+1), NAME=VALUE assignments, and any
+// trailing wrapped command. Unknown options are over-approximated (tried as
+// 0-arg and, when applicable, 1-arg) up to argvMaxWrapperCandidates.
+func (ex *compoundExtractor) extractEnv(args []callWord, depth int) {
 	spec := wrapperSpecs["env"]
-	checkSplitString := func(val string) bool {
-		if depth >= argvMaxNestedPayloads || strings.TrimSpace(val) == "" {
-			return false
+	extractSplitString := func(val string) {
+		trimmed := strings.TrimSpace(val)
+		if depth >= argvMaxNestedPayloads || trimmed == "" {
+			return
 		}
-		if bashCommandMatchesArgv(rule, val, depth+1) {
-			return true
-		}
+		ex.extractCommand(val, depth+1)
 		// If the split-string payload starts with env options (e.g. -i or -u),
 		// also evaluate it as an env invocation.
-		if strings.HasPrefix(strings.TrimSpace(val), "-") {
-			return bashCommandMatchesArgv(rule, "env "+val, depth+1)
+		if strings.HasPrefix(trimmed, "-") {
+			ex.extractCommand("env "+val, depth+1)
 		}
-		return false
 	}
 
 	candidates := 0
-	seenIdx := map[int]bool{}
-	var walk func(i int) bool
-	walk = func(i int) bool {
+	var seenIdx [argvMaxWrapperCandidates]int
+	seenCount := 0
+	alreadySeen := func(idx int) bool {
+		for k := 0; k < seenCount; k++ {
+			if seenIdx[k] == idx {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(i int)
+	walk = func(i int) {
 		if candidates >= argvMaxWrapperCandidates {
-			return false
+			return
 		}
 		for i < len(args) {
 			if !args[i].Literal {
 				if args[i].AssignLike {
 					break
 				}
-				return false
+				return
 			}
 			tok := args[i].Value
 			if tok == "--" {
@@ -481,22 +888,22 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 				name := tok[2:]
 				if eq := strings.IndexByte(name, '='); eq >= 0 {
 					flagName, val := name[:eq], name[eq+1:]
-					if flagName == "split-string" && checkSplitString(val) {
-						return true
+					if flagName == "split-string" {
+						extractSplitString(val)
 					}
 					// Known or unknown --flag=val skips one token.
 					i++
 					continue
 				}
 				if name == "help" || name == "version" {
-					return false
+					return
 				}
 				if name == "split-string" {
 					if i+1 >= len(args) {
-						return false
+						return
 					}
-					if args[i+1].Literal && checkSplitString(args[i+1].Value) {
-						return true
+					if args[i+1].Literal {
+						extractSplitString(args[i+1].Value)
 					}
 					i += 2
 					continue
@@ -507,19 +914,17 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 				}
 				if spec.longArg[name] {
 					if i+1 >= len(args) {
-						return false
+						return
 					}
 					i += 2
 					continue
 				}
 				// Unknown long option without "=": try 0-arg and 1-arg.
-				if walk(i + 1) {
-					return true
+				walk(i + 1)
+				if i+1 < len(args) {
+					walk(i + 2)
 				}
-				if i+1 < len(args) && walk(i+2) {
-					return true
-				}
-				return false
+				return
 			}
 
 			flags := tok[1:]
@@ -530,16 +935,14 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 				switch {
 				case ch == 'S':
 					if j+1 < len(flags) {
-						if checkSplitString(flags[j+1:]) {
-							return true
-						}
+						extractSplitString(flags[j+1:])
 						j = len(flags)
 					} else {
 						if i+1 >= len(args) {
-							return false
+							return
 						}
-						if args[i+1].Literal && checkSplitString(args[i+1].Value) {
-							return true
+						if args[i+1].Literal {
+							extractSplitString(args[i+1].Value)
 						}
 						consumedNext = true
 					}
@@ -550,7 +953,7 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 						j = len(flags)
 					} else {
 						if i+1 >= len(args) {
-							return false
+							return
 						}
 						consumedNext = true
 					}
@@ -560,13 +963,11 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 				}
 			}
 			if unknownOpt {
-				if walk(i + 1) {
-					return true
+				walk(i + 1)
+				if i+1 < len(args) {
+					walk(i + 2)
 				}
-				if i+1 < len(args) && walk(i+2) {
-					return true
-				}
-				return false
+				return
 			}
 			if consumedNext {
 				i += 2
@@ -578,20 +979,21 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 		for i < len(args) && args[i].AssignLike {
 			i++
 		}
-		if i >= len(args) || seenIdx[i] {
-			return false
+		if i >= len(args) || alreadySeen(i) {
+			return
 		}
-		seenIdx[i] = true
+		seenIdx[seenCount] = i
+		seenCount++
 		candidates++
-		return callMatchesArgv(rule, args[i:], depth)
+		ex.extractCall(args[i:], depth)
 	}
-	return walk(0)
+	walk(0)
 }
 
-// findExecMatches walks every -exec, -execdir, -ok, and -okdir clause inside a
-// find invocation (terminated by literal ";" or "+") and runs callMatchesArgv
-// on each wrapped command.
-func findExecMatches(rule []string, args []callWord, depth int) bool {
+// extractFindExec walks every -exec, -execdir, -ok, and -okdir clause inside a
+// find invocation (terminated by literal ";" or "+") and extracts each wrapped
+// command.
+func (ex *compoundExtractor) extractFindExec(args []callWord, depth int) {
 	for i := 0; i < len(args); i++ {
 		if !args[i].Literal {
 			continue
@@ -609,24 +1011,21 @@ func findExecMatches(rule []string, args []callWord, depth int) bool {
 				end++
 			}
 			if terminated && end > start {
-				if callMatchesArgv(rule, args[start:end], depth) {
-					return true
-				}
+				ex.extractCall(args[start:end], depth)
 				i = end
 			}
 		}
 	}
-	return false
 }
 
-// flockMatchesArgv handles both "flock [opts] <file> <cmd...>" and
+// extractFlock handles both "flock [opts] <file> <cmd...>" and
 // "flock [opts] <file> -c <cmd-string>" / "flock [opts] -c <cmd-string> <file>".
-func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
+func (ex *compoundExtractor) extractFlock(args []callWord, depth int) {
 	spec := wrapperSpecs["flock"]
 	i := 0
 	for i < len(args) {
 		if !args[i].Literal {
-			return false
+			return
 		}
 		tok := args[i].Value
 		if tok == "--" {
@@ -641,8 +1040,8 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 			if eq := strings.IndexByte(name, '='); eq >= 0 {
 				flagName, val := name[:eq], name[eq+1:]
 				if flagName == "command" {
-					if depth < argvMaxNestedPayloads && bashCommandMatchesArgv(rule, val, depth+1) {
-						return true
+					if depth < argvMaxNestedPayloads {
+						ex.extractCommand(val, depth+1)
 					}
 					i++
 					continue
@@ -651,14 +1050,14 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 					i++
 					continue
 				}
-				return false
+				return
 			}
 			if name == "command" {
 				if i+1 >= len(args) {
-					return false
+					return
 				}
-				if depth < argvMaxNestedPayloads && args[i+1].Literal && bashCommandMatchesArgv(rule, args[i+1].Value, depth+1) {
-					return true
+				if depth < argvMaxNestedPayloads && args[i+1].Literal {
+					ex.extractCommand(args[i+1].Value, depth+1)
 				}
 				i += 2
 				continue
@@ -669,12 +1068,12 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 			}
 			if spec.longArg[name] {
 				if i+1 >= len(args) {
-					return false
+					return
 				}
 				i += 2
 				continue
 			}
-			return false
+			return
 		}
 
 		flags := tok[1:]
@@ -684,16 +1083,16 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 			switch {
 			case ch == 'c':
 				if j+1 < len(flags) {
-					if depth < argvMaxNestedPayloads && bashCommandMatchesArgv(rule, flags[j+1:], depth+1) {
-						return true
+					if depth < argvMaxNestedPayloads {
+						ex.extractCommand(flags[j+1:], depth+1)
 					}
 					j = len(flags)
 				} else {
 					if i+1 >= len(args) {
-						return false
+						return
 					}
-					if depth < argvMaxNestedPayloads && args[i+1].Literal && bashCommandMatchesArgv(rule, args[i+1].Value, depth+1) {
-						return true
+					if depth < argvMaxNestedPayloads && args[i+1].Literal {
+						ex.extractCommand(args[i+1].Value, depth+1)
 					}
 					consumedNext = true
 				}
@@ -704,12 +1103,12 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 					j = len(flags)
 				} else {
 					if i+1 >= len(args) {
-						return false
+						return
 					}
 					consumedNext = true
 				}
 			default:
-				return false
+				return
 			}
 		}
 		if consumedNext {
@@ -721,53 +1120,50 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 
 	// Skip positional <lockfile>.
 	if i >= len(args) {
-		return false
+		return
 	}
 	i++
 	if i >= len(args) {
-		return false
+		return
 	}
 	// Handle "flock <file> -c <cmd-string>" / "flock <file> --command <cmd-string>".
 	if args[i].Literal {
 		tok := args[i].Value
 		if tok == "-c" || tok == "--command" {
 			if i+1 < len(args) && args[i+1].Literal && depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, args[i+1].Value, depth+1)
+				ex.extractCommand(args[i+1].Value, depth+1)
 			}
-			return false
+			return
 		}
 		if strings.HasPrefix(tok, "--command=") {
 			if depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, strings.TrimPrefix(tok, "--command="), depth+1)
+				ex.extractCommand(strings.TrimPrefix(tok, "--command="), depth+1)
 			}
-			return false
+			return
 		}
 		if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
 			if depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, tok[2:], depth+1)
+				ex.extractCommand(tok[2:], depth+1)
 			}
-			return false
+			return
 		}
 	}
-	return callMatchesArgv(rule, args[i:], depth)
+	ex.extractCall(args[i:], depth)
 }
 
-// parallelMatchesArgv strips parallel's leading options, stops before GNU
-// parallel's input separators (:::, :::+, ::::, ::::+), and matches the
+// extractParallel strips parallel's leading options, stops before GNU
+// parallel's input separators (:::, :::+, ::::, ::::+), and extracts the
 // wrapped command (including single-string shell commands like
 // "parallel 'nmap -p 80 {}' ::: target").
 //
 // When no command precedes ":::", GNU parallel executes each argument after
 // ":::" as a command line, so each literal argument up to the next separator
 // is parsed as a Bash line at depth+1.
-//
-// Note: "parallel -a FILE" / "--arg-file FILE" and "parallel :::: FILE" read
-// command lines from a file that the matcher does not read.
-func parallelMatchesArgv(rule []string, args []callWord, depth int) bool {
+func (ex *compoundExtractor) extractParallel(args []callWord, depth int) {
 	isParallelSep := func(w callWord) bool {
 		return w.Literal && (w.Value == ":::" || w.Value == ":::+" || w.Value == "::::" || w.Value == "::::+")
 	}
-	for _, cand := range stripOneWrapperCandidates("parallel", args) {
+	stripOneWrapper("parallel", args, func(cand []callWord) {
 		end := len(cand)
 		for idx, w := range cand {
 			if isParallelSep(w) {
@@ -785,23 +1181,18 @@ func parallelMatchesArgv(rule []string, args []callWord, depth int) bool {
 					if isParallelSep(arg) {
 						break
 					}
-					if arg.Literal && bashCommandMatchesArgv(rule, arg.Value, depth+1) {
-						return true
+					if arg.Literal {
+						ex.extractCommand(arg.Value, depth+1)
 					}
 				}
 			}
-			continue
+			return
 		}
-		if callMatchesArgv(rule, cmd, depth) {
-			return true
-		}
+		ex.extractCall(cmd, depth)
 		if len(cmd) == 1 && cmd[0].Literal && depth < argvMaxNestedPayloads {
-			if bashCommandMatchesArgv(rule, cmd[0].Value, depth+1) {
-				return true
-			}
+			ex.extractCommand(cmd[0].Value, depth+1)
 		}
-	}
-	return false
+	})
 }
 
 // wrapperSpec describes the leading-option layout for a known wrapper program.
@@ -964,21 +1355,27 @@ var wrapperSpecs = map[string]wrapperSpec{
 	},
 }
 
-// stripOneWrapperCandidates returns the possible wrapped-command slices after
+// stripOneWrapper calls emit for each possible wrapped-command slice after
 // stripping prog's options, assignments, and required positional arguments.
-// For unambiguous known options it returns one slice; for optional-argument
-// flags (such as xargs -l) or unknown options on a known wrapper it tries both
-// 0-arg and 1-arg interpretations up to argvMaxWrapperCandidates.
-func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
+// Uses fixed stack storage for deduplication (zero heap allocations).
+func stripOneWrapper(prog string, args []callWord, emit func([]callWord)) {
 	spec, ok := wrapperSpecs[prog]
 	if !ok {
-		return nil
+		return
 	}
-	var out [][]callWord
-	seenIdx := map[int]bool{}
+	var seenIdx [argvMaxWrapperCandidates]int
+	seenCount := 0
+	alreadySeen := func(idx int) bool {
+		for k := 0; k < seenCount; k++ {
+			if seenIdx[k] == idx {
+				return true
+			}
+		}
+		return false
+	}
 	var walk func(i int)
 	walk = func(i int) {
-		if len(out) >= argvMaxWrapperCandidates {
+		if seenCount >= argvMaxWrapperCandidates {
 			return
 		}
 		for i < len(args) {
@@ -1112,14 +1509,14 @@ func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
 			}
 			i += spec.posBeforeCmd
 		}
-		if i >= len(args) || seenIdx[i] {
+		if i >= len(args) || alreadySeen(i) {
 			return
 		}
-		seenIdx[i] = true
-		out = append(out, args[i:])
+		seenIdx[seenCount] = i
+		seenCount++
+		emit(args[i:])
 	}
 	walk(0)
-	return out
 }
 
 func optAmbMayConsume(prog string, next callWord) bool {

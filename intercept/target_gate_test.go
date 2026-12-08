@@ -1047,15 +1047,19 @@ func TestSystemResolverAndLimits(t *testing.T) {
 	}
 	// A resolver that does not answer is cut off after the timeout, whatever the
 	// caller's own deadline, and the failure says so.
+	origResolveTimeout := resolveTimeout
+	resolveTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { resolveTimeout = origResolveTimeout })
+
 	g := newGate(t)
 	g.res.hold = make(chan struct{})
 	defer close(g.res.hold)
 	start := time.Now()
 	out := g.blocked("silent resolver", TargetResolveFailed, g.fetch(appURL))
-	if took := time.Since(start); took < resolveTimeout || took > resolveTimeout+10*time.Second {
+	if took := time.Since(start); took < resolveTimeout || took > resolveTimeout+5*time.Second {
 		t.Fatalf("the lookup was cut off after %s, want about %s", took, resolveTimeout)
 	}
-	if !strings.Contains(out.Reason, "could not resolve app.example.com (lookup timed out after 3s)") {
+	if !strings.Contains(out.Reason, fmt.Sprintf("could not resolve app.example.com (lookup timed out after %s)", resolveTimeout)) {
 		t.Fatalf("reason = %q", out.Reason)
 	}
 	// localhost needs no network: it proves the lookup returns canonical addresses.

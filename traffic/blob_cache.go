@@ -8,10 +8,7 @@ import (
 
 const trafficBlobCacheMaxEntries = 128
 
-type trafficBlobEntry struct {
-	key string
-	val string
-}
+type trafficBlobEntry struct{ key, val string }
 
 type trafficBlobLRU struct {
 	mu      sync.Mutex
@@ -27,16 +24,14 @@ var globalTrafficBlobCache = &trafficBlobLRU{
 func (c *trafficBlobLRU) get(key string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	elem, ok := c.entries[key]
-	if !ok {
-		return "", false
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		return elem.Value.(*trafficBlobEntry).val, true
 	}
-	c.lru.MoveToFront(elem)
-	return elem.Value.(*trafficBlobEntry).val, true
+	return "", false
 }
 
 func (c *trafficBlobLRU) set(key, val string) {
-	// Guard memory: skip caching unexpectedly huge rendered chunks (>64KB).
 	if len(val) > 64*1024 {
 		return
 	}
@@ -52,11 +47,10 @@ func (c *trafficBlobLRU) set(key, val string) {
 		if back == nil {
 			break
 		}
-		ev := back.Value.(*trafficBlobEntry)
-		delete(c.entries, ev.key)
+		delete(c.entries, back.Value.(*trafficBlobEntry).key)
 		c.lru.Remove(back)
 	}
-	c.entries[key] = c.lru.PushFront(&trafficBlobEntry{key: key, val: val})
+	c.entries[key] = c.lru.PushFront(&trafficBlobEntry{key, val})
 }
 
 func (c *trafficBlobLRU) clearPrefix(prefix string) {

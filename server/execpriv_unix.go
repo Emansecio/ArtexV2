@@ -17,27 +17,20 @@ import (
 	"github.com/Autumn-27/artex/agent"
 )
 
-// Environment names the shims read. They carry no secret: the executor id, the real
-// bash path and the executor's home directory.
 const (
-	envExecBash = "ARTEX_EXEC_BASH"
-	envExecUID  = "ARTEX_EXEC_UID"
-	envExecGID  = "ARTEX_EXEC_GID"
-	envExecHome = "ARTEX_EXEC_HOME"
+	envExecBash   = "ARTEX_EXEC_BASH"
+	envExecUID    = "ARTEX_EXEC_UID"
+	envExecGID    = "ARTEX_EXEC_GID"
+	envExecHome   = "ARTEX_EXEC_HOME"
+	execHomeDir   = "exec-home"
+	execScriptDir = "exec-scripts"
+	runDirMode    = 0o775 | os.ModeSetgid
+	spillDirMode  = 0o750
 )
 
-// execHomeDir is the executor's home under the data directory. The server's HOME
-// (/root in the image) is not writable for the executor, so caches of npm, go, pip,
-// bbot or Playwright would fail there.
-const execHomeDir = "exec-home"
-
 func execPrivilegeSupported() bool { return true }
+func serverIsRoot() bool           { return os.Geteuid() == 0 }
 
-func serverIsRoot() bool { return os.Geteuid() == 0 }
-
-// applyExecCredential runs c as the executor identity. The server's own children
-// (custom tools) use it directly; the Norma children go through the shims. Call it
-// after c.Env is set: it points HOME and XDG_CACHE_HOME at the executor's home.
 func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 	if !p.Enabled {
 		return
@@ -50,63 +43,34 @@ func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 		if c.Env == nil {
 			c.Env = os.Environ()
 		}
-		c.Env = append(c.Env, home...) // later entries win in exec.Cmd
+		c.Env = append(c.Env, home...)
 	}
 }
-
-// execHomeEnv returns HOME and XDG_CACHE_HOME for an executor process, or nil when
-// PrepareExecPrivilege has not set up the home.
 func execHomeEnv() []string {
-	home := os.Getenv(envExecHome)
-	if home == "" {
-		return nil
+	if home := os.Getenv(envExecHome); home != "" {
+		return []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
 	}
-	return []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
+	return nil
+}
+func mkdirEnsure(dir string, mode os.FileMode) error {
+	if err := os.Mkdir(dir, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }
 
-// prepareExecHome creates the executor's home, owned by the executor, and records
-// its path for the shims and applyExecCredential.
-func prepareExecHome(p ExecPrivilege, dataDir string) error {
-	abs, err := filepath.Abs(dataDir)
-	if err != nil {
-		return err
-	}
-	home := filepath.Join(abs, execHomeDir)
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return err
-	}
-	fi, err := os.Lstat(home)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", home)
-	}
-	if err := os.Lchown(home, int(p.UID), int(p.GID)); err != nil {
-		return err
-	}
-	if err := os.Chmod(home, 0o700); err != nil {
-		return err
-	}
-	return os.Setenv(envExecHome, home)
-}
-
-// execScriptDir is the directory under the data directory that custom-tool scripts
-// are written to when agent processes run as the executor.
-const execScriptDir = "exec-scripts"
-
-// prepareExecScriptDir creates the script directory and returns its path. It is
-// owned by root with the executor as its group and mode 0750: the executor can
-// reach and read a script there, and cannot create, rename or replace an entry.
-// The run directory is no place for the script: the executor can write there, and
-// could turn the script's directory into a symlink that root then writes through.
-func prepareExecScriptDir(p ExecPrivilege, dataDir string) (string, error) {
+func prepareOwnedDir(dataDir, sub string, uid, gid int, mode os.FileMode, mkdirAll bool) (string, error) {
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(abs, execScriptDir)
-	if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+	dir := filepath.Join(abs, sub)
+	if mkdirAll {
+		err = os.MkdirAll(dir, mode)
+	} else {
+		err = mkdirEnsure(dir, mode)
+	}
+	if err != nil {
 		return "", err
 	}
 	fi, err := os.Lstat(dir)
@@ -116,40 +80,34 @@ func prepareExecScriptDir(p ExecPrivilege, dataDir string) (string, error) {
 	if !fi.IsDir() {
 		return "", fmt.Errorf("%s is not a directory", dir)
 	}
-	if err := os.Lchown(dir, 0, int(p.GID)); err != nil {
+	if err := os.Lchown(dir, uid, gid); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dir, 0o750); err != nil {
-		return "", err
+	return dir, os.Chmod(dir, mode)
+}
+func prepareExecHome(p ExecPrivilege, dataDir string) error {
+	home, err := prepareOwnedDir(dataDir, execHomeDir, int(p.UID), int(p.GID), 0o700, true)
+	if err != nil {
+		return err
 	}
-	return dir, nil
+	return os.Setenv(envExecHome, home)
+}
+func prepareExecScriptDir(p ExecPrivilege, dataDir string) (string, error) {
+	return prepareOwnedDir(dataDir, execScriptDir, 0, int(p.GID), 0o750, false)
 }
 
-// prepareNormaTaskDir creates dir, the directory Norma keeps background-task output
-// in: os.TempDir()/norma, a path ARTEX does not choose. Norma creates it with the
-// first session and writes <session>/tasks/task_<n>.output below it from the server
-// process. The temp directory is world-writable: an executor process that runs
-// before that first session could create dir itself and place symlinks in it for
-// the server to write through. Created here, before any agent process starts, it is
-// root:root 0755. What is found at dir afterwards, created here or already there,
-// goes through checkNormaTaskDir, which fails the start for a symlink, for a file
-// and for a directory the executor p can write in or replace. Any other directory
-// already there is used as found, with a warning when root does not own it or its
-// group can write in it: it may belong to another user of this host. A directory
-// that was already there is never chmodded, chowned, renamed or removed. Nothing is
-// checked or created when the privilege drop is disabled.
+// prepareNormaTaskDir creates <temp>/norma (root:root 0755) and refuses symlink/executor-writable/replaceable dirs.
 func prepareNormaTaskDir(dir string, p ExecPrivilege) error {
 	if !p.Enabled {
 		return nil
 	}
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := mkdirEnsure(dir, 0o755); err != nil {
 		return err
 	}
 	fi, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
-	// The parent is followed: TMPDIR may be a symlink, and its target holds dir.
 	parent, err := os.Stat(filepath.Dir(dir))
 	if err != nil {
 		return err
@@ -172,32 +130,16 @@ func prepareNormaTaskDir(dir string, p ExecPrivilege) error {
 	return nil
 }
 
-// normaTaskDirFacts is what prepareNormaTaskDir reads about <temp>/norma: the Lstat
-// of the path (mode carries the file type) and the Stat of its parent directory.
 type normaTaskDirFacts struct {
-	mode                 fs.FileMode
-	uid, gid             uint32
-	parentMode           fs.FileMode
-	parentUID, parentGID uint32
+	mode, parentMode               fs.FileMode
+	uid, gid, parentUID, parentGID uint32
 }
 
-// checkNormaTaskDir decides whether the server may write background-task output
-// below dir while agent processes run as execUID and execGID. It decides from the
-// owners and the mode bits in f and from the executor identity; an access check
-// would answer for root, which the server is. It returns an error when the start
-// must fail:
-//   - dir is a symlink or not a directory;
-//   - the executor uid owns dir: it can change the mode and, even in a sticky
-//     parent, rename dir and put another in its place;
-//   - the group or other bits let the executor write in dir;
-//   - the executor owns the parent directory, or can write in it and it is not
-//     sticky: it can rename dir and put another in its place.
-//
-// Otherwise it returns the reason for a warning, or "" for a directory that root
-// owns and only root can write in.
-func checkNormaTaskDir(dir string, f normaTaskDirFacts, execUID, execGID uint32) (warning string, err error) {
+// checkNormaTaskDir rejects symlinks, non-dirs, executor-writable dirs, and executor-replaceable parents.
+func checkNormaTaskDir(dir string, f normaTaskDirFacts, execUID, execGID uint32) (string, error) {
 	refuse := func(why string) error {
-		return fmt.Errorf("%s (owner %d:%d, mode %v) cannot hold background-task output while agent processes run as uid %d gid %d: %s; remove the directory or set TMPDIR to a directory the executor cannot write", dir, f.uid, f.gid, f.mode, execUID, execGID, why)
+		return fmt.Errorf("%s (owner %d:%d, mode %v) cannot hold background-task output while agent processes run as uid %d gid %d: %s; remove the directory or set TMPDIR to a directory the executor cannot write",
+			dir, f.uid, f.gid, f.mode, execUID, execGID, why)
 	}
 	if f.mode&fs.ModeSymlink != 0 {
 		return "", refuse("it is a symbolic link")
@@ -220,10 +162,6 @@ func checkNormaTaskDir(dir string, f normaTaskDirFacts, execUID, execGID uint32)
 	}
 	return "", nil
 }
-
-// normaTaskDirExecWrite reports why the executor (execUID, execGID) can write in a
-// directory with the permission bits perm, the owner uid and the group gid, or ""
-// when it cannot. The owner counts whatever the bits say: it can change them.
 func normaTaskDirExecWrite(perm fs.FileMode, uid, gid, execUID, execGID uint32) string {
 	switch {
 	case uid == execUID:
@@ -235,9 +173,6 @@ func normaTaskDirExecWrite(perm fs.FileMode, uid, gid, execUID, execGID uint32) 
 	}
 	return ""
 }
-
-// prepareExecScript lets the executor read a script the server wrote: the file stays
-// root-owned and becomes readable by the executor group only.
 func prepareExecScript(p ExecPrivilege, path string) error {
 	if !p.Enabled {
 		return nil
@@ -247,23 +182,18 @@ func prepareExecScript(p ExecPrivilege, path string) error {
 	}
 	return os.Chmod(path, 0o640)
 }
+func restrictFileRootOnly(path string, onlyIfShared bool) (bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil || (onlyIfShared && fi.Mode().Perm()&0o077 == 0) {
+		return false, nil
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return false, fmt.Errorf("restrict %s to root: %w", path, err)
+	}
+	return true, nil
+}
 
-// PrepareExecPrivilege sets up the state the executor needs before the server opens
-// its stores. Only the run directories are shared with the executor group (setgid,
-// group read/write, umask 002): tasks/<id>/main, tasks/<id>/i<N> and sessions/<id>.
-// Their parents (tasks/, sessions/ and tasks/<id>) are root:root 0755, so the
-// executor cannot create, rename or remove a run directory, and no run directory is
-// an ancestor of another. Inside a run directory new subdirectories inherit the
-// group. The entries a task directory held before this layout are shared with the
-// group too (shareTaskDir). Command-output spills leave the run directories for
-// <data>/spill, which the
-// executor group reads and cannot change (makeSpillDir). The key files and the
-// config file (which can hold the database DSN) are restricted to root. Nothing
-// else under the data directory changes; directories a
-// root-only path needs are left as they are. It sets p.ScriptDir to the script
-// directory it creates, and creates the directory of Norma's background-task output
-// under the temp directory (prepareNormaTaskDir); it fails when that directory is
-// already there and the executor can write in it or replace it.
+// PrepareExecPrivilege configures run/spill/script/home/norma-temp dirs, restricts keys/config to 0600, and sets umask 002.
 func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) error {
 	if !p.Enabled {
 		return nil
@@ -288,40 +218,26 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 	if err := prepareNormaTaskDir(filepath.Join(os.TempDir(), "norma"), *p); err != nil {
 		return fmt.Errorf("prepare the background-task output directory: %w", err)
 	}
-	tasks := filepath.Join(dataDir, "tasks")
-	for _, name := range []string{"jwt.key", "secret.key"} {
-		if keyDir == "" {
-			break
-		}
-		path := filepath.Join(keyDir, name)
-		if _, err := os.Stat(path); err == nil {
-			if err := os.Chmod(path, 0o600); err != nil {
-				return fmt.Errorf("restrict %s to root: %w", path, err)
+	if keyDir != "" {
+		for _, name := range []string{"jwt.key", "secret.key"} {
+			if _, err := restrictFileRootOnly(filepath.Join(keyDir, name), false); err != nil {
+				return err
 			}
 		}
 	}
 	if configPath != "" {
-		if fi, err := os.Stat(configPath); err == nil && fi.Mode().Perm()&0o077 != 0 {
-			if err := os.Chmod(configPath, 0o600); err != nil {
-				return fmt.Errorf("restrict %s to root: %w", configPath, err)
-			}
+		if changed, err := restrictFileRootOnly(configPath, true); err != nil {
+			return err
+		} else if changed {
 			log.Printf("[exec] %s set to 0600: it can hold the database DSN", configPath)
 		}
 	}
-	// Files and directories the server creates from now on are group-writable, so
-	// the executor can write what the server puts in a run directory.
 	syscall.Umask(0o002)
-	log.Printf("[exec] agent processes run as uid %d gid %d; the run directories under %s are shared with that group", p.UID, p.GID, tasks)
+	log.Printf("[exec] agent processes run as uid %d gid %d; the run directories under %s are shared with that group", p.UID, p.GID, filepath.Join(dataDir, "tasks"))
 	return nil
 }
 
-// runDirMode is the mode of a run directory: group-writable, and setgid so what is
-// created in it keeps the executor group.
-const runDirMode = 0o775 | os.ModeSetgid
-
-// setDirOwner makes dir root:gid with mode. dir is opened without following a
-// symlink and changed through the descriptor, so a planted link is refused and
-// never changes another directory.
+// setDirOwner sets dir to root:gid with mode via O_DIRECTORY|O_NOFOLLOW fd to reject symlinks.
 func setDirOwner(dir string, gid int, mode os.FileMode) error {
 	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -333,30 +249,10 @@ func setDirOwner(dir string, gid int, mode os.FileMode) error {
 	}
 	return f.Chmod(mode)
 }
+func makeRunDir(base, leaf string, gid int) error  { return makeLeafDir(base, leaf, gid, runDirMode) }
+func makeSpillDir(base, dir string, gid int) error { return makeLeafDir(base, dir, gid, spillDirMode) }
 
-// makeRunDir creates the run directory leaf below base. Every directory between
-// base and the leaf is root:root 0755, and the leaf alone is shared with the
-// executor group. A parent is set before the next level is touched: once it is
-// root-only, the executor cannot swap what is below it.
-func makeRunDir(base, leaf string, gid int) error {
-	return makeLeafDir(base, leaf, gid, runDirMode)
-}
-
-// spillDirMode is the mode of a command-output spill directory: the executor group
-// reads what the server writes there and cannot create, rename or remove an entry.
-const spillDirMode = 0o750
-
-// makeSpillDir creates the spill directory dir below base (<base>/spill/tasks/<id>
-// or <base>/spill/sessions/<id>): root-owned with the executor as its group, below
-// root:root 0755 parents.
-func makeSpillDir(base, dir string, gid int) error {
-	return makeLeafDir(base, dir, gid, spillDirMode)
-}
-
-// shareSpillFiles lets the executor group read the spill files in dir. Norma writes
-// them 0600 and the agent reads them back with Bash, which runs as the executor:
-// each becomes root:gid 0640. The executor cannot write in dir, so every entry is a
-// file the server wrote; it is still opened without following a symlink.
+// shareSpillFiles makes regular spill files in dir root:gid 0640 without following symlinks.
 func shareSpillFiles(dir string, gid int) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -370,8 +266,7 @@ func shareSpillFiles(dir string, gid int) error {
 		if err != nil {
 			return err
 		}
-		err = f.Chown(0, gid)
-		if err == nil {
+		if err = f.Chown(0, gid); err == nil {
 			err = f.Chmod(0o640)
 		}
 		f.Close()
@@ -381,37 +276,28 @@ func shareSpillFiles(dir string, gid int) error {
 	}
 	return nil
 }
-
-// shareRestoredSpillDir puts the ownership back on a spill directory that was
-// restored from an archive: the package keeps neither owners nor directory modes.
 func shareRestoredSpillDir(p ExecPrivilege, dir string) error {
 	if !p.Enabled {
 		return nil
 	}
-	gid := int(p.GID)
-	if err := setDirOwner(dir, gid, spillDirMode); err != nil {
+	if err := setDirOwner(dir, int(p.GID), spillDirMode); err != nil {
 		return err
 	}
-	return shareSpillFiles(dir, gid)
+	return shareSpillFiles(dir, int(p.GID))
 }
-
-// makeLeafDir creates the directory leaf below base with mode and the group gid.
-// Every directory between base and the leaf is root:root 0755. A parent is set
-// before the next level is touched.
 func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 	rel, err := filepath.Rel(base, leaf)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return fmt.Errorf("%s is not below %s", leaf, base)
 	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	dir := base
+	parts, dir := strings.Split(rel, string(filepath.Separator)), base
 	for i, part := range parts {
 		dir = filepath.Join(dir, part)
 		group, mode := 0, os.FileMode(0o755)
 		if i == len(parts)-1 {
 			group, mode = gid, leafMode
 		}
-		if err := os.Mkdir(dir, mode.Perm()); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := mkdirEnsure(dir, mode.Perm()); err != nil {
 			return err
 		}
 		if err := setDirOwner(dir, group, mode); err != nil {
@@ -421,17 +307,13 @@ func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 	return nil
 }
 
-// shareRunDirs applies the run-directory layout to what is on disk: tasks/ and
-// sessions/ become root:root 0755, each task directory too, and each run directory
-// (sessions/<id>, tasks/<id>/main, tasks/<id>/i<N>) is shared with the executor
-// group with what it holds, like the older entries of a task directory.
 func shareRunDirs(dataDir string, gid int) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
 	for _, sub := range []string{"tasks", "sessions"} {
 		root := filepath.Join(dataDir, sub)
-		if err := os.Mkdir(root, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := mkdirEnsure(root, 0o755); err != nil {
 			return err
 		}
 		if err := setDirOwner(root, 0, 0o755); err != nil {
@@ -458,14 +340,6 @@ func shareRunDirs(dataDir string, gid int) error {
 	}
 	return nil
 }
-
-// shareTaskDir makes a task directory root:root 0755 and shares the run directories
-// in it. Its other entries date from before this layout, when the task directory was
-// the main agent's working directory (uploads/, files the agent wrote there): they
-// stay where they are and are shared with the executor group again, as the whole
-// tree was. The task directory itself stays root-only, so the executor can change
-// what is inside such an entry and cannot rename, remove or add one. A symlink
-// among them is not followed.
 func shareTaskDir(taskDir string, gid int) error {
 	if err := setDirOwner(taskDir, 0, 0o755); err != nil {
 		return err
@@ -487,27 +361,18 @@ func shareTaskDir(taskDir string, gid int) error {
 	}
 	return nil
 }
-
-// shareRunDir shares one run directory and what it holds with the executor group.
 func shareRunDir(leaf string, gid int) error {
 	if err := setDirOwner(leaf, gid, runDirMode); err != nil {
 		return err
 	}
 	return shareWithExecGroup(leaf, gid)
 }
-
-// shareRestoredTaskDir puts the run-directory layout back on a task directory that
-// was restored from an archive: the package keeps neither owners nor directory modes.
 func shareRestoredTaskDir(p ExecPrivilege, taskDir string) error {
 	if !p.Enabled {
 		return nil
 	}
 	return shareTaskDir(taskDir, int(p.GID))
 }
-
-// shareWithExecGroup gives the executor group the tree under root: the group owns
-// each entry and gets read/write (and traverse on directories), and directories set
-// the setgid bit so anything created below them keeps the group.
 func shareWithExecGroup(root string, gid int) error {
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -531,11 +396,6 @@ func shareWithExecGroup(root string, gid int) error {
 	})
 }
 
-// InstallBashShim makes the Bash tool, the interactive shell and background tasks
-// run as the executor. Norma starts them with exec.Command("bash"), which takes no
-// credential, so a symlink named bash to this binary is placed first on PATH. The
-// shim (RunExecShimIfRequested) drops to the executor identity and execs the real
-// bash, which keeps the PID and the process group that Norma tracks.
 func InstallBashShim(p ExecPrivilege) error {
 	if !p.Enabled {
 		return nil
@@ -555,28 +415,23 @@ func InstallBashShim(p ExecPrivilege) error {
 	if err != nil {
 		return fmt.Errorf("create the shim directory: %w", err)
 	}
-	// Root-owned and traversable: the executor can run the shim, cannot change it.
 	if err := os.Chmod(dir, 0o755); err != nil {
 		return err
 	}
 	if err := os.Symlink(self, filepath.Join(dir, "bash")); err != nil {
 		return fmt.Errorf("create the bash shim: %w", err)
 	}
-	if err := os.Setenv(envExecBash, realBash); err != nil {
-		return err
+	for _, kv := range [][2]string{
+		{envExecBash, realBash}, {envExecUID, execIDString(p.UID)},
+		{envExecGID, execIDString(p.GID)}, {"PATH", dir + string(os.PathListSeparator) + os.Getenv("PATH")},
+	} {
+		if err := os.Setenv(kv[0], kv[1]); err != nil {
+			return err
+		}
 	}
-	if err := os.Setenv(envExecUID, execIDString(p.UID)); err != nil {
-		return err
-	}
-	if err := os.Setenv(envExecGID, execIDString(p.GID)); err != nil {
-		return err
-	}
-	return os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return nil
 }
 
-// RunExecShimIfRequested makes the process a privilege-drop shim when it was started
-// as one: as bash through the PATH shim, or as artex __artex-exec-drop for an MCP
-// stdio command. It exits or execs the target; it returns only for an ordinary start.
 func RunExecShimIfRequested(argv []string) {
 	if len(argv) == 0 {
 		return
@@ -588,7 +443,6 @@ func RunExecShimIfRequested(argv []string) {
 		runDropShim(argv[2:])
 	}
 }
-
 func runBashShim(argv []string) {
 	uid, gid, err := execIDsFromEnv()
 	if err != nil {
@@ -599,10 +453,6 @@ func runBashShim(argv []string) {
 	}
 	shimExec(os.Getenv(envExecBash), argv)
 }
-
-// enterExecutor drops to uid and gid. When this call performs the switch (not in a
-// nested shell already running as the executor, whose HOME the agent may have set),
-// HOME and XDG_CACHE_HOME move to the executor's home first.
 func enterExecutor(uid, gid int) error {
 	if os.Getuid() != uid || os.Getgid() != gid {
 		for _, kv := range execHomeEnv() {
@@ -614,8 +464,6 @@ func enterExecutor(uid, gid int) error {
 	}
 	return dropTo(uid, gid)
 }
-
-// runDropShim handles: <uid> <gid> -- <command> <args...>.
 func runDropShim(args []string) {
 	if len(args) < 3 || args[2] != "--" {
 		shimFail(errors.New("drop shim needs <uid> <gid> -- <command> [args]"))
@@ -625,12 +473,11 @@ func runDropShim(args []string) {
 	if errU != nil || errG != nil || len(args) < 4 {
 		shimFail(errors.New("drop shim: malformed identity or command"))
 	}
-	command := args[3]
-	target := command
-	if !strings.Contains(command, "/") {
-		resolved, err := exec.LookPath(command)
+	target := args[3]
+	if !strings.Contains(target, "/") {
+		resolved, err := exec.LookPath(target)
 		if err != nil {
-			shimFail(fmt.Errorf("command %q: %w", command, err))
+			shimFail(fmt.Errorf("command %q: %w", target, err))
 		}
 		target = resolved
 	}
@@ -639,7 +486,6 @@ func runDropShim(args []string) {
 	}
 	shimExec(target, args[3:])
 }
-
 func execIDsFromEnv() (int, int, error) {
 	uid, errU := strconv.Atoi(os.Getenv(envExecUID))
 	gid, errG := strconv.Atoi(os.Getenv(envExecGID))
@@ -649,9 +495,7 @@ func execIDsFromEnv() (int, int, error) {
 	return uid, gid, nil
 }
 
-// dropTo switches the calling process to uid and gid, for good: the supplementary
-// groups, gid and uid all change, and the result is checked. A process already
-// running as the executor (a nested bash) passes straight through.
+// dropTo permanently drops supplementary groups, GID, and UID and verifies the switch took effect.
 func dropTo(uid, gid int) error {
 	if os.Getuid() == uid && os.Getgid() == gid {
 		return nil
@@ -673,14 +517,9 @@ func dropTo(uid, gid int) error {
 	}
 	return nil
 }
-
-// shimExec replaces the process with target. It returns only on failure, and then
-// the shim stops: a command must never run with the server's identity by mistake.
 func shimExec(target string, argv []string) {
-	err := syscall.Exec(target, argv, os.Environ())
-	shimFail(fmt.Errorf("exec %s: %w", target, err))
+	shimFail(fmt.Errorf("exec %s: %w", target, syscall.Exec(target, argv, os.Environ())))
 }
-
 func shimFail(err error) {
 	fmt.Fprintf(os.Stderr, "artex: agent process not started: %v\n", err)
 	os.Exit(126)

@@ -390,6 +390,9 @@ func StageAgyCredentials(cred AgyCredential, geminiDir string) error {
 	if err != nil {
 		return fmt.Errorf("serialize agy credential: %w", err)
 	}
+	if existing, err := os.ReadFile(file); err == nil && bytes.Equal(existing, data) {
+		return nil
+	}
 	tmp := fmt.Sprintf("%s.tmp-%d-%d-%d", file, os.Getpid(), time.Now().UnixNano(), agyStageNonce.Add(1))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write agy credential: %w", err)

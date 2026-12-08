@@ -19,11 +19,11 @@ type stubWebFetchTool struct {
 	fn    func(json.RawMessage) (actool.Result, error)
 }
 
-func (s *stubWebFetchTool) Name() string                      { return "WebFetch" }
-func (s *stubWebFetchTool) Description() string               { return "stub" }
-func (s *stubWebFetchTool) Prompt() string                    { return "" }
-func (s *stubWebFetchTool) InputSchema() map[string]any       { return nil }
-func (s *stubWebFetchTool) IsReadOnly(json.RawMessage) bool   { return true }
+func (s *stubWebFetchTool) Name() string                    { return "WebFetch" }
+func (s *stubWebFetchTool) Description() string             { return "stub" }
+func (s *stubWebFetchTool) Prompt() string                  { return "" }
+func (s *stubWebFetchTool) InputSchema() map[string]any     { return nil }
+func (s *stubWebFetchTool) IsReadOnly(json.RawMessage) bool { return true }
 func (s *stubWebFetchTool) IsConcurrencySafe(json.RawMessage) bool {
 	return true
 }

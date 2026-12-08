@@ -2,116 +2,70 @@ package traffic
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/traffic/hookvm"
 	"github.com/Autumn-27/artex/traffic/rewrite"
 )
 
-// Opt-in kill switch for constrained Go tampering hooks (P4.2).
-// Off by default: when unset/false, zero hooks are loaded and the proxy
-// follows the unchanged baseline path.
 const (
 	TamperHooksEnabledEnv   = "ARTEX_TAMPER_HOOKS_ENABLED"
 	DefaultHookTimeout      = 25 * time.Millisecond
 	DefaultPhaseHookTimeout = 100 * time.Millisecond
 )
 
-// TamperHooksEnabledFromEnv reports whether ARTEX_TAMPER_HOOKS_ENABLED is truthy.
 func TamperHooksEnabledFromEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(TamperHooksEnabledEnv))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	val, _, ok := parseEnvBool(TamperHooksEnabledEnv)
+	return ok && val
 }
 
-// HookDef is the input model compiled into a HookSet.
 type HookDef struct {
-	ID           int64
-	Name         string
-	Enabled      bool
-	Phase        rewrite.Phase
-	Priority     int
-	Matchers     rewrite.Matchers
-	Source       string
-	SourceSHA256 string
-	Version      int
-	Note         string
+	ID                         int64
+	Name, Source, SourceSHA256 string
+	Note                       string
+	Enabled                    bool
+	Phase                      rewrite.Phase
+	Priority, Version          int
+	Matchers                   rewrite.Matchers
 }
 
 type compiledHook struct {
-	id       int64
-	name     string
-	phase    rewrite.Phase
-	priority int
-	version  int
-	snapshot string
-	matchers *rewrite.CompiledMatchers
-	prog     *hookvm.Program
+	id                int64
+	name, snapshot    string
+	phase             rewrite.Phase
+	priority, version int
+	matchers          *rewrite.CompiledMatchers
+	prog              *hookvm.Program
 }
 
-type hookErrorTable struct {
-	mu   sync.Mutex
-	errs map[int64]rewrite.LastError
-}
-
-func (t *hookErrorTable) record(id int64, class string) {
-	if t == nil || id == 0 {
-		return
-	}
-	t.mu.Lock()
-	if t.errs == nil {
-		t.errs = map[int64]rewrite.LastError{}
-	}
-	cur := t.errs[id]
-	cur.Class = class
-	cur.At = time.Now().UTC()
-	cur.Count++
-	t.errs[id] = cur
-	t.mu.Unlock()
-}
-
-func (t *hookErrorTable) get(id int64) *rewrite.LastError {
-	if t == nil {
-		return nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if cur, ok := t.errs[id]; ok {
-		cp := cur
-		return &cp
-	}
-	return nil
-}
-
-// HookSet is an immutable compiled snapshot of enabled tampering hooks.
 type HookSet struct {
-	req      []*compiledHook
-	resp     []*compiledHook
-	traceKey []byte
-	errors   *hookErrorTable
-	// hookTimeout and phaseTimeout are overridable in tests.
-	hookTimeout  time.Duration
-	phaseTimeout time.Duration
-	maxSteps     int
-	maxMemory    int64
+	req, resp                 []*compiledHook
+	traceKey                  []byte
+	errors                    *rewrite.ErrorLog
+	hookTimeout, phaseTimeout time.Duration
+	maxSteps                  int
+	maxMemory                 int64
 }
 
-// ValidateHookDef validates metadata, matchers, and Go-subset AST for one hook.
+func newHookSet(traceKey []byte) *HookSet {
+	return &HookSet{
+		traceKey: append([]byte(nil), traceKey...), errors: &rewrite.ErrorLog{},
+		hookTimeout: DefaultHookTimeout, phaseTimeout: DefaultPhaseHookTimeout,
+		maxSteps: hookvm.DefaultMaxSteps, maxMemory: hookvm.DefaultMaxMemory,
+	}
+}
+
 func ValidateHookDef(def HookDef) error {
 	_, err := compileHookDef(def)
 	return err
@@ -136,42 +90,20 @@ func compileHookDef(def HookDef) (*compiledHook, error) {
 	if sha == "" {
 		sha = rewrite.SHA256Hex([]byte(def.Source))
 	}
-	ver := def.Version
-	if ver <= 0 {
-		ver = 1
-	}
-	snap, _ := json.Marshal(map[string]any{
-		"kind":    rewrite.SourceKindHook,
-		"id":      def.ID,
-		"name":    def.Name,
-		"version": ver,
-		"sha256":  sha,
-	})
-	return &compiledHook{
-		id: def.ID, name: def.Name, phase: def.Phase, priority: def.Priority,
-		version: ver, snapshot: string(snap), matchers: cm, prog: prog,
-	}, nil
+	ver := defaultOr(def.Version, 1)
+	snap, _ := json.Marshal(map[string]any{"kind": rewrite.SourceKindHook, "id": def.ID, "name": def.Name, "version": ver, "sha256": sha})
+	return &compiledHook{def.ID, def.Name, string(snap), def.Phase, def.Priority, ver, cm, prog}, nil
 }
 
-// CompileHooks compiles enabled hooks in (priority ASC, id ASC) order. Invalid
-// enabled hooks are omitted and reported in loadErrors.
 func CompileHooks(defs []HookDef, traceKey []byte) (*HookSet, map[int64]string) {
-	sorted := append([]HookDef(nil), defs...)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].Priority != sorted[j].Priority {
-			return sorted[i].Priority < sorted[j].Priority
+	sorted := slices.Clone(defs)
+	slices.SortFunc(sorted, func(a, b HookDef) int {
+		if c := cmp.Compare(a.Priority, b.Priority); c != 0 {
+			return c
 		}
-		return sorted[i].ID < sorted[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
-	hs := &HookSet{
-		traceKey:     append([]byte(nil), traceKey...),
-		errors:       &hookErrorTable{},
-		hookTimeout:  DefaultHookTimeout,
-		phaseTimeout: DefaultPhaseHookTimeout,
-		maxSteps:     hookvm.DefaultMaxSteps,
-		maxMemory:    hookvm.DefaultMaxMemory,
-	}
-	loadErrors := map[int64]string{}
+	hs, loadErrors := newHookSet(traceKey), map[int64]string{}
 	for _, d := range sorted {
 		if !d.Enabled {
 			continue
@@ -190,7 +122,6 @@ func CompileHooks(defs []HookDef, traceKey []byte) (*HookSet, map[int64]string) 
 	return hs, loadErrors
 }
 
-// Len returns the number of compiled hooks for phase. Safe on nil receiver.
 func (s *HookSet) Len(phase rewrite.Phase) int {
 	if s == nil {
 		return 0
@@ -201,29 +132,22 @@ func (s *HookSet) Len(phase rewrite.Phase) int {
 	return len(s.resp)
 }
 
-// LastError returns the most recent runtime error recorded for hook id.
 func (s *HookSet) LastError(id int64) *rewrite.LastError {
 	if s == nil {
 		return nil
 	}
-	return s.errors.get(id)
+	if e, ok := s.errors.Get(id); ok {
+		return &e
+	}
+	return nil
 }
 
-// DryRunHook compiles and executes a single hook (regardless of Enabled) on a
-// copy of in without affecting live traffic.
 func DryRunHook(def HookDef, in rewrite.Input, traceKey []byte) (rewrite.Result, error) {
 	ch, err := compileHookDef(def)
 	if err != nil {
 		return rewrite.Result{}, err
 	}
-	hs := &HookSet{
-		traceKey:     append([]byte(nil), traceKey...),
-		errors:       &hookErrorTable{},
-		hookTimeout:  DefaultHookTimeout,
-		phaseTimeout: DefaultPhaseHookTimeout,
-		maxSteps:     hookvm.DefaultMaxSteps,
-		maxMemory:    hookvm.DefaultMaxMemory,
-	}
+	hs := newHookSet(traceKey)
 	if ch.phase == rewrite.PhaseRequest {
 		hs.req = []*compiledHook{ch}
 	} else {
@@ -232,8 +156,6 @@ func DryRunHook(def HookDef, in rewrite.Input, traceKey []byte) (rewrite.Result,
 	return hs.Apply(ch.phase, in, nil), nil
 }
 
-// Apply runs all compiled hooks for phase in order, failing open per hook and
-// preserving tainted-field HMAC masking from earlier rewrite rules.
 func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[string]bool) rewrite.Result {
 	res := rewrite.Result{Request: in.Request, Response: in.Response}
 	if s.Len(phase) == 0 {
@@ -248,12 +170,7 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 		curReq.URL = &url.URL{}
 	}
 	upgrade := len(in.Request.Header.Values("Upgrade")) > 0
-
-	phaseBudget := s.phaseTimeout
-	if phaseBudget <= 0 {
-		phaseBudget = DefaultPhaseHookTimeout
-	}
-	phaseDeadline := time.Now().Add(phaseBudget)
+	phaseDeadline := time.Now().Add(defaultOr(s.phaseTimeout, DefaultPhaseHookTimeout))
 
 	var lines []rewrite.TraceLine
 	changed := false
@@ -262,35 +179,31 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 			continue
 		}
 		if upgrade {
-			lines = append(lines, hookTraceSkip(h, phase, rewrite.ReasonStream))
+			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeSkipped, rewrite.ReasonStream))
 			continue
 		}
 		if reason := hookBodyIneligible(phase, in, curReq, curResp); reason != "" {
-			lines = append(lines, hookTraceSkip(h, phase, reason))
+			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeSkipped, reason))
 			continue
 		}
 		if !h.matchers.MatchBody(curReq, curResp) {
 			continue
 		}
-
 		remaining := time.Until(phaseDeadline)
 		if remaining <= 0 {
-			s.errors.record(h.id, "timeout")
-			lines = append(lines, hookTraceError(h, phase, "timeout"))
+			if h.id != 0 {
+				s.errors.Record(h.id, "timeout")
+			}
+			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeError, "timeout"))
 			continue
 		}
-		timeout := s.hookTimeout
-		if timeout <= 0 {
-			timeout = DefaultHookTimeout
-		}
-		if remaining < timeout {
-			timeout = remaining
-		}
-
+		timeout := min(remaining, defaultOr(s.hookTimeout, DefaultHookTimeout))
 		nextReq, nextResp, hLines, errClass := s.runOne(h, phase, curReq, curResp, tainted, timeout)
 		if errClass != "" {
-			s.errors.record(h.id, errClass)
-			lines = append(lines, hookTraceError(h, phase, errClass))
+			if h.id != 0 {
+				s.errors.Record(h.id, errClass)
+			}
+			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeError, errClass))
 			continue
 		}
 		if len(hLines) > 0 {
@@ -298,7 +211,6 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 			lines = append(lines, hLines...)
 		}
 	}
-
 	res.Lines = lines
 	if changed {
 		res.Changed, res.Request, res.Response = true, curReq, curResp
@@ -338,55 +250,96 @@ func hookBodyIneligible(phase rewrite.Phase, in rewrite.Input, req rewrite.Reque
 func (s *HookSet) runOne(h *compiledHook, phase rewrite.Phase, req rewrite.Request, resp rewrite.Response, tainted map[string]bool, timeout time.Duration) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-
 	initPath := req.URL.EscapedPath()
 	if initPath == "" {
 		initPath = "/"
 	}
 	initQuery := req.URL.RawQuery
-
 	vmReq := &hookvm.Request{
-		Scheme:   req.URL.Scheme,
-		Host:     req.URL.Hostname(),
-		Port:     req.URL.Port(),
-		Method:   req.Method,
-		Path:     initPath,
-		RawQuery: initQuery,
-		Headers:  cloneHeaderMap(req.Header),
-		Body:     append([]byte(nil), req.Body...),
+		Scheme: req.URL.Scheme, Host: req.URL.Hostname(), Port: req.URL.Port(),
+		Method: req.Method, Path: initPath, RawQuery: initQuery,
+		Headers: cloneHeaderMap(req.Header),
 	}
 	opts := hookvm.RunOptions{MaxSteps: s.maxSteps, MaxMemory: s.maxMemory}
-
 	if phase == rewrite.PhaseRequest {
+		vmReq.Body = append([]byte(nil), req.Body...)
 		if err := h.prog.RunRequest(ctx, vmReq, opts); err != nil {
 			return req, resp, nil, classifyHookErr(err)
 		}
 		return s.commitRequest(h, req, resp, vmReq, initPath, initQuery, tainted)
 	}
-
-	vmResp := &hookvm.Response{
-		Status:  resp.Status,
-		Headers: cloneHeaderMap(resp.Header),
-		Body:    append([]byte(nil), resp.Body...),
-	}
+	// Response phase treats vmReq as strictly read-only, so req.Body can be shared.
+	vmReq.Body = req.Body
+	vmResp := &hookvm.Response{Status: resp.Status, Headers: cloneHeaderMap(resp.Header), Body: append([]byte(nil), resp.Body...)}
 	if err := h.prog.RunResponse(ctx, vmReq, vmResp, opts); err != nil {
 		return req, resp, nil, classifyHookErr(err)
 	}
 	return s.commitResponse(h, req, resp, vmResp, tainted)
 }
 
-func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, initPath, initQuery string, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
-	nextReq := origReq
-	nextReq.Header = origReq.Header.Clone()
-	if nextReq.Header == nil {
-		nextReq.Header = http.Header{}
+func headersIdentical(orig http.Header, mutated map[string][]string) bool {
+	if len(orig) != len(mutated) {
+		return false
 	}
+	for k, ov := range orig {
+		if mv, ok := mutated[k]; !ok || !slices.Equal(ov, mv) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneOrEmptyHeader(h http.Header) http.Header {
+	if c := h.Clone(); c != nil {
+		return c
+	}
+	return http.Header{}
+}
+
+func commitHookBody(dstHeader http.Header, dstBody *[]byte, newBody []byte) string {
+	if len(newBody) > rewrite.MaxBodySize {
+		return "body_too_large"
+	}
+	*dstBody = append([]byte(nil), newBody...)
+	for _, hdr := range rewrite.BodyDependentHeaders() {
+		dstHeader.Del(hdr)
+	}
+	return ""
+}
+
+func (s *HookSet) commitHeadersAndBody(
+	h *compiledHook, phase rewrite.Phase,
+	origHdr http.Header, vmHdr map[string][]string, dstHdr http.Header,
+	origBody, vmBody []byte, dstBody *[]byte,
+	tainted map[string]bool, lines *[]rewrite.TraceLine, headersChanged, bodyChanged bool,
+) string {
+	if headersChanged {
+		hdrLines, errClass := s.diffAndValidateHeaders(h, phase, origHdr, vmHdr, dstHdr, tainted, len(*lines) == 0)
+		if errClass != "" {
+			return errClass
+		}
+		*lines = append(*lines, hdrLines...)
+	}
+	if bodyChanged {
+		if errClass := commitHookBody(dstHdr, dstBody, vmBody); errClass != "" {
+			return errClass
+		}
+		*lines = append(*lines, s.makeAppliedLine(h, phase, len(*lines) == 0, "body", origBody, *dstBody, tainted["body"]))
+	}
+	return ""
+}
+
+func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmReq *hookvm.Request, initPath, initQuery string, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
+	headersChanged, bodyChanged := !headersIdentical(origReq.Header, vmReq.Headers), !bytes.Equal(vmReq.Body, origReq.Body)
+	if vmReq.Method == origReq.Method && vmReq.Path == initPath && vmReq.RawQuery == initQuery && !headersChanged && !bodyChanged {
+		return origReq, origResp, nil, ""
+	}
+	nextReq := origReq
+	nextReq.Header = cloneOrEmptyHeader(origReq.Header)
 	var lines []rewrite.TraceLine
 	emit := func(field string, before, after []byte) {
 		lines = append(lines, s.makeAppliedLine(h, rewrite.PhaseRequest, len(lines) == 0, field, before, after, tainted[field]))
 	}
-
-	// 1. Method
 	if vmReq.Method != origReq.Method {
 		if !rewrite.ValidToken(vmReq.Method) || strings.EqualFold(vmReq.Method, http.MethodConnect) {
 			return origReq, origResp, nil, "forbidden_method"
@@ -394,11 +347,8 @@ func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origRe
 		nextReq.Method = vmReq.Method
 		emit("method", []byte(origReq.Method), []byte(vmReq.Method))
 	}
-
-	// 2. Path & RawQuery (never Scheme/Host/Port)
 	if vmReq.Path != initPath || vmReq.RawQuery != initQuery {
-		origURI := origReq.URL.RequestURI()
-		wantURI := vmReq.Path
+		origURI, wantURI := origReq.URL.RequestURI(), vmReq.Path
 		if vmReq.RawQuery != "" {
 			wantURI += "?" + vmReq.RawQuery
 		}
@@ -413,104 +363,49 @@ func (s *HookSet) commitRequest(h *compiledHook, origReq rewrite.Request, origRe
 			emit("url", []byte(origURI), []byte(cp.RequestURI()))
 		}
 	}
-
-	// 3. Headers (diffed & validated atomically)
-	hdrLines, errClass := s.diffAndValidateHeaders(h, rewrite.PhaseRequest, origReq.Header, vmReq.Headers, nextReq.Header, tainted, len(lines) == 0)
-	if errClass != "" {
+	if errClass := s.commitHeadersAndBody(h, rewrite.PhaseRequest, origReq.Header, vmReq.Headers, nextReq.Header, origReq.Body, vmReq.Body, &nextReq.Body, tainted, &lines, headersChanged, bodyChanged); errClass != "" {
 		return origReq, origResp, nil, errClass
 	}
-	lines = append(lines, hdrLines...)
-
-	// 4. Body
-	if !bytes.Equal(vmReq.Body, origReq.Body) {
-		if len(vmReq.Body) > rewrite.MaxBodySize {
-			return origReq, origResp, nil, "body_too_large"
-		}
-		nextReq.Body = append([]byte(nil), vmReq.Body...)
-		for _, hdr := range rewrite.BodyDependentHeaders() {
-			nextReq.Header.Del(hdr)
-		}
-		emit("body", origReq.Body, nextReq.Body)
-	}
-
 	return nextReq, origResp, lines, ""
 }
 
 func (s *HookSet) commitResponse(h *compiledHook, origReq rewrite.Request, origResp rewrite.Response, vmResp *hookvm.Response, tainted map[string]bool) (rewrite.Request, rewrite.Response, []rewrite.TraceLine, string) {
+	headersChanged, bodyChanged := !headersIdentical(origResp.Header, vmResp.Headers), !bytes.Equal(vmResp.Body, origResp.Body)
+	if !headersChanged && !bodyChanged && vmResp.Status == origResp.Status {
+		return origReq, origResp, nil, ""
+	}
 	nextResp := origResp
-	nextResp.Header = origResp.Header.Clone()
-	if nextResp.Header == nil {
-		nextResp.Header = http.Header{}
-	}
+	nextResp.Header = cloneOrEmptyHeader(origResp.Header)
 	var lines []rewrite.TraceLine
-	emit := func(field string, before, after []byte) {
-		lines = append(lines, s.makeAppliedLine(h, rewrite.PhaseResponse, len(lines) == 0, field, before, after, tainted[field]))
-	}
-
-	// 1. Headers
-	hdrLines, errClass := s.diffAndValidateHeaders(h, rewrite.PhaseResponse, origResp.Header, vmResp.Headers, nextResp.Header, tainted, len(lines) == 0)
-	if errClass != "" {
+	if errClass := s.commitHeadersAndBody(h, rewrite.PhaseResponse, origResp.Header, vmResp.Headers, nextResp.Header, origResp.Body, vmResp.Body, &nextResp.Body, tainted, &lines, headersChanged, bodyChanged); errClass != "" {
 		return origReq, origResp, nil, errClass
 	}
-	lines = append(lines, hdrLines...)
-
-	// 2. Body
-	if !bytes.Equal(vmResp.Body, origResp.Body) {
-		if len(vmResp.Body) > rewrite.MaxBodySize {
-			return origReq, origResp, nil, "body_too_large"
-		}
-		nextResp.Body = append([]byte(nil), vmResp.Body...)
-		for _, hdr := range rewrite.BodyDependentHeaders() {
-			nextResp.Header.Del(hdr)
-		}
-		emit("body", origResp.Body, nextResp.Body)
-	}
-
-	// 3. Status
 	if vmResp.Status != origResp.Status {
 		if vmResp.Status < 200 || vmResp.Status > 599 || !rewrite.BodyAllowedForStatus(vmResp.Status) {
 			return origReq, origResp, nil, "invalid_status"
 		}
 		nextResp.Status = vmResp.Status
-		emit("status", []byte(strconv.Itoa(origResp.Status)), []byte(strconv.Itoa(vmResp.Status)))
+		lines = append(lines, s.makeAppliedLine(h, rewrite.PhaseResponse, len(lines) == 0, "status", []byte(strconv.Itoa(origResp.Status)), []byte(strconv.Itoa(vmResp.Status)), tainted["status"]))
 	}
-
 	return origReq, nextResp, lines, ""
 }
 
 func (s *HookSet) diffAndValidateHeaders(h *compiledHook, phase rewrite.Phase, orig http.Header, mutated map[string][]string, dst http.Header, tainted map[string]bool, firstLine bool) ([]rewrite.TraceLine, string) {
-	// Canonicalize mutated headers in deterministic key order so case variants merge cleanly.
-	mutKeys := make([]string, 0, len(mutated))
-	for k := range mutated {
-		mutKeys = append(mutKeys, k)
-	}
-	sort.Strings(mutKeys)
-	canonMut := http.Header{}
-	for _, k := range mutKeys {
+	canonMut, allKeys := http.Header{}, map[string]bool{}
+	for _, k := range slices.Sorted(maps.Keys(mutated)) {
 		ck := http.CanonicalHeaderKey(k)
 		canonMut[ck] = append(canonMut[ck], mutated[k]...)
+		allKeys[ck] = true
 	}
-	allKeys := map[string]bool{}
 	for k := range orig {
 		allKeys[http.CanonicalHeaderKey(k)] = true
 	}
-	for k := range canonMut {
-		allKeys[k] = true
-	}
-	sortedKeys := make([]string, 0, len(allKeys))
-	for k := range allKeys {
-		sortedKeys = append(sortedKeys, k)
-	}
-	sort.Strings(sortedKeys)
-
 	var lines []rewrite.TraceLine
-	for _, k := range sortedKeys {
-		oldVals := orig.Values(k)
-		newVals := canonMut.Values(k)
+	for _, k := range slices.Sorted(maps.Keys(allKeys)) {
+		oldVals, newVals := orig.Values(k), canonMut.Values(k)
 		if slices.Equal(oldVals, newVals) {
 			continue
 		}
-		// Forbidden header / replay nonce / Connection-listed header check.
 		ck, err := rewrite.ValidateHeaderTarget(k)
 		if err != nil || strings.EqualFold(ck, replayNonceHeader) || rewrite.HasConnectionHeader(orig, ck) {
 			return nil, "forbidden_header"
@@ -526,82 +421,54 @@ func (s *HookSet) diffAndValidateHeaders(h *compiledHook, phase rewrite.Phase, o
 			dst[ck] = append([]string(nil), newVals...)
 		}
 		field := "header:" + ck
-		before := []byte(strings.Join(oldVals, "\n"))
-		after := []byte(strings.Join(newVals, "\n"))
-		lines = append(lines, s.makeAppliedLine(h, phase, firstLine && len(lines) == 0, field, before, after, tainted[field]))
+		lines = append(lines, s.makeAppliedLine(h, phase, firstLine && len(lines) == 0, field, []byte(strings.Join(oldVals, "\n")), []byte(strings.Join(newVals, "\n")), tainted[field]))
 	}
 	return lines, ""
 }
 
 func (s *HookSet) makeAppliedLine(h *compiledHook, phase rewrite.Phase, includeSnap bool, field string, before, after []byte, masked bool) rewrite.TraceLine {
 	l := rewrite.TraceLine{
-		Phase:       phase,
-		SourceKind:  rewrite.SourceKindHook,
-		HookID:      h.id,
-		HookVersion: h.version,
-		Action:      "hook",
-		Field:       field,
-		Outcome:     rewrite.OutcomeApplied,
+		Phase: phase, SourceKind: rewrite.SourceKindHook, HookID: h.id,
+		HookVersion: h.version, Action: "hook", Field: field, Outcome: rewrite.OutcomeApplied,
 	}
 	if includeSnap {
 		l.RuleSnapshot = h.snapshot
 	}
 	if masked {
-		l.BeforeHash = rewrite.Fingerprint(s.traceKey, before)
-		l.AfterHash = rewrite.Fingerprint(s.traceKey, after)
-		l.After = nil
+		l.BeforeHash, l.AfterHash = rewrite.Fingerprint(s.traceKey, before), rewrite.Fingerprint(s.traceKey, after)
 	} else {
-		l.BeforeHash = rewrite.SHA256Hex(before)
-		l.AfterHash = rewrite.SHA256Hex(after)
-		l.After = append([]byte(nil), after...)
+		l.BeforeHash, l.AfterHash, l.After = rewrite.SHA256Hex(before), rewrite.SHA256Hex(after), append([]byte(nil), after...)
 	}
 	return l
 }
 
-func hookTraceSkip(h *compiledHook, phase rewrite.Phase, reason string) rewrite.TraceLine {
+func hookTraceEvent(h *compiledHook, phase rewrite.Phase, outcome, reason string) rewrite.TraceLine {
 	return rewrite.TraceLine{
-		Phase:        phase,
-		SourceKind:   rewrite.SourceKindHook,
-		HookID:       h.id,
-		HookVersion:  h.version,
-		RuleSnapshot: h.snapshot,
-		Action:       "hook",
-		Outcome:      rewrite.OutcomeSkipped,
-		Reason:       reason,
+		Phase: phase, SourceKind: rewrite.SourceKindHook, HookID: h.id, HookVersion: h.version,
+		RuleSnapshot: h.snapshot, Action: "hook", Outcome: outcome, Reason: reason,
 	}
 }
 
-func hookTraceError(h *compiledHook, phase rewrite.Phase, class string) rewrite.TraceLine {
-	return rewrite.TraceLine{
-		Phase:        phase,
-		SourceKind:   rewrite.SourceKindHook,
-		HookID:       h.id,
-		HookVersion:  h.version,
-		RuleSnapshot: h.snapshot,
-		Action:       "hook",
-		Outcome:      rewrite.OutcomeError,
-		Reason:       class,
-	}
+var hookErrClasses = []struct {
+	err   error
+	class string
+}{
+	{hookvm.ErrTimeout, "timeout"}, {hookvm.ErrStepLimit, "step_limit"},
+	{hookvm.ErrMemoryLimit, "memory_limit"}, {hookvm.ErrForbiddenMutation, "forbidden_mutation"},
+	{hookvm.ErrCallDepth, "call_depth"},
 }
 
 func classifyHookErr(err error) string {
 	var pe *hookvm.PanicError
-	switch {
-	case errors.As(err, &pe):
+	if errors.As(err, &pe) {
 		return rewrite.ErrClassPanic
-	case errors.Is(err, hookvm.ErrTimeout):
-		return "timeout"
-	case errors.Is(err, hookvm.ErrStepLimit):
-		return "step_limit"
-	case errors.Is(err, hookvm.ErrMemoryLimit):
-		return "memory_limit"
-	case errors.Is(err, hookvm.ErrForbiddenMutation):
-		return "forbidden_mutation"
-	case errors.Is(err, hookvm.ErrCallDepth):
-		return "call_depth"
-	default:
-		return "hook_error"
 	}
+	for _, c := range hookErrClasses {
+		if errors.Is(err, c.err) {
+			return c.class
+		}
+	}
+	return "hook_error"
 }
 
 func cloneHeaderMap(h http.Header) map[string][]string {

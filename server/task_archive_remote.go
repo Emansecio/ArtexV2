@@ -12,9 +12,7 @@ import (
 	pgdb "github.com/Autumn-27/artex/db"
 )
 
-// An outbox bridges the local PostgreSQL transaction and object storage. Never
-// delete the only package before metadata permits it. Unfinished cleanup is
-// retried after a restart (and before subsequent jobs).
+// Outbox bridging local PG transactions and remote archive storage; retries unfinished cleanup on restart.
 type remoteArchiveJournal struct {
 	ArchiveID int64  `json:"archive_id"`
 	URI       string `json:"uri"`
@@ -57,20 +55,16 @@ func (s *Server) writeRemoteArchiveJournal(j remoteArchiveJournal) (string, erro
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	encodeErr := json.NewEncoder(f).Encode(j)
-	syncErr := f.Sync()
-	if err := errors.Join(encodeErr, syncErr, f.Close()); err != nil {
+	if err := errors.Join(json.NewEncoder(f).Encode(j), f.Sync(), f.Close()); err != nil {
 		return "", err
 	}
 	name := tmp + ".json"
 	if err := os.Rename(tmp, name); err != nil {
 		return "", err
 	}
-	// Persist the directory entry before an upload or database deletion starts.
 	if err := syncDir(dir); err != nil {
 		return "", err
 	}
-	// The .remote directory itself may have just been created.
 	return name, syncDir(filepath.Dir(dir))
 }
 
@@ -85,12 +79,10 @@ func (s *Server) recoverRemoteArchiveJournals() error {
 	}
 	var errs []error
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		name := filepath.Join(dir, entry.Name())
-		if err := s.recoverRemoteArchiveJournal(name); err != nil {
-			errs = append(errs, err)
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			if err := s.recoverRemoteArchiveJournal(filepath.Join(dir, entry.Name())); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -125,9 +117,6 @@ func (s *Server) recoverRemoteArchiveJournal(name string) error {
 		if err := validateArchivePath(s.m.dir, j.LocalPath); err != nil {
 			return err
 		}
-		// An old failed upload may outlive a retry after switching back to
-		// local storage. The retry reuses this pathname: keep its committed
-		// package instead of treating it as the old upload's temporary copy.
 		if item == nil || item.ArchivePath != j.LocalPath {
 			if err := removeLocalArchivePackage(j.LocalPath); err != nil {
 				return err
@@ -151,12 +140,9 @@ func (s *Server) deleteRemoteTaskArchive(job *pgdb.TaskArchive) error {
 		return err
 	}
 	if err := s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
-		// A connection failure can leave the transaction's commit ambiguous.
-		// Recovery consults PostgreSQL before deciding whether to delete.
 		return err
 	}
 	if err := s.recoverRemoteArchiveJournal(journal); err != nil {
-		// The task is gone; the durable outbox retries the remaining object cleanup.
 		log.Printf("[task-archive] archive %d deleted; remote cleanup pending: %v", job.ID, err)
 	}
 	return nil

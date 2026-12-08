@@ -7,9 +7,8 @@ async function refreshState() {
     ? `● Recording tab ${st.tabId}`
     : "○ Not recording");
   lines.push(`ingested: ${st.ingested} · queued: ${st.queued} · failed: ${st.failed}`);
-  if (st.lastError) lines.push(st.lastError);
   $("status").textContent = lines.join("\n");
-  $("error").textContent = st.capturing ? "" : (st.lastError || "");
+  $("error").textContent = st.lastError || "";
 }
 
 $("save").addEventListener("click", async () => {
@@ -23,8 +22,10 @@ $("save").addEventListener("click", async () => {
 
 $("start").addEventListener("click", async () => {
   const out = await chrome.runtime.sendMessage({ type: "start" });
-  if (out && out.ok === false) $("error").textContent = out.error || "failed to start";
-  refreshState();
+  await refreshState();
+  if (out && out.ok === false && !$("error").textContent) {
+    $("error").textContent = out.error || "failed to start";
+  }
 });
 
 $("stop").addEventListener("click", async () => {

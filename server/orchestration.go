@@ -18,7 +18,6 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// jsonResult marshals v to a JSON tool result.
 func jsonResult(v any) (actool.Result, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -27,70 +26,65 @@ func jsonResult(v any) (actool.Result, error) {
 	return actool.Text(string(b)), nil
 }
 
-// This file implements the P2 "cross-task orchestration tool set" (docs/benchmark-orchestration §2 P2). These are host tools — they need
-// access to the Manager (any task's Store), the Engine (pause), and the task-creation flow, so they live in the server layer.
-// Read tools redirect "the existing per-task tools" to run against the target task's store (build a temporary ToolSet
-// and Call its corresponding tool), reusing exactly the same logic; control tools (spawn/pause) call Manager/Engine directly.
-// Like the traffic tools, they are seeded into the tools table and bound per agent (visible only to agents they are bound to).
-
-// hostTools is the runtime host-tool provider fed to ToolAugment: traffic tools
-// (gated by capture) + cross-task orchestration tools + user-defined custom tools.
-// The second return is the names of custom tools flagged `deferred` (schema
-// withheld, routed via SearchExtraTools/ExecuteExtraTool). Per-agent binding still
-// decides who actually sees any of them.
-//
 //nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
-	tools := append(s.m.HostTools(), s.orchestrationTools()...)
-	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, s.platformTools()...) // platform operation tools (create/edit skills/tools/MCP, for Auto)
-	custom, customToolRows, err := s.customToolsAndRows()
+	tools := append(append(append(s.m.HostTools(), s.orchestrationTools()...), s.findingRetestTools()...), s.platformTools()...)
+	deferred := map[string][]string{}
+	if s.m != nil && s.m.traffic != nil && s.m.TrafficEnabled() {
+		tools = append(tools, s.trafficSuiteTools()...)
+		for _, name := range deferredTrafficSuiteTools {
+			deferred[name] = trafficToolDefaultAgents(name)
+		}
+	}
+	custom, rows, err := s.customToolsAndRows()
 	if err != nil {
 		log.Printf("[custom-tool] load failed: %v", err)
-		return tools, nil
+		return tools, deferred
 	}
-	tools = append(tools, custom...)
-	// deferred custom tools → name -> its bound agent keys. ToolAugment turns a
-	// name into a deferred entry only for agents it's actually bound to (so we don't
-	// advertise a tool the per-agent binding will drop from the callable set).
-	deferred := map[string][]string{}
-	for _, t := range customToolRows {
+	for _, t := range rows {
 		if t.Deferred && t.Enabled {
 			deferred[t.Key] = t.Agents
 		}
 	}
-	return tools, deferred
+	return append(tools, custom...), deferred
 }
 
-// orchestrationTools returns the cross-task tool set. Bound per-agent via the
-// tools table (default: no binding — opt-in for orchestration agents).
-func (s *Server) orchestrationTools() []actool.CoreTool {
+func (s *Server) trafficSuiteTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		s.toolListTasks(),
-		s.toolListLLMProfiles(),
-		s.toolSpawnTask(),
-		s.toolPauseTask(),
-		s.toolGetTaskGraph(),
-		s.toolListTaskFindings(),
-		s.toolAddHint(),
-		s.toolGetWorkerTrace(),
-		s.toolListWorkerTraces(),
-		s.toolSearchWorkerTraces(),
-		s.toolGetTaskNodeDetail(),
-		s.toolUpdateFindingReport(),
-		s.toolGetFindingTraffic(),
-		s.toolBindFindingTraffic(),
+		s.toolTrafficSession(),
+		s.toolTrafficAuthMatrix(),
+		s.toolTrafficOOB(),
+		s.toolTrafficRewriteRule(),
 	}
 }
 
-// --- schema helpers ---
+func (s *Server) orchestrationTools() []actool.CoreTool {
+	return []actool.CoreTool{
+		s.toolListTasks(), s.toolListLLMProfiles(), s.toolSpawnTask(), s.toolPauseTask(),
+		s.toolGetTaskGraph(), s.toolListTaskFindings(), s.toolAddHint(),
+		s.toolGetWorkerTrace(), s.toolListWorkerTraces(), s.toolSearchWorkerTraces(),
+		s.toolGetTaskNodeDetail(), s.toolUpdateFindingReport(),
+		s.toolGetFindingTraffic(), s.toolBindFindingTraffic(),
+	}
+}
 
 func strParam(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
+func intParam(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+func boolParam(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+func arrParam(itemType, desc string) map[string]any {
+	m := map[string]any{"type": "array", "items": map[string]any{"type": itemType}}
+	if desc != "" {
+		m["description"] = desc
+	}
+	return m
+}
 
-// parseProfileID reads an LLM profile id from a tool arg that may arrive as a JSON
-// number (5) or a numeric string ("5"); returns 0 when absent/unparseable.
 func parseProfileID(raw json.RawMessage) int64 {
 	if len(raw) == 0 {
 		return 0
@@ -119,35 +113,29 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 	return m
 }
 
+func buildTool(name, desc string, schema map[string]any, ro bool, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	spec := actool.Spec{
+		Name: name, Description: desc, Schema: schema,
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return run(ctx, in)
+		},
+	}
+	if ro {
+		spec.ReadOnly = func(json.RawMessage) bool { return true }
+		spec.Concurrent = func(json.RawMessage) bool { return true }
+	}
+	return actool.Build(spec)
+}
 func roTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
-		ReadOnly:   func(json.RawMessage) bool { return true },
-		Concurrent: func(json.RawMessage) bool { return true },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
-		},
-	})
+	return buildTool(name, desc, schema, true, run)
 }
-
 func wrTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
-		},
-	})
+	return buildTool(name, desc, schema, false, run)
 }
 
-// delegateToTask resolves the `task_id` in the input, builds a ToolSet bound to
-// that task's store, strips task_id, and calls the chosen per-task tool — so the
-// cross-task read reuses the exact in-task logic against another task.
 func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
 	var head struct {
 		TaskID string `json:"task_id"`
@@ -168,12 +156,22 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	tsx.SetNotify(t.Notify)         // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
-	tsx.SetNotifyHint(t.NotifyHint) // add_hint → records an "orchestrator added N strategic hints: ..." entry and wakes the planner
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+		tsx.SetTaskID(tid)
+	}
+	tsx.SetCoverageEnabled(t.CoverageEnabled)
+	tsx.SetTrafficOverviewProvider(s.trafficOverviewForTask)
+	tsx.SetFindingRecorder(&serverFindingRecorder{s: s, store: s.evidenceStore()})
+	tsx.SetNotify(t.Notify)
+	tsx.SetNotifyHint(t.NotifyHint)
 	return pick(tsx).Call(ctx, inner, nil)
 }
 
-// --- tools ---
+func (s *Server) delegateTool(name, desc string, schema map[string]any, ro bool, pick func(*agent.ToolSet) actool.CoreTool) actool.CoreTool {
+	return buildTool(name, desc, schema, ro, func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		return s.delegateToTask(ctx, in, pick)
+	})
+}
 
 func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
@@ -181,7 +179,6 @@ func (s *Server) toolListTasks() actool.CoreTool {
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			lastAct, _ := s.m.PG().LastActivityAll()
-			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
 			if profs, err := s.m.pg.ListProfiles(); err == nil {
 				for _, p := range profs {
@@ -191,11 +188,8 @@ func (s *Server) toolListTasks() actool.CoreTool {
 			out := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
 				status := s.deriveTaskStatus(t)
-				end := lastAct[t.ExpID]
-				if live := s.engine.LastActivity(t.ID); live > end {
-					end = live
-				}
-				dur := int64(0)
+				end := max(lastAct[t.ExpID], s.engine.LastActivity(t.ID))
+				var dur int64
 				if status == "running" {
 					dur = time.Now().Unix() - t.CreatedAt
 				} else if end > t.CreatedAt {
@@ -205,13 +199,12 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				if parentRef := t.lifecycleSnapshot().ParentRef; parentRef != "" {
 					row["parent_ref"] = parentRef
 				}
-				llmState := t.llmStateSnapshot()
-				if llmState.ProfileID == nil {
+				if pid := t.llmStateSnapshot().ProfileID; pid == nil {
 					row["llm_profile"] = "(active profile)"
-				} else if n, ok := profName[*llmState.ProfileID]; ok {
+				} else if n, ok := profName[*pid]; ok {
 					row["llm_profile"] = n
 				} else {
-					row["llm_profile"] = fmt.Sprintf("#%d(deleted)", *llmState.ProfileID)
+					row["llm_profile"] = fmt.Sprintf("#%d(deleted)", *pid)
 				}
 				out = append(out, row)
 			}
@@ -219,8 +212,6 @@ func (s *Server) toolListTasks() actool.CoreTool {
 		})
 }
 
-// toolListLLMProfiles lists the available LLM profiles (name/model/active) so an
-// orchestration agent can pick one for spawn_task's llm_profile. Never leaks keys.
 func (s *Server) toolListLLMProfiles() actool.CoreTool {
 	return roTool("list_llm_profiles",
 		"List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a fast model for broad discovery, a stronger model for deep verification). Never includes API keys.",
@@ -232,9 +223,7 @@ func (s *Server) toolListLLMProfiles() actool.CoreTool {
 			}
 			out := make([]map[string]any, 0, len(profs))
 			for _, p := range profs {
-				out = append(out, map[string]any{
-					"id": p.ID, "name": p.Name, "model": p.Model, "format": p.Format, "is_active": p.IsDefault,
-				})
+				out = append(out, map[string]any{"id": p.ID, "name": p.Name, "model": p.Model, "format": p.Format, "is_active": p.IsDefault})
 			}
 			return jsonResult(map[string]any{"profiles": out})
 		})
@@ -247,14 +236,15 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"description":            strParam("task description (short title)"),
 			"goal":                   strParam("task goal (what to achieve)"),
 			"parent_ref":             strParam("optional: parent task id (for parent-child linking)"),
-			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)},
-			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
-			"timeout_seconds":        map[string]any{"type": "integer", "description": "optional: task-level timeout (seconds). When it fires, a graceful wrap-up runs and the task enters the timeout terminal state; empty or 0 = no time limit"},
-			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
-			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first planner round; default false (the standard plan-then-execute flow)."},
+			"source_task_ids":        arrParam("string", fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)),
+			"llm_profile_id":         intParam("optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"),
+			"timeout_seconds":        intParam("optional: task-level timeout (seconds). When it fires, a graceful wrap-up runs and the task enters the timeout terminal state; empty or 0 = no time limit"),
+			"plan_heartbeat_seconds": intParam("optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"),
+			"seed_first_intent":      boolParam("optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first planner round; default false (the standard plan-then-execute flow)."),
+			"reference_dirs":         arrParam("string", "optional: read-only local reference directory paths; when omitted, inherits from source_task_ids"),
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
+			var raw struct {
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
 				ParentRef            string          `json:"parent_ref"`
@@ -263,54 +253,59 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				TimeoutSeconds       int             `json:"timeout_seconds"`
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
+				ReferenceDirs        []string        `json:"reference_dirs"`
 			}
-			_ = json.Unmarshal(in, &a)
-			if strings.TrimSpace(a.Description) == "" {
-				a.Description = "Unnamed task"
+			_ = json.Unmarshal(in, &raw)
+			if strings.TrimSpace(raw.Description) == "" {
+				raw.Description = "Unnamed task"
 			}
-			if strings.TrimSpace(a.Goal) == "" {
+			if strings.TrimSpace(raw.Goal) == "" {
 				return actool.Errorf("goal is required"), nil
 			}
-			if a.TimeoutSeconds < 0 {
-				a.TimeoutSeconds = 0
-			}
-			// Read-only source-task inheritance: count cap + each id valid/deduped/existing, the same validation rules as HTTP task creation.
-			if len(a.SourceTaskIDs) > db.MaxTaskSourceCount {
+			if len(raw.SourceTaskIDs) > db.MaxTaskSourceCount {
 				return actool.Errorf(fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount)), nil
 			}
-			sourceIDs := make([]int64, 0, len(a.SourceTaskIDs))
-			seenSources := map[int64]bool{}
-			for _, raw := range a.SourceTaskIDs {
-				id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-				if err != nil || id <= 0 || seenSources[id] {
+			sourceIDs, seen := make([]int64, 0, len(raw.SourceTaskIDs)), map[int64]bool{}
+			var inheritedRefDirs []db.ReferenceDir
+			for _, rs := range raw.SourceTaskIDs {
+				id, err := strconv.ParseInt(strings.TrimSpace(rs), 10, 64)
+				if err != nil || id <= 0 || seen[id] {
 					return actool.Errorf("invalid or duplicate source task id"), nil
 				}
-				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+				srcTask, ok := s.m.Task(strconv.FormatInt(id, 10))
+				if !ok {
 					return actool.Errorf(fmt.Sprintf("source task #%d not found", id)), nil
 				}
-				seenSources[id] = true
-				sourceIDs = append(sourceIDs, id)
+				if len(inheritedRefDirs) == 0 && srcTask != nil {
+					inheritedRefDirs = srcTask.ReferenceDirsCopy()
+				}
+				seen[id], sourceIDs = true, append(sourceIDs, id)
 			}
-			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
-			var pin *int64
-			if id := parseProfileID(a.LLMProfileID); id > 0 {
+			var refDirs []db.ReferenceDir
+			if len(raw.ReferenceDirs) > 0 {
+				validated, verr := s.validateReferenceDirs(raw.ReferenceDirs, false)
+				if verr != nil {
+					return actool.Errorf(verr.Error()), nil
+				}
+				refDirs = validated
+			} else if len(inheritedRefDirs) > 0 {
+				refDirs = inheritedRefDirs
+			}
+			if err := goalGateCheckWithContext(raw.Description, raw.Goal, len(refDirs) > 0); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			var llmIDs []int64
+			if id := parseProfileID(raw.LLMProfileID); id > 0 {
 				if _, ok := s.loadProfileConfig(id); !ok {
 					return actool.Errorf(fmt.Sprintf("LLM profile #%d not found or not usable (no API key for the key-requiring formats)", id)), nil
 				}
-				pin = &id
-			} else if a.ParentRef != "" {
-				if pt, ok := s.m.Task(a.ParentRef); ok {
-					pin = pt.llmStateSnapshot().ProfileID
+				llmIDs = []int64{id}
+			} else if pt, ok := s.m.Task(raw.ParentRef); raw.ParentRef != "" && ok {
+				if pin := pt.llmStateSnapshot().ProfileID; pin != nil {
+					llmIDs = []int64{*pin}
 				}
 			}
-			var llmIDs []int64
-			if pin != nil {
-				llmIDs = []int64{*pin}
-			}
-			// Target gate: a child spawned from a gated scope is gated too, and keeps
-			// the block rules of the calling task. Read from the caller's scope, never
-			// from parent_ref (optional and written by the model). Pins and allow rules
-			// are never copied. Gate-off caller or no scope: created as before.
+			// Inherit target gate + block rules from caller's context scope (never from model-supplied parent_ref).
 			var gate *bool
 			var blockRules []db.TaskInterceptRuleInput
 			if scope, ok := intercept.TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
@@ -327,31 +322,22 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				}
 			}
 			slCfg := s.m.StopLossDefaults()
-			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
-				SourceTaskIDs:        sourceIDs,
-				LLMProfileIDs:        llmIDs,
-				TimeoutSeconds:       a.TimeoutSeconds,
-				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
-				InterceptRules:       blockRules,
-				TargetGate:           gate,
-				StopLoss:             &slCfg,
+			t, err := s.m.CreateTaskWithOptions(raw.Description, raw.Goal, db.TaskCreateOptions{
+				SourceTaskIDs: sourceIDs, LLMProfileIDs: llmIDs, TimeoutSeconds: max(raw.TimeoutSeconds, 0),
+				PlanHeartbeatSeconds: raw.PlanHeartbeatSeconds, InterceptRules: blockRules, TargetGate: gate, StopLoss: &slCfg,
+				ReferenceDirs: refDirs,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			if a.ParentRef != "" {
-				t.updateLifecycle(func(state *taskLifecycleState) {
-					state.ParentRef = a.ParentRef
-				})
+			if raw.ParentRef != "" {
+				t.updateLifecycle(func(st *taskLifecycleState) { st.ParentRef = raw.ParentRef })
 				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
-					_ = s.m.PG().SetParentRef(id, a.ParentRef)
+					_ = s.m.PG().SetParentRef(id, raw.ParentRef)
 				}
 			}
-			// Shared post-create flow: HTTP task creation (server.go createTask) reuses this same launchTask:
-			// seed + a visibly-in-background goal decomposition (round 0 / LLM steps / per-goal) + engine.Run.
-			// seed_first_intent defaults to false (the standard plan-then-execute flow); simple tasks may enable it to issue one work test directly.
-			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
-			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
+			s.launchTask(t, raw.Description+" "+raw.Goal, raw.SeedFirstIntent)
+			return actool.Text("task created: " + t.ID), nil
 		})
 }
 
@@ -375,90 +361,59 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 }
 
 func (s *Server) toolGetTaskGraph() actool.CoreTool {
-	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: asset counts / frontier / findings / coverage etc.), selecting the task via task_id.",
-		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
-		})
+	return s.delegateTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: goals / frontier / findings / facts / coverage etc.), selecting the task via task_id.",
+		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"), true, (*agent.ToolSet).GraphOverviewTool)
 }
-
 func (s *Server) toolListTaskFindings() actool.CoreTool {
-	return roTool("list_task_findings", "Read the confirmed vulnerabilities of the given task (with flags/PoCs; each carries id/task_id/intent_id/vulnclass/severity/summary/status), selecting the task via task_id.",
-		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)
-		})
+	return s.delegateTool("list_task_findings", "Read the confirmed vulnerabilities of the given task (with flags/PoCs; each carries id/task_id/intent_id/vulnclass/severity/summary/status), selecting the task via task_id.",
+		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"), true, (*agent.ToolSet).ListFindingsTool)
 }
-
 func (s *Server) toolAddHint() actool.CoreTool {
-	return wrTool("add_task_hint", "Inject a strategic hint into the given task (that task's planner will read it when generating intents next round).\n"+
+	return s.delegateTool("add_task_hint", "Inject a strategic hint into the given task (that task's planner will read it when generating intents next round).\n"+
 		"★Batch first: submit several hints at once in the hints array (returns an ids array, same length and order as hints, failed entries id=0); for a single hint, omit hints and pass the top-level text directly.",
 		objSchema(map[string]any{
-			"task_id":      strParam("task id"),
-			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints; each element has the same fields as the top level (text/asset_ids/traffic_refs).", "items": objSchema(map[string]any{"text": strParam("hint text"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()})},
-			"text":         strParam("[single] hint text"),
-			"traffic_refs": agent.HintTrafficSchema(),
-			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "anchored asset ids (optional, 0/1/many; asset ids within that task)"},
-		}, "task_id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).AddHintTool)
-		})
+			"task_id": strParam("task id"),
+			"hints":   map[string]any{"type": "array", "description": "[Prefer this] Array of hints; each element has the same fields as the top level (text/asset_ids/traffic_refs).", "items": objSchema(map[string]any{"text": strParam("hint text"), "asset_ids": arrParam("integer", ""), "traffic_refs": agent.HintTrafficSchema()})},
+			"text":    strParam("[single] hint text"), "traffic_refs": agent.HintTrafficSchema(),
+			"asset_ids": arrParam("integer", "anchored asset ids (optional, 0/1/many; asset ids within that task)"),
+		}, "task_id"), false, (*agent.ToolSet).AddHintTool)
 }
-
 func (s *Server) toolGetWorkerTrace() actool.CoreTool {
-	return roTool("get_task_worker_trace",
+	return s.delegateTool("get_task_worker_trace",
 		"View how one work (intent) in the given task ran: get_task_worker_trace(task_id, intent_id) shows step summaries; then pass step_ids=[...] to fetch the full content of those steps (at most 5 per call; passing more returns only the first 5).",
 		objSchema(map[string]any{
-			"task_id":   strParam("task id"),
-			"intent_id": map[string]any{"type": "integer", "description": "intent id (the work within that task)"},
-			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "optional: step ids to fetch full content for (at most 5 per call; passing more returns only the first 5, the rest are listed in omitted_step_ids)"},
-		}, "task_id", "intent_id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GetWorkerTraceTool)
-		})
+			"task_id": strParam("task id"), "intent_id": intParam("intent id (the work within that task)"),
+			"step_ids": arrParam("integer", "optional: step ids to fetch full content for (at most 5 per call; passing more returns only the first 5, the rest are listed in omitted_step_ids)"),
+		}, "task_id", "intent_id"), true, (*agent.ToolSet).GetWorkerTraceTool)
 }
-
 func (s *Server) toolListWorkerTraces() actool.CoreTool {
-	return roTool("list_task_worker_traces", "List which works (intents) have run in the given task + each one's step count, to find which works are worth reviewing (then use get_task_worker_trace).",
-		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListWorkerTracesTool)
-		})
-}
-
-func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
-	return roTool("search_task_worker_traces", "Search the execution traces of all works in the given task by keyword (returns matching step summaries + intent_id).",
-		objSchema(map[string]any{"task_id": strParam("task id"), "q": strParam("search keyword")}, "task_id", "q"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).SearchWorkerTracesTool)
-		})
-}
-
-func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
-	return roTool("get_task_node_detail",
-		"Read the full content of one exploration-graph node in the given task (finding/fact/intent/goal: summary + details/evidence/PoC). id is the exploration node id (e.g. as returned by report_finding, or the id in list_task_findings). Use it to fetch a vulnerability's full evidence before writing its report.",
+	return s.delegateTool("list_task_worker_traces", "List which works (intents) have run in the given task (intent_id, summary, state), to find which works are worth reviewing (then use get_task_worker_trace).",
 		objSchema(map[string]any{
 			"task_id": strParam("task id"),
-			"id":      map[string]any{"type": "integer", "description": "exploration-graph node id (not an asset id)"},
-		}, "task_id", "id"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).NodeDetailTool)
-		})
+			"q":       strParam("optional keyword filter over intent summaries"),
+			"limit":   intParam("optional max number of intents to return"),
+		}, "task_id"), true, (*agent.ToolSet).ListWorkerTracesTool)
+}
+func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
+	return s.delegateTool("search_task_worker_traces", "Search the execution traces of all works in the given task by keyword (returns matching step summaries + intent_id).",
+		objSchema(map[string]any{"task_id": strParam("task id"), "q": strParam("search keyword")}, "task_id", "q"), true, (*agent.ToolSet).SearchWorkerTracesTool)
+}
+func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
+	return s.delegateTool("get_task_node_detail",
+		"Read the full content of one exploration-graph node in the given task (finding/fact/intent/goal: summary + details/evidence/PoC). id is the exploration node id (e.g. as returned by report_finding, or the id in list_task_findings). Use it to fetch a vulnerability's full evidence before writing its report.",
+		objSchema(map[string]any{"task_id": strParam("task id"), "id": intParam("exploration-graph node id (not an asset id)")}, "task_id", "id"),
+		true, (*agent.ToolSet).NodeDetailTool)
 }
 
-// toolUpdateFindingReport writes/overwrites a finding's detailed Markdown report.
-// finding_id is the id report_finding returned ("finding recorded: <id>", the
-// finding node id). The write (SetFindingReportByNodeID) is keyed by node_id and
-// task-agnostic, so this host tool needs no task_id / exploration store.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
 		"Write/update the [detailed report] of a registered vulnerability (full Markdown text, replaces the old content wholesale). Pass as finding_id the id report_finding returned (the number in \"finding recorded: <id>\"). A report should cover: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, and fix recommendations.",
 		objSchema(map[string]any{
-			"finding_id":       map[string]any{"type": "integer", "description": "target vulnerability id (the id returned by report_finding)"},
+			"finding_id":       intParam("target vulnerability id (the id returned by report_finding)"),
 			"report":           strParam("full report text, Markdown format"),
-			"evidence_version": map[string]any{"type": "integer", "description": "evidence version returned by get_finding_traffic; prevents the report from overwriting newer evidence changes"},
-			"poe_level":        map[string]any{"type": "integer", "description": "proof-of-exploitation level 0-4: 1 error/timing/response variation, 2 structural manipulation, 3 actual data extracted, 4 critical impact. L3 is the minimum for verified. Omit or 0 when not proven."},
-			"evidence_quotes":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "exact lines copied from a bound proof/verification response body (get_finding_traffic). Never from memory; the server checks each one verbatim after whitespace normalization."},
+			"evidence_version": intParam("evidence version returned by get_finding_traffic; prevents the report from overwriting newer evidence changes"),
+			"poe_level":        intParam("proof-of-exploitation level 0-4: 1 error/timing/response variation, 2 structural manipulation, 3 actual data extracted, 4 critical impact. L3 is the minimum for verified. Omit or 0 when not proven."),
+			"evidence_quotes":  arrParam("string", "exact lines copied from a bound proof/verification response body (get_finding_traffic). Never from memory; the server checks each one verbatim after whitespace normalization."),
 		}, "finding_id", "report"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -469,7 +424,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				EvidenceQuotes  []string        `json:"evidence_quotes"`
 			}
 			_ = json.Unmarshal(in, &a)
-			nodeID := parseProfileID(a.FindingID) // reuses the "number or numeric string" parser
+			nodeID := parseProfileID(a.FindingID)
 			if nodeID <= 0 {
 				return actool.Errorf("invalid finding_id"), nil
 			}
@@ -488,46 +443,39 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+			cleanReport, redStats := redactFindingReport(a.Report)
+			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, cleanReport, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
 				return notFound, nil
 			}
-			existing, _ := s.m.pg.GetFinding(findingID)
-			// The report is saved above; verification only decides the status. A
-			// downgrade is recorded and reported, never used to drop the report.
 			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
-			if existing != nil && existing.VerificationStatus == db.VerificationVerified && status != db.VerificationVerified {
-				status = db.VerificationVerified
-				if existing.PoELevel > poe {
-					poe = existing.PoELevel
-				}
-				if strings.TrimSpace(existing.VerificationNote) != "" {
-					note = existing.VerificationNote
-				}
-			}
-			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
+			effectiveStatus, err := s.m.pg.RecordReportVerification(ctx, findingID, status, poe, note)
+			if err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
-			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(a.Report), status)
+			status = effectiveStatus
+			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(cleanReport), status)
 			if status == db.VerificationVerified {
 				msg += fmt.Sprintf(" (POE L%d)", poe)
 			} else {
 				msg += " - " + note + "\nwarning: the report is saved but the finding is not verified. To reach verified, declare poe_level 3 or 4 and pass exact quotes copied from a bound proof/verification response body."
 			}
+			if redStats.Total > 0 {
+				msg += fmt.Sprintf("\nevidence_hygiene: automatically redacted %d item(s) (%d credential, %d pii)", redStats.Total, redStats.Credentials, redStats.PII)
+			}
 			return actool.Text(msg), nil
 		})
 }
 
-// deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
 func (s *Server) deriveTaskStatus(t *Task) string {
-	lifecycle := t.lifecycleSnapshot()
+	lc := t.lifecycleSnapshot()
 	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+	case isTerminalStatus(lc.Status):
+		return lc.Status
+	case lc.Paused || s.engine.IsPaused(t.ID):
 		return "paused"
 	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
 		return "running"
@@ -535,70 +483,123 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	return "created"
 }
 
-// orchestrationToolSeeds seeds the cross-task tools into the tools table so they
-// are bindable per-agent (default: bound to nobody — opt-in for orchestration
-// agents). First-insert only, like the traffic seeds.
-func (s *Server) seedOrchestrationTools() {
-	// task-op + platform tools default-bind to the built-in Auto agent (it exists to
-	// operate the platform). SeedTool takes effect on first insert; rows already seeded in old DBs get the binding backfilled by seedAutoDefaultBindings.
-	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range s.orchestrationTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		bindings := autoAgents
-		if t.Name() == "bind_finding_traffic" {
-			bindings = json.RawMessage(`["reporter"]`)
-		}
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
-	}
-	for _, t := range s.platformTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		bindings := autoAgents
-		if t.Name() == "mcp_status" {
-			// health visibility is for the executors too, not just the platform agent
-			bindings = json.RawMessage(`["auto","worker","pentest"]`)
-		}
-		if t.Name() == "ask_operator" {
-			// operator input requests are an executor concern (captcha/OTP walls)
-			bindings = json.RawMessage(`["worker","pentest"]`)
-		}
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
-	}
-	s.refreshBuiltinToolSchemas()
-	s.seedAutoDefaultBindings()
-	s.seedPlannerDefaultBindings()
-	s.seedPlannerListAssetsBinding()
-	s.seedCompanyScopeRebind()
-	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
-	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
-	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
-	s.healListTaskCredentialsSchema()
-	s.seedAutoReportFindingBinding()
-	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
-	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, ask via add_intent whether to register a goal" (one-time)
-	s.reseedPlannerPrompt()           // planner prompt: rewrites the "zero intents" justification rules + adds quantitative acceptance checks (one-time)
-	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
-	s.seedReporterAgent()                         // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
-	s.reseedSystemPromptsForAuthorizedFraming()   // refreshes unmodified system-default prompts to clearer authorized-assessment wording (one-time, preserves custom edits)
-	s.upgradeReporterTriggerMessage()             // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
-	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
-	s.seedFindingWorkflowTools()
-	s.seedFindingVerificationSchema() // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
-	s.seedFindingEvidenceSchema()     // optional counterevidence / confidence_rationale on report_finding, added once per DB
-	s.seedFactInputSchema()           // restore record_fact single/batch contracts
-	s.seedFactSourceSchema()          // source enum on record_fact, added once per DB
-	s.refreshRecordFactContract()     // record_fact publishes the facts-only contract (one-time)
-	s.seedTaskScopeDescription()      // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
-	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
-	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
-	// pentest at fresh initialization (no old DBs exist in this project, so no migration).
+var orchestrationToolDefaultAgents = map[string]string{
+	"bind_finding_traffic": `["reporter"]`,
+	"mcp_status":           `["auto","worker","pentest"]`,
+	"ask_operator":         `["worker"]`,
 }
 
-// seedFactSourceSchema adds the source property (closed enum) to the record_fact
-// schema of existing databases (SeedTool is first-insert only, and ToolResolve
-// serves the stored schema, so without this the model would never see the enum).
-// Idempotent: the property is added only when the stored schema lacks it, and user
-// edits are preserved.
+func (s *Server) seedOrchestrationTools() {
+	autoAgents, _ := json.Marshal([]string{"auto"})
+	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings := autoAgents
+		if b, ok := orchestrationToolDefaultAgents[t.Name()]; ok {
+			bindings = json.RawMessage(b)
+		}
+		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+	}
+	for _, t := range s.trafficSuiteTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings, _ := json.Marshal(trafficToolDefaultAgents(t.Name()))
+		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+	}
+	for _, fn := range []func(){
+		s.refreshBuiltinToolSchemas, s.seedAutoDefaultBindings, s.seedPlannerDefaultBindings,
+		s.seedPlannerListAssetsBinding, s.seedCompanyScopeRebind, s.seedWorkerReadToolsUnbind,
+		s.seedWorkerReadbackRebind, s.seedTaskCredentialBindings, s.seedPentestBindingsV2, s.seedPlannerCredentialsAndWorkerReadToolsV2, s.healListTaskCredentialsSchema,
+		s.unbindAutoReportFinding, s.unbindGoalMetDefault, s.reseedGoalsPrompt,
+		s.reseedMainAgentPrompt, s.reseedPlannerPrompt, s.reseedWorkerPrompt, s.seedReporterAgent,
+		s.reseedSystemPromptsForAuthorizedFraming, s.upgradeReporterTriggerMessage, s.upgradeReporterPromptHygieneV1,
+		s.seedFindingTrafficTools, s.seedFindingWorkflowTools, s.seedFindingVerificationSchema,
+		s.seedFindingEvidenceSchema, s.seedFactInputSchema, s.seedFactSourceSchema,
+		s.refreshRecordFactContract, s.seedTaskScopeDescription,
+	} {
+		fn()
+	}
+}
+
+func (s *Server) runOnceFlag(flag string, fn func() error) {
+	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" && fn() == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
+	}
+}
+func (s *Server) runOnceAlways(flag string, fn func()) {
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	fn()
+}
+func (s *Server) bindToolOnce(flag, agentKey string, tools []string, logLabel string) {
+	s.runOnceFlag(flag, func() error {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, tools); err != nil {
+			log.Printf("[%s] %s: %v", agentKey, logLabel, err)
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Server) reseedPromptOnce(flag, key, note string) {
+	s.runOnceAlways(flag, func() {
+		a, err := s.m.pg.GetAgentByKey(key)
+		tmpl := agent.BuiltinPromptSeeds()[key]
+		if err != nil || a == nil || tmpl == "" {
+			return
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			return
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] failed to refresh %s prompt to the new default: %v", key, err)
+			return
+		}
+		log.Printf("[prompts] %s prompt: appended a new default version (%s, one-time)", key, note)
+	})
+}
+
+func (s *Server) refreshSystemPrompts(tag string, targets [][2]string) {
+	for _, tgt := range targets {
+		key, tmpl := tgt[0], tgt[1]
+		if tmpl == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		if by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID); err != nil || by != "system" {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] failed to refresh %s prompt (%s): %v", key, tag, err)
+			continue
+		}
+		log.Printf("[prompts] %s prompt: refreshed built-in default (%s, one-time)", key, tag)
+	}
+}
+
+func (s *Server) refreshBuiltinToolOnce(flag, key, label string) {
+	s.runOnceAlways(flag, func() {
+		for _, ts := range agent.BuiltinToolSeeds() {
+			if ts.Key != key {
+				continue
+			}
+			schema, _ := json.Marshal(ts.Schema)
+			if updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, ts.Desc, ts.Desc, schema); err != nil {
+				log.Printf("[tools] %s %s schema refresh failed: %v", key, label, err)
+			} else if updated {
+				log.Printf("[tools] %s: refreshed unmodified schema with %s field (one-time)", key, label)
+			}
+			return
+		}
+	})
+}
+
 func (s *Server) seedFactSourceSchema() {
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != "record_fact" {
@@ -609,32 +610,15 @@ func (s *Server) seedFactSourceSchema() {
 			log.Printf("[facts] record_fact schema: %v", err)
 			return
 		}
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &obj); err != nil {
+		var obj, props, facts, items, itemProps map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil || json.Unmarshal(obj["properties"], &props) != nil ||
+			json.Unmarshal(props["facts"], &facts) != nil || json.Unmarshal(facts["items"], &items) != nil ||
+			json.Unmarshal(items["properties"], &itemProps) != nil || len(itemProps["source"]) == 0 {
 			return
 		}
-		var properties map[string]json.RawMessage
-		if err := json.Unmarshal(obj["properties"], &properties); err != nil {
-			return
-		}
-		// The source enum lives on the facts[] items (facts-only contract); the
-		// top level has no fact fields any more.
-		var facts map[string]json.RawMessage
-		var items map[string]json.RawMessage
-		var itemProps map[string]json.RawMessage
-		if err := json.Unmarshal(properties["facts"], &facts); err != nil {
-			return
-		}
-		if err := json.Unmarshal(facts["items"], &items); err != nil {
-			return
-		}
-		if err := json.Unmarshal(items["properties"], &itemProps); err != nil || len(itemProps["source"]) == 0 {
-			return
-		}
-		_, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties','facts','items','properties','source'],$1::jsonb,true),updated_at=now()
+		if _, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties','facts','items','properties','source'],$1::jsonb,true),updated_at=now()
 WHERE key='record_fact' AND system AND (schema->'properties'->'facts'->'items') ? 'properties'
-  AND NOT(COALESCE(schema->'properties'->'facts'->'items'->'properties','{}'::jsonb) ? 'source')`, string(itemProps["source"]))
-		if err != nil {
+  AND NOT(COALESCE(schema->'properties'->'facts'->'items'->'properties','{}'::jsonb) ? 'source')`, string(itemProps["source"])); err != nil {
 			log.Printf("[facts] upgrade record_fact.source: %v", err)
 		} else {
 			s.m.pg.InvalidateToolCache()
@@ -643,28 +627,19 @@ WHERE key='record_fact' AND system AND (schema->'properties'->'facts'->'items') 
 	}
 }
 
-// oldTaskScopeDescription is the add_task_scope description as seeded up to commit
-// 0dc8bdf, which called task_scope the task's authorization boundary. Kept verbatim:
-// seedTaskScopeDescription replaces only a row that still holds exactly this text.
 const oldTaskScopeDescription = "Add test scope to [this task] — this is the task's authorization boundary, and also the denominator of asset test coverage.\n" +
 	"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n" +
 	"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n" +
 	"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n" +
 	"Always give reason explaining the basis (auditable). Use the entries array for multiple entries."
 
-// seedTaskScopeDescription brings the add_task_scope description of existing
-// databases to the code text (SeedTool is first-insert only, and ToolResolve serves
-// the stored description, so without this the model would keep reading
-// "authorization boundary"). Idempotent: only a system row still holding the old
-// seeded text is replaced; an absent row or an operator-edited text is left alone.
 func (s *Server) seedTaskScopeDescription() {
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != "add_task_scope" {
 			continue
 		}
-		_, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now()
-WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskScopeDescription)
-		if err != nil {
+		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key='add_task_scope' AND system AND description=$2`,
+			seed.Desc, oldTaskScopeDescription); err != nil {
 			log.Printf("[tools] upgrade add_task_scope description: %v", err)
 		} else {
 			s.m.pg.InvalidateToolCache()
@@ -673,339 +648,75 @@ WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskSco
 	}
 }
 
-// refreshBuiltinToolSchemas propagates code schema/description changes on the
-// orchestration + platform tools into already-seeded rows ONCE per version flag —
-// SeedTool is first-insert-only, so a new param (e.g. spawn_task's llm_profile) never
-// reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
-// Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	tools := append(s.orchestrationTools(), s.platformTools()...)
-	for _, t := range tools {
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
-			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
+	s.runOnceAlways("tool_schema_refresh_v7_list_facts_paging", func() {
+		for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
+			schema, _ := json.Marshal(t.InputSchema())
+			if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
+				log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
+			}
 		}
-	}
-	// Also refresh some built-in agent tools to the code defaults:
-	//   - goal_met: the description seeded in old DBs carries the misleading "end this planning round", making the planner treat it as
-	//     a way to "end an empty round" and wrongly declare the whole task done right after start.
-	//   - insert_assets: new related param (marks whether the asset relates to the current task and decides whether it counts toward coverage),
-	//     SeedTool is first-insert-only, so schemas already seeded in old DBs would otherwise miss this new param.
-	//   - list_facts: now paginated with new limit/before/q params; the empty schema already seeded in old DBs would otherwise
-	//     show "no parameters" on the tools page, and the model would never see those param descriptions.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
-	for _, sd := range agent.BuiltinToolSeeds() {
-		if !refreshBuiltin[sd.Key] {
-			continue
+		for _, sd := range agent.BuiltinToolSeeds() {
+			if sd.Key == "goal_met" || sd.Key == "insert_assets" || sd.Key == "list_facts" {
+				schema, _ := json.Marshal(sd.Schema)
+				if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
+					log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
+				}
+			}
 		}
-		schema, _ := json.Marshal(sd.Schema)
-		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
-			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
-		}
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+		log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+	})
 }
 
-// unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
-// a settings flag), so existing DBs match the new default of NO agent. goal_met bypasses
-// per-goal prove_goal to declare the whole task done — powerful/risky and redundant with
-// the prove_goal→auto-complete path — so it ships unbound; users can re-bind it per agent
-// in the UI. A user's own binding to another agent is untouched (we only strip planner).
 func (s *Server) unbindGoalMetDefault() {
-	const flag = "goal_met_unbind_default_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.RemoveAgentFromTool("planner", "goal_met"); err != nil {
-		log.Printf("[tools] failed to unbind goal_met from planner: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	s.runOnceFlag("goal_met_unbind_default_v1", func() error {
+		if err := s.m.pg.RemoveAgentFromTool("planner", "goal_met"); err != nil {
+			log.Printf("[tools] failed to unbind goal_met from planner: %v", err)
+			return err
+		}
+		return nil
+	})
 }
-
-// reseedGoalsPrompt refreshes the goals decomposer's prompt to [the current code default] — the default body gained the step
-// "extract operation constraints (set_constraints) before decomposing goals", and SeedPromptIfEmpty is first-insert-only, so old DBs
-// with an existing version 1 never got it. Here we use version management to [append a new version] and switch to it (ResetPromptToDefault),
-// old versions stay in history, and users who customized can recover from the version record. settings flag guard → done only once;
-// bump this flag whenever the default changes again. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default).
 func (s *Server) reseedGoalsPrompt() {
-	const flag = "goals_prompt_constraint_step_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("goals")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["goals"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh goals prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] goals prompt: appended a new default version (adds the extract-constraints step, one-time)")
+	s.reseedPromptOnce("goals_prompt_constraint_step_v1", "goals", "adds the extract-constraints step")
 }
-
-// reseedMainAgentPrompt refreshes the mainagent prompt to [the current code default] — the default body gained the guidance "after all goals are
-// met, when injecting an intent directly via add_intent, ask the human whether to register it as a formal goal", and SeedPromptIfEmpty is first-insert
-// only, so versions already in old DBs never got it. Version management [appends a new version] and switches to it (ResetPromptToDefault); old versions stay
-// in history, and users who customized can recover from the version record. settings flag guard → done only once. Fresh DBs need nothing
-// (SeedPromptIfEmpty already seeds the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_goalless_intent_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("mainagent")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh mainagent prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] mainagent prompt: appended a new default version (adds the ask-about-registering-a-goal-after-met step, one-time)")
+	s.reseedPromptOnce("mainagent_prompt_goalless_intent_v1", "mainagent", "adds the ask-about-registering-a-goal-after-met step")
 }
-
-// reseedPlannerPrompt refreshes the planner prompt to [the current code default] — the default body was slimmed down and "restraint" demoted to
-// dedup-only, adding "depth over coverage" and the "hard floor: with unmet goals and no running intents, output is mandatory", and bounding the re-check of negative conclusions.
-// Bump the flag below (currently v2) whenever the default changes materially so existing old DBs refresh once more. SeedPromptIfEmpty is first-insert-only; versions already in old DBs never got it, so version management
-// [appends a new version] and switches to it (ResetPromptToDefault); old versions stay in history, and users who customized can recover from the version record.
-// settings flag guard → done only once. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default). Structurally identical to
-// reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("planner")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["planner"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh planner prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] planner prompt: appended a new default version (slimmed rework + restraint demoted to dedup + depth-first + bounded negative re-checks, one-time)")
+	s.reseedPromptOnce("planner_prompt_compact_realistic_v2", "planner", "slimmed rework + restraint demoted to dedup + depth-first + bounded negative re-checks")
 }
-
-// reseedWorkerPrompt refreshes the worker prompt to [the current code default] — the record_fact section of the default body dropped the whole "for negative conclusions,
-// write observations + tentative readings" sentence and decoupled confidence (observed/inferred) from "whether this intent's options are exhausted" (these easily mislead the planner),
-// and tightened per-item facts arrays to the rare exception of "fully independent of each other, impossible to merge". Bumped the flag to v3 so existing old DBs refresh once more.
-// SeedPromptIfEmpty is first-insert-only; versions already in old DBs never got it, so version management [appends a new version] and switches to it; old versions stay in history and can be recovered.
-// settings flag guard → done only once. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("worker")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["worker"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh worker prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] worker prompt: appended a new default version (context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-time)")
+	s.reseedPromptOnce("worker_prompt_compact_v4", "worker", "context-lookup section narrowed to list_assets/list_findings")
 }
 
-// reseedSystemPromptsForAuthorizedFraming refreshes built-in system prompts
-// (goals, planner, mainagent, worker, pentest, reporter) to the current code
-// default once per database, ONLY when the active prompt version still has
-// updated_by == "system" (never overwriting user-customized prompts). Old
-// versions remain recoverable in agent_prompts history.
 func (s *Server) reseedSystemPromptsForAuthorizedFraming() {
-	const flag = "prompts_authorized_framing_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-	seeds := agent.BuiltinPromptSeeds()
-	targets := []struct {
-		key  string
-		tmpl string
-	}{
-		{"goals", seeds["goals"]},
-		{"planner", seeds["planner"]},
-		{"mainagent", seeds["mainagent"]},
-		{"worker", seeds["worker"]},
-		{"pentest", seeds["pentest"]},
-		{"reporter", agent.ReporterDefaultPrompt},
-	}
-	for _, tgt := range targets {
-		if tgt.tmpl == "" {
-			continue
-		}
-		a, err := s.m.pg.GetAgentByKey(tgt.key)
-		if err != nil || a == nil {
-			continue
-		}
-		by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
-		if err != nil || by != "system" {
-			continue // preserve operator-edited prompts
-		}
-		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
-			continue
-		}
-		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
-			log.Printf("[prompts] failed to refresh %s prompt to authorized framing default: %v", tgt.key, err)
-			continue
-		}
-		log.Printf("[prompts] %s prompt: appended refreshed built-in default (authorized framing, one-time)", tgt.key)
-	}
+	s.runOnceAlways("prompts_authorized_framing_v1", func() {
+		seeds := agent.BuiltinPromptSeeds()
+		s.refreshSystemPrompts("authorized framing", [][2]string{
+			{"goals", seeds["goals"]}, {"planner", seeds["planner"]}, {"mainagent", seeds["mainagent"]},
+			{"worker", seeds["worker"]}, {"pentest", seeds["pentest"]}, {"reporter", agent.ReporterDefaultPrompt},
+		})
+	})
 }
 
-// reseedSystemPromptsAndToolsHygiene runs once per database AFTER seedFindingRetester
-// to refresh remaining unmodified system-default prompts (mainagent, auto, retester)
-// and unmodified system tool descriptions (add_intent, set_goals, set_constraints,
-// list_llm_profiles) while strictly preserving any operator customization.
 func (s *Server) reseedSystemPromptsAndToolsHygiene() {
-	const flag = "prompts_tools_hygiene_v2"
-	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
-		s.applyPromptsToolsHygieneV2()
-		_ = s.m.pg.SetSetting(flag, "true")
-	}
-	const modeFlag = "add_intent_mode_schema_v1"
-	if v, _, _ := s.m.pg.GetSetting(modeFlag); v != "true" {
-		for _, ts := range agent.BuiltinToolSeeds() {
-			if ts.Key != "add_intent" {
-				continue
-			}
-			schema, _ := json.Marshal(ts.Schema)
-			updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, ts.Desc, ts.Desc, schema)
-			if err != nil {
-				log.Printf("[tools] add_intent mode schema refresh failed: %v", err)
-			} else if updated {
-				log.Printf("[tools] add_intent: refreshed unmodified schema with mode field (one-time)")
-			}
-			break
-		}
-		_ = s.m.pg.SetSetting(modeFlag, "true")
-	}
-	const kbRefsFlag = "add_intent_kb_refs_schema_v1"
-	if v, _, _ := s.m.pg.GetSetting(kbRefsFlag); v != "true" {
-		for _, ts := range agent.BuiltinToolSeeds() {
-			if ts.Key != "add_intent" {
-				continue
-			}
-			schema, _ := json.Marshal(ts.Schema)
-			updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, ts.Desc, ts.Desc, schema)
-			if err != nil {
-				log.Printf("[tools] add_intent kb_refs schema refresh failed: %v", err)
-			} else if updated {
-				log.Printf("[tools] add_intent: refreshed unmodified schema with kb_refs field (one-time)")
-			}
-			break
-		}
-		_ = s.m.pg.SetSetting(kbRefsFlag, "true")
-	}
-	const kbAdoptionFlag = "kb_prompt_adoption_v1"
-	if v, _, _ := s.m.pg.GetSetting(kbAdoptionFlag); v != "true" {
+	s.runOnceAlways("prompts_tools_hygiene_v2", s.applyPromptsToolsHygieneV2)
+	s.refreshBuiltinToolOnce("add_intent_mode_schema_v1", "add_intent", "mode")
+	s.refreshBuiltinToolOnce("add_intent_kb_refs_schema_v1", "add_intent", "kb_refs")
+	s.runOnceAlways("kb_prompt_adoption_v1", func() {
 		seeds := agent.BuiltinPromptSeeds()
-		for _, tgt := range []struct {
-			key  string
-			tmpl string
-		}{
-			{"pentest", seeds["pentest"]},
-			{db.FindingRetestAgentKey, agent.RetesterDefaultPrompt},
-		} {
-			if tgt.tmpl == "" {
-				continue
-			}
-			a, err := s.m.pg.GetAgentByKey(tgt.key)
-			if err != nil || a == nil {
-				continue
-			}
-			by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
-			if err != nil || by != "system" {
-				continue
-			}
-			if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
-				continue
-			}
-			if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
-				log.Printf("[prompts] failed to refresh %s prompt (kb adoption v1): %v", tgt.key, err)
-				continue
-			}
-			log.Printf("[prompts] %s prompt: refreshed built-in default (kb adoption v1, one-time)", tgt.key)
-		}
-		_ = s.m.pg.SetSetting(kbAdoptionFlag, "true")
-	}
+		s.refreshSystemPrompts("kb adoption v1", [][2]string{{"pentest", seeds["pentest"]}, {db.FindingRetestAgentKey, agent.RetesterDefaultPrompt}})
+	})
+	s.runOnceAlways("pentest_planner_prompt_alignment_v1", func() {
+		seeds := agent.BuiltinPromptSeeds()
+		s.refreshSystemPrompts("pentest/planner alignment v1", [][2]string{{"pentest", seeds["pentest"]}, {"planner", seeds["planner"]}})
+	})
 }
 
 func (s *Server) applyPromptsToolsHygieneV2() {
-
 	seeds := agent.BuiltinPromptSeeds()
-	promptTargets := []struct {
-		key  string
-		tmpl string
-	}{
-		{"mainagent", seeds["mainagent"]},
-		{"auto", seeds["auto"]},
-		{db.FindingRetestAgentKey, agent.RetesterDefaultPrompt},
-	}
-	for _, tgt := range promptTargets {
-		if tgt.tmpl == "" {
-			continue
-		}
-		a, err := s.m.pg.GetAgentByKey(tgt.key)
-		if err != nil || a == nil {
-			continue
-		}
-		by, err := s.m.pg.CurrentPromptUpdatedBy(a.ID)
-		if err != nil || by != "system" {
-			continue
-		}
-		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tgt.tmpl {
-			continue
-		}
-		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tgt.tmpl); err != nil {
-			log.Printf("[prompts] failed to refresh %s prompt (hygiene v2): %v", tgt.key, err)
-			continue
-		}
-		log.Printf("[prompts] %s prompt: appended refreshed built-in default (hygiene v2, one-time)", tgt.key)
-	}
-
+	s.refreshSystemPrompts("hygiene v2", [][2]string{{"mainagent", seeds["mainagent"]}, {"auto", seeds["auto"]}, {db.FindingRetestAgentKey, agent.RetesterDefaultPrompt}})
 	toolOldDesc := map[string]string{
 		"add_intent": "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n" +
 			"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
@@ -1018,256 +729,189 @@ func (s *Server) applyPromptsToolsHygieneV2() {
 			"Register only constraints [explicitly stated] in the task goal/description — don't invent any; when unsure about the type, use deny (more conservative).",
 		"list_llm_profiles": "List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a cheap model for recon, a strong model for exploitation). Never includes API keys.",
 	}
+	refresh := func(key, oldDesc, newDesc string, schemaObj any) {
+		schema, _ := json.Marshal(schemaObj)
+		if updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(key, oldDesc, newDesc, schema); err != nil {
+			log.Printf("[tools] hygiene v2 refresh %s failed: %v", key, err)
+		} else if updated {
+			log.Printf("[tools] %s: refreshed unmodified built-in description/schema (hygiene v2, one-time)", key)
+		}
+	}
 	for _, ts := range agent.BuiltinToolSeeds() {
-		oldDesc, ok := toolOldDesc[ts.Key]
-		if !ok {
-			continue
-		}
-		schema, _ := json.Marshal(ts.Schema)
-		updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(ts.Key, oldDesc, ts.Desc, schema)
-		if err != nil {
-			log.Printf("[tools] hygiene v2 refresh %s failed: %v", ts.Key, err)
-			continue
-		}
-		if updated {
-			log.Printf("[tools] %s: refreshed unmodified built-in description/schema (hygiene v2, one-time)", ts.Key)
+		if oldDesc, ok := toolOldDesc[ts.Key]; ok {
+			refresh(ts.Key, oldDesc, ts.Desc, ts.Schema)
 		}
 	}
 	if oldDesc, ok := toolOldDesc["list_llm_profiles"]; ok {
 		tl := s.toolListLLMProfiles()
-		schema, _ := json.Marshal(tl.InputSchema())
-		updated, err := s.m.pg.RefreshToolDefaultsIfUnchanged(tl.Name(), oldDesc, tl.Description(), schema)
-		if err != nil {
-			log.Printf("[tools] hygiene v2 refresh list_llm_profiles failed: %v", err)
-		} else if updated {
-			log.Printf("[tools] list_llm_profiles: refreshed unmodified built-in description/schema (hygiene v2, one-time)")
-		}
+		refresh(tl.Name(), oldDesc, tl.Description(), tl.InputSchema())
 	}
 }
 
-// reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
-// That tool is read-only and "does not depend on the capture switch": manually bound evidence is readable whether auto-binding is on or off. If this said
-// "read only when auto-binding is enabled", with the default-off config the reporter would not pass evidence_version,
-// SetFindingReportVersionByNodeID would then write -1 with legacy semantics, and the vulnerability details and Markdown export
-// would be stuck on "evidence changed, report needs updating" forever, with no UI entry able to clear it.
 const reporterToolCallMessage = "A vulnerability was just registered via report_finding. Read finding_id (the standalone vulnerability record ID) and finding_node_id (the exploration node ID) from the returned JSON, " +
 	"then read the current evidence list and its version with get_finding_traffic(finding_id) first (an empty list is normal — write the report as usual); " +
 	"if your run instructions enable auto-binding, verify and associate this vulnerability's traffic before reading. Use finding_node_id for node details." +
 	"Finally call update_finding_report(finding_id=finding_node_id, report, evidence_version=the version actually read) to save; " +
 	"evidence_version must be passed, or the report will be permanently marked as needing an update. Do not mix up the two kinds of id."
 
-// Legacy trigger message (0.3.8 and earlier). Only records still matching it verbatim are migrated/overwritten; user-modified ones stay as-is.
 const reporterToolCallMessageV1 = "A vulnerability was just registered via report_finding. Take finding_id out of the trigger context" +
 	" (the number in the tool's returned \"finding recorded: <id>\") and the task id, write that vulnerability's detailed report per your duties," +
 	" and finally call update_finding_report(finding_id, report) to save it."
 
-// upgradeReporterTriggerMessage refreshes reporter trigger messages that still carry the default copy in old DBs to the new version.
-// seedReporterAgent is guarded by reporter_agent_seed_v1 and only writes the trigger when creating the agent, so
-// upgraded DBs never got the new copy — seedFindingTrafficTools backfilled the tool schema with
-// evidence_version, but nothing told the reporter to use it. One-time, and it only overwrites unmodified copy.
 func (s *Server) upgradeReporterTriggerMessage() {
-	const flag = "reporter_trigger_evidence_version_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt once
-	triggers, err := s.m.pg.ListTriggersFor("reporter")
-	if err != nil {
-		log.Printf("[reporter] failed to read triggers: %v", err)
-		return
-	}
-	for _, t := range triggers {
-		if !t.OnToolCall || t.ToolCallMessage != reporterToolCallMessageV1 {
-			continue // user-modified or not a finding trigger — leave it alone.
-		}
-		t.ToolCallMessage = reporterToolCallMessage
-		if err := s.m.pg.UpdateTrigger(t); err != nil {
-			log.Printf("[reporter] failed to upgrade trigger message: %v", err)
+	s.runOnceAlways("reporter_trigger_evidence_version_v1", func() {
+		triggers, err := s.m.pg.ListTriggersFor("reporter")
+		if err != nil {
+			log.Printf("[reporter] failed to read triggers: %v", err)
 			return
 		}
-		log.Printf("[reporter] trigger message upgraded to read and return evidence_version")
-	}
+		for _, t := range triggers {
+			if !t.OnToolCall || t.ToolCallMessage != reporterToolCallMessageV1 {
+				continue
+			}
+			t.ToolCallMessage = reporterToolCallMessage
+			if err := s.m.pg.UpdateTrigger(t); err != nil {
+				log.Printf("[reporter] failed to upgrade trigger message: %v", err)
+				return
+			}
+			log.Printf("[reporter] trigger message upgraded to read and return evidence_version")
+		}
+	})
 }
 
-// seedReporterAgent presets a "report writer" custom agent (builtin=false, editable/deletable in the UI):
-// it binds update_finding_report + the task-query tools and carries a trigger that fires "whenever report_finding is called"
-// — every registered vulnerability wakes it to write the detailed report. One-time (settings flag guard): once the user deletes it, it is never recreated.
-// Dependency: the orchestration tools were seeded via SeedTool just above this function, so the binding can attach.
+func (s *Server) upgradeReporterPromptHygieneV1() {
+	s.runOnceAlways("reporter_prompt_hygiene_v1", func() {
+		a, err := s.m.pg.GetAgentByKey("reporter")
+		if err != nil || a == nil {
+			return
+		}
+		cur, err := s.m.pg.CurrentPrompt(a.ID)
+		if err != nil {
+			return
+		}
+		if strings.TrimSpace(cur) != "" && cur != agent.ReporterLegacyDefaultPromptV1 {
+			return
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, agent.ReporterDefaultPrompt); err != nil {
+			log.Printf("[prompts] failed to upgrade reporter prompt for evidence hygiene: %v", err)
+			return
+		}
+		log.Printf("[prompts] reporter prompt: upgraded unmodified default with evidence hygiene & triage sanity")
+	})
+}
+
 func (s *Server) seedReporterAgent() {
-	const flag = "reporter_agent_seed_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-
-	if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
-		return // key already taken (user created it) — do not overwrite
-	}
-	a, err := s.m.pg.CreateAgent("reporter", "Report writer",
-		"Detailed vulnerability report writing: triggers automatically when a vulnerability is found, fetches evidence and execution traces, then writes a Markdown report and writes it back.")
-	if err != nil {
-		log.Printf("[reporter] failed to create agent: %v", err)
-		return
-	}
-	if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
-		log.Printf("[reporter] seed prompt failed: %v", err)
-	}
-	// Trigger run policy: parallel + none — one report per vulnerability, several findings concurrently each writing its own.
-	// merge must be none: otherwise (default all) a wave of findings merges into one run and parallelism is pointless.
-	// maxParallel=5: at most 5 report sessions at once, avoiding a burst of too many LLM calls.
-	if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {
-		log.Printf("[reporter] failed to set trigger run policy: %v", err)
-	}
-	// Bind the tools it needs: report writing + reading evidence/execution traces/situation.
-	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{
-		"update_finding_report", "get_task_node_detail", "list_task_findings",
-		"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
-		"get_task_graph",
-	}); err != nil {
-		log.Printf("[reporter] failed to bind tools: %v", err)
-	}
-	// Trigger: fires whenever report_finding is called (the tool returns "finding recorded: <id>" carrying the finding_id,
-	// and the task id is also in the trigger message).
-	if _, err := s.m.pg.CreateTrigger(&db.AgentTrigger{
-		AgentKey:        "reporter",
-		Enabled:         true,
-		OnToolCall:      true,
-		ToolNames:       []string{"report_finding"},
-		ToolCallMessage: reporterToolCallMessage,
-	}); err != nil {
-		log.Printf("[reporter] failed to create trigger: %v", err)
-	}
-	log.Printf("[reporter] seeded the 'report writer' agent + finding trigger")
+	s.runOnceAlways("reporter_agent_seed_v1", func() {
+		if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
+			return
+		}
+		a, err := s.m.pg.CreateAgent("reporter", "Report writer",
+			"Detailed vulnerability report writing: triggers automatically when a vulnerability is found, fetches evidence and execution traces, then writes a Markdown report and writes it back.")
+		if err != nil {
+			log.Printf("[reporter] failed to create agent: %v", err)
+			return
+		}
+		if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
+			log.Printf("[reporter] seed prompt failed: %v", err)
+		}
+		if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {
+			log.Printf("[reporter] failed to set trigger run policy: %v", err)
+		}
+		if err := s.m.pg.AddAgentToToolBinding("reporter", []string{
+			"update_finding_report", "get_task_node_detail", "list_task_findings",
+			"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces", "get_task_graph",
+		}); err != nil {
+			log.Printf("[reporter] failed to bind tools: %v", err)
+		}
+		if _, err := s.m.pg.CreateTrigger(&db.AgentTrigger{
+			AgentKey: "reporter", Enabled: true, OnToolCall: true, ToolNames: []string{"report_finding"}, ToolCallMessage: reporterToolCallMessage,
+		}); err != nil {
+			log.Printf("[reporter] failed to create trigger: %v", err)
+		}
+		log.Printf("[reporter] seeded the 'report writer' agent + finding trigger")
+	})
 }
 
-// seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so
-// conversation-context agents can call it without requiring an intent_id.
-func (s *Server) seedAutoReportFindingBinding() {
-	const flag = "auto_report_finding_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("auto", []string{"report_finding"}); err != nil {
-		log.Printf("[auto] report_finding default binding failed: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+func (s *Server) unbindAutoReportFinding() {
+	s.runOnceFlag("auto_report_finding_unbind_v1", func() error {
+		if err := s.m.pg.RemoveAgentFromTool("auto", "report_finding"); err != nil {
+			log.Printf("[auto] failed to unbind report_finding: %v", err)
+			return err
+		}
+		return nil
+	})
 }
-
-// seedPlannerDefaultBindings adds "planner" to report_finding's binding ONCE
-// (guarded by a settings flag), so existing DBs — whose report_finding row was
-// seeded as worker-only — also let the planner record findings. Fresh DBs already
-// get it via PlannerTools(); this only backfills without overriding a user unbind.
 func (s *Server) seedPlannerDefaultBindings() {
-	const flag = "planner_report_finding_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"report_finding"}); err != nil {
-		log.Printf("[planner] report_finding default binding failed: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	s.bindToolOnce("planner_report_finding_v1", "planner", []string{"report_finding"}, "report_finding default binding failed")
 }
-
-// seedPlannerListAssetsBinding adds "planner" to list_assets's binding ONCE
-// (guarded by a settings flag), so existing DBs — whose list_assets row was seeded
-// as auto/pentest-only — also let the planner query the asset store by DSL. Fresh
-// DBs already get it via PlannerTools(); this only backfills without overriding a
-// user unbind.
 func (s *Server) seedPlannerListAssetsBinding() {
-	const flag = "planner_list_assets_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"list_assets"}); err != nil {
-		log.Printf("[planner] list_assets default binding failed: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	s.bindToolOnce("planner_list_assets_v1", "planner", []string{"list_assets"}, "list_assets default binding failed")
 }
-
-// seedCompanyScopeRebind changes add_company_scope's default binding ONCE on
-// existing DBs (guarded by a settings flag): the tool moves off worker and onto
-// planner — defining a company's asset scope is a planning/main/auto concern, not
-// something a worker does mid-exploration. Fresh DBs already get planner via
-// PlannerTools() and lack worker via WorkerTools(); this only backfills old rows.
-// One-shot + flag-guarded so a user who later re-binds worker isn't overridden.
+func (s *Server) seedWorkerReadbackRebind() {
+	s.bindToolOnce("worker_readback_rebind_v2", "worker", []string{"search_all_worker_traces", "get_worker_trace", "node_detail"}, "failed to re-bind look-back/detail tools")
+}
 func (s *Server) seedCompanyScopeRebind() {
-	const flag = "company_scope_rebind_v1" // worker→planner default-binding switch
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"add_company_scope"}); err != nil {
-		log.Printf("[planner] add_company_scope default binding failed: %v", err)
-		return
-	}
-	if err := s.m.pg.RemoveAgentFromTool("worker", "add_company_scope"); err != nil {
-		log.Printf("[worker] failed to unbind add_company_scope: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	s.runOnceFlag("company_scope_rebind_v1", func() error {
+		if err := s.m.pg.AddAgentToToolBinding("planner", []string{"add_company_scope"}); err != nil {
+			log.Printf("[planner] add_company_scope default binding failed: %v", err)
+			return err
+		}
+		if err := s.m.pg.RemoveAgentFromTool("worker", "add_company_scope"); err != nil {
+			log.Printf("[worker] failed to unbind add_company_scope: %v", err)
+			return err
+		}
+		return nil
+	})
 }
-
-// seedWorkerReadToolsUnbind strips the read-context tools off worker's default
-// binding ONCE on existing DBs (guarded by a settings flag): a worker executes one
-// intent and writes back — reading facts/companies and listing all workers' traces is
-// a planning/main concern, not the executor's. Fresh DBs already lack these via
-// WorkerTools(); this only backfills old rows without overriding a user who
-// deliberately re-binds worker. Each RemoveAgentFromTool is per-tool +
-// membership-guarded, so planner/mainagent bindings of the same tool are untouched.
-//
-// NOTE: search_all_worker_traces / get_worker_trace / node_detail are intentionally NOT
-// unbound — worker owns them for cross-work look-back + node drill-down (see WorkerTools).
-// They used to be in this list back when worker lacked them; seedWorkerReadbackRebind
-// repairs DBs whose old run stripped them.
 func (s *Server) seedWorkerReadToolsUnbind() {
-	const flag = "worker_readtools_unbind_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	for _, k := range []string{
-		"list_facts", "list_companies", "list_worker_traces",
-	} {
-		if err := s.m.pg.RemoveAgentFromTool("worker", k); err != nil {
-			log.Printf("[worker] failed to unbind %s from worker: %v", k, err)
-			return // on error the flag is not set; retried on next startup
+	s.runOnceFlag("worker_readtools_unbind_v1", func() error {
+		for _, k := range []string{"list_facts", "list_companies"} {
+			if err := s.m.pg.RemoveAgentFromTool("worker", k); err != nil {
+				log.Printf("[worker] failed to unbind %s from worker: %v", k, err)
+				return err
+			}
 		}
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+		return nil
+	})
 }
-
-// seedWorkerReadbackRebind re-binds the cross-work look-back / drill-down tools onto
-// worker ONCE (guarded by a settings flag): an earlier seedWorkerReadToolsUnbind wrongly
-// stripped search_all_worker_traces / get_worker_trace / node_detail from worker after
-// they had been added to WorkerTools(), so any DB that ran that migration lost them.
-// Fresh DBs already have them via WorkerTools() and this is a harmless no-op there.
-// One-shot + flag-guarded so a user who later deliberately unbinds them isn't overridden.
-// seedTaskCredentialBindings binds the task-credential tools onto worker and
-// pentest ONCE (guarded by a settings flag), so existing DBs seeded before #3
-// still get them — fresh DBs already have them via WorkerTools()/the pentest
-// catalog seed. A user who deliberately unbinds them is not overridden.
 func (s *Server) seedTaskCredentialBindings() {
-	const flag = "task_credential_bindings_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	for _, agentKey := range []string{"worker", "pentest"} {
-		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"save_task_credential", "list_task_credentials"}); err != nil {
-			log.Printf("[%s] task-credential default binding failed: %v", agentKey, err)
-			return // flag not set; retried on next startup
+	s.runOnceFlag("task_credential_bindings_v1", func() error {
+		for _, agentKey := range []string{"worker", "pentest"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"save_task_credential", "list_task_credentials"}); err != nil {
+				log.Printf("[%s] task-credential default binding failed: %v", agentKey, err)
+				return err
+			}
 		}
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+		return nil
+	})
 }
-
-// healListTaskCredentialsSchema repairs the list_task_credentials row seeded by
-// older builds, whose schema carried "required": [""] — strict providers reject
-// it, which fails every worker run. SeedTool is first-insert-only, so the code fix
-// alone never reaches an already-seeded row. Only that exact malformed value on
-// that one key matches, and only the "required" key is dropped: the rest of the
-// schema, the description, bindings and enabled flag are untouched. A healed row
-// no longer matches, so this needs no settings flag and is a no-op afterwards.
+func (s *Server) seedPentestBindingsV2() {
+	s.runOnceFlag("pentest_core_bindings_v2", func() error {
+		for _, k := range []string{"ask_operator", "report_finding", "list_findings", "save_task_credential", "list_task_credentials"} {
+			if err := s.m.pg.RemoveAgentFromTool("pentest", k); err != nil {
+				log.Printf("[pentest] failed to unbind %s: %v", k, err)
+				return err
+			}
+		}
+		return nil
+	})
+}
+func (s *Server) seedPlannerCredentialsAndWorkerReadToolsV2() {
+	s.runOnceFlag("task_credential_bindings_v2", func() error {
+		if err := s.m.pg.AddAgentToToolBinding("planner", []string{"list_task_credentials"}); err != nil {
+			log.Printf("[planner] task-credential default binding failed: %v", err)
+			return err
+		}
+		return nil
+	})
+	s.runOnceFlag("worker_readonly_tools_v1", func() error {
+		if err := s.m.pg.AddAgentToToolBinding("worker", []string{"graph_overview", "expand_digest"}); err != nil {
+			log.Printf("[worker] read-only tool binding failed: %v", err)
+			return err
+		}
+		return nil
+	})
+}
 func (s *Server) healListTaskCredentialsSchema() {
 	if _, err := s.m.pg.Exec(`UPDATE tools SET schema = schema - 'required', updated_at=now() WHERE key='list_task_credentials' AND schema->'required' = '[""]'::jsonb`); err != nil {
 		log.Printf("[tools] heal list_task_credentials schema failed: %v", err)
@@ -1275,40 +919,17 @@ func (s *Server) healListTaskCredentialsSchema() {
 	}
 	s.m.pg.InvalidateToolCache()
 }
-
-func (s *Server) seedWorkerReadbackRebind() {
-	const flag = "worker_readback_rebind_v2" // v2: adds node_detail
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	if err := s.m.pg.AddAgentToToolBinding("worker", []string{
-		"search_all_worker_traces", "get_worker_trace", "node_detail",
-	}); err != nil {
-		log.Printf("[worker] failed to re-bind look-back/detail tools: %v", err)
-		return // on error the flag is not set; retried on next startup
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
-}
-
-// seedAutoDefaultBindings adds "auto" to the task-op + platform tools' bindings
-// ONCE (guarded by a settings flag), so existing DBs whose tool rows were seeded
-// before Auto existed still give Auto its default toolset — without re-adding it
-// after a user deliberately unbinds.
 func (s *Server) seedAutoDefaultBindings() {
-	const flag = "auto_default_bindings_v4" // v4: adds install_skill to Auto's default platform tools
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	keys := make([]string, 0, len(platformToolKeys)+12)
-	for _, t := range s.orchestrationTools() {
-		keys = append(keys, t.Name())
-	}
-	keys = append(keys, platformToolKeys...)
-	// Asset tools: Auto operating the platform often views/registers assets and manages company scopes.
-	keys = append(keys, "insert_assets", "add_company_scope", "list_assets")
-	if err := s.m.pg.AddAgentToToolBinding("auto", keys); err != nil {
-		log.Printf("[auto] default binding failed: %v", err)
-		return
-	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	s.runOnceFlag("auto_default_bindings_v4", func() error {
+		keys := make([]string, 0, len(platformToolKeys)+16)
+		for _, t := range s.orchestrationTools() {
+			keys = append(keys, t.Name())
+		}
+		keys = append(append(keys, platformToolKeys...), "insert_assets", "add_company_scope", "list_assets")
+		if err := s.m.pg.AddAgentToToolBinding("auto", keys); err != nil {
+			log.Printf("[auto] default binding failed: %v", err)
+			return err
+		}
+		return nil
+	})
 }

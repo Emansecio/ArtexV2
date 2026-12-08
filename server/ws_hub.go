@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,21 +20,30 @@ type wsControlMsg struct {
 
 type wsOutbound struct {
 	Channel string `json:"channel,omitempty"`
-	Event   string `json:"event"` // "activity" | "delta" | "side" | "log" | "status" | "subscribed" | "pong"
+	Event   string `json:"event"` // "activity" | "delta" | "side" | "log" | "status" | "subscribed" | "error" | "pong"
 	Data    any    `json:"data,omitempty"`
 }
 
-var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:    4096,
-	WriteBufferSize:   16384,
-	EnableCompression: true,
-	CheckOrigin: func(r *http.Request) bool {
-		return isOriginAllowedForRequest(r)
-	},
+func newWSUpgraderWithProxies(trustedProxies []netip.Prefix) websocket.Upgrader {
+	return websocket.Upgrader{
+		ReadBufferSize:    4096,
+		WriteBufferSize:   16384,
+		EnableCompression: true,
+		CheckOrigin: func(r *http.Request) bool {
+			return isOriginAllowedForRequestWithProxies(r, trustedProxies)
+		},
+	}
+}
+
+var wsUpgrader = newWSUpgraderWithProxies(nil)
+
+func (s *Server) newWSUpgrader() websocket.Upgrader {
+	return newWSUpgraderWithProxies(s.trustedProxies)
 }
 
 const (
 	wsQueueCap             = 512
+	wsControlCap           = 64
 	maxCoalescedDeltaBytes = 256 * 1024
 )
 
@@ -71,8 +81,10 @@ func makeWSDeltaKey(ch string, df DeltaFrame) wsDeltaKey {
 type wsSendQueue struct {
 	mu          sync.Mutex
 	queue       []wsOutbound
-	head        int                // logical index of queue[0]
-	activeDelta map[wsDeltaKey]int // delta key -> logical index (>= head) in queue
+	control     []wsOutbound // priority control frames (subscribed, pong) never silently dropped
+	head        int          // logical index of queue[0]
+	activeDelta map[wsDeltaKey]int
+	deltaBufs   map[int]*strings.Builder // logical index -> builder for O(1) coalesced delta appends
 	resync      map[string]struct{}
 	notifyCh    chan struct{}
 }
@@ -81,6 +93,7 @@ func newWSSendQueue() *wsSendQueue {
 	return &wsSendQueue{
 		queue:       make([]wsOutbound, 0, 16),
 		activeDelta: make(map[wsDeltaKey]int, 8),
+		deltaBufs:   make(map[int]*strings.Builder, 4),
 		resync:      make(map[string]struct{}),
 		notifyCh:    make(chan struct{}, 1),
 	}
@@ -117,7 +130,7 @@ func (q *wsSendQueue) purgeChannelLocked(ch string) {
 	if len(q.queue) == 0 {
 		return
 	}
-	hasActive := len(q.activeDelta) > 0
+	hasActive := len(q.activeDelta) > 0 || len(q.deltaBufs) > 0
 	var remapBuf [wsQueueCap]int
 	var remap []int
 	if hasActive {
@@ -151,7 +164,18 @@ func (q *wsSendQueue) purgeChannelLocked(ch string) {
 	if len(q.queue) == 0 {
 		q.head = 0
 		clear(q.activeDelta)
+		clear(q.deltaBufs)
 		return
+	}
+	if len(q.deltaBufs) > 0 {
+		nextBufs := make(map[int]*strings.Builder, len(q.deltaBufs))
+		for idx, b := range q.deltaBufs {
+			pos := idx - q.head
+			if pos >= 0 && pos < len(remap) && remap[pos] >= 0 {
+				nextBufs[q.head+remap[pos]] = b
+			}
+		}
+		q.deltaBufs = nextBufs
 	}
 	if hasActive {
 		for k, idx := range q.activeDelta {
@@ -186,7 +210,13 @@ func (q *wsSendQueue) enqueue(msg wsOutbound) {
 				if idx >= q.head && pos < len(q.queue) {
 					cur := q.queue[pos]
 					prev := cur.Data.(DeltaFrame)
-					if len(prev.Text)+len(df.Text) > maxCoalescedDeltaBytes {
+					curLen := len(prev.Text)
+					b := q.deltaBufs[idx]
+					if b != nil {
+						curLen = b.Len()
+					}
+					if curLen+len(df.Text) > maxCoalescedDeltaBytes {
+						delete(q.deltaBufs, idx)
 						if msg.Channel != "" {
 							q.purgeChannelLocked(msg.Channel)
 							q.resync[msg.Channel] = struct{}{}
@@ -195,9 +225,16 @@ func (q *wsSendQueue) enqueue(msg wsOutbound) {
 							q.queue[pos] = wsOutbound{Channel: msg.Channel, Event: "resync"}
 						}
 					} else {
-						prev.Text += df.Text
-						cur.Data = prev
-						q.queue[pos] = cur
+						if b == nil {
+							b = &strings.Builder{}
+							b.Grow(len(prev.Text) + len(df.Text) + 64)
+							b.WriteString(prev.Text)
+							prev.Text = ""
+							cur.Data = prev
+							q.queue[pos] = cur
+							q.deltaBufs[idx] = b
+						}
+						b.WriteString(df.Text)
 					}
 					q.mu.Unlock()
 					q.signal()
@@ -227,7 +264,15 @@ func (q *wsSendQueue) enqueue(msg wsOutbound) {
 	// that channel so subsequent deltas append after it and cannot leapfrog.
 	q.invalidateChannelLocked(msg.Channel)
 	if len(q.queue) >= wsQueueCap {
-		if msg.Channel != "" && (msg.Event == "activity" || msg.Event == "status" || msg.Event == "resync") {
+		if msg.Event == "subscribed" || msg.Event == "pong" || msg.Event == "error" {
+			if len(q.control) < wsControlCap {
+				q.control = append(q.control, msg)
+			}
+			q.mu.Unlock()
+			q.signal()
+			return
+		}
+		if msg.Channel != "" && (msg.Event == "activity" || msg.Event == "status" || msg.Event == "resync" || msg.Event == "side") {
 			q.purgeChannelLocked(msg.Channel)
 			q.resync[msg.Channel] = struct{}{}
 			q.mu.Unlock()
@@ -244,17 +289,35 @@ func (q *wsSendQueue) enqueue(msg wsOutbound) {
 
 func (q *wsSendQueue) drain(dst []wsOutbound, maxBatch int) []wsOutbound {
 	q.mu.Lock()
+	if len(q.control) > 0 {
+		dst = append(dst, q.control...)
+		clear(q.control)
+		q.control = q.control[:0]
+	}
 	n := len(q.queue)
 	if n > maxBatch {
 		n = maxBatch
 	}
 	if n > 0 {
+		start := len(dst)
 		dst = append(dst, q.queue[:n]...)
+		if len(q.deltaBufs) > 0 {
+			for i := 0; i < n; i++ {
+				idx := q.head + i
+				if b, ok := q.deltaBufs[idx]; ok {
+					df := dst[start+i].Data.(DeltaFrame)
+					df.Text = b.String()
+					dst[start+i].Data = df
+					delete(q.deltaBufs, idx)
+				}
+			}
+		}
 		if n == len(q.queue) {
 			clear(q.queue)
 			q.queue = q.queue[:0]
 			q.head = 0
 			clear(q.activeDelta)
+			clear(q.deltaBufs)
 		} else {
 			clear(q.queue[:n])
 			rem := copy(q.queue, q.queue[n:])
@@ -285,7 +348,8 @@ func (s *Server) wsStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "token is invalid or expired")
 		return
 	}
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := s.newWSUpgrader()
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -397,74 +461,80 @@ func (s *Server) wsStream(w http.ResponseWriter, r *http.Request) {
 			}()
 		case strings.HasPrefix(chName, "task:"):
 			taskID := strings.TrimPrefix(chName, "task:")
-			if t := s.m.ResolveTask(taskID); t != nil {
-				ach, aov, aunsub := s.engine.Broadcaster().SubscribeResync(t.ID)
-				dch, dov, dunsub := s.deltaHub.SubscribeResync("task:" + t.ID)
-				lastID := since
-				if since > 0 {
-					if items, cursor, err := t.Store.ActivityList(nil, since, 200); err == nil {
-						for _, a := range items {
-							enqueue(wsOutbound{Channel: chName, Event: "activity", Data: activityDTO(a)})
-						}
-						if cursor > lastID {
-							lastID = cursor
-						}
-						if len(items) == 200 {
-							enqueue(wsOutbound{Channel: chName, Event: "resync"})
+			var t *Task
+			if s.m != nil {
+				t = s.m.ResolveTask(taskID)
+			}
+			if t == nil {
+				enqueue(wsOutbound{Channel: chName, Event: "error", Data: map[string]string{"error": "task not found"}})
+				return
+			}
+			ach, aov, aunsub := s.engine.Broadcaster().SubscribeResync(t.ID)
+			dch, dov, dunsub := s.deltaHub.SubscribeResync("task:" + t.ID)
+			lastID := since
+			if since > 0 {
+				if items, cursor, err := t.Store.ActivityList(nil, since, 200); err == nil {
+					for _, a := range items {
+						enqueue(wsOutbound{Channel: chName, Event: "activity", Data: activityDTO(a)})
+					}
+					if cursor > lastID {
+						lastID = cursor
+					}
+					if len(items) == 200 {
+						enqueue(wsOutbound{Channel: chName, Event: "resync"})
+					}
+				}
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer aunsub()
+				defer dunsub()
+				drainDeltas := func() bool {
+					for {
+						select {
+						case msg, ok := <-dch:
+							if !ok {
+								return false
+							}
+							enqueue(wsOutbound{Channel: chName, Event: msg.Event, Data: msg.Data})
+						default:
+							return true
 						}
 					}
 				}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer aunsub()
-					defer dunsub()
-					drainDeltas := func() bool {
-						for {
-							select {
-							case msg, ok := <-dch:
-								if !ok {
-									return false
-								}
-								enqueue(wsOutbound{Channel: chName, Event: msg.Event, Data: msg.Data})
-							default:
-								return true
-							}
-						}
-					}
-					for {
-						select {
-						case <-doneCh:
+				for {
+					select {
+					case <-doneCh:
+						return
+					case <-subStop:
+						return
+					case <-aov:
+						markResync(chName)
+					case <-dov:
+						markResync(chName)
+					case msg, ok := <-dch:
+						if !ok {
 							return
-						case <-subStop:
-							return
-						case <-aov:
-							markResync(chName)
-						case <-dov:
-							markResync(chName)
-						case msg, ok := <-dch:
-							if !ok {
-								return
-							}
-							enqueue(wsOutbound{Channel: chName, Event: msg.Event, Data: msg.Data})
-						case a, ok := <-ach:
-							if !ok {
-								return
-							}
-							// Drain any queued deltas before forwarding the finalized activity
-							// so deltas are never delivered after their own finalization.
-							if !drainDeltas() {
-								return
-							}
-							if a.ID <= lastID {
-								continue
-							}
-							lastID = a.ID
-							enqueue(wsOutbound{Channel: chName, Event: "activity", Data: activityDTO(a)})
 						}
+						enqueue(wsOutbound{Channel: chName, Event: msg.Event, Data: msg.Data})
+					case a, ok := <-ach:
+						if !ok {
+							return
+						}
+						// Drain any queued deltas before forwarding the finalized activity
+						// so deltas are never delivered after their own finalization.
+						if !drainDeltas() {
+							return
+						}
+						if a.ID <= lastID {
+							continue
+						}
+						lastID = a.ID
+						enqueue(wsOutbound{Channel: chName, Event: "activity", Data: activityDTO(a)})
 					}
-				}()
-			}
+				}
+			}()
 		case strings.HasPrefix(chName, "conv:") || strings.HasPrefix(chName, "side:"):
 			dch, dov, dunsub := s.deltaHub.SubscribeResync(chName)
 			lastSeq := since

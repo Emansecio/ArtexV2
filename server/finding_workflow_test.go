@@ -260,7 +260,7 @@ func TestFindingWorkflowMigrationPreservesUserConfiguration(t *testing.T) {
 	}
 	search, _ := pg.GetTool("traffic_search")
 	get, _ := pg.GetTool("traffic_get")
-	if !strings.Contains(search.Description, "accepts a bare host, host:port, or full URL") {
+	if !strings.Contains(search.Description, "host:port, or full URL") {
 		t.Fatal("traffic_search description migration missing host/port guidance")
 	}
 	if search.Enabled || !contains(search.Agents, "reporter") || get.Enabled || len(get.Agents) != 1 || get.Agents[0] != "custom-agent" {
@@ -339,4 +339,32 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	}
 	workflowCall(t, ctx, workflowTool(t, off, "get_finding_traffic"), map[string]any{"finding_id": f.FindingID}, false)
 	workflowTool(t, off, "update_finding_report")
+}
+
+func TestFindingWorkflowLegacyWorkerMigrationPreservesReporterAndNewRoles(t *testing.T) {
+	pg := openScratchPGForServerTest(t, "fw_legacy_order")
+	s := &Server{m: &Manager{pg: pg}}
+	// Reset tools and migration flags to simulate a pre-v2 DB with legacy ["worker"] bindings.
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key IN ('finding_workflow_tools_v2_reporter','traffic_suite_tools_v1')`)
+	schema := json.RawMessage(`{"type":"object"}`)
+	for _, key := range []string{"report_finding", "add_hint", "add_task_hint"} {
+		_ = pg.SeedTool(key, "d", schema, json.RawMessage(`["worker"]`))
+	}
+	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_messages"} {
+		_ = pg.SeedTool(key, "legacy", schema, json.RawMessage(`["worker"]`))
+	}
+
+	s.seedFindingWorkflowTools()
+
+	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_messages"} {
+		row, err := pg.GetTool(key)
+		if err != nil || row == nil {
+			t.Fatalf("GetTool(%s): %v", key, err)
+		}
+		for _, wantRole := range []string{"worker", "reporter", "retester", "pentest"} {
+			if !contains(row.Agents, wantRole) {
+				t.Fatalf("%s missing role %q after migration: agents=%v", key, wantRole, row.Agents)
+			}
+		}
+	}
 }

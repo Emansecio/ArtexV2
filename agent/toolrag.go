@@ -8,8 +8,8 @@ import (
 	"log"
 	"math"
 	"os"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -17,19 +17,14 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// Tool RAG: a lexical PROJECTION of an agent's already-bound tool list. It runs in
-// AugmentTools after ToolResolve (binding + enabled filters), so it only ever
-// removes tools from that list: it cannot add an unbound or disabled tool, never
-// rewrites a description or schema, and never reads the database. Off by default.
-
+// Tool RAG: lexical projection of an agent's already-bound tool list (off by default).
 const (
-	toolRAGEnv        = "ARTEX_TOOL_RAG"      // "1"/"true"/"on"/"yes" enables; anything else (incl. unset) = off
-	toolRAGTopKEnv    = "ARTEX_TOOL_RAG_TOPK" // non-core tools kept; default toolRAGDefaultK
+	toolRAGEnv        = "ARTEX_TOOL_RAG"
+	toolRAGTopKEnv    = "ARTEX_TOOL_RAG_TOPK"
 	toolRAGDefaultK   = 12
-	toolRAGMinCatalog = 20 // smaller catalogs are passed through whole
+	toolRAGMinCatalog = 20
 )
 
-// toolRAGCore is always kept when bound and never counts against k.
 var toolRAGCore = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "list_findings": true,
 	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true,
@@ -39,20 +34,14 @@ var toolRAGCore = map[string]bool{
 
 type toolQueryKey struct{}
 
-// WithToolQuery attaches the retrieval query (goal + current intent/round summary)
-// read by AugmentTools. No query = no projection.
+// WithToolQuery attaches the retrieval query read by AugmentTools.
 func WithToolQuery(ctx context.Context, q string) context.Context {
 	return context.WithValue(ctx, toolQueryKey{}, q)
 }
 
-// ToolScorer returns one relevance score per tool (same order as tools); higher is
-// more relevant. It must be pure: no network, no database.
+// ToolScorer returns one relevance score per tool (higher is more relevant).
 type ToolScorer func(query string, tools []actool.CoreTool) ([]float64, error)
 
-// projectTools keeps the tools in keep (core / harness / deferred names) plus the
-// k best-scoring other tools, preserving the input order. It falls back to the full
-// list (projected=false) on an empty query, a catalog under toolRAGMinCatalog, or a
-// scorer error.
 func projectTools(query string, tools []actool.CoreTool, keep map[string]bool, k int, score ToolScorer) (out []actool.CoreTool, projected bool, err error) {
 	if strings.TrimSpace(query) == "" || len(tools) < toolRAGMinCatalog {
 		return tools, false, nil
@@ -79,7 +68,6 @@ func projectTools(query string, tools []actool.CoreTool, keep map[string]bool, k
 	return out, true, nil
 }
 
-// rankTools orders tools by score descending, ties broken by name ascending.
 func rankTools(query string, tools []actool.CoreTool, score ToolScorer) ([]actool.CoreTool, error) {
 	scores, err := score(query, tools)
 	if err == nil && len(scores) != len(tools) {
@@ -120,28 +108,20 @@ var bm25Cache = struct {
 func bm25CatalogKey(tools []actool.CoreTool) string {
 	h := sha256.New()
 	var lenBuf [8]byte
-	writePart := func(s string) {
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		h.Write(lenBuf[:])
-		h.Write([]byte(s))
-	}
+	writeLen := func(n int) { binary.LittleEndian.PutUint64(lenBuf[:], uint64(n)); h.Write(lenBuf[:]) }
+	writePart := func(s string) { writeLen(len(s)); h.Write([]byte(s)) }
 	for _, t := range tools {
 		writePart(t.Name())
 		writePart(t.Description())
-		if props, ok := t.InputSchema()["properties"].(map[string]any); ok && len(props) > 0 {
-			keys := make([]string, 0, len(props))
-			for p := range props {
-				keys = append(keys, p)
-			}
-			sort.Strings(keys)
-			binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(keys)))
-			h.Write(lenBuf[:])
-			for _, k := range keys {
-				writePart(k)
-			}
-		} else {
-			binary.LittleEndian.PutUint64(lenBuf[:], 0)
-			h.Write(lenBuf[:])
+		props, _ := t.InputSchema()["properties"].(map[string]any)
+		keys := make([]string, 0, len(props))
+		for p := range props {
+			keys = append(keys, p)
+		}
+		slices.Sort(keys)
+		writeLen(len(keys))
+		for _, k := range keys {
+			writePart(k)
 		}
 	}
 	return string(h.Sum(nil))
@@ -155,9 +135,7 @@ func getOrBuildBM25Index(tools []actool.CoreTool) *bm25Index {
 	if idx != nil {
 		return idx
 	}
-	docs := make([]map[string]int, len(tools))
-	lens := make([]float64, len(tools))
-	df := map[string]int{}
+	docs, lens, df := make([]map[string]int, len(tools)), make([]float64, len(tools)), map[string]int{}
 	var total float64
 	for i, t := range tools {
 		text := t.Name() + " " + t.Description()
@@ -176,13 +154,7 @@ func getOrBuildBM25Index(tools []actool.CoreTool) *bm25Index {
 		}
 		docs[i], total = tf, total+lens[i]
 	}
-	n := float64(len(tools))
-	built := &bm25Index{
-		docs: docs,
-		lens: lens,
-		df:   df,
-		avg:  math.Max(total/math.Max(n, 1), 1),
-	}
+	built := &bm25Index{docs: docs, lens: lens, df: df, avg: math.Max(total/math.Max(float64(len(tools)), 1), 1)}
 	bm25Cache.mu.Lock()
 	if len(bm25Cache.m) >= 64 {
 		clear(bm25Cache.m)
@@ -192,15 +164,9 @@ func getOrBuildBM25Index(tools []actool.CoreTool) *bm25Index {
 	return built
 }
 
-// bm25Score is the default ToolScorer: Okapi BM25 (k1=1.2, b=0.75) over each tool's
-// name + description + parameter names, IDF computed across the candidate set.
-// The per-catalog inverted index is memoized to avoid re-tokenizing on every wake.
 func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	const k1, b = 1.2, 0.75
-	idx := getOrBuildBM25Index(tools)
-	scores := make([]float64, len(tools))
-	n := float64(len(tools))
-	seen := map[string]bool{}
+	idx, scores, n, seen := getOrBuildBM25Index(tools), make([]float64, len(tools)), float64(len(tools)), map[string]bool{}
 	for _, q := range tokenize(query) {
 		if seen[q] || idx.df[q] == 0 {
 			continue
@@ -216,17 +182,10 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	return scores, nil
 }
 
-// tokenize lowercases and splits on non-alphanumerics ("sql_injection" → sql, injection).
 func tokenize(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
-// toolRAGKeep: names never hidden by the projection — the core set, the harness
-// tools every agent relies on (file/shell tools, interactive shell, Skill
-// meta-tool), and deferred tools (schemas already withheld; dropping them would
-// desync the deferred block and the skill unlock gate).
 func toolRAGKeep(deferred []string) map[string]bool {
 	keep := map[string]bool{"Skill": true}
 	for n := range toolRAGCore {
@@ -241,15 +200,12 @@ func toolRAGKeep(deferred []string) map[string]bool {
 	return keep
 }
 
-// applyToolRAG is the AugmentTools hook. Off unless ARTEX_TOOL_RAG is enabled.
 func applyToolRAG(ctx context.Context, agentKey string, tools []actool.CoreTool, deferred []string, score ToolScorer) []actool.CoreTool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(toolRAGEnv))) {
-	case "1", "true", "on", "yes":
-	default:
+	if !isTruthy(os.Getenv(toolRAGEnv)) {
 		return tools
 	}
-	k, kerr := strconv.Atoi(strings.TrimSpace(os.Getenv(toolRAGTopKEnv)))
-	if kerr != nil || k <= 0 {
+	k, _ := parseEnvInt(toolRAGTopKEnv, toolRAGDefaultK)
+	if k <= 0 {
 		k = toolRAGDefaultK
 	}
 	query, _ := ctx.Value(toolQueryKey{}).(string)

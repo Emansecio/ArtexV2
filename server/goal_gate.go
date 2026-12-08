@@ -40,3 +40,25 @@ func goalGateCheck(goal string) error {
 	}
 	return errors.New("goal names no target: include the URL/host/IP/path under test (or the literal marker [targetless] for target-less analysis tasks) so workers cannot be dispatched against an unrelated asset")
 }
+
+func hasConcreteGoalTarget(s string) bool {
+	return goalURLRE.MatchString(s) || goalDomainRE.MatchString(s) ||
+		goalIPv4RE.MatchString(s) || goalLocalhostRE.MatchString(s) || goalPathRE.MatchString(s)
+}
+
+// goalGateCheckWithContext validates a unified brief/description + optional goal,
+// treating attached read-only reference directories as a concrete audit target.
+func goalGateCheckWithContext(description, goal string, hasReferenceDirs bool) error {
+	d := strings.TrimSpace(description)
+	g := strings.TrimSpace(goal)
+	if goalTargetlessRE.MatchString(g) || goalTargetlessRE.MatchString(d) {
+		return nil
+	}
+	if len(g) < goalMinLen && len(d) < goalMinLen {
+		return errors.New("goal is too short to carry a testable objective (min 80 chars): name the target and what counts as success; add the literal marker [targetless] only for genuinely target-less analysis tasks")
+	}
+	if hasReferenceDirs || hasConcreteGoalTarget(g) || hasConcreteGoalTarget(d) {
+		return nil
+	}
+	return errors.New("goal names no target: include the URL/host/IP/path under test, attach a reference folder, or add the literal marker [targetless] for target-less analysis tasks")
+}

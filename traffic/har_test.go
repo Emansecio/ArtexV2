@@ -14,6 +14,7 @@ import (
 )
 
 func TestHARRoundTripPlainBase64BinaryEmptyAndLargeBlob(t *testing.T) {
+	t.Parallel()
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -330,6 +331,7 @@ func TestHARRoundTripPlainBase64BinaryEmptyAndLargeBlob(t *testing.T) {
 }
 
 func TestHARImportValidationDuplicatesAndPartialErrors(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -429,7 +431,9 @@ func TestHARImportValidationDuplicatesAndPartialErrors(t *testing.T) {
 			]
 		}
 	}`
-	capRes, err := tr.ImportHAR([]byte(byteCapHAR), HARImportOptions{MaxTotalBytes: 15})
+	// Each entry is 39 bytes total (reqHead 16B + respHead 13B + respBody 10B),
+	// so MaxTotalBytes=50 accepts the first entry and truncates the second.
+	capRes, err := tr.ImportHAR([]byte(byteCapHAR), HARImportOptions{MaxTotalBytes: 50})
 	if err != nil {
 		t.Fatalf("byte-capped ImportHAR: %v", err)
 	}
@@ -439,6 +443,7 @@ func TestHARImportValidationDuplicatesAndPartialErrors(t *testing.T) {
 }
 
 func TestHARExportFiltersAndTruncationCaps(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -500,6 +505,7 @@ VALUES(?,?,?,?,?)`, id, "GET /"+id+" HTTP/1.1\nHost: "+host, []byte{}, "HTTP/1.1
 }
 
 func TestHARTwoIdenticalExchangesRoundTripPreservesBoth(t *testing.T) {
+	t.Parallel()
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -578,6 +584,7 @@ VALUES(?,'POST /ping HTTP/1.1\nHost: same.example\n',?,'HTTP/1.1 200 OK\n',?)`, 
 }
 
 func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
+	t.Parallel()
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -641,6 +648,7 @@ func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
 }
 
 func TestHARImportPostDataParamsAndCookies(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -735,6 +743,7 @@ func TestHARImportPostDataParamsAndCookies(t *testing.T) {
 }
 
 func TestHARImportStripsAndRedactsURLUserinfo(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -819,6 +828,7 @@ func TestHARImportStripsAndRedactsURLUserinfo(t *testing.T) {
 }
 
 func TestExportHARSkipsOverBudgetSpilledBlobsWithoutReading(t *testing.T) {
+	t.Parallel()
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

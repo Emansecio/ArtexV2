@@ -223,3 +223,36 @@ func TestSummarizerCacheForkPreservesPromptCacheTTL(t *testing.T) {
 		t.Errorf("PromptCacheTailTTL=%q, want empty (5m tail for one-shot summary)", req.PromptCacheTailTTL)
 	}
 }
+
+func TestStreamSummaryCacheForkPreservesThinkingAndTailTTL(t *testing.T) {
+	p := &captureProvider{reply: "<summary>ok</summary>"}
+	forkSum := ProviderSummarizerWithOptions(p, SummaryOptions{
+		SessionPrefixFn: func() *SessionPrefix {
+			return &SessionPrefix{
+				Tools:           []llm.ToolSchema{{Name: "Read"}},
+				System:          []string{"sys"},
+				DynamicBoundary: 1,
+				PromptCacheKey:  "k",
+				PromptCacheTTL:  "1h",
+				Thinking:        "enabled",
+				ReasoningEffort: "medium",
+			}
+		},
+	})
+	if _, err := forkSum(context.Background(), []llm.Message{llm.UserText("hi")}); err != nil {
+		t.Fatalf("fork summarize: %v", err)
+	}
+	gotFork := p.reqs[0]
+	if gotFork.PromptCacheTailTTL != "" || gotFork.Thinking != "enabled" || gotFork.ReasoningEffort != "medium" {
+		t.Fatalf("cache-fork params mismatch: tail=%q thinking=%q effort=%q", gotFork.PromptCacheTailTTL, gotFork.Thinking, gotFork.ReasoningEffort)
+	}
+
+	plainSum := ProviderSummarizerWithOptions(p, SummaryOptions{})
+	if _, err := plainSum(context.Background(), []llm.Message{llm.UserText("hi")}); err != nil {
+		t.Fatalf("plain summarize: %v", err)
+	}
+	gotPlain := p.reqs[1]
+	if gotPlain.Thinking != "disabled" {
+		t.Fatalf("standalone summary Thinking=%q, want disabled", gotPlain.Thinking)
+	}
+}

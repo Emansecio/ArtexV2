@@ -178,6 +178,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
 			p.setHeaders(r)
 			r.Header.Set("accept", "text/event-stream")
+			r.Header.Set("accept-encoding", "identity")
 		}, "openai-responses")
 		if err != nil {
 			yield(StreamEvent{}, err)
@@ -188,7 +189,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		defer scan.Close()
 		sawTerminal := false
 		for {
-			event, data, serr := scan.next()
+			event, data, serr := scan.nextBytes()
 			if serr == io.EOF {
 				if !sawTerminal {
 					yield(StreamEvent{}, fmt.Errorf("openai-responses: stream ended unexpectedly before response.completed: %w", io.ErrUnexpectedEOF))
@@ -199,10 +200,10 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 				yield(StreamEvent{}, serr)
 				return
 			}
-			if data == "" {
+			if len(data) == 0 {
 				continue
 			}
-			ev, ok, perr := parseResponsesFrame(event, data)
+			ev, ok, perr := parseResponsesFrameBytes(event, data)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
@@ -229,6 +230,10 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 // StreamEvent. Unrecognized events (response.created, *.in_progress, item.done,
 // content_part.*, etc.) return ok=false and are skipped.
 func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
+	return parseResponsesFrameBytes(event, []byte(data))
+}
+
+func parseResponsesFrameBytes(event string, data []byte) (StreamEvent, bool, error) {
 	// The event name is authoritative; some gateways omit the SSE `event:` line
 	// and put the discriminator only in the JSON `type` field, so fall back to it.
 	var f struct {
@@ -265,7 +270,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		Code    wireErrorCode `json:"code"`
 		Message string        `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(data), &f); err != nil {
+	if err := json.Unmarshal(data, &f); err != nil {
 		return StreamEvent{}, false, nil // tolerate keepalives / non-JSON
 	}
 	kind := event

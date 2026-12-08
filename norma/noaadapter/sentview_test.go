@@ -288,6 +288,7 @@ func TestPressureBandDoesNotRenudgeEveryFewTurns(t *testing.T) {
 // of the request. A session whose view comfortably fits keeps its tool results
 // whole, however long the underlying history has grown.
 func TestTruncationDoesNotFireOnARequestThatFits(t *testing.T) {
+	t.Parallel()
 	window := 128_000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1)
@@ -295,7 +296,7 @@ func TestTruncationDoesNotFireOnARequestThatFits(t *testing.T) {
 	for range 120 {
 		a.work(4000)
 		a.observe()
-		sent := estimateMessages(sess.View(a.history))
+		sent := a.viewTokens[len(a.viewTokens)-1]
 		if sess.lastTruncatedCount > 0 && sent < window/2 {
 			t.Fatalf("turn %d: %d tool result(s) were cut down while the request weighed %d of a "+
 				"%d window (%.0f%%). emergency-truncate reads the same count the nudge does, so a "+
@@ -322,6 +323,7 @@ func TestTruncationDoesNotFireOnARequestThatFits(t *testing.T) {
 // (applyFloors in src/index.ts), never as something that can be outvoted by an
 // estimate that reads high.
 func TestProviderReportedSizeIsNotDiscardedAsDrift(t *testing.T) {
+	t.Parallel()
 	window := 128_000
 	sess := simSession(t, window)
 	a := newSimAgent(t, sess, 1)

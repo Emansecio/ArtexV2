@@ -220,12 +220,11 @@ export default function WelcomePage() {
       if (ok) {
         setVersion((healthRes.value.version ?? "").replace(/^v(?=\d)/, ""));
       }
-      let initialized: boolean | null = null;
       if (statusRes.status === "fulfilled") {
-        initialized = Boolean(statusRes.value.initialized);
+        const initialized = Boolean(statusRes.value.initialized);
         passwordInitializedRef.current = initialized;
-        if (initialized && !statusRes.value.local_bypass) {
-          setAuthMode("login");
+        if (!statusRes.value.local_bypass) {
+          setAuthMode(initialized ? "login" : "setup");
           return;
         }
       }

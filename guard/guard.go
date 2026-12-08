@@ -8,6 +8,7 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -82,6 +83,7 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	effTool, _, _ := unwrapExtraTool(ev.ToolName, ev.Input)
 	cmd := toolAuditCommand(ev)
 	res := g.applyIntercept(ctx, ev, cmd)
 	if g.targetOnly {
@@ -93,26 +95,53 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	// stayed in the ring when the call was later blocked, so Audit() showed a
 	// call as allowed that never ran.
 	if res.Decision != "block" {
-		g.record(ev.ToolName, "allow", "", cmd)
+		g.record(effTool, "allow", "", cmd)
 	}
 	return res
 }
 
-// toolAuditCommand is the shell-command surface for the audit log: Bash and
-// shell_open's command, shell_send's text. Other tools record an empty command.
+// unwrapExtraTool unwraps ExecuteExtraTool calls into the inner deferred tool's
+// name and params so persistence rules, write-tool ceilings, argv/name rules,
+// and audit logs evaluate the actual tool being executed.
+func unwrapExtraTool(toolName string, input []byte) (string, []byte, bool) {
+	if toolName != "ExecuteExtraTool" {
+		return toolName, input, false
+	}
+	var in struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(input, &in) != nil {
+		return toolName, input, false
+	}
+	innerName := strings.TrimSpace(in.ToolName)
+	if innerName == "" || innerName == "ExecuteExtraTool" {
+		return toolName, input, false
+	}
+	params := in.Params
+	if len(params) == 0 || string(bytes.TrimSpace(params)) == "null" {
+		params = json.RawMessage("{}")
+	}
+	return innerName, params, true
+}
+
+// toolAuditCommand is the shell-command surface for the audit log: Bash,
+// shell_open, and Monitor's command, shell_send's text. Other tools record an
+// empty command.
 func toolAuditCommand(ev hook.Event) string {
-	switch ev.ToolName {
-	case "Bash", "shell_open":
+	toolName, input, _ := unwrapExtraTool(ev.ToolName, ev.Input)
+	switch toolName {
+	case "Bash", "shell_open", "Monitor":
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		_ = json.Unmarshal(input, &in)
 		return in.Command
 	case "shell_send":
 		var in struct {
 			Text string `json:"text"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		_ = json.Unmarshal(input, &in)
 		return in.Text
 	}
 	return ""
@@ -148,68 +177,98 @@ func (g *Guard) gateScope(ctx context.Context) (intercept.TargetScope, bool) {
 // rule or by the judge does not satisfy the gate; an ask and an unpinned target
 // share one approval request.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) hook.Result {
+	effTool, effInput, unwrapped := unwrapExtraTool(ev.ToolName, ev.Input)
+	effEv := ev
+	effEv.ToolName = effTool
+	effEv.Input = effInput
+
 	if g.targetOnly && g.interceptor != nil {
 		// The planner and the main agent run Bash too (#124, F11): the built-in
 		// deny rules apply to them, before the target gate. User rules and the
 		// judge stay with the full guard.
-		if dec, ok := g.interceptor.MatchBuiltin(ev.ToolName, ev.Input); ok {
-			ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-			return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
+		dec, ok := g.interceptor.MatchBuiltin(effTool, effInput)
+		if !ok && unwrapped {
+			dec, ok = g.interceptor.MatchBuiltin(ev.ToolName, ev.Input)
+		}
+		if ok {
+			ctx = intercept.WithCall(ctx, effTool, effInput)
+			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effTool, effInput, "denied")
+			return g.block(effTool, systemBlockMessage(dec.Message), cmd)
 		}
 	}
 	scope, gated := g.gateScope(ctx)
-	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsToolEnabled(ev.ToolName)
+	rules := !g.targetOnly && g.interceptor != nil && (g.interceptor.IsToolEnabled(effTool) || (unwrapped && g.interceptor.IsToolEnabled(ev.ToolName)))
 	// Persistence tools (custom tools, MCP servers, skills) always meet their built-in
 	// approval, in the target-only guard too; see intercept.MatchPersistence.
-	persist := g.interceptor != nil && intercept.IsPersistenceTool(ev.ToolName)
-	if !rules && !gated && !persist {
+	persist := g.interceptor != nil && intercept.IsPersistenceTool(effTool)
+	unattended, ceiling := g.interceptor.UnattendedPolicy()
+	if !rules && !gated && !persist && !(unattended && !unattendedAllowsWrite(ceiling) && isWriteTool(effTool)) {
 		return hook.Result{}
 	}
-	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+	ctx = intercept.WithCall(ctx, effTool, effInput)
 	var dec intercept.Decision
 	matched := false
 	if persist {
-		dec, matched = g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
+		if unattended && !unattendedAllowsPersistence(ceiling) {
+			return g.unattendedFastDeny(ctx, effEv, cmd, ceiling, intercept.Decision{
+				Action:   "ask",
+				RuleName: "unattended_persistence",
+				Message:  "persistence tool requires operator approval",
+			})
+		}
+		dec, matched = g.interceptor.MatchPersistence(effTool, effInput)
+	}
+	if unattended && !unattendedAllowsWrite(ceiling) && isWriteTool(effTool) {
+		return g.unattendedFastDeny(ctx, effEv, cmd, ceiling, intercept.Decision{
+			Action:   "ask",
+			RuleName: "unattended_read_only",
+			Message:  "write tool disallowed under read_only ceiling",
+		})
 	}
 	if !matched && rules {
-		dec, matched = g.interceptor.Match(ev.ToolName, ev.Input)
+		dec, matched = g.interceptor.Match(effTool, effInput)
+		if !matched && unwrapped {
+			dec, matched = g.interceptor.Match(ev.ToolName, ev.Input)
+		}
 		if !matched {
 			// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 			// or unwired, keep current behavior and allow.
-			dec, _ = g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+			dec, _ = g.interceptor.Judge(ctx, effTool, effInput)
 		}
 	}
 	if dec.Action == "deny" {
 		// Note: a deny hit does not block for approval; it directly logs a denied entry (visible on the history / task interception pages).
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effTool, effInput, "denied")
+		return g.block(effTool, systemBlockMessage(dec.Message), cmd)
+	}
+	if dec.Action == "ask" && unattended {
+		return g.unattendedFastDeny(ctx, effEv, cmd, ceiling, dec)
 	}
 	var unpinned []intercept.TargetRequest
 	if gated {
 		var res intercept.TargetResult
-		if unpinned, res = g.gate.CheckTargets(ctx, scope, ev.ToolName, ev.Input); res.Code != "" {
-			return g.block(ev.ToolName, TargetBlockMessage(res), cmd)
+		if unpinned, res = g.gate.CheckTargets(ctx, scope, effTool, effInput); res.Code != "" {
+			return g.block(effTool, TargetBlockMessage(res), cmd)
 		}
 	}
 	var ask *intercept.Decision
 	switch dec.Action {
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, effTool, effInput, "allowed")
 	case "ask":
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("work cancelled; platform safety controls blocked execution"), cmd)
+			return g.block(effTool, systemBlockMessage("work cancelled; platform safety controls blocked execution"), cmd)
 		}
 		ask = &dec
 	}
 	if len(unpinned) > 0 {
-		res, merged := g.requestTargets(ctx, scope, ev, unpinned, ask)
+		res, merged := g.requestTargets(ctx, scope, effEv, unpinned, ask)
 		if res.Code != "" {
-			return g.block(ev.ToolName, TargetBlockMessage(res), cmd)
+			return g.block(effTool, TargetBlockMessage(res), cmd)
 		}
 		if merged {
 			// The approval of the target request answered the ask as well.
@@ -218,11 +277,44 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 	}
 	if ask != nil {
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
+		if !g.interceptor.HandleAsk(ctx, convID, dec, effTool, effInput) {
+			return g.block(effTool, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
 		}
 	}
 	return hook.Result{}
+}
+
+func unattendedAllowsPersistence(ceiling string) bool {
+	switch strings.TrimSpace(ceiling) {
+	case "unrestricted", "full":
+		return true
+	default:
+		return false
+	}
+}
+
+func unattendedAllowsWrite(ceiling string) bool {
+	switch strings.TrimSpace(ceiling) {
+	case "read_only", "recon_only", "passive":
+		return false
+	default:
+		return true
+	}
+}
+
+func isWriteTool(name string) bool {
+	switch name {
+	case "Write", "Edit", "MultiEdit":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Guard) unattendedFastDeny(ctx context.Context, ev hook.Event, cmd, ceiling string, dec intercept.Decision) hook.Result {
+	convID := intercept.ConvIDFromContext(ctx)
+	_ = g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input)
+	return g.block(ev.ToolName, systemBlockMessage(intercept.UnattendedFastDenyReason(ceiling)), cmd)
 }
 
 // requestTargets asks for the approval of the targets no pin covers, waits for

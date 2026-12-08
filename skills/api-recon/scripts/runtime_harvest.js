@@ -16,7 +16,7 @@
  * config.json schema (all fields optional except baseUrl):
  * {
  *   "baseUrl": "https://target/",
- *   "chromium": "/usr/bin/chromium",            // or env CHROMIUM
+ *   "chromium": "/usr/bin/chromium",            // optional; auto-detected across macOS/Linux/Windows, or env CHROMIUM / CHROME_PATH
  *   "cookies":   [{"name":"auth","value":"b64json:{\"id\":1,\"username\":\"admin\"}"}],
  *   "localStorage": {"token":"x","isLogin":"1"},
  *   "neutralize": { "fields":["response_code","code","errno","ret"], "success":0,
@@ -38,12 +38,48 @@ const path = require('path');
 
 let puppeteer;
 try { puppeteer = require('puppeteer-core'); }
-catch (e) { console.error("[!] run `npm install` in the scripts/ dir first (needs puppeteer-core)"); process.exit(1); }
+catch (e) {
+  console.error("[!] puppeteer-core not found: run `cd <skill_dir>/scripts && npm install`, and run from scripts/ or set NODE_PATH=<skill_dir>/scripts/node_modules");
+  process.exit(1);
+}
+
+function detectChromium(configured) {
+  if (configured) return configured;
+  for (const k of ['CHROMIUM', 'CHROME_PATH', 'PUPPETEER_EXECUTABLE_PATH']) {
+    if (process.env[k] && process.env[k].trim()) return process.env[k].trim();
+  }
+  const candidates = process.platform === 'darwin'
+    ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      ]
+    : process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        ]
+      : [
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/snap/bin/chromium',
+        ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  throw new Error("Chromium/Chrome executable not found; set config.chromium or CHROMIUM env var");
+}
 
 function loadCfg(p) {
   const c = JSON.parse(fs.readFileSync(p, 'utf8'));
   c.baseUrl || (() => { throw new Error("config.baseUrl required"); })();
-  c.chromium = c.chromium || process.env.CHROMIUM || '/usr/bin/chromium';
+  c.chromium = detectChromium(c.chromium);
   c.neutralize = c.neutralize || { fields: ['response_code', 'code', 'errno', 'ret', 'status'], success: 0, flags: { success: true } };
   c.forward = c.forward !== false;
   c.apiPattern = new RegExp(c.apiPattern || '/api/|/rest/|/service/|/graphql|/gateway/');

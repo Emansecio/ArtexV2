@@ -1,6 +1,11 @@
 package tool
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -89,10 +94,49 @@ func TestCollapseRepeatedLines(t *testing.T) {
 	})
 
 	t.Run("CompressToolOutput combines sanitize and repeat collapsing", func(t *testing.T) {
-		in := "\x1b[31m403\x1b[0m\n403\n403\n403\n403\n"
+		in := "\x1b[31m403\x1b[0m\n\x1b[32m403\x1b[0m\n403\n403\n403\n"
 		want := "403\n... [4 identical lines omitted]\n"
 		if got := CompressToolOutput(in); got != want {
 			t.Fatalf("got %q, want %q", got, want)
 		}
 	})
+}
+
+func TestGrepTruncatesLongMinifiedLines(t *testing.T) {
+	dir := t.TempDir()
+	minified := "var token='" + strings.Repeat("a", 1200) + "';"
+	if err := os.WriteFile(filepath.Join(dir, "bundle.min.js"), []byte(minified+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := json.Marshal(map[string]any{
+		"pattern":     "token",
+		"path":        dir,
+		"output_mode": "content",
+	})
+	res, err := runGrep(context.Background(), in, &ToolContext{WorkingDir: dir, MaxOutputChars: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := res.Flatten()
+	if !strings.Contains(got, "…[line truncated]") || len(got) > 800 {
+		t.Fatalf("expected truncated grep line <=800 chars, got len=%d: %q", len(got), got)
+	}
+}
+
+func TestGlobHeadLimitCapsResults(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 120; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file_%03d.txt", i)), []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in, _ := json.Marshal(map[string]any{"pattern": "*.txt", "path": dir})
+	res, err := runGlob(context.Background(), in, &ToolContext{WorkingDir: dir, MaxOutputChars: 30000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := res.Flatten()
+	if !strings.Contains(got, "[showing 100 of 120 matches;") {
+		t.Fatalf("expected default head_limit footer, got: %q", got)
+	}
 }

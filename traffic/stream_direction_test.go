@@ -74,7 +74,9 @@ func TestStreamMessagesByDirectionRejectsUnknown(t *testing.T) {
 // A filtered page keeps the meta row, so dropped messages are never hidden.
 func TestStreamMessagesByDirectionKeepsMetaRow(t *testing.T) {
 	tr, s, f := unitStream(t, "direction-meta.test")
-	for i := 0; i < maxStreamMessages+4; i++ {
+	tr.maxStreamMsgs = 50
+	limit := tr.streamMessageLimit()
+	for i := 0; i < limit+4; i++ {
 		addWS(f, i%2 == 0, websocket.TextMessage, []byte("m"))
 	}
 	s.WebSocketMessage(f)
@@ -82,8 +84,8 @@ func TestStreamMessagesByDirectionKeepsMetaRow(t *testing.T) {
 	id := onlyExchange(t, tr)
 
 	_, total, err := tr.StreamMessagesByDirection(id, "s2c", 0, 1)
-	if err != nil || total != maxStreamMessages/2+1 {
-		t.Fatalf("s2c total %d err %v, want %d messages and the meta row", total, err, maxStreamMessages/2+1)
+	if err != nil || total != limit/2+1 {
+		t.Fatalf("s2c total %d err %v, want %d messages and the meta row", total, err, limit/2+1)
 	}
 	last, _, err := tr.StreamMessagesByDirection(id, "s2c", total-1, 1)
 	if err != nil || len(last) != 1 || last[0].Type != "meta" {

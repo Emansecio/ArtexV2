@@ -14,7 +14,7 @@ func TestArchiveStorageEnvironment(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
-	for _, backend := range []string{"", "local"} {
+	for _, backend := range []string{"", "local", " LOCAL "} {
 		t.Setenv("ARTEX_ARCHIVE_STORAGE", backend)
 		if store, err := FromEnv(); err != nil || store != nil {
 			t.Fatalf("local default: %v %v", store, err)
@@ -26,11 +26,12 @@ func TestArchiveStorageEnvironment(t *testing.T) {
 			t.Fatalf("%q silently fell back to local", backend)
 		}
 	}
-	t.Setenv("ARTEX_ARCHIVE_S3_ENDPOINT", "http://127.0.0.1:9000")
+	t.Setenv("ARTEX_ARCHIVE_STORAGE", " S3 ")
+	t.Setenv("ARTEX_ARCHIVE_S3_ENDPOINT", "http://LOCALHOST:9000")
 	t.Setenv("ARTEX_ARCHIVE_S3_BUCKET", "test-bucket")
 	t.Setenv("ARTEX_ARCHIVE_S3_ACCESS_KEY_ID", "test-key")
 	t.Setenv("ARTEX_ARCHIVE_S3_SECRET_ACCESS_KEY", "test-secret")
-	t.Setenv("ARTEX_ARCHIVE_S3_PATH_STYLE", "true")
+	t.Setenv("ARTEX_ARCHIVE_S3_PATH_STYLE", "1")
 	store, err := FromEnv()
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +47,7 @@ func TestArchiveStorageEnvironment(t *testing.T) {
 
 func TestArchiveEndpointValidation(t *testing.T) {
 	config := Config{Bucket: "test", AccessKey: "test-key", SecretKey: "test-secret"}
-	for _, endpoint := range []string{"https://objects.example.test", "http://127.0.0.1:9000", "http://127.0.0.2:9000", "http://[::1]:9000", "http://localhost:9000"} {
+	for _, endpoint := range []string{"https://objects.example.test", "http://127.0.0.1:9000", "http://127.0.0.2:9000", "http://[::1]:9000", "http://localhost:9000", "http://LOCALHOST:9000"} {
 		config.Endpoint = endpoint
 		if _, err := New(config); err != nil {
 			t.Errorf("rejected %s: %v", endpoint, err)

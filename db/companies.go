@@ -545,69 +545,65 @@ func (s *CompanyStore) RecomputeAttribution() error {
 // aborting the statement, so without this they would silently never receive a
 // network-based company. Callers surface the warning and it is always logged.
 func recomputeAttributionTx(tx *sql.Tx) (string, error) {
-	// Only derived rows are cleared. Historical rows migrated without provenance
-	// are marked explicit by schema.sql, which is the non-destructive default.
+	// Recompute scope-derived ownership in one pass and update only rows whose
+	// company_id (or scope provenance on newly attributed rows) actually changed,
+	// avoiding mass clear-then-rewrite dead tuples and trigger churn.
 	if _, err := tx.Exec(`
-UPDATE assets
-SET company_id = NULL, company_source = 'scope'
-WHERE company_source = 'scope'`); err != nil {
-		return "", err
-	}
-
-	// Domain-based attribution (root_domain exact match).
-	if _, err := tx.Exec(`
-WITH matched AS (
+WITH candidates AS MATERIALIZED (
+    SELECT a.id AS asset_id
+    FROM assets a
+    WHERE a.company_source = 'scope' OR a.company_id IS NULL
+),
+domain_match AS MATERIALIZED (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
+    JOIN candidates c ON c.asset_id = a.id
     JOIN company_scope cs ON cs.kind = 'domain' AND a.root_domain = cs.domain
-    WHERE a.company_id IS NULL
-      AND a.type IN ('root_domain','subdomain','service','endpoint')
+    WHERE a.type IN ('root_domain','subdomain','service','endpoint')
       AND a.root_domain IS NOT NULL
     ORDER BY a.id, length(cs.domain) DESC, cs.company_id
-)
-UPDATE assets a
-SET company_id = matched.company_id, company_source = 'scope'
-FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
-		return "", err
-	}
-
-	// IP/CIDR attribution for still-unowned assets.
-	if _, err := tx.Exec(`
-WITH matched AS (
+),
+net_match AS MATERIALIZED (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
+    JOIN candidates c ON c.asset_id = a.id
     JOIN company_scope cs ON cs.kind IN ('ip','cidr') AND cs.net >>= try_inet(a.ip)
-    WHERE a.company_id IS NULL
-      AND a.type IN ('ip','subdomain','service','endpoint')
+    WHERE a.type IN ('ip','subdomain','service','endpoint')
       AND a.ip IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM domain_match dm WHERE dm.asset_id = a.id)
     ORDER BY a.id, masklen(cs.net) DESC, cs.company_id
-)
-UPDATE assets a
-SET company_id = matched.company_id, company_source = 'scope'
-FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
-		return "", err
-	}
-
-	// Exact normalized ICP attribution after domain/network precedence.
-	if _, err := tx.Exec(`
-WITH matched AS (
+),
+icp_match AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
+    JOIN candidates c ON c.asset_id = a.id
     JOIN company_scope cs ON cs.kind = 'icp'
       AND (
         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
       )
-	WHERE a.company_id IS NULL
-      AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
+    WHERE (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
+      AND NOT EXISTS (SELECT 1 FROM domain_match dm WHERE dm.asset_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM net_match nm WHERE nm.asset_id = a.id)
     ORDER BY a.id, cs.company_id
+),
+resolved AS (
+    SELECT c.asset_id,
+           COALESCE(dm.company_id, nm.company_id, im.company_id) AS new_company_id
+    FROM candidates c
+    LEFT JOIN domain_match dm ON dm.asset_id = c.asset_id
+    LEFT JOIN net_match nm ON nm.asset_id = c.asset_id
+    LEFT JOIN icp_match im ON im.asset_id = c.asset_id
 )
 UPDATE assets a
-SET company_id = matched.company_id, company_source = 'scope'
-FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
+SET company_id = r.new_company_id,
+    company_source = 'scope'
+FROM resolved r
+WHERE a.id = r.asset_id
+  AND (
+    a.company_id IS DISTINCT FROM r.new_company_id
+    OR (r.new_company_id IS NOT NULL AND a.company_source IS DISTINCT FROM 'scope')
+  )`); err != nil {
 		return "", err
 	}
 	return malformedIPAssetWarning(tx)

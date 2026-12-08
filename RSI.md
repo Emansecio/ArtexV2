@@ -12,7 +12,7 @@ so the first experiment cannot quietly become an unguarded rewrite loop.
 |---|---|---|
 | A. within a task | planner, worker, retester, adversarial gate | exists |
 | B. across tasks | evidence-gated lessons from closed tasks | shadow mode, PR #104 |
-| C. on the harness | prompts, skills, tool guidance | **not built**; this is its contract |
+| C. on the harness | prompts, skills, tool guidance | offline driver built (`scripts/benchmark/rsi_loop_c.py`, off by default) |
 
 Loop A produces task gain. Loop B is meant to produce retained gain: a lesson
 must survive a closed task and change a later one. Loop C is the only loop that
@@ -36,10 +36,12 @@ Any PR that proposes, probes, or adopts harness edits must satisfy all of:
    (traffic tools, artifact rules, lesson block). Only the editable prompt body,
    skill markdown, and tool descriptions can be proposed.
 4. **One-step rollback.** Every adopted prompt change is a new
-   `agent_prompts` version, so rollback is a pointer change. Skills are files
-   under git; no adoption may bypass review.
-5. **Flag off by default.** The loop runs behind a feature flag. Turning it on
-   requires an owner decision, and the flag is checked per run.
+   `agent_prompts` version, so rollback is an atomic pointer move via
+   `POST /api/agents/{key}/prompt/rollback` (`{"version": N}`). Skills are
+   files under git; no adoption may bypass review.
+5. **Flag off by default.** The loop runs behind `ARTEX_RSI_LOOP_C=1` (off by
+   default). Turning it on requires an owner decision, and the flag is checked
+   per run in `scripts/benchmark/rsi_loop_c.py`.
 6. **Bounded edit budget.** A round may propose a bounded number of edits
    (annealed over rounds). A critic proposes only edits that are expected to
    transfer; a pruner rejects edits that only fit the probe task. This follows
@@ -76,6 +78,15 @@ A future Loop C PR is acceptable only with:
   Status stays `candidate`.
 - `GET /api/skill-gaps` (PR #106) turns the existing miss ledger into a
   capability backlog.
+- `scripts/benchmark/hackbot_arena.py` + `scripts/benchmark/splits/hackbot-arena-v1.json`
+  provide the external held-out benchmark adapter with stratified disjoint
+  `probe` / `holdout` splits (SHA-256 verified), per-run flag rotation, and
+  programmatic non-harm gates (`labs06`-`labs18`).
+- `scripts/benchmark/rsi_loop_c.py` drives offline `propose` -> paired
+  `evaluate` -> `compose` under `ARTEX_RSI_LOOP_C=1`, restoring baseline prompts
+  in `finally:` via `POST /api/agents/{key}/prompt/rollback` and emitting
+  immutable `pending_owner_approval` proposal bundles without auto-adopting or
+  committing.
 
 None of these changes an agent's instructions on its own. Shadow mode exists to
 measure whether retrieval helps before any harness edit is attempted.

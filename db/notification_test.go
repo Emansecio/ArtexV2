@@ -482,9 +482,21 @@ func TestDeliveryStateTransitions(t *testing.T) {
 func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	// Drain any pre-existing undispatched events left by earlier tests so FanOutPendingEvents
+	// reaches this test's events even when the shared test DB has >100 stale pending rows.
+	for {
+		n, _, err := d.FanOutPendingEvents(ctx, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	const pagingTag = "paging-isolation-test"
+	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["`+pagingTag+`"]}`)
 	for i := 0; i < 5; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", Name: "paging test"})
+		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", VulnClass: pagingTag, Name: "paging test"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)

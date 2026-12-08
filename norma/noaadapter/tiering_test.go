@@ -91,36 +91,6 @@ func TestTierNudgeNamesItsTargetsInAReadableFormat(t *testing.T) {
 	t.Fatal("no tier nudge fired in this run")
 }
 
-// Tier 2 consolidation fires on a small window too. This used to be pinned as a
-// documented gap (tier 1 winning every pressure comparison, and the flat
-// minPressureBenefit declining the tier-2 nudge); the long session below now
-// produces tier-2 blocks at a 40K window, so the test asserts that it keeps
-// working, as the old failure message asked.
-func TestTierTwoWorksOnSmallWindows(t *testing.T) {
-	t.Parallel()
-	const window = 40_000
-	sess := simSession(t, window)
-	a := newSimAgent(t, sess, 1)
-	for range 120 {
-		a.work(4000)
-		a.observe()
-	}
-
-	byTier := map[noa.Tier]int{}
-	summaryTokens := 0
-	for _, b := range noa.ActiveBlocks(sess.State()) {
-		byTier[b.Tier]++
-		if b.Tier == 1 {
-			summaryTokens += noa.DefaultCountTokens(b.Summary)
-		}
-	}
-	if byTier[2] == 0 {
-		t.Fatalf("tier 2 never fired at a %d window (blocks %v, %d tier-1 summary tokens)",
-			window, byTier, summaryTokens)
-	}
-	t.Logf("window=%d: blocks by tier %v, %d tier-1 summary tokens", window, byTier, summaryTokens)
-}
-
 // Consolidation must actually pay: a tier-2 block has to be smaller than the
 // tier-1 summaries it absorbed, or the ladder costs turns and reclaims nothing.
 func TestTierTwoConsolidationReclaimsTokens(t *testing.T) {

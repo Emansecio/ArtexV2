@@ -1,35 +1,26 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/Autumn-27/artex/traffic"
 )
 
-// Ingest caps: a browser tab can produce a burst of entries, but the ingest
-// path is meant for deliberate operator captures, not bulk sync. Bodies are
-// truncated server-side as a second line of defense behind the extension's
-// own caps.
 const (
 	maxIngestBatch    = 50
-	maxIngestBodySize = 256 << 10 // 256 KiB per body
+	maxIngestBodySize = 256 << 10
 )
 
-// ingestTraffic accepts exchanges captured outside the MITM proxy (currently
-// the browser extension) into the global traffic store, so operator-driven
-// authenticated browsing becomes evidence the same way proxy traffic is.
 func (s *Server) ingestTraffic(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 503, "traffic store is not available")
 		return
 	}
-	var req struct {
+	req, ok := decodeJSON[struct {
 		Exchanges []traffic.ExternalExchange `json:"exchanges"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	}](w, r, 32<<20)
+	if !ok {
 		return
 	}
 	if len(req.Exchanges) == 0 {
@@ -40,16 +31,14 @@ func (s *Server) ingestTraffic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "too many exchanges in one batch")
 		return
 	}
-
 	ingested, failed := 0, 0
 	for _, e := range req.Exchanges {
-		e.RequestBody = truncateBody(e.RequestBody)
-		e.ResponseBody = truncateBody(e.ResponseBody)
-		if err := tr.RecordExternal(e); err != nil {
+		e.RequestBody, e.ResponseBody = truncateBody(e.RequestBody), truncateBody(e.ResponseBody)
+		if tr.RecordExternal(e) != nil {
 			failed++
-			continue
+		} else {
+			ingested++
 		}
-		ingested++
 	}
 	writeJSON(w, 200, map[string]any{"ingested": ingested, "failed": failed})
 }

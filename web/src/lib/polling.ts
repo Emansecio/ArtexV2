@@ -92,9 +92,7 @@ export function setVisibleInterval(
   const unsubDirty = hasTopics
     ? onWSDirty((ch, topic) => {
         if (stopped || !visible()) return;
-        const matched =
-          (ch === "global" && topic === undefined) ||
-          opts!.topics!.some((t) => topic === t || ch === t || ch.startsWith(`${t}:`));
+        const matched = opts!.topics!.some((t) => topic === t || ch === t || ch.startsWith(`${t}:`));
         if (!matched) return;
         if (running) {
           dirtyWhileRunning = true;

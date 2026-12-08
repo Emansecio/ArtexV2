@@ -140,6 +140,7 @@ func closeWS(c *websocket.Conn) {
 }
 
 func TestWebSocketMessagesRecorded(t *testing.T) {
+	t.Parallel()
 	tr, _, proxyURL := startProxy(t)
 	srv := echoWSServer(t)
 	target := "wss://" + strings.TrimPrefix(localhostURL(srv.URL), "https://") + "/ws?room=1"
@@ -220,6 +221,7 @@ func TestWebSocketMessagesRecorded(t *testing.T) {
 }
 
 func TestSSEEventsRecorded(t *testing.T) {
+	t.Parallel()
 	tr, _, proxyURL := startProxy(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -325,6 +327,7 @@ func metaCounts(t *testing.T, m StreamMessage) (msgs, bytes int64) {
 }
 
 func TestStreamPayloadTruncatedToLimit(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "trunc.test")
 	big := bytes.Repeat([]byte("a"), maxStreamPayload+10)
 	addWS(f, true, websocket.TextMessage, big)
@@ -345,8 +348,14 @@ func TestStreamPayloadTruncatedToLimit(t *testing.T) {
 }
 
 func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
+	t.Parallel()
+	if maxStreamMessages != 10000 {
+		t.Fatalf("unexpected default maxStreamMessages: %d", maxStreamMessages)
+	}
 	tr, s, f := unitStream(t, "count.test")
-	for i := 0; i < maxStreamMessages+5; i++ {
+	tr.maxStreamMsgs = 50
+	limit := tr.streamMessageLimit()
+	for i := 0; i < limit+5; i++ {
 		addWS(f, i%2 == 0, websocket.TextMessage, []byte("m"))
 	}
 	s.WebSocketMessage(f)
@@ -355,11 +364,11 @@ func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
 	s.WebSocketEnd(f)
 	id := onlyExchange(t, tr)
 	msgs := allMessages(t, tr, id)
-	if len(msgs) != maxStreamMessages+1 {
-		t.Fatalf("%d rows, want %d messages and one meta row", len(msgs), maxStreamMessages)
+	if len(msgs) != limit+1 {
+		t.Fatalf("%d rows, want %d messages and one meta row", len(msgs), limit)
 	}
 	meta := msgs[len(msgs)-1]
-	if meta.Direction != "meta" || meta.Type != "meta" || meta.Kind != 0 || meta.Seq != maxStreamMessages+1 {
+	if meta.Direction != "meta" || meta.Type != "meta" || meta.Kind != 0 || meta.Seq != int64(limit+1) {
 		t.Fatalf("last row %+v, want the meta row", meta)
 	}
 	if n, b := metaCounts(t, meta); n != 6 || b != 5+4 {
@@ -373,6 +382,7 @@ func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
 }
 
 func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "bytes.test")
 	chunk := bytes.Repeat([]byte{7}, maxStreamPayload)
 	// Each kept 1 MiB payload spills and also keeps its inline tag, so the cap
@@ -416,6 +426,7 @@ func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
 // A payload over maxStreamInline goes to the blob store; the row returns at
 // most 4 KiB and the hash, and the blob holds the whole payload.
 func TestStreamPayloadSpillsAboveInlineLimit(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "spill.test")
 	bigText := []byte(strings.Repeat("0123456789", 1024)) // 10 KiB
 	bigBin := make([]byte, 10*1024)
@@ -453,6 +464,7 @@ func TestStreamPayloadSpillsAboveInlineLimit(t *testing.T) {
 // The server writes a message and closes at once; the message the client read
 // must be recorded even though WebSocketEnd fires as soon as one direction ends.
 func TestWebSocketFinalMessageOnClose(t *testing.T) {
+	t.Parallel()
 	tr, _, proxyURL := startProxy(t)
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -489,6 +501,7 @@ func TestWebSocketFinalMessageOnClose(t *testing.T) {
 }
 
 func TestDeleteHostRemovesStreamMessagesAndBlobs(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "gone.test")
 	addWS(f, false, websocket.BinaryMessage, bytes.Repeat([]byte{9}, maxInlineBody+1))
 	addWS(f, true, websocket.TextMessage, []byte("small"))
@@ -517,6 +530,7 @@ func TestDeleteHostRemovesStreamMessagesAndBlobs(t *testing.T) {
 
 // A recording failure must never reach the proxied connection.
 func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
+	t.Parallel()
 	tr, _, proxyURL := startProxy(t)
 	srv := echoWSServer(t)
 	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
@@ -548,6 +562,7 @@ func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
 // Both forwarding goroutines fire the message hook at once; every message must
 // be stored exactly once, each direction in order.
 func TestWebSocketConcurrentDirections(t *testing.T) {
+	t.Parallel()
 	const n = 200
 	tr, _, proxyURL := startProxy(t)
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -641,6 +656,7 @@ func TestLibMutexFound(t *testing.T) {
 // invoking go-mitmproxy's SSEEnd hook. The sweeper must still detach the flow
 // from sink.streams, drain any unread SSE events, and call finishStream.
 func TestEmptyAndSingleChunkSSECleanedUpFromStreams(t *testing.T) {
+	t.Parallel()
 	tr, _, proxyURL := startProxy(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -736,8 +752,11 @@ func TestSpillNoIndexSkipsFTSIndex(t *testing.T) {
 // are released for GC immediately, including after per-stream storage limits stop
 // SQLite persistence.
 func TestStreamDrainsLibrarySlicesOnConsume(t *testing.T) {
+	t.Parallel()
 	t.Run("websocket", func(t *testing.T) {
 		tr, s, f := unitStream(t, "drain-ws.test")
+		tr.maxStreamMsgs = 50
+		limit := tr.streamMessageLimit()
 		addWS(f, true, websocket.TextMessage, []byte("first"))
 		addWS(f, false, websocket.TextMessage, []byte("second"))
 		s.WebSocketMessage(f)
@@ -746,7 +765,7 @@ func TestStreamDrainsLibrarySlicesOnConsume(t *testing.T) {
 		}
 
 		// Exceed maxStreamMessages so st.dropped becomes true, then keep draining.
-		for i := 0; i < maxStreamMessages; i++ {
+		for i := 0; i < limit; i++ {
 			addWS(f, true, websocket.TextMessage, []byte("x"))
 		}
 		s.WebSocketMessage(f)
@@ -764,8 +783,8 @@ func TestStreamDrainsLibrarySlicesOnConsume(t *testing.T) {
 
 		id := onlyExchange(t, tr)
 		msgs := allMessages(t, tr, id)
-		if len(msgs) != maxStreamMessages+1 {
-			t.Fatalf("got %d rows, want %d + 1 meta row", len(msgs), maxStreamMessages)
+		if len(msgs) != limit+1 {
+			t.Fatalf("got %d rows, want %d + 1 meta row", len(msgs), limit)
 		}
 		if msgs[0].Payload != "first" || msgs[1].Payload != "second" {
 			t.Fatalf("first two payloads = %q, %q; want first, second", msgs[0].Payload, msgs[1].Payload)

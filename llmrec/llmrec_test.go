@@ -1,9 +1,12 @@
 package llmrec
 
 import (
+	"bytes"
 	"context"
 	"iter"
+	"log"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,5 +242,25 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 			t.Fatalf("mode=%s: count=%d usage=%d/%d worker=%q status=%q", mode, count, input, output, worker, status)
 		}
+	}
+}
+
+func TestCheckCacheDropDetectsPersistentlyColdSession(t *testing.T) {
+	var buf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(oldOut)
+
+	rec := &Recorder{model: "deepseek-v4.1-flash"}
+	coldUsage := llm.Usage{InputTokens: 8000, CacheReadTokens: 100}
+	for range 4 {
+		rec.checkCacheDrop("sess-cold-1", "worker", coldUsage)
+	}
+	out := buf.String()
+	if got := strings.Count(out, "prompt cache persistently cold:"); got != 1 {
+		t.Fatalf("expected exactly 1 cold-session warning across 4 cold turns, got %d:\n%s", got, out)
+	}
+	if !strings.Contains(out, "session=sess-cold-1") || !strings.Contains(out, "streak=3") {
+		t.Fatalf("unexpected cold warning format: %s", out)
 	}
 }

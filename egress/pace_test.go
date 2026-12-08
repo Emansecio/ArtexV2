@@ -82,6 +82,16 @@ func TestWait(t *testing.T) {
 	if err := Wait(t.Context(), "c.example"); err != nil || len(Current().Snapshot()) != 0 {
 		t.Fatalf("package Wait under off: err=%v snapshot=%v", err, Current().Snapshot())
 	}
+
+	// Active profile Wait must normalize host keys and enforce quarantine immediately.
+	active := New(Profile{Name: "test", RPS: 10, Burst: 1, MaxPerHost: 2, MaxGlobal: 8})
+	active.QuarantineHost("https://Quarantined.Example:443/path", time.Minute)
+	if err := active.Wait(t.Context(), "QUARANTINED.EXAMPLE"); !errors.Is(err, ErrHostQuarantined) {
+		t.Fatalf("Wait on quarantined host under active profile = %v, want ErrHostQuarantined", err)
+	}
+	if err := active.Wait(t.Context(), "https://quarantined.example/x"); !errors.Is(err, ErrHostQuarantined) {
+		t.Fatalf("Wait with URL hostKey on quarantined host = %v, want ErrHostQuarantined", err)
+	}
 }
 
 func TestMarkProxyURLForTaskAndUpgrade(t *testing.T) {

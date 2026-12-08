@@ -22,15 +22,25 @@ if not exist "%BIN%" (
 )
 
 set "MAX_DELAY=60"
+set "HEALTHY_RESET_SECS=60"
 set /a delay=1
 
 :loop
+set "started="
+for /f "delims=" %%T in ('powershell -NoProfile -Command "[int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" 2^>nul') do set "started=%%T"
 "%BIN%" %*
 set "code=!ERRORLEVEL!"
 
 if "!code!"=="0" (
 	echo [artex] exited normally
 	exit /b 0
+)
+
+set "ended="
+for /f "delims=" %%T in ('powershell -NoProfile -Command "[int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" 2^>nul') do set "ended=%%T"
+if defined started if defined ended (
+	set /a uptime=!ended!-!started!
+	if !uptime! geq %HEALTHY_RESET_SECS% set /a delay=1
 )
 
 echo [artex] abnormal exit ^(code=!code!^), restarting in !delay!s 1>&2

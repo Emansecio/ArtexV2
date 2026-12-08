@@ -74,7 +74,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if unattended {
 				text = "[UNATTENDED — NOT PAUSED] OPERATOR INPUT REQUESTED: " + q + " (unattended mode is active; logged for later operator review while exploration continues)"
 			}
-			act := askOperatorActivity(text, att, targetDerivedHosts(q, goalTargets(t.Goal)))
+			act := askOperatorActivity(text, att, targetDerivedHosts(q, goalTargets(t.Description+"\n"+t.Goal)))
 			node := ri.IntentID
 			act.NodeID = &node
 			s.engine.emitActivity(t, act)
@@ -239,6 +239,9 @@ func openAskOperatorImage(path string, lst os.FileInfo) (*os.File, error) {
 	if st, err := f.Stat(); err != nil || !os.SameFile(lst, st) {
 		f.Close()
 		return nil, fmt.Errorf("image changed while it was read")
+	} else if hasExtraHardLinks(st) {
+		f.Close()
+		return nil, fmt.Errorf("image_path must not have extra hard links")
 	}
 	return f, nil
 }

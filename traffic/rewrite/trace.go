@@ -7,62 +7,34 @@ import (
 	"encoding/json"
 )
 
-// Outcomes of a trace line.
 const (
 	OutcomeApplied = "applied"
 	OutcomeSkipped = "skipped"
 	OutcomeError   = "error"
-)
 
-// Reasons of a skipped line.
-const (
 	ReasonStream           = "not rewritten: stream"
 	ReasonBinary           = "not rewritten: binary"
 	ReasonBodyTooLarge     = "not rewritten: body too large"
 	ReasonContentEncoding  = "not rewritten: content-encoding"
 	ReasonNoBodyAllowed    = "not rewritten: no body allowed"
 	ReasonConnectionHeader = "header named in Connection"
-)
 
-// Error classes: the only thing the engine reports about a failed rule. They
-// are the Reason of an error line and the Class of a LastError.
-const (
-	ErrClassInvalidURL = "invalid_url"     // a rewritten path and query is not a valid request URI
-	ErrClassExpansion  = "expansion_limit" // a replace result exceeds MaxExpansion
+	ErrClassInvalidURL = "invalid_url"
+	ErrClassExpansion  = "expansion_limit"
 	ErrClassPanic      = "panic"
-	// ErrClassTransport is recorded by the proxy, not the engine: the request a
-	// rule rewrote could not be sent or answered.
-	ErrClassTransport = "transport_error"
-)
+	ErrClassTransport  = "transport_error"
 
-// Source kinds of a trace line in exchange_rewrites.
-const (
 	SourceKindRule = "rule"
 	SourceKindHook = "hook"
 )
 
-// TraceLine is one row of an exchange's rewrite trace, in order. An exchange is
-// rewritten when it has at least one applied line.
 type TraceLine struct {
-	Phase       Phase
-	SourceKind  string // "rule" (default when empty) | "hook"
-	RuleID      int64  // 0 on a global or hook line
-	HookID      int64  // 0 on a rule or global line
-	HookVersion int    // 0 on a rule or global line
-	// RuleSnapshot is the rule or hook metadata as JSON, on its first line in the exchange only.
-	RuleSnapshot string
-	Action       string
-	Field        string // "method", "url", "header:<Name>", "body" or "status"
-	Outcome      string
-	Reason       string
-	// BeforeHash and AfterHash are SHA-256 in hex. Once a sensitive action wrote
-	// the field they are the keyed fingerprint instead, or empty without a key.
-	BeforeHash string
-	AfterHash  string
-	// After is the new value. It is nil for a sensitive action, for a field a
-	// sensitive action wrote earlier in the phase, and for every body line but
-	// the last one of the phase.
-	After []byte
+	Phase                                   Phase
+	SourceKind, RuleSnapshot, Action, Field string // SourceKind: "rule"|"hook"; Field: "method"|"url"|"header:<Name>"|"body"|"status"
+	Outcome, Reason, BeforeHash, AfterHash  string
+	RuleID, HookID                          int64
+	HookVersion                             int
+	After                                   []byte
 }
 
 func sha256Hex(b []byte) string {
@@ -70,16 +42,17 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// fingerprint is HMAC-SHA256 truncated to 128 bits. It is not comparable
-// between instances, and there is no unkeyed fallback.
-func (s *Set) fingerprint(b []byte) string {
-	if len(s.traceKey) == 0 {
+// Fingerprint returns the 128-bit keyed HMAC-SHA256 hex digest of b, or "" when key is empty.
+func Fingerprint(key, b []byte) string {
+	if len(key) == 0 {
 		return ""
 	}
-	m := hmac.New(sha256.New, s.traceKey)
+	m := hmac.New(sha256.New, key)
 	m.Write(b)
 	return hex.EncodeToString(m.Sum(nil)[:16])
 }
+
+func (s *Set) fingerprint(b []byte) string { return Fingerprint(s.traceKey, b) }
 
 type snapshotAction struct {
 	Type        string  `json:"type"`

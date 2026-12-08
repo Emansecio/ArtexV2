@@ -9,6 +9,13 @@ import (
 )
 
 func TestSleepReturns(t *testing.T) {
+	if sleepUnit != time.Second {
+		t.Fatalf("unexpected default sleepUnit: %v", sleepUnit)
+	}
+	origUnit := sleepUnit
+	sleepUnit = 10 * time.Millisecond
+	t.Cleanup(func() { sleepUnit = origUnit })
+
 	tl := NewSleep()
 	if tl.Name() != "sleep" || !tl.IsReadOnly(nil) {
 		t.Fatalf("unexpected identity: name=%q readonly=%v", tl.Name(), tl.IsReadOnly(nil))

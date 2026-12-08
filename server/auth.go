@@ -24,37 +24,25 @@ import (
 )
 
 const (
-	jwtKeyFilename    = "jwt.key"
-	authPassKey       = "auth.password_hash"
-	authPwdVersionKey = "auth.password_version"
-	jwtTTL            = 7 * 24 * time.Hour
-	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-	// The lower bound matches the setup page's frontend validation — validation that
-	// lives only in the frontend is as good as none: hitting the API directly bypasses
-	// it. The upper bound is bcrypt's hard limit: past 72 bytes GenerateFromPassword returns ErrPasswordTooLong; rejecting early beats a cryptic "password encryption failed".
-	// Both apply to new passwords only (init, change-password); login never checks
-	// length, so passwords set under the old 8-character minimum still log in.
-	minPasswordRunes = 12
-	maxPasswordBytes = 72
-
-	pwdLimitTokenPrefix = "tok:"
+	jwtKeyFilename           = "jwt.key"
+	authPassKey              = "auth.password_hash"
+	authPwdVersionKey        = "auth.password_version"
+	jwtTTL                   = 7 * 24 * time.Hour
+	keyChars                 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	minPasswordRunes         = 12 // new passwords only; login stays unconstrained for legacy passwords
+	maxPasswordBytes         = 72 // bcrypt hard limit
+	pwdLimitTokenPrefix      = "tok:"
+	errDataSourceUnavailable = "Data source temporarily unavailable, please retry later"
 )
 
-// errDataSourceUnavailable is the uniform reply when a password-related read fails.
-// These handlers must never mistake a failed read for "not set": authInit once let an
-// unauthenticated request through on a database error, overwriting the admin password.
-const errDataSourceUnavailable = "Data source temporarily unavailable, please retry later"
-
-// pwdState values. The zero value is unread, which still accepts a valid token
-// at version 0. unreadable means a startup read failed and every token is rejected.
 const (
 	pwdUnread int32 = iota
 	pwdReady
 	pwdUnreadable
 )
 
-// validatePassword returns an empty string when passing, otherwise a reason ready to show the user.
+var jwtLegacyBaseDir = config.BaseDir // test hook for legacy executable-dir key location
+
 func validatePassword(pw string) string {
 	if utf8.RuneCountInString(pw) < minPasswordRunes {
 		return fmt.Sprintf("Password must be at least %d characters", minPasswordRunes)
@@ -65,18 +53,7 @@ func validatePassword(pw string) string {
 	return ""
 }
 
-// jwtLegacyBaseDir is the second legacy key location (the executable's directory,
-// where releases before ARTEX_JWT_KEY_DIR wrote the key). A var so tests can point it
-// at a temp dir.
-var jwtLegacyBaseDir = config.BaseDir
-
-// loadOrCreateJWTKey reads the 32-byte signing key from keyDir/jwt.key. keyDir is
-// ARTEX_JWT_KEY_DIR (the /app/keys volume in Docker) or the project base dir, NOT
-// the browsable workspace root (dataDir) — the signing key must never be
-// listable/downloadable via the file manager. When keyDir/jwt.key is missing, a key
-// at dataDir/jwt.key, then at BaseDir()/jwt.key, is migrated (key preserved, so
-// sessions stay valid) and the old file removed. Otherwise a random key is
-// generated. An existing key file is never overwritten.
+// loadOrCreateJWTKey loads keyDir/jwt.key (never inside browsable dataDir), migrating legacy keys or generating a new 32-byte key.
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create jwt key dir: %w", err)
@@ -87,15 +64,13 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		key := strings.TrimSpace(string(data))
-		if len(key) < 32 {
+	if data, err := os.ReadFile(path); err == nil {
+		if key := strings.TrimSpace(string(data)); len(key) < 32 {
 			return nil, fmt.Errorf("jwt key %s is shorter than 32 bytes; fix or remove it (it is never overwritten)", path)
+		} else {
+			return []byte(key), nil
 		}
-		return []byte(key), nil
-	}
-	if !os.IsNotExist(err) {
+	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read jwt key: %w", err)
 	}
 	buf := make([]byte, 32)
@@ -113,22 +88,17 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// migrateJWTKey copies the first legacy key found (dataDir, then BaseDir) to dst
-// and removes the old file. Candidates equal to dst are skipped.
 func migrateJWTKey(dst, dataDir string) error {
-	for _, src := range []string{
-		filepath.Join(dataDir, jwtKeyFilename),
-		filepath.Join(jwtLegacyBaseDir(), jwtKeyFilename),
-	} {
-		if samePath(src, dst) {
+	absDst, _ := filepath.Abs(dst)
+	for _, src := range []string{filepath.Join(dataDir, jwtKeyFilename), filepath.Join(jwtLegacyBaseDir(), jwtKeyFilename)} {
+		if absSrc, _ := filepath.Abs(src); absSrc == absDst {
 			continue
 		}
 		data, err := os.ReadFile(src)
-		if os.IsNotExist(err) {
-			continue
-		}
 		if err != nil {
-			log.Printf("[auth] cannot read legacy JWT key %s: %v", src, err)
+			if !os.IsNotExist(err) {
+				log.Printf("[auth] cannot read legacy JWT key %s: %v", src, err)
+			}
 			continue
 		}
 		if err := writeNewJWTKey(dst, data); err != nil {
@@ -143,63 +113,36 @@ func migrateJWTKey(dst, dataDir string) error {
 	return nil
 }
 
-// writeNewJWTKey creates path with mode 0600, failing if it already exists.
 func writeNewJWTKey(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
+	_, wErr := f.Write(data)
+	if cErr := f.Close(); wErr != nil || cErr != nil {
 		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
 	}
 	return nil
 }
 
-func samePath(a, b string) bool {
-	if absA, err := filepath.Abs(a); err == nil {
-		a = absA
-	}
-	if absB, err := filepath.Abs(b); err == nil {
-		b = absB
-	}
-	return a == b
-}
-
-// sessionClaims carries the password version the token was signed under.
-// Two changes in the same second get different versions, so a cutoff based on
-// the issued-at second cannot leave the older token valid.
 type sessionClaims struct {
 	Pwd int64 `json:"pwd"`
 	jwt.RegisteredClaims
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX at password version 0.
-func signJWT(key []byte) (string, error) {
-	return signJWTVersion(key, 0)
-}
-
-// signJWTVersion issues a 7-day HS256 token bound to a password version.
+func signJWT(key []byte) (string, error) { return signJWTVersion(key, 0) }
 func signJWTVersion(key []byte, version int64) (string, error) {
+	now := time.Now()
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
-		Pwd: version,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   "ARTEX",
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
+		Pwd:              version,
+		RegisteredClaims: jwt.RegisteredClaims{Subject: "ARTEX", ExpiresAt: jwt.NewNumericDate(now.Add(jwtTTL)), IssuedAt: jwt.NewNumericDate(now)},
 	}).SignedString(key)
 }
-
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-// version 0 means no password change is stored yet, and any valid token is
-// accepted. A later version requires the token's pwd claim to equal it.
-func verifyJWT(tokenStr string, key []byte, version int64) bool {
+func parseSessionJWT(tokenStr string, key []byte) (*sessionClaims, bool) {
 	claims := &sessionClaims{}
 	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -207,73 +150,40 @@ func verifyJWT(tokenStr string, key []byte, version int64) bool {
 		}
 		return key, nil
 	})
-	if err != nil || !t.Valid {
-		return false
-	}
-	if version > 0 && claims.Pwd != version {
-		return false
-	}
-	return true
+	return claims, err == nil && t.Valid
 }
-
-// sessionOK reports whether token is still a session for the password version
-// this process has loaded. A failed version read rejects every token until
-// login reads the counter again.
+func verifyJWT(tokenStr string, key []byte, version int64) bool {
+	claims, ok := parseSessionJWT(tokenStr, key)
+	return ok && (version <= 0 || claims.Pwd == version)
+}
+func jwtSubject(tokenStr string, key []byte) string {
+	if claims, ok := parseSessionJWT(tokenStr, key); ok {
+		return claims.Subject
+	}
+	return ""
+}
 func (s *Server) sessionOK(token string) bool {
-	if s.pwdState.Load() == pwdUnreadable {
-		return false
-	}
-	return verifyJWT(token, s.jwtKey, s.pwdVersion.Load())
+	return s.pwdState.Load() != pwdUnreadable && verifyJWT(token, s.jwtKey, s.pwdVersion.Load())
 }
-
 func (s *Server) passwordHashKey() string {
 	if s.authHashKey != "" {
 		return s.authHashKey
 	}
 	return authPassKey
 }
-
 func (s *Server) passwordVersionKey() string {
 	if s.authVersionKey != "" {
 		return s.authVersionKey
 	}
 	return authPwdVersionKey
 }
-
-// applyPasswordVersion records a version that was just committed.
-func (s *Server) applyPasswordVersion(n int64) {
-	s.pwdVersion.Store(n)
-	s.pwdState.Store(pwdReady)
-}
-
-// jwtSubject returns the subject of tokenStr when it is a valid, non-expired
-// HS256 token, and "" otherwise.
-func jwtSubject(tokenStr string, key []byte) string {
-	var claims jwt.RegisteredClaims
-	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
-	if err != nil || !t.Valid {
-		return ""
-	}
-	return claims.Subject
-}
-
-// approver is who a human decision is recorded for: the subject of the
-// request's session token.
+func (s *Server) applyPasswordVersion(n int64) { s.pwdVersion.Store(n); s.pwdState.Store(pwdReady) }
 func (s *Server) approver(r *http.Request) string {
-	tok := extractToken(r)
-	if !s.sessionOK(tok) {
-		return ""
+	if tok := extractToken(r); s.sessionOK(tok) {
+		return jwtSubject(tok, s.jwtKey)
 	}
-	return jwtSubject(tok, s.jwtKey)
+	return ""
 }
-
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
@@ -284,32 +194,100 @@ func extractToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/*, /api/health and /api/ready are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
+		if p := r.URL.Path; strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
 			h.ServeHTTP(w, r)
-			return
-		}
-		tok := extractToken(r)
-		if tok == "" {
+		} else if tok := extractToken(r); tok == "" {
 			writeErr(w, 401, "Unauthorized")
-			return
-		}
-		if !s.sessionOK(tok) {
+		} else if !s.sessionOK(tok) {
 			writeErr(w, 401, "token is invalid or expired")
-			return
+		} else {
+			h.ServeHTTP(w, r)
 		}
-		h.ServeHTTP(w, r)
 	})
 }
 
-// GET /api/auth/status — reports whether the admin password has been initialised.
-// A read failure must answer 503, not initialized:false: on initialized:false the
-// frontend ships the user to /setup to set a password (login/page.tsx); wrapping a
-// database outage in a 200 pushes the user toward overwriting the existing password.
+func isLoopbackIP(ip string) bool {
+	ip = strings.TrimSpace(ip)
+	return ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
+}
+func hasProxyHeaders(r *http.Request, includeRealIP bool) bool {
+	return strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("Forwarded")) != "" || (includeRealIP && strings.TrimSpace(r.Header.Get("X-Real-IP")) != "")
+}
+func writeRateLimited(w http.ResponseWriter, wait time.Duration, action string) bool {
+	if wait <= 0 {
+		return false
+	}
+	secs := int((wait + time.Second - 1) / time.Second)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeErr(w, 429, fmt.Sprintf("Too many %s attempts, try again in %d seconds", action, secs))
+	return true
+}
+
+func (s *Server) verifyStoredPassword(w http.ResponseWriter, getSetting func(string) (string, bool, error), pw, wrongMsg string) bool {
+	hash, ok, err := getSetting(s.passwordHashKey())
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return false
+	}
+	if !ok || hash == "" {
+		writeErr(w, 403, "Password not initialized; set a password first")
+		return false
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(pw)) != nil {
+		writeErr(w, 401, wrongMsg)
+		return false
+	}
+	return true
+}
+
+func encryptNewPassword(w http.ResponseWriter, pw string) (string, bool) {
+	if msg := validatePassword(pw); msg != "" {
+		writeErr(w, 400, msg)
+		return "", false
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		writeErr(w, 500, "Password encryption failed")
+		return "", false
+	}
+	return string(hash), true
+}
+
+func (s *Server) issueSessionToken(w http.ResponseWriter, reloadIfUnreadable bool, version int64) {
+	if reloadIfUnreadable {
+		if s.pwdState.Load() == pwdUnreadable {
+			s.loadPasswordVersion()
+		}
+		if s.pwdState.Load() == pwdUnreadable {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		version = s.pwdVersion.Load()
+	}
+	tok, err := signJWTVersion(s.jwtKey, version)
+	if err != nil {
+		writeErr(w, 500, "token generation failed")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+func (s *Server) getAuthSettingRetry(key, label string) (raw string, ok bool, err error) {
+	for attempt := 1; attempt <= 3; attempt++ {
+		if raw, ok, err = s.m.pg.GetSetting(key); err == nil {
+			return raw, ok, nil
+		}
+		log.Printf("[auth] %s attempt %d/3: %v", label, attempt, err)
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
+	}
+	return "", false, err
+}
+
+// GET /api/auth/status — returns 503 on DB error so outages never trigger /welcome.
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -320,38 +298,21 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	ip := strings.TrimSpace(clientIP(r, s.trustedProxies))
-	isLoopback := ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
-	proxied := strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("Forwarded")) != ""
-	localBypass := isLoopback && isLoopbackHost(r.Host) && !proxied && (hash == "" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_LOCAL_BYPASS")) == "1")
+	localBypass := isLoopbackIP(clientIP(r, s.trustedProxies)) && isLoopbackHost(r.Host) &&
+		!hasProxyHeaders(r, false) && (hash == "" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_LOCAL_BYPASS")) == "1")
 	writeJSON(w, 200, map[string]any{"initialized": hash != "", "local_bypass": localBypass})
 }
 
-// initSetupToken generates the one-time setup token when no admin password is set
-// and writes it to the server log. Without it, anyone who can reach the port
-// before the operator could claim the instance through POST /api/auth/init.
 func (s *Server) initSetupToken() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	var hash string
-	var err error
-	for attempt := 1; attempt <= 3; attempt++ {
-		var ok bool
-		hash, ok, err = s.m.pg.GetSetting(s.passwordHashKey())
-		if err == nil {
-			if ok && hash != "" {
-				return
-			}
-			break
-		}
-		log.Printf("[auth] password lookup attempt %d/3: %v", attempt, err)
-		if attempt < 3 {
-			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
-		}
-	}
+	hash, ok, err := s.getAuthSettingRetry(s.passwordHashKey(), "password lookup")
 	if err != nil {
 		log.Printf("[auth] password lookup failed; not issuing a setup token: %v", err)
+		return
+	}
+	if ok && hash != "" {
 		return
 	}
 	buf := make([]byte, 16)
@@ -362,38 +323,21 @@ func (s *Server) initSetupToken() {
 	s.setupMu.Lock()
 	s.setupToken = token
 	s.setupMu.Unlock()
-	log.Printf("[auth] no admin password is set. Setup token for the /setup page: %s", token)
+	log.Printf("[auth] no admin password is set. Setup token for the /welcome page: %s", token)
 }
 
-// loadPasswordVersion reads auth.password_version. A missing key leaves the
-// version at zero, which accepts every valid token. A read that still fails
-// after three tries rejects every token. Login calls this again when the
-// state is unreadable, and stays closed if that read fails too.
 func (s *Server) loadPasswordVersion() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	var raw string
-	var ok bool
-	var err error
-	for attempt := 1; attempt <= 3; attempt++ {
-		raw, ok, err = s.m.pg.GetSetting(s.passwordVersionKey())
-		if err == nil {
-			break
-		}
-		log.Printf("[auth] password version attempt %d/3: %v", attempt, err)
-		if attempt < 3 {
-			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
-		}
-	}
+	raw, ok, err := s.getAuthSettingRetry(s.passwordVersionKey(), "password version")
 	if err != nil {
 		log.Printf("[auth] password version unreadable; rejecting sessions until login can read it: %v", err)
 		s.pwdState.Store(pwdUnreadable)
 		return
 	}
 	if !ok || raw == "" {
-		s.pwdVersion.Store(0)
-		s.pwdState.Store(pwdReady)
+		s.applyPasswordVersion(0)
 		return
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
@@ -405,27 +349,15 @@ func (s *Server) loadPasswordVersion() {
 	s.applyPasswordVersion(n)
 }
 
-// checkSetupToken compares got with the active setup token in constant time.
-// It fails when no token is active.
-func (s *Server) checkSetupToken(got string) bool {
-	s.setupMu.Lock()
-	defer s.setupMu.Unlock()
-	return s.setupToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.setupToken)) == 1
-}
-
-// POST /api/auth/init — sets the password for the first time; rejected if already set.
-// Requires the setup token from the server log.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	existing, _, err := pg.GetSetting(s.passwordHashKey())
-	if err != nil {
+	if existing, _, err := pg.GetSetting(s.passwordHashKey()); err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
-	}
-	if existing != "" {
+	} else if existing != "" {
 		writeErr(w, 403, "Password is already set")
 		return
 	}
@@ -437,24 +369,19 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "Password cannot be empty")
 		return
 	}
-	// 403, not 401: the frontend treats any 401 as an expired session and redirects to /login.
-	if !s.checkSetupToken(req.SetupToken) {
+	s.setupMu.Lock()
+	validToken := s.setupToken != "" && subtle.ConstantTimeCompare([]byte(req.SetupToken), []byte(s.setupToken)) == 1
+	s.setupMu.Unlock()
+	if !validToken { // 403 (not 401) so frontend doesn't treat it as an expired session
 		writeErr(w, 403, "Invalid setup token. The server log prints it at startup while no password is set")
 		return
 	}
-	if msg := validatePassword(req.Password); msg != "" {
-		writeErr(w, 400, msg)
+	hash, ok := encryptNewPassword(w, req.Password)
+	if !ok {
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writeErr(w, 500, "Password encryption failed")
-		return
-	}
-	// The hash and version commit in one transaction. ON CONFLICT DO NOTHING on the
-	// hash keeps the first password: the GetSetting above is only a fast-fail path.
-	// bcrypt runs tens of milliseconds, another request may set the password meanwhile, and the read check itself can fail under an outage.
-	version, inserted, err := pg.InsertPassword(s.passwordHashKey(), string(hash), s.passwordVersionKey())
+	// Atomic ON CONFLICT DO NOTHING commit prevents race overwrite during bcrypt.
+	version, inserted, err := pg.InsertPassword(s.passwordHashKey(), hash, s.passwordVersionKey())
 	if err != nil {
 		writeErr(w, 500, "Save failed: "+err.Error())
 		return
@@ -467,17 +394,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupToken = ""
 	s.setupMu.Unlock()
 	s.applyPasswordVersion(version)
-	tok, err := signJWTVersion(s.jwtKey, version)
-	if err != nil {
-		writeErr(w, 500, "token generation failed")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	s.issueSessionToken(w, false, version)
 }
 
-// POST /api/auth/change-password — changes the admin password. Requires a valid
-// token (this route is under /api/auth/* which requireAuth exempts, so the token
-// is validated here) AND the current password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -487,10 +406,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "Unauthorized")
 		return
 	}
-	if wait := s.passwordChangeWait(r); wait > 0 {
-		secs := int((wait + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeErr(w, 429, fmt.Sprintf("Too many password change attempts, try again in %d seconds", secs))
+	if writeRateLimited(w, s.passwordChangeWait(r), "password change") {
 		return
 	}
 	var req struct {
@@ -509,75 +425,44 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(s.passwordHashKey())
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+	if !s.verifyStoredPassword(w, pg.GetSetting, req.OldPassword, "Current password is wrong") {
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "Password not initialized; set a password first")
+	newHash, ok := encryptNewPassword(w, req.NewPassword)
+	if !ok {
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "Current password is wrong")
-		return
-	}
-	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
-	if err != nil {
-		writeErr(w, 500, "Password encryption failed")
-		return
-	}
-	// Hash and version commit together. A failed write returns 500 and leaves
-	// the previous session valid. This response has no replacement token.
-	version, err := pg.RotatePassword(s.passwordHashKey(), string(newHash), s.passwordVersionKey())
+	version, err := pg.RotatePassword(s.passwordHashKey(), newHash, s.passwordVersionKey())
 	if err != nil {
 		writeErr(w, 500, "Save failed: "+err.Error())
 		return
 	}
 	s.passwordChangeReset(r)
 	s.applyPasswordVersion(version)
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeOK(w)
 }
 
-// passwordChangeWait records one authenticated change-password attempt against
-// the client IP and the session token. Either bucket can block; rotating the
-// source address with a stolen token still hits the token bucket.
 func (s *Server) passwordChangeWait(r *http.Request) time.Duration {
 	if s.pwdLimit == nil {
 		return 0
 	}
-	ip := clientIP(r, s.trustedProxies)
-	tok := pwdLimitTokenPrefix + extractToken(r)
-	return max(s.pwdLimit.allow(ip), s.pwdLimit.allow(tok))
+	return max(s.pwdLimit.allow(clientIP(r, s.trustedProxies)), s.pwdLimit.allow(pwdLimitTokenPrefix+extractToken(r)))
 }
-
 func (s *Server) passwordChangeReset(r *http.Request) {
-	if s.pwdLimit == nil {
-		return
+	if s.pwdLimit != nil {
+		s.pwdLimit.reset(clientIP(r, s.trustedProxies))
+		s.pwdLimit.reset(pwdLimitTokenPrefix + extractToken(r))
 	}
-	s.pwdLimit.reset(clientIP(r, s.trustedProxies))
-	s.pwdLimit.reset(pwdLimitTokenPrefix + extractToken(r))
 }
-
-// POST /api/auth/login — validates username/password and returns a JWT.
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg := s.pg(w); pg != nil {
+		s.login(w, r, pg.GetSetting)
 	}
-	s.login(w, r, pg.GetSetting)
 }
 
-// login is authLogin past the data-source check; getSetting is pg.GetSetting,
-// a parameter so tests can run it without PostgreSQL. Every attempt counts
-// against the caller's IP (s.loginLimit, keyed by clientIP) and a successful
-// one clears it. There is no per-account lockout and no password length check here.
 func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(string) (string, bool, error)) {
 	ip := clientIP(r, s.trustedProxies)
-	if wait := s.loginLimit.allow(ip); wait > 0 {
-		secs := int((wait + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeErr(w, 429, fmt.Sprintf("Too many login attempts, try again in %d seconds", secs))
+	if writeRateLimited(w, s.loginLimit.allow(ip), "login") {
 		return
 	}
 	var req struct {
@@ -592,40 +477,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 401, "Incorrect username or password")
 		return
 	}
-	hash, ok, err := getSetting(s.passwordHashKey())
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "Password not initialized; set a password first")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
-		writeErr(w, 401, "Incorrect username or password")
+	if !s.verifyStoredPassword(w, getSetting, req.Password, "Incorrect username or password") {
 		return
 	}
 	s.loginLimit.reset(ip)
-	if s.pwdState.Load() == pwdUnreadable {
-		s.loadPasswordVersion()
-	}
-	if s.pwdState.Load() == pwdUnreadable {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	tok, err := signJWTVersion(s.jwtKey, s.pwdVersion.Load())
-	if err != nil {
-		writeErr(w, 500, "token generation failed")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	s.issueSessionToken(w, true, 0)
 }
 
-// isLoopbackHost reports whether host (optionally with :port and IPv6 brackets)
-// names the local loopback interface (127.0.0.1, ::1, or localhost).
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSpace(host)
-	if host == "" {
+	if host = strings.TrimSpace(host); host == "" {
 		return false
 	}
 	h := host
@@ -638,32 +498,29 @@ func isLoopbackHost(host string) bool {
 	return h == "127.0.0.1" || h == "::1" || strings.EqualFold(h, "localhost")
 }
 
-// POST /api/auth/local — passwordless session issuance for local loopback use.
-// Restricted to same-origin direct loopback requests (no reverse-proxy headers)
-// so untrusted websites or remote callers behind a proxy cannot mint an admin JWT.
-func (s *Server) authLocal(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackHost(r.Host) {
-		writeErr(w, 403, "Local sign-in requires a loopback Host header")
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-		writeErr(w, 403, "Cross-site local sign-in is forbidden")
-		return
+func (s *Server) localAuthDenyReason(r *http.Request) string {
+	switch {
+	case !isLoopbackHost(r.Host):
+		return "Local sign-in requires a loopback Host header"
+	case strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site"):
+		return "Cross-site local sign-in is forbidden"
+	case hasProxyHeaders(r, true):
+		return "Proxied local sign-in is forbidden"
+	case !isLoopbackIP(clientIP(r, s.trustedProxies)):
+		return "Local passwordless sign-in is only allowed from localhost"
 	}
 	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
-		u, err := url.Parse(orig)
-		if err != nil || u.Host == "" || !isLoopbackHost(u.Host) || !strings.EqualFold(u.Host, strings.TrimSpace(r.Host)) {
-			writeErr(w, 403, "Origin not allowed for local sign-in")
-			return
+		if u, err := url.Parse(orig); err != nil || u.Host == "" || !isLoopbackHost(u.Host) || !strings.EqualFold(u.Host, strings.TrimSpace(r.Host)) {
+			return "Origin not allowed for local sign-in"
 		}
 	}
-	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("Forwarded")) != "" {
-		writeErr(w, 403, "Proxied local sign-in is forbidden")
-		return
-	}
-	ip := strings.TrimSpace(clientIP(r, s.trustedProxies))
-	if ip != "127.0.0.1" && ip != "::1" && ip != "localhost" {
-		writeErr(w, 403, "Local passwordless sign-in is only allowed from localhost")
+	return ""
+}
+
+// POST /api/auth/local — passwordless session for direct same-origin loopback only.
+func (s *Server) authLocal(w http.ResponseWriter, r *http.Request) {
+	if msg := s.localAuthDenyReason(r); msg != "" {
+		writeErr(w, 403, msg)
 		return
 	}
 	pg := s.pg(w)
@@ -678,21 +535,13 @@ func (s *Server) authLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(os.Getenv("ARTEX_ALLOW_LOCAL_BYPASS")) != "1" {
-		hash, ok, err := pg.GetSetting(s.passwordHashKey())
-		if err != nil {
+		if hash, ok, err := pg.GetSetting(s.passwordHashKey()); err != nil {
 			writeErr(w, 503, errDataSourceUnavailable)
 			return
-		}
-		if ok && strings.TrimSpace(hash) != "" {
+		} else if ok && strings.TrimSpace(hash) != "" {
 			writeErr(w, 403, "Password is set; sign in with your password or set ARTEX_ALLOW_LOCAL_BYPASS=1")
 			return
 		}
 	}
-	ver := s.pwdVersion.Load()
-	tok, err := signJWTVersion(s.jwtKey, ver)
-	if err != nil {
-		writeErr(w, 500, "token generation failed")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	s.issueSessionToken(w, false, s.pwdVersion.Load())
 }

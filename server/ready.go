@@ -8,10 +8,9 @@ import (
 	"time"
 )
 
-const (
-	readyCacheTTL    = time.Second
-	readyPingTimeout = time.Second
-)
+const readyCacheTTL = time.Second
+
+var readyPingTimeout = time.Second
 
 var errNoPostgres = errors.New("PostgreSQL is not configured")
 

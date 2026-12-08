@@ -115,7 +115,12 @@ var (
 	colHookSource      = secretColumn{table: "traffic_tamper_hooks", col: "source"}
 	colHookVerMatchers = secretColumn{table: "traffic_tamper_hook_versions", col: "matchers", json: true}
 	colHookVerSource   = secretColumn{table: "traffic_tamper_hook_versions", col: "source"}
-	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colMCPEnv, colCredPass, colNotifConfig, colToolExec, colAssetAuth, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colOAuthAccess, colOAuthRefresh, colOAuthIDToken}, secretSettingColumns()...)
+	// Task auth session profiles and OOB callbacks: cookies, headers, refresh recipes, and raw OOB requests.
+	colAuthCookies       = secretColumn{table: "task_auth_profiles", col: "cookies_enc"}
+	colAuthHeaders       = secretColumn{table: "task_auth_profiles", col: "headers_enc"}
+	colAuthRefreshRecipe = secretColumn{table: "task_auth_profiles", col: "refresh_recipe_enc"}
+	colOOBRawRequest     = secretColumn{table: "oob_interactions", col: "raw_request_enc"}
+	secretColumns        = append([]secretColumn{colLLMKey, colLLMProxy, colMCPEnv, colCredPass, colNotifConfig, colToolExec, colAssetAuth, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colOAuthAccess, colOAuthRefresh, colOAuthIDToken, colAuthCookies, colAuthHeaders, colAuthRefreshRecipe, colOOBRawRequest}, secretSettingColumns()...)
 )
 
 // secretSettingKeys are the settings stored encrypted, AAD "settings.<key>".
@@ -320,6 +325,17 @@ func (d *DB) InitSecrets(keyDir string) error {
 			if err != nil && err != sql.ErrNoRows {
 				return fmt.Errorf("secret key check: %w", err)
 			}
+		}
+		var snapV string
+		err = conn.QueryRowContext(ctx, `SELECT elem->>'`+sealedJSONKey+`' FROM finding_retests,
+			jsonb_array_elements(CASE WHEN jsonb_typeof(snapshot->'assets')='array' THEN snapshot->'assets' ELSE '[]'::jsonb END) AS a,
+			jsonb_array_elements(CASE WHEN jsonb_typeof(a)='object' AND jsonb_typeof(a->'auth')='array' THEN a->'auth' ELSE '[]'::jsonb END) AS elem
+			WHERE jsonb_typeof(elem)='object' AND elem->>'`+sealedJSONKey+`' LIKE 'enc:v1:%' LIMIT 1`).Scan(&snapV)
+		if err == nil {
+			_, err = box.decrypt(colAssetAuth.aad(), snapV)
+		}
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("secret key check: %w", err)
 		}
 		n, err := backfillSecrets(ctx, conn, box)
 		if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -27,6 +28,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	ic := intercept.New(d)
+	ic.SetAskTimeoutUnitForTest(30 * time.Millisecond)
 	priorTools, err := ic.GetEnabledTools()
 	if err != nil {
 		t.Fatal(err)

@@ -1,60 +1,58 @@
 package traffic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/traffic/rewrite"
 )
 
-// Replay sends an edited HTTP request through the local recording proxy, so the
-// exchange is captured by the proxy's sink like any other traffic and shows up
-// in the Traffic list. It is driven only by an operator (POST /api/traffic/replay).
-
 const (
-	// maxReplayBody bounds the request body an operator can replay.
-	maxReplayBody = 8 * 1024 * 1024
-	// maxReplayResponse bounds the response body returned to the caller; the
-	// recorded exchange keeps whatever the proxy captured.
+	maxReplayBody     = 8 * 1024 * 1024
 	maxReplayResponse = 2 * 1024 * 1024
-	// maxReplayHeaders bounds the number of request header lines.
-	maxReplayHeaders = 200
-	// replayNonceHeader is the internal header Replay attaches when ApplyRules
-	// is false (the default). The capture proxy strips it unconditionally
-	// before forwarding and bypasses rewrite rules only when the value matches
-	// a live registered nonce.
+	maxReplayHeaders  = 200
 	replayNonceHeader = "X-ARTEX-Replay-Nonce"
 )
 
-// replayNonceEntry stores per-nonce metadata for an in-flight Replay call.
 type replayNonceEntry struct {
 	bypassRules bool
 	taskID      string
+	sourceTool  string
+	notifier    *recordResultNotifier
 }
 
-// replayNonces holds live single-use nonces for in-flight Replay calls.
 var replayNonces struct {
 	mu   sync.Mutex
 	live map[string]replayNonceEntry
 }
 
-func registerReplayNonce() (string, error) {
-	return registerReplayNonceWithMeta(true, "")
-}
+func registerReplayNonce() (string, error) { return registerReplayNonceWithMeta(true, "") }
 
 func registerReplayNonceWithMeta(bypassRules bool, taskID string) (string, error) {
+	return registerReplayNonceFull(bypassRules, taskID, "replay", nil)
+}
+
+func registerReplayNonceFull(bypassRules bool, taskID, sourceTool string, notifier *recordResultNotifier) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("replay nonce: %w", err)
@@ -67,21 +65,28 @@ func registerReplayNonceWithMeta(bypassRules bool, taskID string) (string, error
 	replayNonces.live[nonce] = replayNonceEntry{
 		bypassRules: bypassRules,
 		taskID:      sanitizeTaskIDAttr(taskID),
+		sourceTool:  strings.TrimSpace(sourceTool),
+		notifier:    notifier,
 	}
 	replayNonces.mu.Unlock()
 	return nonce, nil
 }
 
-func deleteReplayNonce(nonce string) {
+// deleteReplayNonce removes nonce if still present and reports whether it was unconsumed.
+func deleteReplayNonce(nonce string) (unconsumed bool) {
+	if nonce == "" {
+		return true
+	}
 	replayNonces.mu.Lock()
-	delete(replayNonces.live, nonce)
+	_, unconsumed = replayNonces.live[nonce]
+	if unconsumed {
+		delete(replayNonces.live, nonce)
+	}
 	replayNonces.mu.Unlock()
+	return unconsumed
 }
 
-func consumeReplayNonce(nonce string) bool {
-	_, ok := consumeReplayNonceMeta(nonce)
-	return ok
-}
+func consumeReplayNonce(nonce string) bool { _, ok := consumeReplayNonceMeta(nonce); return ok }
 
 func consumeReplayNonceMeta(nonce string) (replayNonceEntry, bool) {
 	if nonce == "" {
@@ -98,153 +103,128 @@ func consumeReplayNonceMeta(nonce string) (replayNonceEntry, bool) {
 
 func replayNonceCount() int {
 	replayNonces.mu.Lock()
-	n := len(replayNonces.live)
-	replayNonces.mu.Unlock()
-	return n
+	defer replayNonces.mu.Unlock()
+	return len(replayNonces.live)
 }
 
-// ErrReplayInvalid marks a replay request rejected before anything is sent.
-var ErrReplayInvalid = errors.New("invalid replay request")
+var (
+	ErrReplayInvalid  = errors.New("invalid replay request")
+	ErrReplayTooLarge = errors.New("replay body too large")
+)
 
-// ErrReplayTooLarge marks a request body over maxReplayBody.
-var ErrReplayTooLarge = errors.New("replay body too large")
-
-// ReplayHeader is one request header line, kept as a list so duplicates and
-// their order survive.
 type ReplayHeader struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
 }
 
-// ReplayRequest is the edited request to send.
 type ReplayRequest struct {
-	Method        string
-	URL           string
-	Headers       []ReplayHeader
-	Body          []byte
-	ApplyRules    bool
-	EnforceSafety bool
-	TaskID        string
-	RefreshCSRF   bool
-	CSRFSourceURL string
+	Method, URL, TaskID, CSRFSourceURL     string
+	SourceTool                             string
+	Headers                                []ReplayHeader
+	Body                                   []byte
+	ApplyRules, EnforceSafety, RefreshCSRF bool
+	PreserveRawFraming                     bool
+	DialContext                            func(context.Context, string, string) (net.Conn, error)  `json:"-"`
+	CheckURL                               func(ctx context.Context, toolName, rawURL string) error `json:"-"`
 }
 
-// ReplayResult is the response as received by the client side of the proxy.
 type ReplayResult struct {
-	Status int
-	// Headers are the response headers, keys sorted, every value kept.
-	Headers    []ReplayHeader
-	Raw        string // status line, headers and (possibly truncated) body
-	Body       []byte `json:"-"`
-	DurationMS int64
-	Truncated  bool // the body exceeded maxReplayResponse and was cut
-	// Recorded reports whether the proxy records this exchange: false for an
-	// https host the proxy tunnels without interception (passthrough).
-	Recorded  bool
-	AuthStale bool
+	ExchangeID                     string
+	Status                         int
+	Headers                        []ReplayHeader
+	Raw                            string
+	Body                           []byte `json:"-"`
+	DurationMS                     int64
+	Truncated, Recorded, AuthStale bool
 }
 
-// replayDropped are the headers the client must not send as given: hop-by-hop
-// fields and framing that net/http recomputes (Content-Length,
-// Transfer-Encoding). Headers named in Connection are dropped too. Upgrade is
-// rejected rather than dropped, see Replay.
 var replayDropped = map[string]bool{
-	"Content-Length":      true,
-	"Transfer-Encoding":   true,
-	"Connection":          true,
-	"Proxy-Connection":    true,
-	"Proxy-Authorization": true,
-	"Keep-Alive":          true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Expect":              true,
+	"Content-Length": true, "Transfer-Encoding": true, "Connection": true,
+	"Proxy-Connection": true, "Proxy-Authorization": true, "Keep-Alive": true,
+	"Te": true, "Trailer": true, "Expect": true,
 	http.CanonicalHeaderKey(replayNonceHeader): true,
 }
 
-// replayRecorded reports whether the proxy records a request to scheme://host:
-// plain http is always intercepted, https is unless the host is in passthrough.
 func (t *Traffic) replayRecorded(scheme, host string) bool {
-	if scheme != "https" {
-		return true
-	}
-	return !t.tunneling(hostOnly(host))
+	return scheme != "https" || !t.tunneling(hostOnly(host))
 }
 
 func replayInvalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrReplayInvalid, fmt.Sprintf(format, args...))
 }
 
-// validHeaderName reports whether name is an RFC 9110 field name (a token).
-func validHeaderName(name string) bool {
-	if name == "" {
-		return false
+func validHeaderName(name string) bool { return rewrite.ValidToken(name) }
+
+func httpHeaderToReplayHeaders(h http.Header, sorted bool) []ReplayHeader {
+	var keys []string
+	if sorted {
+		keys = slices.Sorted(maps.Keys(h))
+	} else {
+		keys = slices.Collect(maps.Keys(h))
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
-		default:
-			return false
+	out := make([]ReplayHeader, 0, len(keys))
+	for _, k := range keys {
+		for _, v := range h[k] {
+			out = append(out, ReplayHeader{Name: k, Value: v})
 		}
 	}
-	return true
+	return out
 }
 
-// Replay sends req through the recording proxy and returns the response. The
-// proxy's sink records the exchange; Replay never calls record() itself. A host
-// the proxy tunnels without interception (passthrough, see maybePassthrough)
-// still answers, but that exchange is not recorded (Recorded is false).
-//
-// Redirects are not followed, no cookie jar is kept, and compression is not
-// negotiated: the edited headers go out as given, without an Accept-Encoding
-// added by the transport.
+// Replay sends req through the local recording proxy without following redirects,
+// keeping cookies, or adding Accept-Encoding.
 func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, error) {
 	method := strings.TrimSpace(req.Method)
-	if method == "" || strings.EqualFold(method, http.MethodConnect) {
-		return ReplayResult{}, replayInvalid("method must be set and cannot be CONNECT")
-	}
-	if !validHeaderName(method) {
-		return ReplayResult{}, replayInvalid("method %q is not a valid token", method)
-	}
 	target, err := url.Parse(strings.TrimSpace(req.URL))
-	if err != nil {
+	switch {
+	case method == "" || strings.EqualFold(method, http.MethodConnect):
+		return ReplayResult{}, replayInvalid("method must be set and cannot be CONNECT")
+	case !validHeaderName(method):
+		return ReplayResult{}, replayInvalid("method %q is not a valid token", method)
+	case err != nil:
 		return ReplayResult{}, replayInvalid("url: %v", err)
-	}
-	if target.Scheme != "http" && target.Scheme != "https" {
+	case target.Scheme != "http" && target.Scheme != "https":
 		return ReplayResult{}, replayInvalid("url must be absolute http or https")
-	}
-	if target.Host == "" || target.Hostname() == "" {
+	case target.Host == "" || target.Hostname() == "":
 		return ReplayResult{}, replayInvalid("url has no host")
-	}
-	if target.User != nil {
+	case target.User != nil:
 		return ReplayResult{}, replayInvalid("url must not carry user info; send an Authorization header instead")
-	}
-	if len(req.Body) > maxReplayBody {
+	case len(req.Body) > maxReplayBody:
 		return ReplayResult{}, fmt.Errorf("%w: body is %d bytes, over the %d-byte limit", ErrReplayTooLarge, len(req.Body), maxReplayBody)
-	}
-	if len(req.Headers) > maxReplayHeaders {
+	case len(req.Headers) > maxReplayHeaders:
 		return ReplayResult{}, replayInvalid("%d headers, over the limit of %d", len(req.Headers), maxReplayHeaders)
 	}
+	if req.CheckURL != nil {
+		sourceTool := strings.TrimSpace(req.SourceTool)
+		if sourceTool == "" {
+			sourceTool = "traffic_replay"
+		}
+		if err := req.CheckURL(ctx, sourceTool, target.String()); err != nil {
+			return ReplayResult{}, err
+		}
+	}
 	if req.EnforceSafety {
-		safety := ClassifyReplaySafety(method, target.String(), req.Headers, req.Body, nil)
-		if !safety.Safe {
+		if safety := ClassifyReplaySafety(method, target.String(), req.Headers, req.Body, nil); !safety.Safe {
 			return ReplayResult{}, fmt.Errorf("%w: %s", ErrReplayUnsafe, safety.Reason)
 		}
 	}
 	if req.RefreshCSRF {
 		req = t.refreshReplayCSRF(ctx, req)
 	}
+	if req.PreserveRawFraming && req.ApplyRules {
+		return ReplayResult{}, replayInvalid("preserve_raw_framing cannot be combined with apply_rules")
+	}
+	if req.PreserveRawFraming {
+		return t.replayRawFraming(ctx, req, method, target)
+	}
 
-	// Headers named in Connection are hop-by-hop too (RFC 9110 §7.6.1).
 	connectionNamed := map[string]bool{}
 	for _, h := range req.Headers {
-		if http.CanonicalHeaderKey(strings.TrimSpace(h.Name)) != "Connection" {
-			continue
-		}
-		for _, token := range strings.Split(h.Value, ",") {
-			if token = strings.TrimSpace(token); token != "" {
-				connectionNamed[http.CanonicalHeaderKey(token)] = true
+		if http.CanonicalHeaderKey(strings.TrimSpace(h.Name)) == "Connection" {
+			for _, tok := range strings.Split(h.Value, ",") {
+				if tok = strings.TrimSpace(tok); tok != "" {
+					connectionNamed[http.CanonicalHeaderKey(tok)] = true
+				}
 			}
 		}
 	}
@@ -262,35 +242,33 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		canonical := http.CanonicalHeaderKey(name)
 		switch {
 		case canonical == "Upgrade":
-			// A protocol upgrade (WebSocket, h2c) cannot be replayed as one request.
 			return ReplayResult{}, replayInvalid("Upgrade requests cannot be replayed")
 		case canonical == "Host":
-			// A Host override is refused because the URL and the destination diverge.
-			// For plain http, net/http puts Request.Host in the absolute-form request
-			// target it sends to the proxy, so the proxy dials the Host value and ignores
-			// the URL host. For https, the CONNECT tunnel stays on the URL host but
-			// go-mitmproxy records the exchange under the inner Host (attacker.ServeHTTP
-			// sets URL.Host from req.Host), so the recorded URL is not the host contacted.
-			// Either way the replay would not do what the URL says; edit the URL instead.
-			host = strings.TrimSpace(h.Value)
-			if !strings.EqualFold(host, target.Host) {
+			if host = strings.TrimSpace(h.Value); !strings.EqualFold(host, target.Host) {
 				return ReplayResult{}, replayInvalid("Host %q differs from the URL host %q; the replay would contact or record a different host than the URL says, so edit the URL instead", host, target.Host)
 			}
 		case replayDropped[canonical], connectionNamed[canonical]:
-			// recomputed by net/http, or hop-by-hop
 		default:
 			header.Add(canonical, h.Value)
 		}
 	}
 	if _, ok := header["User-Agent"]; !ok {
-		// An empty value keeps net/http from adding its default User-Agent: a
-		// header the operator removed stays removed.
 		header["User-Agent"] = []string{""}
 	}
 
-	client, closeIdle, err := t.replayClient()
-	if err != nil {
-		return ReplayResult{}, err
+	var (
+		client    *http.Client
+		closeIdle func()
+		direct    bool
+	)
+	if req.DialContext != nil && !req.ApplyRules {
+		direct = true
+		client, closeIdle = t.directReplayClient(req.DialContext)
+	} else {
+		client, closeIdle, err = t.replayClient()
+		if err != nil {
+			return ReplayResult{}, err
+		}
 	}
 	defer closeIdle()
 
@@ -306,9 +284,18 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	if host != "" {
 		httpReq.Host = host
 	}
-
-	if t.replayRecorded(target.Scheme, target.Host) {
-		nonce, err := registerReplayNonceWithMeta(!req.ApplyRules, req.TaskID)
+	recorded := t != nil && t.db != nil && t.replayRecorded(target.Scheme, target.Host)
+	sourceTool := strings.TrimSpace(req.SourceTool)
+	if sourceTool == "" {
+		sourceTool = "replay"
+	}
+	var (
+		nonce    string
+		notifier *recordResultNotifier
+	)
+	if recorded && !direct {
+		notifier = newRecordResultNotifier()
+		nonce, err = registerReplayNonceFull(!req.ApplyRules, req.TaskID, sourceTool, notifier)
 		if err != nil {
 			return ReplayResult{}, err
 		}
@@ -316,44 +303,412 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		httpReq.Header.Set(replayNonceHeader, nonce)
 	}
 
+	releaseEgress, egressHost, egressGov, err := admitReplayEgress(ctx, target, req.TaskID)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	defer releaseEgress()
+
 	start := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		// errors.Is(err, context.DeadlineExceeded) stays true through *url.Error.
+		if egressGov != nil && isTimeoutError(err) {
+			egressGov.ObserveResponse(egressHost, 0, nil, time.Since(start), true)
+		}
+		releaseEgress()
 		return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), err)
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReplayResponse+1))
-	if err != nil {
-		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), err)
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReplayResponse+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		if egressGov != nil && isTimeoutError(readErr) {
+			egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), true)
+		}
+		releaseEgress()
+		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), readErr)
 	}
-	res := ReplayResult{Status: resp.StatusCode, Recorded: t.replayRecorded(target.Scheme, target.Host)}
-	keys := make([]string, 0, len(resp.Header))
-	for k := range resp.Header {
-		keys = append(keys, k)
+	if egressGov != nil {
+		egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), false)
 	}
-	sort.Strings(keys)
-	res.Headers = make([]ReplayHeader, 0, len(keys))
-	for _, k := range keys {
-		for _, v := range resp.Header[k] {
-			res.Headers = append(res.Headers, ReplayHeader{Name: k, Value: v})
+	releaseEgress()
+	truncated := len(data) > maxReplayResponse
+	if truncated {
+		data = data[:maxReplayResponse]
+	}
+	var exchangeID string
+	if recorded {
+		if direct {
+			reqHdrClone := header.Clone()
+			reqHdrClone.Del(replayNonceHeader)
+			notifier = newRecordResultNotifier()
+			t.recordViewsWithMeta(
+				requestView{method: method, url: target, proto: "HTTP/1.1", header: reqHdrClone, rawHost: host, body: req.Body},
+				responseView{status: resp.StatusCode, header: resp.Header, body: data},
+				nil,
+				recordMeta{taskID: req.TaskID, isReplay: true, sourceTool: sourceTool, notifier: notifier},
+			)
+			select {
+			case exchangeID = <-notifier.ch:
+			case <-ctx.Done():
+			case <-t.closed:
+			}
+		} else if notifier != nil {
+			if unconsumed := deleteReplayNonce(nonce); !unconsumed {
+				select {
+				case exchangeID = <-notifier.ch:
+				case <-ctx.Done():
+				case <-t.closed:
+				}
+			}
 		}
 	}
-	if len(data) > maxReplayResponse {
-		data = data[:maxReplayResponse]
-		res.Truncated = true
-	}
-	res.Body = append([]byte(nil), data...)
-	res.AuthStale = IsAuthStale(res.Status, res.Headers, data)
-	res.DurationMS = time.Since(start).Milliseconds()
-	res.Raw = fmt.Sprintf("%s %s\n%s\n%s", resp.Proto, resp.Status, headerLines(resp.Header), data)
-	return res, nil
+	hdrs := httpHeaderToReplayHeaders(resp.Header, true)
+	return ReplayResult{
+		ExchangeID: exchangeID,
+		Status:     resp.StatusCode,
+		Headers:    hdrs,
+		Body:       append([]byte(nil), data...),
+		Truncated:  truncated,
+		Recorded:   exchangeID != "",
+		AuthStale:  IsAuthStale(resp.StatusCode, hdrs, data),
+		DurationMS: time.Since(start).Milliseconds(),
+		Raw:        fmt.Sprintf("%s %s\n%s\n%s", resp.Proto, resp.Status, headerLines(resp.Header), data),
+	}, nil
 }
 
-// replayClient builds a one-shot client that goes through the local proxy and
-// trusts its CA. The system roots stay trusted too, so a passthrough host (whose
-// real certificate reaches the client) still verifies.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+var rawFramingDropped = map[string]bool{
+	"Proxy-Connection":                         true,
+	"Proxy-Authorization":                      true,
+	http.CanonicalHeaderKey(replayNonceHeader): true,
+}
+
+func (t *Traffic) replayRawFraming(ctx context.Context, req ReplayRequest, method string, target *url.URL) (ReplayResult, error) {
+	kept := make([]ReplayHeader, 0, len(req.Headers))
+	reqHeader := http.Header{}
+	hostHdr := ""
+	hasHost := false
+	for _, h := range req.Headers {
+		name := strings.TrimSpace(h.Name)
+		if !validHeaderName(name) {
+			return ReplayResult{}, replayInvalid("invalid header name %q", h.Name)
+		}
+		if strings.ContainsAny(h.Value, "\r\n\x00") {
+			return ReplayResult{}, replayInvalid("header %s contains a line break", name)
+		}
+		canonical := http.CanonicalHeaderKey(name)
+		switch {
+		case canonical == "Upgrade":
+			return ReplayResult{}, replayInvalid("Upgrade requests cannot be replayed")
+		case canonical == "Host":
+			if hostHdr = strings.TrimSpace(h.Value); !strings.EqualFold(hostHdr, target.Host) {
+				return ReplayResult{}, replayInvalid("Host %q differs from the URL host %q; the replay would contact or record a different host than the URL says, so edit the URL instead", hostHdr, target.Host)
+			}
+			hasHost = true
+			kept = append(kept, ReplayHeader{Name: name, Value: hostHdr})
+		case rawFramingDropped[canonical]:
+		default:
+			kept = append(kept, ReplayHeader{Name: name, Value: h.Value})
+			reqHeader.Add(canonical, h.Value)
+		}
+	}
+
+	reqTarget := target.RequestURI()
+	if reqTarget == "" {
+		reqTarget = "/"
+	}
+	var rawBuf bytes.Buffer
+	rawBuf.WriteString(method)
+	rawBuf.WriteByte(' ')
+	rawBuf.WriteString(reqTarget)
+	rawBuf.WriteString(" HTTP/1.1\r\n")
+	if !hasHost {
+		rawBuf.WriteString("Host: ")
+		rawBuf.WriteString(target.Host)
+		rawBuf.WriteString("\r\n")
+	}
+	for _, h := range kept {
+		rawBuf.WriteString(h.Name)
+		rawBuf.WriteString(": ")
+		rawBuf.WriteString(h.Value)
+		rawBuf.WriteString("\r\n")
+	}
+	rawBuf.WriteString("\r\n")
+	rawBuf.Write(req.Body)
+
+	host := target.Hostname()
+	port := target.Port()
+	if port == "" {
+		if target.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	dialAddr := net.JoinHostPort(host, port)
+
+	releaseEgress, egressHost, egressGov, err := admitReplayEgress(ctx, target, req.TaskID)
+	if err != nil {
+		return ReplayResult{}, err
+	}
+	defer releaseEgress()
+
+	start := time.Now()
+	conn, err := t.dialRawTarget(ctx, req.DialContext, dialAddr)
+	if err != nil {
+		if egressGov != nil && isTimeoutError(err) {
+			egressGov.ObserveResponse(egressHost, 0, nil, time.Since(start), true)
+		}
+		releaseEgress()
+		return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), err)
+	}
+	rawConn := conn
+	defer rawConn.Close()
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(30 * time.Second))
+	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.SetDeadline(time.Now()) })
+	defer stopCancel()
+
+	if target.Scheme == "https" {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: true, //nolint:gosec // matches MITM proxy SslInsecure for pentest/local targets
+			MinVersion:         tls.VersionTLS12,
+			NextProtos:         []string{"http/1.1"},
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			if egressGov != nil && isTimeoutError(err) {
+				egressGov.ObserveResponse(egressHost, 0, nil, time.Since(start), true)
+			}
+			releaseEgress()
+			if ctx.Err() != nil {
+				return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), ctx.Err())
+			}
+			return ReplayResult{}, fmt.Errorf("replay %s %s: tls handshake: %w", method, target.Redacted(), err)
+		}
+		conn = tlsConn
+	}
+
+	if _, err := conn.Write(rawBuf.Bytes()); err != nil {
+		if egressGov != nil && isTimeoutError(err) {
+			egressGov.ObserveResponse(egressHost, 0, nil, time.Since(start), true)
+		}
+		releaseEgress()
+		if ctx.Err() != nil {
+			return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), ctx.Err())
+		}
+		return ReplayResult{}, fmt.Errorf("replay %s %s: write: %w", method, target.Redacted(), err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: method, URL: target})
+	if err != nil {
+		if egressGov != nil && isTimeoutError(err) {
+			egressGov.ObserveResponse(egressHost, 0, nil, time.Since(start), true)
+		}
+		releaseEgress()
+		if ctx.Err() != nil {
+			return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), ctx.Err())
+		}
+		return ReplayResult{}, fmt.Errorf("replay %s %s: read response: %w", method, target.Redacted(), err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReplayResponse+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		if egressGov != nil && isTimeoutError(readErr) {
+			egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), true)
+		}
+		releaseEgress()
+		if ctx.Err() != nil {
+			return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), ctx.Err())
+		}
+		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), readErr)
+	}
+	if egressGov != nil {
+		egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), false)
+	}
+	releaseEgress()
+
+	truncated := len(data) > maxReplayResponse
+	if truncated {
+		data = data[:maxReplayResponse]
+	}
+
+	var exchangeID string
+	recorded := false
+	if t != nil && t.db != nil {
+		notifier := newRecordResultNotifier()
+		sourceTool := strings.TrimSpace(req.SourceTool)
+		if sourceTool == "" {
+			sourceTool = "replay"
+		}
+		t.recordViewsWithMeta(
+			requestView{method: method, url: target, proto: "HTTP/1.1", header: reqHeader, rawHost: hostHdr, body: req.Body},
+			responseView{status: resp.StatusCode, header: resp.Header, body: data},
+			nil,
+			recordMeta{taskID: req.TaskID, isReplay: true, sourceTool: sourceTool, notifier: notifier},
+		)
+		select {
+		case exchangeID = <-notifier.ch:
+		case <-ctx.Done():
+		case <-t.closed:
+		}
+		recorded = exchangeID != ""
+	}
+
+	hdrs := httpHeaderToReplayHeaders(resp.Header, true)
+	return ReplayResult{
+		ExchangeID: exchangeID,
+		Status:     resp.StatusCode,
+		Headers:    hdrs,
+		Body:       append([]byte(nil), data...),
+		Truncated:  truncated,
+		Recorded:   recorded,
+		AuthStale:  IsAuthStale(resp.StatusCode, hdrs, data),
+		DurationMS: time.Since(start).Milliseconds(),
+		Raw:        fmt.Sprintf("%s %s\n%s\n%s", resp.Proto, resp.Status, headerLines(resp.Header), data),
+	}, nil
+}
+
+func (t *Traffic) dialRawTarget(ctx context.Context, dialCtx func(context.Context, string, string) (net.Conn, error), dialAddr string) (net.Conn, error) {
+	var upstream *url.URL
+	if t != nil {
+		upstream = t.upstream.Load()
+	}
+	if upstream == nil {
+		if dialCtx == nil {
+			dialCtx = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
+		}
+		return dialCtx(ctx, "tcp", dialAddr)
+	}
+	if upstream.Scheme != "http" && upstream.Scheme != "https" {
+		return nil, fmt.Errorf("preserve_raw_framing does not support upstream proxy scheme %q", upstream.Scheme)
+	}
+	if err := checkPolicyDialer(ctx, dialCtx, "tcp", dialAddr); err != nil {
+		return nil, err
+	}
+	upHost := upstream.Hostname()
+	upPort := upstream.Port()
+	if upPort == "" {
+		if upstream.Scheme == "https" {
+			upPort = "443"
+		} else {
+			upPort = "80"
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(upHost, upPort))
+	if err != nil {
+		return nil, fmt.Errorf("dial upstream proxy: %w", err)
+	}
+	rawConn := conn
+	if dl, ok := ctx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.SetDeadline(time.Now()) })
+	defer stopCancel()
+	if upstream.Scheme == "https" {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName:         upHost,
+			InsecureSkipVerify: true, //nolint:gosec // matches MITM proxy SslInsecure
+			MinVersion:         tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, fmt.Errorf("upstream proxy tls handshake: %w", err)
+		}
+		conn = tlsConn
+	}
+	var connectReq bytes.Buffer
+	connectReq.WriteString("CONNECT ")
+	connectReq.WriteString(dialAddr)
+	connectReq.WriteString(" HTTP/1.1\r\nHost: ")
+	connectReq.WriteString(dialAddr)
+	connectReq.WriteString("\r\n")
+	if upstream.User != nil {
+		pass, _ := upstream.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(upstream.User.Username() + ":" + pass))
+		connectReq.WriteString("Proxy-Authorization: Basic ")
+		connectReq.WriteString(cred)
+		connectReq.WriteString("\r\n")
+	}
+	connectReq.WriteString("\r\n")
+	if _, err := conn.Write(connectReq.Bytes()); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream CONNECT write: %w", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream CONNECT response: %w", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream CONNECT rejected: %s", resp.Status)
+	}
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
+}
+
+func (t *Traffic) upstreamProxyFunc() func(*http.Request) (*url.URL, error) {
+	if t == nil {
+		return nil
+	}
+	return func(*http.Request) (*url.URL, error) {
+		return t.upstream.Load(), nil
+	}
+}
+
+func (t *Traffic) directReplayClient(dialCtx func(context.Context, string, string) (net.Conn, error)) (*http.Client, func()) {
+	var dial func(context.Context, string, string) (net.Conn, error)
+	if dialCtx != nil {
+		dial = dialCtx
+	}
+	tr := &http.Transport{
+		DialContext:        dial,
+		Proxy:              t.upstreamProxyFunc(),
+		DisableCompression: true,
+		DisableKeepAlives:  true,
+		TLSClientConfig:    &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // pentest target TLS matches proxy SslInsecure
+	}
+	// If upstream proxy is configured, avoid sending proxy address through target-pinned DialContext.
+	if t != nil && t.upstream.Load() != nil {
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
+	}
+	cli := &http.Client{
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return cli, tr.CloseIdleConnections
+}
+
 func (t *Traffic) replayClient() (*http.Client, func(), error) {
+	if t == nil {
+		return nil, nil, errors.New("traffic proxy unavailable")
+	}
+	t.replayClientMu.Lock()
+	if t.replayHTTPCli != nil {
+		cli := t.replayHTTPCli
+		t.replayClientMu.Unlock()
+		return cli, func() {}, nil
+	}
+	t.replayClientMu.Unlock()
+
 	proxyURL, err := url.Parse(t.ProxyAddr())
 	if err != nil {
 		return nil, nil, fmt.Errorf("proxy address: %w", err)
@@ -372,14 +727,60 @@ func (t *Traffic) replayClient() (*http.Client, func(), error) {
 	if !roots.AppendCertsFromPEM(pem) {
 		return nil, nil, fmt.Errorf("proxy CA: no certificate in %s", t.CACertPath())
 	}
-	transport := &http.Transport{
-		Proxy:              http.ProxyURL(proxyURL),
-		TLSClientConfig:    &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-		DisableCompression: true,
+	tr := &http.Transport{
+		Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 16,
 	}
 	client := &http.Client{
-		Transport:     transport,
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return client, transport.CloseIdleConnections, nil
+	t.replayClientMu.Lock()
+	if t.replayHTTPCli != nil {
+		tr.CloseIdleConnections()
+		cli := t.replayHTTPCli
+		t.replayClientMu.Unlock()
+		return cli, func() {}, nil
+	}
+	t.replayRootCAs = roots
+	t.replayHTTPTr = tr
+	t.replayHTTPCli = client
+	t.replayClientMu.Unlock()
+	return client, func() {}, nil
+}
+
+func admitReplayEgress(ctx context.Context, target *url.URL, taskIDStr string) (release func(), host string, gov *egress.Governor, err error) {
+	gov = egress.Current()
+	if gov == nil || target == nil {
+		return func() {}, "", nil, nil
+	}
+	if !egress.AdaptiveEnabled() && gov.Profile().RPS <= 0 {
+		return func() {}, "", nil, nil
+	}
+	host = egress.HostKey(target)
+	taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(taskIDStr), 10, 64)
+	release, err = gov.Admit(ctx, egress.AdmitReq{
+		Host:   host,
+		TaskID: taskID,
+		Lane:   egress.LaneActive,
+	})
+	if err != nil {
+		return nil, host, gov, err
+	}
+	if release == nil {
+		release = func() {}
+	}
+	return release, host, gov, nil
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

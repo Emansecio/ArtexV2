@@ -196,8 +196,8 @@ func TestMarkdownDetailedReportFenceBalance(t *testing.T) {
 	// An unclosed ```http fence that opens well before the 8 KiB cap and is still
 	// open where the body gets cut.
 	unclosed := "## Evidence\n\n```http\n" + strings.Repeat("GET /orders/7 HTTP/1.1\nHost: victim\n\n", 400)
-	if !unbalancedFence(strings.TrimSpace(unclosed[:reportMaxReportBytes])) {
-		t.Fatalf("fixture does not cut inside an open fence")
+	if ch, n := unbalancedFence(strings.TrimSpace(unclosed[:reportMaxReportBytes])); ch != '`' || n != 3 {
+		t.Fatalf("fixture does not cut inside an open 3-backtick fence: got ch=%q n=%d", ch, n)
 	}
 	rows := map[int64]db.FindingQuality{
 		1: {FindingMeta: db.FindingMeta{ID: 1}, PoeLevel: 3, VerificationStatus: db.VerificationVerified, Report: unclosed},
@@ -219,6 +219,36 @@ func TestMarkdownDetailedReportFenceBalance(t *testing.T) {
 	}
 	if !strings.Contains(md, "### 2. [LOW] second") || !strings.Contains(md[strings.Index(md, "### 2."):], "- **PoE level**: 1") {
 		t.Errorf("the second finding did not survive the cut\n%s", md)
+	}
+
+	// Truncating inside ~~~, ~~~~, or 4-backtick fences must close with the exact
+	// matching delimiter character and length (not hardcoded ```).
+	for _, tc := range []struct {
+		name   string
+		opener string
+		closer string
+		ch     byte
+		length int
+	}{
+		{"tilde3", "~~~http", "~~~", '~', 3},
+		{"tilde4", "~~~~markdown", "~~~~", '~', 4},
+		{"backtick4", "````markdown", "````", '`', 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "## Evidence\n\n" + tc.opener + "\n" + strings.Repeat("GET /x HTTP/1.1\nHost: t\n\n", 450)
+			if ch, n := unbalancedFence(strings.TrimSpace(body[:reportMaxReportBytes])); ch != tc.ch || n != tc.length {
+				t.Fatalf("unbalancedFence = (%q, %d), want (%q, %d)", ch, n, tc.ch, tc.length)
+			}
+			out := detailedReport(body, "**Detailed report:**")
+			if ch, n := unbalancedFence(out); n != 0 {
+				t.Fatalf("truncated output still has open fence (%q, %d)\n%s", ch, n, out)
+			}
+			closeIdx := strings.Index(out, "\n"+tc.closer+"\n")
+			noteIdx := strings.Index(out, "_Detailed report truncated")
+			if closeIdx < 0 || closeIdx > noteIdx {
+				t.Fatalf("expected matching closer %q before truncation note (closeIdx=%d noteIdx=%d)\n%s", tc.closer, closeIdx, noteIdx, out)
+			}
+		})
 	}
 
 	// A body with no fence at all must not gain one.

@@ -388,8 +388,11 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if cols <= 0 {
 		cols = sessDefCols
 	}
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, command)...)
+	prog, args, err := buildShellCmd(m.getShellWrapper(), workDir, command)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(m.rootCtx, prog, args...)
 	cmd.Dir = workDir
 	cmd.Env = withEnv(env)
 	ptmx, err := startPTY(cmd, rows, cols)

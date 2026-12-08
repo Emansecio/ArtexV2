@@ -142,10 +142,12 @@ function TaskTemplateManager({
   };
 
   async function save() {
+    const trimmedDesc = draft.description.trim();
+    const trimmedGoal = draft.goal.trim();
     const input = {
       name: draft.name.trim(),
-      description: draft.description.trim(),
-      goal: draft.goal.trim(),
+      description: trimmedDesc || trimmedGoal,
+      goal: trimmedGoal || trimmedDesc,
       category_id: draft.categoryID,
       intercept_rules: draft.interceptRules
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
@@ -416,7 +418,8 @@ export function TaskTemplateControls({
     }
     setTemplateInputValue(template.name);
     const hasContent = description.trim() !== "" || goal.trim() !== "";
-    const changesContent = description !== template.description || goal !== template.goal;
+    const effectiveGoal = goal.trim() ? goal : description;
+    const changesContent = description !== template.description || effectiveGoal !== template.goal;
     if (hasContent && changesContent) {
       setPendingTemplate(template);
       return;
@@ -455,15 +458,17 @@ export function TaskTemplateControls({
               type="button"
               variant="ghost"
               size="sm"
-              disabled={!description.trim() || !goal.trim()}
-              onClick={() =>
+              disabled={!description.trim() && !goal.trim()}
+              onClick={() => {
+                const effectiveDescription = description.trim() ? description : goal;
+                const effectiveGoal = goal.trim() ? goal : description;
                 openManager({
-                  description,
-                  goal,
+                  description: effectiveDescription,
+                  goal: effectiveGoal,
                   categoryID: categoryID ?? null,
                   interceptRules: interceptRules ?? [],
-                })
-              }
+                });
+              }}
             >
               <SaveIcon data-icon="inline-start" />
               {t("Save as template")}

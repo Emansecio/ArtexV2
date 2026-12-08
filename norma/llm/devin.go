@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -491,7 +492,7 @@ func (p *devinProvider) Stream(ctx context.Context, req CompletionRequest) iter.
 		}
 
 		replayThinking := !modelRouter && thinking != "disabled"
-		prompts, historyBytes, routerPrompt := buildDevinChatPrompts(cascadeID, req.Messages, replayThinking)
+		encodedPrompts, historyBytes, routerPrompt := buildDevinChatPrompts(cascadeID, req.Messages, replayThinking)
 
 		// Router assignment + chat stream establishment with one automatic
 		// auth-refresh retry when a cached JWT or assignment is rejected with 401/403
@@ -535,8 +536,8 @@ func (p *devinProvider) Stream(ctx context.Context, req CompletionRequest) iter.
 			}
 			systemPrompt := joinSystem(req.System)
 			payload = protoAppendStringField(payload, 2, systemPrompt)
-			for _, part := range prompts {
-				payload = protoAppendLenField(payload, 3, encodeDevinChatMessagePrompt(part))
+			for _, enc := range encodedPrompts {
+				payload = protoAppendLenField(payload, 3, enc)
 			}
 			payload = protoAppendVarintField(payload, 7, devinRequestTypeCascade)
 			payload = protoAppendLenField(payload, 8, encodeDevinCompletionConfiguration(uint64(maxOutput)))
@@ -681,18 +682,46 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 ) error {
 	idle := p.cfg.streamIdleTimeout()
 	var (
-		timer     *time.Timer
-		timedOut  bool
-		timeoutMu sync.Mutex
+		timer        *time.Timer
+		timerMu      sync.Mutex
+		timerClosed  bool
+		lastActivity atomic.Int64
+		timedOut     atomic.Bool
 	)
-	if idle > 0 {
-		timer = time.AfterFunc(idle, func() {
-			timeoutMu.Lock()
-			timedOut = true
-			timeoutMu.Unlock()
-			_ = body.Close()
-		})
-		defer timer.Stop()
+	if idle > 0 && body != nil {
+		lastActivity.Store(time.Now().UnixNano())
+		var check func()
+		check = func() {
+			timerMu.Lock()
+			if timerClosed {
+				timerMu.Unlock()
+				return
+			}
+			elapsed := time.Duration(time.Now().UnixNano() - lastActivity.Load())
+			if elapsed >= idle {
+				timedOut.Store(true)
+				timerMu.Unlock()
+				_ = body.Close()
+				return
+			}
+			if timer != nil {
+				timer.Reset(idle - elapsed)
+			}
+			timerMu.Unlock()
+		}
+		timerMu.Lock()
+		timer = time.AfterFunc(idle, check)
+		timerMu.Unlock()
+		defer func() {
+			timerMu.Lock()
+			timerClosed = true
+			t := timer
+			timer = nil
+			timerMu.Unlock()
+			if t != nil {
+				t.Stop()
+			}
+		}()
 	}
 
 	var (
@@ -703,7 +732,7 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 		toolOrder   []string
 		toolIndices = map[string]int{}
 		toolNames   = map[string]string{}
-		toolArgs    = map[string]string{}
+		toolArgs    = map[string]*strings.Builder{}
 		lastToolID  string
 		usage       Usage
 	)
@@ -720,14 +749,11 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 
 	for {
 		flags, payload, err := readConnectFrame(body)
-		if timer != nil {
-			timer.Reset(idle)
+		if idle > 0 {
+			lastActivity.Store(time.Now().UnixNano())
 		}
 		if err != nil {
-			timeoutMu.Lock()
-			wasTimeout := timedOut
-			timeoutMu.Unlock()
-			if wasTimeout {
+			if timedOut.Load() {
 				p.clearAssignments()
 				yield(StreamEvent{}, &HTTPStatusError{
 					Prefix:     "devin",
@@ -821,16 +847,21 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 					return nil
 				}
 			}
-			prev := toolArgs[callID]
+			sb := toolArgs[callID]
+			if sb == nil {
+				sb = &strings.Builder{}
+				toolArgs[callID] = sb
+			}
+			prev := sb.String()
 			var argDelta string
 			canDedupePrefix := len(prev) >= 2 || strings.TrimSpace(prev) == "{"
 			if canDedupePrefix && len(tc.args) > len(prev) && strings.HasPrefix(tc.args, prev) {
 				argDelta = tc.args[len(prev):]
-				toolArgs[callID] = tc.args
+				sb.WriteString(argDelta)
 			} else if canDedupePrefix && tc.args == prev {
 				argDelta = ""
 			} else {
-				toolArgs[callID] = prev + tc.args
+				sb.WriteString(tc.args)
 				argDelta = tc.args
 			}
 			if argDelta != "" {
@@ -854,7 +885,7 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 
 	for _, callID := range toolOrder {
 		toolIdx := toolIndices[callID]
-		if toolArgs[callID] == "" {
+		if sb := toolArgs[callID]; sb == nil || sb.Len() == 0 {
 			if !emit(StreamEvent{Type: SEToolInputJSON, Text: "{}", ToolIndex: toolIdx}) {
 				return nil
 			}
@@ -877,7 +908,7 @@ func (p *devinProvider) consumeConnectStreamAttempt(
 	return nil
 }
 
-func buildDevinChatPrompts(cascadeID string, messages []Message, replayThinking bool) ([]devinChatPromptParts, int, []byte) {
+func buildDevinChatPrompts(cascadeID string, messages []Message, replayThinking bool) ([][]byte, int, []byte) {
 	prompts := make([]devinChatPromptParts, 0, len(messages))
 	var routerPrompt []byte
 	for idx, msg := range messages {
@@ -962,16 +993,22 @@ func buildDevinChatPrompts(cascadeID string, messages []Message, replayThinking 
 		}
 	}
 
-	// Compute compactable history bytes (everything before the trailing user prompt).
-	historyBytes := 0
+	// Encode every prompt once and sum compactable history bytes (everything
+	// before the trailing user prompt).
+	encoded := make([][]byte, len(prompts))
 	limit := len(prompts)
 	if limit > 0 && prompts[limit-1].source == devinChatSourceUser {
 		limit--
 	}
-	for i := 0; i < limit; i++ {
-		historyBytes += len(encodeDevinChatMessagePrompt(prompts[i]))
+	historyBytes := 0
+	for i := range prompts {
+		enc := encodeDevinChatMessagePrompt(prompts[i])
+		encoded[i] = enc
+		if i < limit {
+			historyBytes += len(enc)
+		}
 	}
-	return prompts, historyBytes, routerPrompt
+	return encoded, historyBytes, routerPrompt
 }
 
 func encodeDevinTools(tools []ToolSchema, modelID, chatModelUID string) []byte {

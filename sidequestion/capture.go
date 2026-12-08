@@ -3,10 +3,11 @@
 package sidequestion
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,14 +53,78 @@ type Snapshot struct {
 	Request    llm.CompletionRequest `json:"request"`
 }
 
+// CloneRequest performs a structural deep copy of req without JSON marshaling.
+// System, Tools (including nested InputSchema maps), Stop and Messages are
+// isolated from caller mutations.
 func CloneRequest(req llm.CompletionRequest) (llm.CompletionRequest, error) {
-	b, err := json.Marshal(req)
-	if err != nil {
-		return llm.CompletionRequest{}, err
+	out := req
+	out.System = slices.Clone(req.System)
+	out.Stop = slices.Clone(req.Stop)
+	if req.Temperature != nil {
+		t := *req.Temperature
+		out.Temperature = &t
 	}
-	var out llm.CompletionRequest
-	err = json.Unmarshal(b, &out)
-	return out, err
+	if req.Tools != nil {
+		out.Tools = make([]llm.ToolSchema, len(req.Tools))
+		for i, ts := range req.Tools {
+			ts.InputSchema = cloneMap(ts.InputSchema)
+			out.Tools[i] = ts
+		}
+	}
+	if req.Messages != nil {
+		out.Messages = make([]llm.Message, len(req.Messages))
+		for i, m := range req.Messages {
+			out.Messages[i] = llm.Message{
+				Role:    m.Role,
+				Content: cloneBlocks(m.Content),
+			}
+		}
+	}
+	return out, nil
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneAny(v)
+	}
+	return dst
+}
+
+func cloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = cloneAny(elem)
+		}
+		return cp
+	case []string:
+		return slices.Clone(x)
+	default:
+		return v
+	}
+}
+
+func cloneBlocks(blocks []llm.ContentBlock) []llm.ContentBlock {
+	if blocks == nil {
+		return nil
+	}
+	out := make([]llm.ContentBlock, len(blocks))
+	for i, b := range blocks {
+		b.Input = bytes.Clone(b.Input)
+		b.Content = cloneBlocks(b.Content)
+		out[i] = b
+	}
+	return out
 }
 
 type Publisher func(Snapshot)

@@ -19,6 +19,10 @@ GAU_VERSION="v2.2.4"
 GOJQ_VERSION="v0.12.20"
 
 # Pinned SHA-256 digests for Linux release assets (migrated from Dockerfile).
+# Note: SHA-256 verification is currently pinned only for the 6 core Linux
+# assets below (nuclei, httpx, subfinder, katana, ffuf, dalfox). Digests for
+# dnsx, tlsx, naabu, gau, gojq and all macOS/Windows assets are not yet pinned
+# (want="" skips verification until upstream digests are verified and added).
 NUCLEI_SHA256_LINUX_AMD64="ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6"
 NUCLEI_SHA256_LINUX_ARM64="8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07"
 HTTPX_SHA256_LINUX_AMD64="9d8439e8b6c9aa7d1e2314817a392e00d5178da3af5652f7475f88868f418f76"
@@ -68,6 +72,7 @@ sha256_file() {
 }
 
 BIN_EXT=""
+FFUF_EXT="tar.gz"
 case "${GOOS}/${GOARCH}" in
   linux/amd64)
     PD_OS="linux"; PD_ARCH="amd64"
@@ -117,7 +122,7 @@ case "${GOOS}/${GOARCH}" in
     ;;
   windows/amd64)
     PD_OS="windows"; PD_ARCH="amd64"
-    FFUF_OS="windows"; FFUF_ARCH="amd64"
+    FFUF_OS="windows"; FFUF_ARCH="amd64"; FFUF_EXT="zip"
     DALFOX_ASSET="dalfox-${DALFOX_VERSION}-windows-x86_64.zip"
     NAABU_ASSET="naabu_${NAABU_VERSION#v}_windows_amd64.zip"
     GAU_ASSET="gau_${GAU_VERSION#v}_windows_amd64.zip"
@@ -174,7 +179,7 @@ fetch_tool "${GH}/projectdiscovery/subfinder/releases/download/${SUBFINDER_VERSI
 fetch_tool "${GH}/projectdiscovery/katana/releases/download/${KATANA_VERSION}" \
   "katana_${KATANA_VERSION#v}_${PD_OS}_${PD_ARCH}.zip" "$KATANA_SUM" katana
 fetch_tool "${GH}/ffuf/ffuf/releases/download/${FFUF_VERSION}" \
-  "ffuf_${FFUF_VERSION#v}_${FFUF_OS}_${FFUF_ARCH}.tar.gz" "$FFUF_SUM" ffuf
+  "ffuf_${FFUF_VERSION#v}_${FFUF_OS}_${FFUF_ARCH}.${FFUF_EXT}" "$FFUF_SUM" ffuf
 fetch_tool "${GH}/hahwul/dalfox/releases/download/${DALFOX_VERSION}" \
   "$DALFOX_ASSET" "$DALFOX_SUM" dalfox
 fetch_tool "${GH}/projectdiscovery/dnsx/releases/download/${DNSX_VERSION}" \

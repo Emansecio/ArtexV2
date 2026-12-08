@@ -572,11 +572,9 @@ func TestDenyRuleWinsBeforeRenderedTarget(t *testing.T) {
 }
 
 // Documents a known limit: script tools stay advisory (D9). A custom script
-// tool's target is in its stored code, which neither the hook nor the tool
-// reads, so in a gated task the call is allowed and the script reaches a target
-// nobody approved: no lookup, no request, no row. This test changes only if
-// that decision changes.
-func TestBypass_CustomScriptToolTargetNotGated(t *testing.T) {
+// Custom script tools are gated on the rendered script code: targets embedded
+// in stored Python code are blocked before execution until approved.
+func TestCustomScriptToolTargetIsGated(t *testing.T) {
 	if detectPython() == "" {
 		t.Skip("python3 unavailable")
 	}
@@ -591,26 +589,28 @@ func TestBypass_CustomScriptToolTargetNotGated(t *testing.T) {
 		"opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n" +
 		"print(opener.open('http://localhost:" + port + "/script', timeout=20).read().decode())\n"
 	tool := g.s.buildCustomTool(&db.Tool{Key: "probe_script", Kind: "script", Exec: execJSON(t, map[string]any{"code": code})})
-	// The gate sees no target in the call: only the parameters reach the hook.
 	if got := intercept.ExtractTargets("probe_script", []byte(`{}`)); len(got) != 0 {
 		t.Fatalf("the hook reads %+v; the test needs a target only the stored code names", got)
 	}
+	tc := &actool.ToolContext{WorkingDir: t.TempDir()}
 
-	p := &toolScript{calls: []scriptedCall{{"probe_script", `{}`}}, results: make(chan string, 16)}
-	done := runScriptedWorker(t, g, task, p, tool)
-	if r := p.next(t); !strings.Contains(r, "probe-reached") || strings.Contains(r, "TARGET_") {
-		t.Fatalf("script tool in a gated task: %q, want it allowed and the target reached", r)
+	out, isErr := callTool(t, tool, gatedCtx(task, 0), `{}`, tc)
+	if !isErr || !strings.Contains(out, "TARGET_APPROVAL_PENDING") || hits.Load() != 0 {
+		t.Fatalf("script tool before approval: error=%v out=%q hits=%d, want TARGET_APPROVAL_PENDING and 0 hits", isErr, out, hits.Load())
 	}
-	select {
-	case <-done:
-	case <-time.After(60 * time.Second):
-		t.Fatal("the worker run did not end")
+	id, toolName, _, ok := openTargetRequest(t, g.m.pg, task.ID, "localhost:"+port)
+	if !ok || toolName != "probe_script" {
+		t.Fatalf("expected open target request on localhost:%s for probe_script (ok=%v tool=%q)", port, ok, toolName)
 	}
-	if hits.Load() != 1 {
-		t.Fatalf("%d requests reached the unapproved target, want 1 (the gap)", hits.Load())
+	if code, body := g.do(t, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", id), `{"decision":"allowed"}`); code != 200 {
+		t.Fatalf("decide: %d %v", code, body)
 	}
-	if n, rows := res.lookups(), targetRowCount(t, g.m.pg, task.ID); n != 0 || rows != 0 {
-		t.Fatalf("%d lookups, %d target rows; the gate did see the script's target", n, rows)
+	out, isErr = callTool(t, tool, gatedCtx(task, 0), `{}`, tc)
+	if isErr || !strings.Contains(out, "probe-reached") || hits.Load() != 1 {
+		t.Fatalf("script tool after approval: error=%v out=%q hits=%d, want probe-reached and 1 hit", isErr, out, hits.Load())
+	}
+	if res.lookups() == 0 {
+		t.Fatal("expected DNS lookup for gated script target")
 	}
 }
 

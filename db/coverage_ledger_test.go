@@ -283,3 +283,124 @@ func TestNormalizeCoverageEntry(t *testing.T) {
 		t.Fatal("blank surface accepted")
 	}
 }
+
+func TestRecordCoverageAutoBatchSingleLockNoDowngradeAndNoHistorySpam(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	// 1. Task with coverage_enabled=false returns 0, nil and writes nothing.
+	disabledTask, err := d.CreateTaskWithOptions("coverage disabled", "g", TaskCreateOptions{CoverageEnabled: boolPtr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "disabled task", d.DeleteTask(disabledTask.ID)) })
+	as := d.Assets()
+	gv0 := d.GraphVersion()
+	n, err := as.RecordCoverageAutoBatch(disabledTask.ID, []CoverageEntry{
+		{Surface: "/login", RiskArea: "sqli", Outcome: OutcomeReported, Evidence: "ev1", Reason: "r1"},
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("disabled task: n=%d err=%v, want 0 nil", n, err)
+	}
+	if cnt, _ := as.CoverageEntryCount(disabledTask.ID); cnt != 0 {
+		t.Fatalf("disabled task wrote %d rows", cnt)
+	}
+	if d.GraphVersion() != gv0 {
+		t.Fatalf("disabled task bumped GraphVersion: %d -> %d", gv0, d.GraphVersion())
+	}
+
+	// 2. Enabled task: batch insert bumps GraphVersion once.
+	task, err := d.CreateTaskWithOptions("coverage batch", "g", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(task.ID)) })
+
+	gv1 := d.GraphVersion()
+	changed, err := as.RecordCoverageAutoBatch(task.ID, []CoverageEntry{
+		{Surface: "/login", RiskArea: "SQLi", Outcome: OutcomeReported, Evidence: "ev-sqli", Reason: "oracle proven", Worker: "auto"},
+		{Surface: "/search", RiskArea: "XSS", Outcome: OutcomeNoIssueFound, Evidence: "fuzz 25 payloads", Reason: "no reflection", Worker: "auto"},
+		{Surface: "/admin", RiskArea: "IDOR", Outcome: OutcomeNeedsFollowUp, Evidence: "403", Reason: "needs auth", Worker: "auto"},
+	})
+	if err != nil || changed != 3 {
+		t.Fatalf("initial batch: changed=%d err=%v, want 3 nil", changed, err)
+	}
+	if d.GraphVersion() != gv1+1 {
+		t.Fatalf("expected single GraphVersion bump: %d -> %d", gv1, d.GraphVersion())
+	}
+
+	var histCount int
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_ledger_history WHERE task_id=$1`, task.ID).Scan(&histCount)
+	if histCount != 3 {
+		t.Fatalf("initial history=%d, want 3", histCount)
+	}
+
+	// 3. Re-submitting identical (outcome, evidence, reason) produces 0 changes, no history spam, no GraphVersion bump.
+	gv2 := d.GraphVersion()
+	changed, err = as.RecordCoverageAutoBatch(task.ID, []CoverageEntry{
+		{Surface: "/login", RiskArea: "sqli", Outcome: OutcomeReported, Evidence: "ev-sqli", Reason: "oracle proven", Worker: "w2"},
+		{Surface: "/search", RiskArea: "xss", Outcome: OutcomeNoIssueFound, Evidence: "fuzz 25 payloads", Reason: "no reflection", Worker: "w2"},
+	})
+	if err != nil || changed != 0 {
+		t.Fatalf("idempotent batch: changed=%d err=%v, want 0 nil", changed, err)
+	}
+	if d.GraphVersion() != gv2 {
+		t.Fatalf("idempotent batch bumped GraphVersion: %d -> %d", gv2, d.GraphVersion())
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_ledger_history WHERE task_id=$1`, task.ID).Scan(&histCount)
+	if histCount != 3 {
+		t.Fatalf("idempotent batch wrote history: %d, want 3", histCount)
+	}
+
+	// 4. Downgrades are strictly rejected (reported > ruled_out/not_applicable > no_issue_found > needs_follow_up).
+	changed, err = as.RecordCoverageAutoBatch(task.ID, []CoverageEntry{
+		{Surface: "/login", RiskArea: "sqli", Outcome: OutcomeRuledOut, Evidence: "new", Reason: "downgrade"},
+		{Surface: "/login", RiskArea: "sqli", Outcome: OutcomeNoIssueFound, Evidence: "new", Reason: "downgrade"},
+		{Surface: "/search", RiskArea: "xss", Outcome: OutcomeNeedsFollowUp, Evidence: "new", Reason: "downgrade"},
+	})
+	if err != nil || changed != 0 {
+		t.Fatalf("downgrade batch: changed=%d err=%v, want 0 nil", changed, err)
+	}
+
+	// 5. Upgrades succeed within the same batch (needs_follow_up -> ruled_out -> reported).
+	changed, err = as.RecordCoverageAutoBatch(task.ID, []CoverageEntry{
+		{Surface: "/admin", RiskArea: "idor", Outcome: OutcomeRuledOut, Evidence: "retest", Reason: "enforced"},
+		{Surface: "/admin", RiskArea: "idor", Outcome: OutcomeReported, Evidence: "poc", Reason: "bypass found"},
+	})
+	if err != nil || changed != 2 {
+		t.Fatalf("upgrade batch: changed=%d err=%v, want 2 nil", changed, err)
+	}
+	l, err := as.CoverageLedger(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]string{}
+	for _, e := range l.Entries {
+		outcomes[e.Surface+"|"+e.RiskArea] = e.Outcome
+	}
+	if outcomes["/login|sqli"] != OutcomeReported || outcomes["/search|xss"] != OutcomeNoIssueFound || outcomes["/admin|idor"] != OutcomeReported {
+		t.Fatalf("unexpected outcomes after precedence checks: %+v", outcomes)
+	}
+
+	// 6. Rows beyond MaxCoverageRowsPerTask are gracefully ignored while existing keys still update.
+	fillCount := MaxCoverageRowsPerTask - len(l.Entries)
+	if _, err := d.Exec(`INSERT INTO coverage_ledger(task_id, surface, risk_area, outcome)
+SELECT $1, '/fill-' || g, 'xss', 'needs_follow_up' FROM generate_series(1, $2::int) g`, task.ID, fillCount); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = as.RecordCoverageAutoBatch(task.ID, []CoverageEntry{
+		{Surface: "/overflow-ignored", RiskArea: "xss", Outcome: OutcomeNoIssueFound, Evidence: "ev", Reason: "r"},
+		{Surface: "/fill-1", RiskArea: "xss", Outcome: OutcomeRuledOut, Evidence: "ev", Reason: "static"},
+	})
+	if err != nil || changed != 1 {
+		t.Fatalf("cap batch: changed=%d err=%v, want 1 nil", changed, err)
+	}
+	if cnt, _ := as.CoverageEntryCount(task.ID); cnt != MaxCoverageRowsPerTask {
+		t.Fatalf("row count=%d, want %d", cnt, MaxCoverageRowsPerTask)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }

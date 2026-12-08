@@ -27,9 +27,22 @@ func TestPromptSeedsCarryFindingQualityGates(t *testing.T) {
 		"## Measured impact",
 		"denominator",
 		"claim, not a measurement",
+		"Evidence hygiene & redaction",
+		"Pre-close triage sanity",
 	} {
 		if !strings.Contains(ReporterDefaultPrompt, marker) {
-			t.Errorf("reporter prompt missing measured-impact marker %q", marker)
+			t.Errorf("reporter prompt missing marker %q", marker)
+		}
+	}
+	for _, marker := range []string{
+		"anti-false-positive triage gate",
+		"Live step-by-step reproducibility",
+		"Impact & scope exclusions",
+		"In-scope root cause",
+		"Realistic attacker preconditions",
+	} {
+		if !strings.Contains(AutoVerifierPrompt, marker) {
+			t.Errorf("auto-verifier prompt missing triage-gate marker %q", marker)
 		}
 	}
 }

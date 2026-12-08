@@ -5,34 +5,23 @@ import (
 	"strings"
 )
 
-// This file renders the HTML body of emails. It deliberately uses inline styles +
-// simple table layout instead of modern CSS: email clients (especially Outlook
-// and enterprise mailboxes) vary wildly in their support for <style> blocks and
-// flex/grid; inline styles are the only way to render correctly everywhere.
+var htmlSeverityColors = map[string]string{
+	"critical": "#d32029",
+	"high":     "#e8830c",
+	"medium":   "#d4b106",
+	"low":      "#1677ff",
+}
 
-// htmlSeverityColor returns the accent color for a severity, used for the left
-// color bar and the title.
 func htmlSeverityColor(severity string) string {
-	switch severity {
-	case "critical":
-		return "#d32029"
-	case "high":
-		return "#e8830c"
-	case "medium":
-		return "#d4b106"
-	case "low":
-		return "#1677ff"
-	default:
-		return "#8c8c8c"
+	if c, ok := htmlSeverityColors[severity]; ok {
+		return c
 	}
+	return "#8c8c8c"
 }
 
-// htmlTitle returns the email subject.
-func htmlTitle(m Message) string {
-	return markdownTitle(m)
-}
+func htmlTitle(m Message) string { return markdownTitle(m) }
 
-// htmlBody renders the email body HTML. maxRunes<=0 means no truncation.
+// htmlBody renders inline-styled HTML for email clients. maxRunes<=0 disables truncation.
 func htmlBody(m Message, maxRunes int) string {
 	var b strings.Builder
 	b.WriteString(`<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;color:#262626;line-height:1.6;">`)
@@ -51,8 +40,6 @@ func htmlBody(m Message, maxRunes int) string {
 	return TruncateHTML(b.String(), maxRunes)
 }
 
-// htmlBatchIntro renders the opening of a digest email: item count and severity
-// distribution.
 func htmlBatchIntro(m Message) string {
 	var b strings.Builder
 	if m.WindowMinutes > 0 {
@@ -60,25 +47,14 @@ func htmlBatchIntro(m Message) string {
 	} else {
 		fmt.Fprintf(&b, `<h2 style="font-size:16px;margin:0 0 4px;">%d new vulnerabilities</h2>`, len(m.Items))
 	}
-	counts := map[string]int{}
-	for _, it := range m.Items {
-		counts[it.Severity]++
-	}
-	var parts []string
-	for _, sev := range []string{"critical", "high", "medium", "low"} {
-		if n := counts[sev]; n > 0 {
-			parts = append(parts, fmt.Sprintf(`<span style="color:%s;font-weight:600;">%s %d</span>`,
-				htmlSeverityColor(sev), htmlEscape(SeverityLabel(sev)), n))
-		}
-	}
-	if len(parts) > 0 {
-		fmt.Fprintf(&b, `<p style="margin:0 0 12px;">%s</p>`, strings.Join(parts, " &middot; "))
+	if summary := severitySummary(m.Items, func(sev, label string, n int) string {
+		return fmt.Sprintf(`<span style="color:%s;font-weight:600;">%s %d</span>`, htmlSeverityColor(sev), htmlEscape(label), n)
+	}, " &middot; "); summary != "" {
+		fmt.Fprintf(&b, `<p style="margin:0 0 12px;">%s</p>`, summary)
 	}
 	return b.String()
 }
 
-// htmlItem renders a single vulnerability. full=true includes the summary and
-// backlink (single push); false compresses it into one line (digest list).
 func htmlItem(it Item, full bool, lim Limits) string {
 	color := htmlSeverityColor(it.Severity)
 	var b strings.Builder
@@ -125,22 +101,10 @@ func htmlItem(it Item, full bool, lim Limits) string {
 	return b.String()
 }
 
-// htmlEscape escapes HTML text content. Vulnerability titles and summaries come
-// from the tested target and model output — untrusted content. Not escaping them
-// amounts to allowing arbitrary HTML (including external images) to be injected
-// into the email.
-func htmlEscape(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
-}
+var htmlTextReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
-// htmlEscapeAttr escapes an HTML attribute value (on top of text escaping it
-// also handles quotes, preventing a quote in a URL from closing the href
-// attribute early).
-func htmlEscapeAttr(s string) string {
-	s = htmlEscape(s)
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	return s
-}
+// htmlEscape escapes HTML text content to prevent injection from untrusted fields.
+func htmlEscape(s string) string { return htmlTextReplacer.Replace(s) }
+
+// htmlEscapeAttr escapes HTML attribute values (text escaping plus double quotes).
+func htmlEscapeAttr(s string) string { return strings.ReplaceAll(htmlEscape(s), `"`, "&quot;") }

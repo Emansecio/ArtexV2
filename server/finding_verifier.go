@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/llmpool"
 )
 
 type serverFindingRecorder struct {
@@ -23,20 +25,17 @@ type serverFindingRecorder struct {
 
 func (r *serverFindingRecorder) Record(ctx context.Context, input db.RecordFindingInput, refs []db.TrafficRef) (*db.RecordedFinding, error) {
 	rec, err := r.store.Record(ctx, input, refs)
-	if err != nil {
-		return nil, err
-	}
-	if r.s != nil && rec != nil && input.InitialVerificationStatus == db.VerificationCandidate {
+	if err == nil && r.s != nil && rec != nil && input.InitialVerificationStatus == db.VerificationCandidate {
 		r.s.enqueueFindingVerification(rec.FindingID)
 	}
-	return rec, nil
+	return rec, err
 }
 
 func (s *Server) findingRecorder() agent.FindingRecorder {
 	return &serverFindingRecorder{s: s, store: s.evidenceStore()}
 }
 
-func (s *Server) acquireVerifySlot(ctx context.Context) bool {
+func (s *Server) withVerifySlot(ctx context.Context, fn func()) bool {
 	s.verifySemOnce.Do(func() {
 		if s.verifySem == nil {
 			s.verifySem = make(chan struct{}, 3)
@@ -44,102 +43,485 @@ func (s *Server) acquireVerifySlot(ctx context.Context) bool {
 	})
 	select {
 	case s.verifySem <- struct{}{}:
+		defer func() { <-s.verifySem }()
+		fn()
 		return true
 	case <-ctx.Done():
 		return false
 	}
 }
 
+func mergeAllowedStatuses(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range append(append([]string(nil), a...), b...) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (s *Server) enqueueFindingVerification(findingID int64) {
-	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
+	s.enqueueFindingVerificationFrom(findingID, []string{db.VerificationCandidate})
+}
+
+func (s *Server) enqueueFindingReverificationOnBind(findingID int64) {
+	s.enqueueFindingVerificationFrom(findingID, []string{
+		db.VerificationCandidate,
+		db.VerificationNeedsReview,
+		db.VerificationUnverified,
+		db.VerificationNotAssessed,
+	})
+}
+
+var errTaskStoppedForVerify = errors.New("task stopped or deleted")
+
+func (s *Server) enqueueFindingVerificationFrom(findingID int64, allowedFrom []string) {
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 || len(allowedFrom) == 0 {
 		return
 	}
 	baseCtx := s.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	go func() {
-		if !s.acquireVerifySlot(baseCtx) {
-			s.fallbackFindingNeedsReview(findingID, nil, "verification skipped during server shutdown")
-			return
+	var taskID int64
+	if f, err := s.m.pg.GetFinding(findingID); err == nil && f != nil && f.TaskID != nil {
+		taskID = *f.TaskID
+	}
+	s.verifyMu.Lock()
+	if s.verifyInFlight == nil {
+		s.verifyInFlight = map[int64]bool{}
+	}
+	if s.verifyRerun == nil {
+		s.verifyRerun = map[int64][]string{}
+	}
+	if s.verifyTaskIDs == nil {
+		s.verifyTaskIDs = map[int64]int64{}
+	}
+	if s.verifyCancels == nil {
+		s.verifyCancels = map[int64]context.CancelCauseFunc{}
+	}
+	if s.verifyInFlight[findingID] {
+		s.verifyRerun[findingID] = mergeAllowedStatuses(s.verifyRerun[findingID], allowedFrom)
+		s.verifyMu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancelCause(baseCtx)
+	s.verifyInFlight[findingID] = true
+	s.verifyTaskIDs[findingID] = taskID
+	s.verifyCancels[findingID] = cancel
+	s.verifyWG.Add(1)
+	s.verifyMu.Unlock()
+
+	go func(initialAllowed []string) {
+		defer s.verifyWG.Done()
+		defer cancel(nil)
+		curAllowed := slices.Clone(initialAllowed)
+		for {
+			if !s.withVerifySlot(runCtx, func() { s.verifyFindingGuarded(runCtx, findingID, curAllowed) }) {
+				if !errors.Is(context.Cause(runCtx), errTaskStoppedForVerify) {
+					s.fallbackFindingNeedsReview(findingID, nil, "verification skipped during server shutdown")
+				}
+			}
+			s.verifyMu.Lock()
+			if errors.Is(context.Cause(runCtx), errTaskStoppedForVerify) {
+				delete(s.verifyRerun, findingID)
+				delete(s.verifyInFlight, findingID)
+				delete(s.verifyTaskIDs, findingID)
+				delete(s.verifyCancels, findingID)
+				s.verifyMu.Unlock()
+				return
+			}
+			nextAllowed := s.verifyRerun[findingID]
+			if len(nextAllowed) == 0 {
+				delete(s.verifyInFlight, findingID)
+				delete(s.verifyTaskIDs, findingID)
+				delete(s.verifyCancels, findingID)
+				s.verifyMu.Unlock()
+				return
+			}
+			delete(s.verifyRerun, findingID)
+			s.verifyMu.Unlock()
+			curAllowed = nextAllowed
 		}
-		defer func() { <-s.verifySem }()
-		s.verifyCandidateFinding(baseCtx, findingID)
-	}()
+	}(allowedFrom)
 }
 
-func (s *Server) verifyCandidateFinding(ctx context.Context, findingID int64) {
-	if s == nil || s.m == nil || s.m.pg == nil {
+func (s *Server) cancelTaskFindingsWork(taskIDStr string) {
+	if s == nil {
 		return
 	}
-	f, err := s.m.pg.GetFinding(findingID)
-	if err != nil || f == nil {
-		if err != nil {
-			log.Printf("[verifier #%d] load finding: %v", findingID, err)
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskIDStr), 10, 64)
+	if err != nil || tid <= 0 {
+		return
+	}
+	var cancels []context.CancelCauseFunc
+	s.verifyMu.Lock()
+	for fid, ftid := range s.verifyTaskIDs {
+		if ftid == tid {
+			if c := s.verifyCancels[fid]; c != nil {
+				cancels = append(cancels, c)
+			}
 		}
-		return
 	}
-	if f.VerificationStatus != db.VerificationCandidate {
-		return
+	s.verifyMu.Unlock()
+	for _, c := range cancels {
+		c(errTaskStoppedForVerify)
 	}
+	if s.m != nil && s.m.pg != nil {
+		rows, qerr := s.m.pg.Query(`
+SELECT r.conversation_id
+  FROM finding_retests r
+  JOIN findings f ON f.id = r.finding_id
+ WHERE f.task_id = $1 AND r.mode = 'auto_verify' AND r.status = 'running' AND r.conversation_id IS NOT NULL`, tid)
+		if qerr == nil {
+			defer rows.Close()
+			var convKeys []string
+			for rows.Next() {
+				var convID int64
+				if rows.Scan(&convID) == nil && convID > 0 {
+					convKeys = append(convKeys, s.convBusyKey(convID))
+				}
+			}
+			if len(convKeys) > 0 {
+				var chatCancels []context.CancelCauseFunc
+				s.chatMu.Lock()
+				for _, key := range convKeys {
+					if c := s.chatCancel[key]; c != nil {
+						chatCancels = append(chatCancels, c)
+					}
+				}
+				s.chatMu.Unlock()
+				for _, c := range chatCancels {
+					c(agent.AbortTaskDeleted)
+				}
+			}
+		}
+	}
+}
 
+func (s *Server) hasTaskFindingsWork(taskIDStr string) bool {
+	if s == nil {
+		return false
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskIDStr), 10, 64)
+	if err != nil || tid <= 0 {
+		return false
+	}
+	s.verifyMu.Lock()
+	defer s.verifyMu.Unlock()
+	for fid, ftid := range s.verifyTaskIDs {
+		if ftid == tid && s.verifyInFlight[fid] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) evaluateFindingOracle(ctx context.Context, f *db.DBFinding, force bool) ([]db.FindingTrafficBinding, OracleResult, json.RawMessage, bool, error) {
+	return s.evaluateFindingOracleWith(ctx, f, []string{db.VerificationCandidate}, force)
+}
+
+func (s *Server) evaluateFindingOracleFrom(ctx context.Context, f *db.DBFinding, allowedFrom []string) ([]db.FindingTrafficBinding, OracleResult, json.RawMessage, bool, error) {
+	return s.evaluateFindingOracleWith(ctx, f, allowedFrom, false)
+}
+
+func (s *Server) evaluateFindingOracleWith(ctx context.Context, f *db.DBFinding, allowedFrom []string, force bool) ([]db.FindingTrafficBinding, OracleResult, json.RawMessage, bool, error) {
 	var bindings []db.FindingTrafficBinding
-	if ft, ftErr := s.m.pg.GetFindingTraffic(ctx, findingID); ftErr == nil && ft != nil {
+	if ft, err := s.m.pg.GetFindingTraffic(ctx, f.ID); err == nil && ft != nil {
 		bindings = ft.Bindings
 	}
 	res := s.runDeterministicOracle(ctx, f, bindings)
 	oracleRaw := res.RawJSON()
-
+	apply := func(verifStatus string, poe int, note, findingStatusOverride string) (bool, error) {
+		if force {
+			return s.m.pg.ApplyFindingVerificationDecisionForce(ctx, f.ID, verifStatus, poe, note, oracleRaw, findingStatusOverride)
+		}
+		return s.m.pg.ApplyFindingVerificationDecisionFrom(ctx, f.ID, allowedFrom, verifStatus, poe, note, oracleRaw, findingStatusOverride)
+	}
 	switch res.Verdict {
 	case OracleProven:
-		promoted, err := s.m.pg.ApplyFindingVerificationDecision(ctx, findingID, db.VerificationVerified, res.PoE, res.Summary, oracleRaw, "")
-		if err != nil {
-			log.Printf("[verifier #%d] promote verified: %v", findingID, err)
-			return
-		}
-		if promoted {
-			s.triggerReporterForVerifiedFinding(findingID)
+		promoted, err := apply(db.VerificationVerified, res.PoE, res.Summary, "")
+		if err == nil && promoted {
+			s.recordFindingCoverageAuto(f, bindings, db.OutcomeReported, fmt.Sprintf("finding #%d oracle %s", f.ID, res.Oracle), res.Summary, "oracle")
+			s.triggerReporterForVerifiedFinding(f.ID)
 			s.m.wakeNotifier()
 		}
+		return bindings, res, oracleRaw, true, err
 	case OracleDisproved:
-		if _, err := s.m.pg.ApplyFindingVerificationDecision(ctx, findingID, db.VerificationFalsePositive, 0, res.Summary, oracleRaw, db.FindingFalsePositive); err != nil {
-			log.Printf("[verifier #%d] mark false_positive: %v", findingID, err)
+		_, err := apply(db.VerificationFalsePositive, 0, res.Summary, db.FindingFalsePositive)
+		if err == nil {
+			reasonText := res.Summary
+			if strings.TrimSpace(reasonText) == "" {
+				reasonText = "deterministic oracle disproved"
+			}
+			s.recordFindingCoverageAuto(f, bindings, db.OutcomeRuledOut, fmt.Sprintf("finding #%d oracle %s", f.ID, res.Oracle), reasonText, "oracle")
 		}
+		return bindings, res, oracleRaw, true, err
 	default:
-		s.startAutoVerifyRun(ctx, f, bindings, res)
+		return bindings, res, oracleRaw, false, nil
 	}
 }
 
-func (s *Server) startAutoVerifyRun(ctx context.Context, f *db.DBFinding, bindings []db.FindingTrafficBinding, oracle OracleResult) {
-	oracleRaw := oracle.RawJSON()
-	if s.ctx != nil && s.ctx.Err() != nil {
-		s.fallbackFindingNeedsReview(f.ID, oracleRaw, "server shutting down before blind verification; "+oracle.Summary)
-		return
+func truncateCoverageRunes(s string, max int) string {
+	s = db.NormalizeCoverageField(s)
+	if max <= 0 {
+		return ""
 	}
-	if reason := s.autoVerifyUnavailableReason(); reason != "" {
-		s.fallbackFindingNeedsReview(f.ID, oracleRaw, reason+"; "+oracle.Summary)
-		return
+	r := []rune(s)
+	if len(r) <= max {
+		return s
 	}
+	return string(r[:max])
+}
 
-	notes := buildBlindVerificationNotes(f, bindings, oracle)
-	retest, conv, created, err := s.m.pg.CreateAutoVerificationRun(ctx, f.ID, oracleRaw, notes)
+func (s *Server) recordFindingCoverageAuto(f *db.DBFinding, bindings []db.FindingTrafficBinding, outcome, evidenceText, reasonText, worker string) {
+	if s == nil || s.m == nil || s.m.assets == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return
+	}
+	surface := ""
+	if req, ok := s.buildProofRequest(f, bindings); ok && strings.TrimSpace(req.URL) != "" {
+		if m := strings.TrimSpace(req.Method); m != "" {
+			surface = m + " " + strings.TrimSpace(req.URL)
+		} else {
+			surface = strings.TrimSpace(req.URL)
+		}
+	}
+	if surface == "" {
+		surface = strings.TrimSpace(f.Name)
+	}
+	if surface == "" {
+		surface = fmt.Sprintf("finding:%d", f.ID)
+	}
+	riskArea := normalizeOracleClass(f.VulnClass, f.Name)
+	if riskArea == "" {
+		riskArea = strings.ToLower(strings.TrimSpace(f.VulnClass))
+	}
+	if riskArea == "" {
+		riskArea = "general"
+	}
+	entry := db.CoverageEntry{
+		Surface:  truncateCoverageRunes(surface, 200),
+		RiskArea: truncateCoverageRunes(riskArea, 64),
+		Outcome:  outcome,
+		Evidence: truncateCoverageRunes(evidenceText, 500),
+		Reason:   truncateCoverageRunes(reasonText, 500),
+		Worker:   worker,
+	}
+	if _, err := s.m.assets.RecordCoverageAutoBatch(*f.TaskID, []db.CoverageEntry{entry}); err != nil {
+		log.Printf("[coverage #%d] auto record: %v", f.ID, err)
+	}
+}
+
+func (s *Server) resolveFinderProfileID(f *db.DBFinding) int64 {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 0
+	}
+	if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+		if pt, err := s.m.pg.GetTask(*f.TaskID); err == nil && pt != nil {
+			if roleID, ok := taskRoleOverrideProfileID(pt.RoleLLMProfiles, "worker"); ok && roleID > 0 {
+				return roleID
+			}
+			if pt.ActiveLLMProfileID != nil && *pt.ActiveLLMProfileID > 0 {
+				return *pt.ActiveLLMProfileID
+			}
+			for _, id := range pt.LLMProfileIDs {
+				if id > 0 {
+					return id
+				}
+			}
+		}
+	}
+	if eff := s.effectiveProfileForAgent("worker", nil); eff != nil && *eff > 0 {
+		return *eff
+	}
+	if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil && active.ID > 0 {
+		return active.ID
+	}
+	return 0
+}
+
+func (s *Server) selectVerifierProfileID(f *db.DBFinding, extraExcludeIDs ...int64) *int64 {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	// When a unit test injects a mock chatAgent directly without starting the LLM runtime,
+	// keep conv.LLMProfileID unset so resolveChatAgent uses the mock chatAgent.
+	if !s.llmOn && s.chatAgentRef() != nil {
+		return nil
+	}
+	excluded := map[int64]bool{}
+	if finderID := s.resolveFinderProfileID(f); finderID > 0 {
+		excluded[finderID] = true
+	}
+	extraEx := map[int64]bool{}
+	for _, id := range extraExcludeIDs {
+		if id > 0 {
+			excluded[id] = true
+			extraEx[id] = true
+		}
+	}
+	candidates := make([]*db.LLMProfile, 0, 8)
+	seen := map[int64]bool{}
+	addProf := func(p *db.LLMProfile) {
+		if p == nil || p.ID <= 0 || seen[p.ID] {
+			return
+		}
+		seen[p.ID] = true
+		candidates = append(candidates, p)
+	}
+	if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+		if pt, err := s.m.pg.GetTask(*f.TaskID); err == nil && pt != nil {
+			for _, id := range pt.LLMProfileIDs {
+				if id > 0 {
+					if p, perr := s.m.pg.ProfileByID(id); perr == nil && p != nil {
+						addProf(p)
+					}
+				}
+			}
+		}
+	}
+	if poolProfs, err := s.m.pg.PoolProfiles(); err == nil {
+		for _, p := range poolProfs {
+			addProf(p)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	byID := make(map[int64]*db.LLMProfile, len(candidates))
+	for _, p := range candidates {
+		byID[p.ID] = p
+	}
+	excludedFamilies := map[string]bool{}
+	for id := range excluded {
+		p := byID[id]
+		if p == nil {
+			p, _ = s.m.pg.ProfileByID(id)
+		}
+		if p != nil {
+			if fam := llmpool.ModelFamily(p.Format, p.Model); fam != "" {
+				excludedFamilies[fam] = true
+			}
+		}
+	}
+	healthy := make([]*db.LLMProfile, 0, len(candidates))
+	for _, p := range candidates {
+		if s.llmHealth == nil || !s.llmHealth.IsOpen(p.ID) {
+			healthy = append(healthy, p)
+		}
+	}
+	if len(healthy) == 0 {
+		healthy = candidates
+	}
+	// Tier 1: healthy profile from a different model family and not in excluded IDs.
+	for _, p := range healthy {
+		if !excluded[p.ID] && !excludedFamilies[llmpool.ModelFamily(p.Format, p.Model)] {
+			id := p.ID
+			return &id
+		}
+	}
+	// Tier 2: healthy profile with a different profile ID (same family fallback).
+	for _, p := range healthy {
+		if !excluded[p.ID] {
+			id := p.ID
+			return &id
+		}
+	}
+	// Tier 3: on Round 2 with only 2 profiles, still prefer != Round 1 verifier.
+	if len(extraEx) > 0 {
+		for _, p := range healthy {
+			if !extraEx[p.ID] {
+				id := p.ID
+				return &id
+			}
+		}
+	}
+	// Tier 4: single-provider fallback.
+	id := healthy[0].ID
+	return &id
+}
+
+func (s *Server) launchAutoVerifyConv(ctx context.Context, f *db.DBFinding, bindings []db.FindingTrafficBinding, oracle OracleResult, oracleRaw json.RawMessage) (*db.FindingRetest, error) {
+	return s.launchAutoVerifyConvExcluding(ctx, f, bindings, oracle, oracleRaw)
+}
+
+func (s *Server) launchAutoVerifyConvExcluding(ctx context.Context, f *db.DBFinding, bindings []db.FindingTrafficBinding, oracle OracleResult, oracleRaw json.RawMessage, extraExcludeProfileIDs ...int64) (*db.FindingRetest, error) {
+	verifierProfileID := s.selectVerifierProfileID(f, extraExcludeProfileIDs...)
+	retest, conv, created, err := s.m.pg.CreateAutoVerificationRunWithProfile(ctx, f.ID, oracleRaw, buildBlindVerificationNotes(f, bindings, oracle), verifierProfileID)
 	if err != nil {
-		log.Printf("[verifier #%d] CreateAutoVerificationRun: %v", f.ID, err)
-		s.fallbackFindingNeedsReview(f.ID, oracleRaw, "auto-verify initialization failed; "+oracle.Summary)
-		return
+		return nil, err
 	}
-	_, _ = s.m.pg.Exec(`UPDATE findings SET oracle_result=$2::jsonb WHERE id=$1`, f.ID, string(oracleRaw))
-
 	if created && conv != nil && retest != nil {
+		_, _ = s.m.pg.Exec(`UPDATE findings SET oracle_result=$2::jsonb WHERE id=$1`, f.ID, string(oracleRaw))
 		busyKey := s.convBusyKey(conv.ID)
 		s.chatMu.Lock()
 		turnCtx, cancel := s.registerConversationCancelLocked(conv.ID, busyKey)
 		delete(s.deferredPendingTurns, "conv:"+strconv.FormatInt(conv.ID, 10))
 		s.chatMu.Unlock()
+		if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+			ri := agent.RunInfoFrom(turnCtx)
+			ri.TaskID = *f.TaskID
+			turnCtx = agent.WithRunInfo(turnCtx, ri)
+		}
+		msg := retest.InitialMessage()
+		s.launchConversationTurn(turnCtx, cancel, conv, msg, agent.AutoVerifierPrompt+"\n\n"+msg, busyKey)
+	}
+	return retest, nil
+}
 
-		persistedMsg := retest.InitialMessage()
-		runMsg := agent.AutoVerifierPrompt + "\n\n" + persistedMsg
-		s.launchConversationTurn(turnCtx, cancel, conv, persistedMsg, runMsg, busyKey)
+func (s *Server) verifyCandidateFinding(ctx context.Context, findingID int64) {
+	s.verifyFindingGuarded(ctx, findingID, []string{db.VerificationCandidate})
+}
+
+func (s *Server) verifyFindingGuarded(ctx context.Context, findingID int64, allowedFrom []string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil || !slices.Contains(allowedFrom, f.VerificationStatus) {
+		if err != nil {
+			log.Printf("[verifier #%d] load finding: %v", findingID, err)
+		}
+		return
+	}
+	if f.Status != db.FindingPending && f.Status != db.FindingInProgress {
+		return
+	}
+	bindings, res, oracleRaw, handled, err := s.evaluateFindingOracleFrom(ctx, f, allowedFrom)
+	if handled {
+		if err != nil {
+			log.Printf("[verifier #%d] apply %s: %v", findingID, res.Verdict, err)
+		}
+		return
+	}
+	shuttingDown := s.ctx != nil && s.ctx.Err() != nil
+	unavailReason := s.autoVerifyUnavailableReason()
+	if f.VerificationStatus != db.VerificationCandidate && (shuttingDown || unavailReason != "") {
+		if f.VerificationStatus == db.VerificationNeedsReview {
+			_ = s.m.pg.SetFindingOracleResultFrom(context.Background(), f.ID, allowedFrom, oracleRaw)
+		} else {
+			note := unavailReason + "; " + res.Summary
+			if shuttingDown {
+				note = "server shutting down before blind verification; " + res.Summary
+			}
+			_, _ = s.m.pg.ApplyFindingVerificationDecisionFrom(context.Background(), f.ID, allowedFrom, db.VerificationNeedsReview, f.PoELevel, note, oracleRaw, "")
+		}
+		return
+	}
+	if shuttingDown {
+		s.fallbackFindingNeedsReview(f.ID, oracleRaw, "server shutting down before blind verification; "+res.Summary)
+	} else if unavailReason != "" {
+		s.fallbackFindingNeedsReview(f.ID, oracleRaw, unavailReason+"; "+res.Summary)
+	} else if _, err := s.launchAutoVerifyConv(ctx, f, bindings, res, oracleRaw); err != nil {
+		log.Printf("[verifier #%d] CreateAutoVerificationRun: %v", f.ID, err)
+		if f.VerificationStatus == db.VerificationCandidate {
+			s.fallbackFindingNeedsReview(f.ID, oracleRaw, "auto-verify initialization failed; "+res.Summary)
+		} else {
+			_ = s.m.pg.SetFindingOracleResultFrom(context.Background(), f.ID, allowedFrom, oracleRaw)
+		}
 	}
 }
 
@@ -153,8 +535,7 @@ func (s *Server) autoVerifyUnavailableReason() string {
 		return "blind verifier unavailable (retester disabled)"
 	}
 	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
-		t, err := pg.GetTool(key)
-		if err != nil || t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
+		if t, err := pg.GetTool(key); err != nil || t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
 			return "blind verifier tool unavailable (" + key + ")"
 		}
 	}
@@ -168,8 +549,7 @@ func (s *Server) fallbackFindingNeedsReview(findingID int64, oracleRaw json.RawM
 	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
 		return
 	}
-	note = strings.TrimSpace(note)
-	if note == "" {
+	if note = strings.TrimSpace(note); note == "" {
 		note = "deferred to manual review"
 	}
 	if _, err := s.m.pg.ApplyFindingVerificationDecision(context.Background(), findingID, db.VerificationNeedsReview, 0, note, oracleRaw, ""); err != nil {
@@ -179,12 +559,11 @@ func (s *Server) fallbackFindingNeedsReview(findingID int64, oracleRaw json.RawM
 
 func buildBlindVerificationNotes(f *db.DBFinding, bindings []db.FindingTrafficBinding, oracle OracleResult) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Blind verification snapshot (worker chain-of-thought stripped):\n")
-	fmt.Fprintf(&b, "- Class: %s\n- Name: %s\n- Severity: %s\n", f.VulnClass, f.Name, f.Severity)
+	fmt.Fprintf(&b, "Blind verification snapshot (worker chain-of-thought stripped):\n- Class: %s\n- Name: %s\n- Severity: %s\n", f.VulnClass, f.Name, f.Severity)
 	if oracle.Oracle != "" {
 		fmt.Fprintf(&b, "- Deterministic oracle (%s): %s (controls=%d, %dms) — %s\n", oracle.Oracle, oracle.Verdict, oracle.ControlsUsed, oracle.DurationMS, oracle.Summary)
 		if oracle.AuthStale {
-			fmt.Fprintf(&b, "- WARNING (AUTH STALE): The deterministic oracle detected an expired session or login redirect. Re-authenticate or obtain fresh session credentials before concluding false_positive.\n")
+			b.WriteString("- WARNING (AUTH STALE): The deterministic oracle detected an expired session or login redirect. Re-authenticate or obtain fresh session credentials before concluding false_positive.\n")
 		}
 		if d := strings.TrimSpace(oracle.Details); d != "" {
 			if len(d) > 600 {
@@ -194,29 +573,25 @@ func buildBlindVerificationNotes(f *db.DBFinding, bindings []db.FindingTrafficBi
 		}
 	}
 	if len(bindings) > 0 {
-		fmt.Fprintf(&b, "- Bound HTTP traffic:\n")
+		b.WriteString("- Bound HTTP traffic:\n")
 		for _, bd := range bindings {
 			fmt.Fprintf(&b, "  * [%s] %s %s (HTTP %d, Content-Type: %s)\n", bd.Role, bd.Snapshot.Method, bd.Snapshot.URL, bd.Snapshot.Status, bd.Snapshot.ContentType)
 		}
 	}
-	if ce := strings.TrimSpace(f.Counterevidence); ce != "" {
-		fmt.Fprintf(&b, "- Recorded counterevidence / caveats:\n%s\n", ce)
-	}
-	if cr := strings.TrimSpace(f.ConfidenceRationale); cr != "" {
-		fmt.Fprintf(&b, "- Confidence rationale:\n%s\n", cr)
-	}
-	if ev := strings.TrimSpace(f.Evidence); ev != "" {
-		if len(ev) > 4000 {
-			ev = ev[:4000] + "..."
+	for _, sec := range []struct {
+		lbl, val string
+		cap      int
+	}{{"Recorded counterevidence / caveats", f.Counterevidence, 0}, {"Confidence rationale", f.ConfidenceRationale, 0}, {"Reproducer/Evidence", f.Evidence, 4000}} {
+		if v := strings.TrimSpace(sec.val); v != "" {
+			if sec.cap > 0 && len(v) > sec.cap {
+				v = v[:sec.cap] + "..."
+			}
+			fmt.Fprintf(&b, "- %s:\n%s\n", sec.lbl, v)
 		}
-		fmt.Fprintf(&b, "- Reproducer/Evidence:\n%s\n", ev)
 	}
 	return b.String()
 }
 
-// runManualFindingVerification runs a deterministic oracle check (and optionally
-// launches an auto_verify blind verifier run when mode == "full") on any finding,
-// enabling operators to re-verify needs_review, unverified, or stale findings.
 func (s *Server) runManualFindingVerification(ctx context.Context, findingID int64, mode string) (*db.DBFinding, OracleResult, *db.FindingRetest, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return nil, OracleResult{}, nil, fmt.Errorf("database unavailable")
@@ -228,95 +603,91 @@ func (s *Server) runManualFindingVerification(ctx context.Context, findingID int
 	if f == nil {
 		return nil, OracleResult{}, nil, db.ErrFindingNotFound
 	}
-	var bindings []db.FindingTrafficBinding
-	if ft, ftErr := s.m.pg.GetFindingTraffic(ctx, findingID); ftErr == nil && ft != nil {
-		bindings = ft.Bindings
+	bindings, res, oracleRaw, handled, aErr := s.evaluateFindingOracle(ctx, f, true)
+	if aErr != nil {
+		return nil, res, nil, aErr
 	}
-	res := s.runDeterministicOracle(ctx, f, bindings)
-	oracleRaw := res.RawJSON()
-
 	var startedRetest *db.FindingRetest
-	switch res.Verdict {
-	case OracleProven:
-		promoted, aErr := s.m.pg.ApplyFindingVerificationDecisionForce(ctx, findingID, db.VerificationVerified, res.PoE, res.Summary, oracleRaw, "")
-		if aErr != nil {
-			return nil, res, nil, aErr
-		}
-		if promoted {
-			s.triggerReporterForVerifiedFinding(findingID)
-			s.m.wakeNotifier()
-		}
-	case OracleDisproved:
-		if _, aErr := s.m.pg.ApplyFindingVerificationDecisionForce(ctx, findingID, db.VerificationFalsePositive, 0, res.Summary, oracleRaw, db.FindingFalsePositive); aErr != nil {
-			return nil, res, nil, aErr
-		}
-	default:
+	if !handled {
 		if mode == "full" && s.autoVerifyUnavailableReason() == "" {
-			notes := buildBlindVerificationNotes(f, bindings, res)
-			retest, conv, created, cErr := s.m.pg.CreateAutoVerificationRun(ctx, f.ID, oracleRaw, notes)
-			if cErr == nil && retest != nil {
+			if retest, cErr := s.launchAutoVerifyConv(ctx, f, bindings, res, oracleRaw); cErr == nil {
 				startedRetest = retest
-				_, _ = s.m.pg.Exec(`UPDATE findings SET oracle_result=$2::jsonb WHERE id=$1`, f.ID, string(oracleRaw))
-				if created && conv != nil {
-					busyKey := s.convBusyKey(conv.ID)
-					s.chatMu.Lock()
-					turnCtx, cancel := s.registerConversationCancelLocked(conv.ID, busyKey)
-					delete(s.deferredPendingTurns, "conv:"+strconv.FormatInt(conv.ID, 10))
-					s.chatMu.Unlock()
-					persistedMsg := retest.InitialMessage()
-					runMsg := agent.AutoVerifierPrompt + "\n\n" + persistedMsg
-					s.launchConversationTurn(turnCtx, cancel, conv, persistedMsg, runMsg, busyKey)
-				}
 			}
 		} else {
-			nextStatus := f.VerificationStatus
-			if nextStatus == "" || nextStatus == db.VerificationCandidate || nextStatus == db.VerificationUnverified {
-				nextStatus = db.VerificationNeedsReview
+			next := f.VerificationStatus
+			if next == "" || next == db.VerificationCandidate || next == db.VerificationUnverified {
+				next = db.VerificationNeedsReview
 			}
-			_, _ = s.m.pg.ApplyFindingVerificationDecisionForce(ctx, findingID, nextStatus, f.PoELevel, res.Summary, oracleRaw, "")
+			_, _ = s.m.pg.ApplyFindingVerificationDecisionForce(ctx, findingID, next, f.PoELevel, res.Summary, oracleRaw, "")
 		}
 	}
 	updated, _ := s.m.pg.GetFinding(findingID)
 	return updated, res, startedRetest, nil
 }
 
-// POST /api/exploration/findings/{id}/verify
+func parseVerifyMode(w http.ResponseWriter, raw string) (string, bool) {
+	if mode := strings.ToLower(strings.TrimSpace(raw)); mode == "" {
+		return "oracle", true
+	} else if mode != "oracle" && mode != "full" {
+		writeErr(w, 400, "mode must be oracle or full")
+		return "", false
+	} else {
+		return mode, true
+	}
+}
+
 func (s *Server) verifyFinding(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathInt(r, "id")
-	if !ok || id <= 0 {
-		writeErr(w, 400, "bad finding id")
+	id, ok := requirePathID(w, r, "id", "finding id")
+	if !ok {
 		return
 	}
 	var req struct {
-		Mode string `json:"mode"` // "oracle" (default) | "full"
+		Mode string `json:"mode"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "" {
-		mode = "oracle"
-	}
-	if mode != "oracle" && mode != "full" {
-		writeErr(w, 400, "mode must be oracle or full")
+	mode, ok := parseVerifyMode(w, req.Mode)
+	if !ok {
 		return
 	}
-	if !s.acquireVerifySlot(r.Context()) {
+	s.verifyMu.Lock()
+	if s.verifyInFlight == nil {
+		s.verifyInFlight = map[int64]bool{}
+	}
+	if s.verifyInFlight[id] {
+		s.verifyMu.Unlock()
+		writeErr(w, http.StatusConflict, "verification already in flight")
+		return
+	}
+	s.verifyInFlight[id] = true
+	s.verifyMu.Unlock()
+	defer func() {
+		s.verifyMu.Lock()
+		delete(s.verifyInFlight, id)
+		s.verifyMu.Unlock()
+	}()
+
+	var updated *db.DBFinding
+	var res OracleResult
+	var retest *db.FindingRetest
+	var err error
+	if !s.withVerifySlot(r.Context(), func() { updated, res, retest, err = s.runManualFindingVerification(r.Context(), id, mode) }) {
 		writeErr(w, 503, "verification cancelled")
 		return
 	}
-	defer func() { <-s.verifySem }()
-
-	updated, res, retest, err := s.runManualFindingVerification(r.Context(), id, mode)
 	if err != nil {
 		if err == db.ErrFindingNotFound {
 			writeErr(w, 404, "finding not found")
-			return
+		} else {
+			writeErr(w, 500, err.Error())
 		}
-		writeErr(w, 500, err.Error())
 		return
 	}
 	resp := map[string]any{
+		"oracle":        res,
 		"oracle_result": res,
 		"retest":        retest,
+		"retest_queued": retest != nil,
+		"mode":          mode,
 	}
 	if updated != nil {
 		resp["finding"] = findingFromDB(updated, s.resolveAssetIDs(updated.AssetIDs))
@@ -324,11 +695,10 @@ func (s *Server) verifyFinding(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, resp)
 }
 
-// POST /api/exploration/findings/bulk-verify
 func (s *Server) bulkVerifyFindings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs  []int64 `json:"ids"`
-		Mode string  `json:"mode"` // "oracle" (default) | "full"
+		Mode string  `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -341,18 +711,16 @@ func (s *Server) bulkVerifyFindings(w http.ResponseWriter, r *http.Request) {
 	if len(req.IDs) > 25 {
 		req.IDs = req.IDs[:25]
 	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "" {
-		mode = "oracle"
-	}
-	if mode != "oracle" && mode != "full" {
-		writeErr(w, 400, "mode must be oracle or full")
+	mode, ok := parseVerifyMode(w, req.Mode)
+	if !ok {
 		return
 	}
-
 	type bulkResult struct {
+		ID                 int64         `json:"id"`
 		FindingID          int64         `json:"finding_id"`
+		OK                 bool          `json:"ok"`
 		VerificationStatus string        `json:"verification_status,omitempty"`
+		Verdict            OracleVerdict `json:"verdict,omitempty"`
 		OracleResult       *OracleResult `json:"oracle_result,omitempty"`
 		Error              string        `json:"error,omitempty"`
 	}
@@ -362,26 +730,45 @@ func (s *Server) bulkVerifyFindings(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(idx int, id int64) {
 			defer wg.Done()
-			if !s.acquireVerifySlot(r.Context()) {
-				results[idx] = bulkResult{FindingID: id, Error: "cancelled"}
-				return
+			if !s.withVerifySlot(r.Context(), func() {
+				updated, res, _, err := s.runManualFindingVerification(r.Context(), id, mode)
+				if err != nil {
+					results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: err.Error()}
+					return
+				}
+				br := bulkResult{ID: id, FindingID: id, OK: true, Verdict: res.Verdict, OracleResult: &res}
+				if updated != nil {
+					br.VerificationStatus = updated.VerificationStatus
+				}
+				results[idx] = br
+			}) {
+				results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: "cancelled"}
 			}
-			defer func() { <-s.verifySem }()
-			updated, res, _, err := s.runManualFindingVerification(r.Context(), id, mode)
-			if err != nil {
-				results[idx] = bulkResult{FindingID: id, Error: err.Error()}
-				return
-			}
-			rCopy := res
-			br := bulkResult{FindingID: id, OracleResult: &rCopy}
-			if updated != nil {
-				br.VerificationStatus = updated.VerificationStatus
-			}
-			results[idx] = br
 		}(i, fid)
 	}
 	wg.Wait()
-	writeJSON(w, 200, map[string]any{"results": results})
+	var verified, needsReview, falsePositive, failed int
+	for _, br := range results {
+		if !br.OK {
+			failed++
+			continue
+		}
+		switch br.VerificationStatus {
+		case db.VerificationVerified:
+			verified++
+		case db.VerificationFalsePositive:
+			falsePositive++
+		case db.VerificationNeedsReview:
+			needsReview++
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"verified":       verified,
+		"needs_review":   needsReview,
+		"false_positive": falsePositive,
+		"failed":         failed,
+		"results":        results,
+	})
 }
 
 func (s *Server) triggerReporterForVerifiedFinding(findingID int64) {
@@ -392,18 +779,15 @@ func (s *Server) triggerReporterForVerifiedFinding(findingID int64) {
 	if err != nil {
 		return
 	}
-	var match *db.AgentTrigger
-	for _, tr := range triggers {
-		if tr.OnToolCall && containsFold(tr.ToolNames, "report_finding") {
-			match = tr
-			break
-		}
-	}
-	if match == nil {
+	idx := slices.IndexFunc(triggers, func(tr *db.AgentTrigger) bool { return tr.OnToolCall && containsFold(tr.ToolNames, "report_finding") })
+	if idx < 0 {
 		return
 	}
 	f, err := s.m.pg.GetFinding(findingID)
 	if err != nil || f == nil || f.TaskID == nil || f.VerificationStatus != db.VerificationVerified {
+		return
+	}
+	if f.Report != "" && f.EvidenceVersion == f.ReportEvidenceVersion {
 		return
 	}
 	taskDesc, taskGoal := "", ""
@@ -412,22 +796,9 @@ func (s *Server) triggerReporterForVerifiedFinding(findingID int64) {
 	} else if dt, err := s.m.pg.GetTask(*f.TaskID); err == nil && dt != nil {
 		taskDesc, taskGoal = dt.Description, dt.Goal
 	}
-
-	inputRaw, _ := json.Marshal(map[string]any{
-		"vulnclass": f.VulnClass,
-		"name":      f.Name,
-		"severity":  f.Severity,
-		"summary":   f.Summary,
-		"evidence":  trunc(f.Evidence, 800),
-	})
-	outputPayload, _ := json.Marshal(map[string]any{
-		"finding_id":          f.ID,
-		"finding_node_id":     f.NodeID,
-		"verification_status": f.VerificationStatus,
-		"poe_level":           f.PoELevel,
-		"oracle_result":       json.RawMessage(f.OracleResult),
-	})
+	inputRaw, _ := json.Marshal(map[string]any{"vulnclass": f.VulnClass, "name": f.Name, "severity": f.Severity, "summary": f.Summary, "evidence": trunc(f.Evidence, 800)})
+	outputPayload, _ := json.Marshal(map[string]any{"finding_id": f.ID, "finding_node_id": f.NodeID, "verification_status": f.VerificationStatus, "poe_level": f.PoELevel, "oracle_result": json.RawMessage(f.OracleResult)})
 	msgCtx := fmt.Sprintf("\n\n[This run was triggered by a verified finding]\nTool: report_finding\nInput: %s\nOutput: finding recorded: %d\n%s",
 		trunc(string(inputRaw), 1500), f.NodeID, trunc(string(outputPayload), 1500))
-	s.StartTriggeredRun("reporter", fmt.Sprintf("Verified finding · task#%d · #%d", *f.TaskID, f.ID), match.ToolCallMessage+msgCtx, *f.TaskID, true, taskDesc, taskGoal)
+	s.StartTriggeredRun("reporter", fmt.Sprintf("Verified finding · task#%d · #%d", *f.TaskID, f.ID), triggers[idx].ToolCallMessage+msgCtx, *f.TaskID, true, taskDesc, taskGoal)
 }

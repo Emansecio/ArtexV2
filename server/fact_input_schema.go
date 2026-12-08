@@ -7,24 +7,6 @@ import (
 	"github.com/Autumn-27/artex/agent"
 )
 
-// SeedTool only inserts new rows. Repair existing built-ins too, while keeping
-// descriptions, bindings, enabled/deferred flags and parameter annotations.
-
-// refreshRecordFactContract brings an already-seeded record_fact row to the
-// facts-only contract (one-time, settings flag). SeedTool is first-insert-only
-// and ToolResolve serves the stored text, so without this an old database keeps
-// describing the earlier contract (fact fields at the top level beside facts[])
-// to the model. Only text equal to the previous code default is replaced:
-//   - the tool description;
-//   - the facts property and item descriptions that referred to the top level.
-//
-// Operator edits stay; a description that matches no known default is logged
-// as such and left in place. The schema structure itself is repaired by
-// seedFactInputSchema on every start (RepairRecordFactSchema).
-//
-// The flag is written only once the outcome is known: the UPDATE succeeded
-// (also when it changed no row) or the row is not the built-in one. A failed
-// read, decode or UPDATE leaves it unset, so the next start retries.
 func (s *Server) refreshRecordFactContract() {
 	const flag = "tool_schema_refresh_record_fact_facts_only"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
@@ -122,8 +104,6 @@ func (s *Server) seedFactInputSchema() {
 		log.Printf("[facts] encode record_fact schema: %v", err)
 		return
 	}
-	// Compare-and-swap preserves concurrent operator edits; JSONB equality
-	// avoids changing updated_at again on every startup.
 	if _, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb, updated_at=now()
 WHERE key='record_fact' AND system AND kind='builtin'
   AND schema=$1::jsonb AND schema IS DISTINCT FROM $2::jsonb`, string(row.Schema), string(raw)); err != nil {

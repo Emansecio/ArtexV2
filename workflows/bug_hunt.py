@@ -169,11 +169,11 @@ def build_final_verify_prompt(round_num):
     return f"""Final Verification after Round {round_num} (Zero Bugs Found)
 
 Run the full verification suite in the repository root:
-1. `export PATH="$HOME/.local/go/bin:/opt/homebrew/bin:$PATH"`
-2. `go test -race -count=1 -timeout 90s ./llmpool/... ./agent/... ./db/... ./intercept/... ./traffic/...`
-3. `go test -race -count=1 -timeout 120s ./server/...`
-4. `(cd norma && go test -race -count=1 -timeout 60s ./agentcore ./compaction ./coordinator ./harness ./hook ./llm ./mcp ./memory ./noa ./permission ./plan ./skill ./subagent ./tool ./transcript)`
-5. `(cd web && npx tsc --noEmit && npm run test:i18n)`
+1. `export PATH="$HOME/.local/go/bin:/opt/homebrew/opt/postgresql@17/bin:/opt/homebrew/bin:$PATH"`
+2. `./scripts/verify.sh --keep-going`
+3. `go test -race -count=1 -p 1 -timeout 180s ./...`
+4. `(cd norma && go test -race -count=1 -timeout 90s ./...)`
+5. `(cd web && npx tsc --noEmit && npm run test:i18n && npm run test:arch && npm test)`
 
 Report whether all checks passed and list any exact failures."""
 

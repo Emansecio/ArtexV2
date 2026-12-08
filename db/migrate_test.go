@@ -123,7 +123,7 @@ func readApplied(t *testing.T, d *DB) []appliedMigration {
 // embedded migration is recorded with the SHA-256 of its file.
 func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 	t.Helper()
-	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions", "passive_signals"} {
+	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions", "passive_signals", "task_auth_profiles", "oob_correlations", "oob_interactions"} {
 		var exists bool
 		if err := d.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
 			t.Fatal(err)
@@ -144,9 +144,18 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{17, "0017_llm_thinking_and_ttft.sql"}, {18, "0018_task_role_llm_and_workers.sql"}, {19, "0019_claude_cli.sql"},
 		{20, "0020_consolidate_claude_cli.sql"}, {21, "0021_scope_mainagent_secrag.sql"}, {22, "0022_task_engagement_charter.sql"},
 		{23, "0023_finding_playbook_state.sql"}, {24, "0024_task_stop_loss.sql"}, {25, "0025_finding_verification_pipeline.sql"},
-		{26, "0026_passive_signals.sql"}, {27, "0027_mcp_tool_metadata.sql"}}
+		{26, "0026_passive_signals.sql"}, {27, "0027_mcp_tool_metadata.sql"}, {28, "0028_task_reference_dirs.sql"},
+		{29, "0029_traffic_sessions.sql"}, {30, "0030_oob_correlations.sql"}, {31, "0031_task_scoped_rewrites.sql"},
+		{32, "0032_oob_interactions_task_idx.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 27", applied)
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 32", applied)
+	}
+	var hasOOBIdx bool
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='oob_interactions' AND indexname='idx_oob_interactions_task_received')`).Scan(&hasOOBIdx); err != nil {
+		t.Fatal(err)
+	}
+	if !hasOOBIdx {
+		t.Errorf("missing idx_oob_interactions_task_received index after Open")
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)
@@ -388,12 +397,17 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 		t.Fatalf("setup schema_migrations = %+v, want versions 1 and 3", before)
 	}
 
-	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration}))
+	const outOfOrderName = "0002_outoforder_probe.sql"
+	d, err = openWithMigrations(dsn, fstest.MapFS{
+		llmRecordsMigration: {Data: records},
+		outOfOrderName:      {Data: []byte(`CREATE TABLE migration_outoforder_probe (x INTEGER);`)},
+		"0003_probe.sql":    probeMigration,
+	})
 	if err == nil {
 		d.Close()
 		t.Fatal("Open succeeded with 0002 pending below applied 0003")
 	}
-	for _, w := range []string{llmUsageMigration, "(0002)", "0003_probe.sql", "(0003)", "never inserted"} {
+	for _, w := range []string{outOfOrderName, "(0002)", "0003_probe.sql", "(0003)", "never inserted"} {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("error %q does not mention %q", err, w)
 		}
@@ -413,12 +427,12 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 			t.Errorf("schema_migrations row %d changed: before %+v, after %+v", i, before[i], after[i])
 		}
 	}
-	var usage bool
-	if err := raw.QueryRow(`SELECT to_regclass('llm_usage') IS NOT NULL`).Scan(&usage); err != nil {
+	var probeExists bool
+	if err := raw.QueryRow(`SELECT to_regclass('migration_outoforder_probe') IS NOT NULL`).Scan(&probeExists); err != nil {
 		t.Fatal(err)
 	}
-	if usage {
-		t.Error("llm_usage exists: the refused 0002 migration ran")
+	if probeExists {
+		t.Error("migration_outoforder_probe exists: the refused 0002 migration ran")
 	}
 }
 

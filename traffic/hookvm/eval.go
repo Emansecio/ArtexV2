@@ -6,11 +6,30 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
 	"net/http"
-	"sort"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"unsafe"
 )
+
+var smallInts [256]any
+
+func init() {
+	for i := range smallInts {
+		smallInts[i] = int64(i)
+	}
+}
+
+func boxInt(n int64) any {
+	if uint64(n) < uint64(len(smallInts)) {
+		return smallInts[n]
+	}
+	return n
+}
 
 // PanicError wraps a runtime panic raised by hook code.
 type PanicError struct{ Value any }
@@ -40,9 +59,15 @@ type RunOptions struct {
 	MaxMemory int64
 }
 
-type vmErr struct{ err error }
-type multiVal []any
-type flowSignal int
+type (
+	vmErr      struct{ err error }
+	multiVal   []any
+	flowSignal int
+	envVar     struct {
+		name string
+		val  any
+	}
+)
 
 const (
 	flowNone flowSignal = iota
@@ -53,30 +78,66 @@ const (
 
 type env struct {
 	parent *env
-	vars   map[string]any
+	n      int
+	inline [6]envVar
+	extra  map[string]any
 }
 
-func newEnv(p *env) *env { return &env{parent: p, vars: map[string]any{}} }
-func (sc *env) define(name string, v any) {
-	if name != "_" {
-		sc.vars[name] = v
+func (sc *env) clear() {
+	for i := 0; i < sc.n; i++ {
+		sc.inline[i] = envVar{}
 	}
+	sc.parent, sc.n, sc.extra = nil, 0, nil
 }
+
+func (sc *env) define(name string, v any) {
+	if name == "_" {
+		return
+	}
+	for i := 0; i < sc.n; i++ {
+		if sc.inline[i].name == name {
+			sc.inline[i].val = v
+			return
+		}
+	}
+	if sc.n < len(sc.inline) {
+		sc.inline[sc.n] = envVar{name: name, val: v}
+		sc.n++
+		return
+	}
+	if sc.extra == nil {
+		sc.extra = make(map[string]any, 4)
+	}
+	sc.extra[name] = v
+}
+
 func (sc *env) get(name string) (any, bool) {
 	for c := sc; c != nil; c = c.parent {
-		if v, ok := c.vars[name]; ok {
+		for i := 0; i < c.n; i++ {
+			if c.inline[i].name == name {
+				return c.inline[i].val, true
+			}
+		}
+		if v, ok := c.extra[name]; ok {
 			return v, true
 		}
 	}
 	return nil, false
 }
+
 func (sc *env) assign(name string, v any) bool {
 	if name == "_" {
 		return true
 	}
 	for c := sc; c != nil; c = c.parent {
-		if _, ok := c.vars[name]; ok {
-			c.vars[name] = v
+		for i := 0; i < c.n; i++ {
+			if c.inline[i].name == name {
+				c.inline[i].val = v
+				return true
+			}
+		}
+		if _, ok := c.extra[name]; ok {
+			c.extra[name] = v
 			return true
 		}
 	}
@@ -84,17 +145,78 @@ func (sc *env) assign(name string, v any) bool {
 }
 
 type vm struct {
-	ctx      context.Context
-	prog     *Program
-	steps    int
-	maxSteps int
-	memUsed  int64
-	memLimit int64
-	depth    int
+	ctx                                  context.Context
+	prog                                 *Program
+	steps, maxSteps, depth               int
+	memUsed, memLimit                    int64
+	roReq                                *Request
+	roHeadersPtr, roBodyStart, roBodyEnd uintptr
+	frameTop, argTop                     int
+	frames                               [64]env
+	argSlab                              [64]any
+}
+
+func (e *vm) reset(ctx context.Context, p *Program, maxSteps int, memLimit int64, roReq *Request) {
+	e.ctx, e.prog, e.steps, e.maxSteps, e.memUsed, e.memLimit, e.depth = ctx, p, 0, maxSteps, 0, memLimit, 0
+	e.roReq, e.roHeadersPtr, e.roBodyStart, e.roBodyEnd, e.frameTop, e.argTop = roReq, 0, 0, 0, 0, 0
+}
+
+var vmPool = sync.Pool{New: func() any { return new(vm) }}
+
+func (e *vm) pushEnv(parent *env) *env {
+	var sc *env
+	if e.frameTop < len(e.frames) {
+		sc = &e.frames[e.frameTop]
+		sc.parent, sc.n, sc.extra = parent, 0, nil
+	} else {
+		sc = &env{parent: parent}
+	}
+	e.frameTop++
+	return sc
+}
+
+func (e *vm) popEnv() {
+	e.frameTop--
+	if e.frameTop >= 0 && e.frameTop < len(e.frames) {
+		e.frames[e.frameTop].clear()
+	}
+}
+
+func (e *vm) isReadOnlyHeaders(m map[string][]string) bool {
+	return e.roReq != nil && m != nil && reflect.ValueOf(m).Pointer() == e.roHeadersPtr
+}
+
+func (e *vm) isReadOnlyBytes(b []byte) bool {
+	if e.roReq == nil || len(b) == 0 || e.roBodyStart == 0 {
+		return false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return p >= e.roBodyStart && p < e.roBodyEnd
+}
+
+func (e *vm) isReadOnlyHeaderSlice(ss []string) bool {
+	if e.roReq == nil || len(ss) == 0 {
+		return false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(ss)))
+	for _, vs := range e.roReq.Headers {
+		if len(vs) > 0 {
+			start := uintptr(unsafe.Pointer(unsafe.SliceData(vs)))
+			if p >= start && p < start+uintptr(cap(vs))*unsafe.Sizeof("") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *vm) fail(err error)           { panic(vmErr{err: err}) }
 func (e *vm) failf(f string, a ...any) { panic(vmErr{err: fmt.Errorf(f, a...)}) }
+func (e *vm) forbidRO(cond bool, what string) {
+	if cond {
+		e.failf("%w: %s in response phase", ErrForbiddenMutation, what)
+	}
+}
 
 func (e *vm) step() {
 	e.steps++
@@ -107,15 +229,15 @@ func (e *vm) step() {
 }
 
 func (e *vm) alloc(n int64) {
-	if n > 0 && (n > e.memLimit || e.memUsed+n > e.memLimit) {
-		e.fail(ErrMemoryLimit)
-	}
 	if n > 0 {
+		if n > e.memLimit || e.memUsed+n > e.memLimit {
+			e.fail(ErrMemoryLimit)
+		}
 		e.memUsed += n
 	}
 }
 
-func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr error) {
+func (p *Program) run(ctx context.Context, opts RunOptions, args []any, roReq *Request) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -126,16 +248,33 @@ func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr 
 	if memLimit <= 0 {
 		memLimit = DefaultMaxMemory
 	}
+	m := vmPool.Get().(*vm)
+	m.reset(ctx, p, maxSteps, memLimit, roReq)
+	if roReq != nil {
+		if roReq.Headers != nil {
+			m.roHeadersPtr = reflect.ValueOf(roReq.Headers).Pointer()
+		}
+		if len(roReq.Body) > 0 {
+			m.roBodyStart = uintptr(unsafe.Pointer(unsafe.SliceData(roReq.Body)))
+			m.roBodyEnd = m.roBodyStart + uintptr(cap(roReq.Body))
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			if ve, ok := r.(vmErr); ok {
 				retErr = ve.err
-				return
+			} else {
+				retErr = &PanicError{Value: r}
 			}
-			retErr = &PanicError{Value: r}
 		}
+		for i := 0; i < m.frameTop && i < len(m.frames); i++ {
+			m.frames[i].clear()
+		}
+		clear(m.argSlab[:min(m.argTop, len(m.argSlab))])
+		m.reset(nil, nil, 0, 0, nil)
+		vmPool.Put(m)
 	}()
-	v := (&vm{ctx: ctx, prog: p, maxSteps: maxSteps, memLimit: memLimit}).callFunc(p.entry, args)
+	v := m.callFunc(p.entry, args)
 	if v == nil {
 		return nil
 	}
@@ -154,7 +293,8 @@ func (p *Program) RunRequest(ctx context.Context, req *Request, opts RunOptions)
 		req.Headers = map[string][]string{}
 	}
 	req.readOnly = false
-	return p.run(ctx, opts, []any{req})
+	args := [1]any{req}
+	return p.run(ctx, opts, args[:], nil)
 }
 
 // RunResponse executes OnResponse(req, resp) under ctx and opts.
@@ -169,7 +309,8 @@ func (p *Program) RunResponse(ctx context.Context, req *Request, resp *Response,
 		resp.Headers = map[string][]string{}
 	}
 	req.readOnly = true
-	return p.run(ctx, opts, []any{req, resp})
+	args := [2]any{req, resp}
+	return p.run(ctx, opts, args[:], req)
 }
 
 func (e *vm) callFunc(fn *ast.FuncDecl, args []any) any {
@@ -177,11 +318,7 @@ func (e *vm) callFunc(fn *ast.FuncDecl, args []any) any {
 	if e.depth > MaxCallDepth {
 		e.fail(ErrCallDepth)
 	}
-	defer func() { e.depth-- }()
-	sc := newEnv(nil)
-	for k, v := range e.prog.consts {
-		sc.define(k, v)
-	}
+	sc := e.pushEnv(nil)
 	idx := 0
 	if fn.Type.Params != nil {
 		for _, field := range fn.Type.Params.List {
@@ -197,19 +334,24 @@ func (e *vm) callFunc(fn *ast.FuncDecl, args []any) any {
 			}
 		}
 	}
-	if sig, ret := e.execBlock(fn.Body, sc); sig == flowReturn {
+	sig, ret := e.execBlock(fn.Body, sc)
+	e.popEnv()
+	e.depth--
+	if sig == flowReturn {
 		return ret
 	}
 	return nil
 }
 
 func (e *vm) execBlock(b *ast.BlockStmt, sc *env) (flowSignal, any) {
-	child := newEnv(sc)
+	child := e.pushEnv(sc)
 	for _, st := range b.List {
 		if sig, val := e.execStmt(st, child); sig != flowNone {
+			e.popEnv()
 			return sig, val
 		}
 	}
+	e.popEnv()
 	return flowNone, nil
 }
 
@@ -243,13 +385,11 @@ func (e *vm) execStmt(stmt ast.Stmt, sc *env) (flowSignal, any) {
 		e.execAssign(s, sc)
 		return flowNone, nil
 	case *ast.IncDecStmt:
-		n := e.int(e.eval(s.X, sc))
+		d := int64(-1)
 		if s.Tok == token.INC {
-			n++
-		} else {
-			n--
+			d = 1
 		}
-		e.assignTarget(s.X, n, sc)
+		e.assignTarget(s.X, boxInt(e.int(e.eval(s.X, sc))+d), sc)
 		return flowNone, nil
 	case *ast.ReturnStmt:
 		if len(s.Results) == 0 {
@@ -264,19 +404,24 @@ func (e *vm) execStmt(stmt ast.Stmt, sc *env) (flowSignal, any) {
 		}
 		return flowReturn, mv
 	case *ast.IfStmt:
-		ifSc := newEnv(sc)
+		targetSc := sc
 		if s.Init != nil {
-			e.execStmt(s.Init, ifSc)
+			targetSc = e.pushEnv(sc)
+			e.execStmt(s.Init, targetSc)
 		}
-		if e.bool(e.eval(s.Cond, ifSc)) {
-			return e.execBlock(s.Body, ifSc)
+		var sig flowSignal
+		var val any
+		if e.bool(e.eval(s.Cond, targetSc)) {
+			sig, val = e.execBlock(s.Body, targetSc)
+		} else if s.Else != nil {
+			sig, val = e.execStmt(s.Else, targetSc)
 		}
-		if s.Else != nil {
-			return e.execStmt(s.Else, ifSc)
+		if s.Init != nil {
+			e.popEnv()
 		}
-		return flowNone, nil
+		return sig, val
 	case *ast.ForStmt:
-		loopSc := newEnv(sc)
+		loopSc := e.pushEnv(sc)
 		if s.Init != nil {
 			e.execStmt(s.Init, loopSc)
 		}
@@ -285,17 +430,17 @@ func (e *vm) execStmt(stmt ast.Stmt, sc *env) (flowSignal, any) {
 			if s.Cond != nil && !e.bool(e.eval(s.Cond, loopSc)) {
 				break
 			}
-			sig, val := e.execBlock(s.Body, loopSc)
-			if sig == flowReturn {
+			if sig, val := e.execBlock(s.Body, loopSc); sig == flowReturn {
+				e.popEnv()
 				return flowReturn, val
-			}
-			if sig == flowBreak {
+			} else if sig == flowBreak {
 				break
 			}
 			if s.Post != nil {
 				e.execStmt(s.Post, loopSc)
 			}
 		}
+		e.popEnv()
 		return flowNone, nil
 	case *ast.RangeStmt:
 		return e.execRange(s, sc)
@@ -311,19 +456,27 @@ func (e *vm) execStmt(stmt ast.Stmt, sc *env) (flowSignal, any) {
 	return flowNone, nil
 }
 
-type kvPair struct{ k, v any }
+func rangeSlice[T any](xs []T, conv func(T) any, run func(any, any) (flowSignal, any)) (flowSignal, any) {
+	for i, v := range xs {
+		if sig, val := run(boxInt(int64(i)), conv(v)); sig == flowReturn {
+			return flowReturn, val
+		} else if sig == flowBreak {
+			break
+		}
+	}
+	return flowNone, nil
+}
 
-func sortedMapPairs[V any](m map[string]V) []kvPair {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+func rangeMap[V any](e *vm, m map[string]V, run func(any, any) (flowSignal, any)) (flowSignal, any) {
+	e.alloc(int64(len(m)) * 32)
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if sig, val := run(k, m[k]); sig == flowReturn {
+			return flowReturn, val
+		} else if sig == flowBreak {
+			break
+		}
 	}
-	sort.Strings(keys)
-	out := make([]kvPair, len(keys))
-	for i, k := range keys {
-		out[i] = kvPair{k, m[k]}
-	}
-	return out
+	return flowNone, nil
 }
 
 func (e *vm) execRange(s *ast.RangeStmt, sc *env) (flowSignal, any) {
@@ -343,121 +496,106 @@ func (e *vm) execRange(s *ast.RangeStmt, sc *env) (flowSignal, any) {
 	}
 	runIter := func(k, v any) (flowSignal, any) {
 		e.step()
-		iterSc := newEnv(sc)
+		iterSc := e.pushEnv(sc)
 		bind(s.Key, k, iterSc)
 		bind(s.Value, v, iterSc)
-		return e.execBlock(s.Body, iterSc)
+		sig, val := e.execBlock(s.Body, iterSc)
+		e.popEnv()
+		return sig, val
 	}
 	switch x := e.eval(s.X, sc).(type) {
 	case []byte:
-		for i, v := range x {
-			if sig, val := runIter(int64(i), int64(v)); sig == flowReturn {
-				return flowReturn, val
-			} else if sig == flowBreak {
-				break
-			}
-		}
+		return rangeSlice(x, func(b byte) any { return boxInt(int64(b)) }, runIter)
 	case []any:
-		for i, v := range x {
-			if sig, val := runIter(int64(i), v); sig == flowReturn {
-				return flowReturn, val
-			} else if sig == flowBreak {
-				break
-			}
-		}
+		return rangeSlice(x, func(v any) any { return v }, runIter)
 	case []string:
-		for i, v := range x {
-			if sig, val := runIter(int64(i), v); sig == flowReturn {
-				return flowReturn, val
-			} else if sig == flowBreak {
-				break
-			}
-		}
+		return rangeSlice(x, func(v string) any { return v }, runIter)
 	case string:
 		for i, r := range x {
-			if sig, val := runIter(int64(i), int64(r)); sig == flowReturn {
+			if sig, val := runIter(boxInt(int64(i)), boxInt(int64(r))); sig == flowReturn {
 				return flowReturn, val
 			} else if sig == flowBreak {
 				break
 			}
 		}
 	case map[string]any:
-		e.alloc(int64(len(x)) * 32)
-		for _, it := range sortedMapPairs(x) {
-			if sig, val := runIter(it.k, it.v); sig == flowReturn {
-				return flowReturn, val
-			} else if sig == flowBreak {
-				break
-			}
-		}
+		return rangeMap(e, x, runIter)
 	case map[string][]string:
-		e.alloc(int64(len(x)) * 32)
-		for _, it := range sortedMapPairs(x) {
-			if sig, val := runIter(it.k, it.v); sig == flowReturn {
-				return flowReturn, val
-			} else if sig == flowBreak {
-				break
-			}
-		}
+		return rangeMap(e, x, runIter)
 	case nil:
-		return flowNone, nil
 	default:
 		e.failf("cannot range over %T", x)
 	}
 	return flowNone, nil
 }
 
+func (e *vm) assignOne(tok token.Token, lhs ast.Expr, v any, sc *env) {
+	switch tok {
+	case token.DEFINE:
+		id, ok := lhs.(*ast.Ident)
+		if !ok {
+			e.failf("short declaration target must be identifier")
+		}
+		sc.define(id.Name, v)
+	case token.ASSIGN:
+		e.assignTarget(lhs, v, sc)
+	case token.ADD_ASSIGN, token.SUB_ASSIGN:
+		op := token.ADD
+		if tok == token.SUB_ASSIGN {
+			op = token.SUB
+		}
+		e.assignTarget(lhs, e.evalBinary(op, e.eval(lhs, sc), v), sc)
+	default:
+		e.failf("unsupported assign op %s", tok)
+	}
+}
+
 func (e *vm) execAssign(s *ast.AssignStmt, sc *env) {
-	var vals []any
-	if len(s.Rhs) == 1 && len(s.Lhs) == 2 {
-		switch rhs := s.Rhs[0].(type) {
-		case *ast.IndexExpr:
-			v, ok := e.evalIndex(rhs, sc)
-			vals = []any{v, ok}
-		case *ast.TypeAssertExpr:
-			v, ok := e.evalTypeAssert(rhs, sc)
-			vals = []any{v, ok}
-		default:
+	if len(s.Rhs) == 1 {
+		if len(s.Lhs) == 1 {
 			v := e.eval(s.Rhs[0], sc)
 			if mv, ok := v.(multiVal); ok {
-				vals = []any(mv)
-			} else {
-				vals = []any{v}
+				if len(mv) != 1 {
+					e.failf("assignment count mismatch: 1 lhs vs %d rhs", len(mv))
+				}
+				v = mv[0]
 			}
+			e.assignOne(s.Tok, s.Lhs[0], v, sc)
+			return
 		}
-	} else {
-		for _, r := range s.Rhs {
-			v := e.eval(r, sc)
-			if mv, ok := v.(multiVal); ok && len(s.Rhs) == 1 {
-				vals = append(vals, []any(mv)...)
-			} else {
-				vals = append(vals, v)
+		if len(s.Lhs) == 2 {
+			var v0, v1 any
+			switch rhs := s.Rhs[0].(type) {
+			case *ast.IndexExpr:
+				v0, v1 = e.evalIndex(rhs, sc)
+			case *ast.TypeAssertExpr:
+				v0, v1 = e.evalTypeAssert(rhs, sc)
+			default:
+				mv, ok := e.eval(s.Rhs[0], sc).(multiVal)
+				if !ok || len(mv) != 2 {
+					e.failf("assignment count mismatch: 2 lhs vs %d rhs", map[bool]int{false: 1, true: len(mv)}[ok])
+				}
+				v0, v1 = mv[0], mv[1]
 			}
+			e.assignOne(s.Tok, s.Lhs[0], v0, sc)
+			e.assignOne(s.Tok, s.Lhs[1], v1, sc)
+			return
+		}
+	}
+	var vals []any
+	for _, r := range s.Rhs {
+		v := e.eval(r, sc)
+		if mv, ok := v.(multiVal); ok && len(s.Rhs) == 1 {
+			vals = append(vals, []any(mv)...)
+		} else {
+			vals = append(vals, v)
 		}
 	}
 	if len(vals) != len(s.Lhs) {
 		e.failf("assignment count mismatch: %d lhs vs %d rhs", len(s.Lhs), len(vals))
 	}
 	for i, lhs := range s.Lhs {
-		v := vals[i]
-		switch s.Tok {
-		case token.DEFINE:
-			id, ok := lhs.(*ast.Ident)
-			if !ok {
-				e.failf("short declaration target must be identifier")
-			}
-			sc.define(id.Name, v)
-		case token.ASSIGN:
-			e.assignTarget(lhs, v, sc)
-		case token.ADD_ASSIGN, token.SUB_ASSIGN:
-			op := token.ADD
-			if s.Tok == token.SUB_ASSIGN {
-				op = token.SUB
-			}
-			e.assignTarget(lhs, e.evalBinary(op, e.eval(lhs, sc), v), sc)
-		default:
-			e.failf("unsupported assign op %s", s.Tok)
-		}
+		e.assignOne(s.Tok, lhs, vals[i], sc)
 	}
 }
 
@@ -476,42 +614,46 @@ func (e *vm) assignTarget(lhs ast.Expr, v any, sc *env) {
 	}
 }
 
+var reqSetters = map[string]func(*vm, *Request, any){
+	"Method":   func(e *vm, o *Request, v any) { o.Method = e.str(v) },
+	"Path":     func(e *vm, o *Request, v any) { o.Path = e.str(v) },
+	"RawQuery": func(e *vm, o *Request, v any) { o.RawQuery = e.str(v) },
+	"Body":     func(e *vm, o *Request, v any) { o.Body = e.bytes(v) },
+	"Headers":  func(e *vm, o *Request, v any) { o.Headers = expect[map[string][]string](e, v, "map[string][]string") },
+}
+
 func (e *vm) setField(obj any, field string, v any) {
 	switch o := obj.(type) {
 	case *Request:
-		if o.readOnly {
-			e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
-		}
-		switch field {
-		case "Scheme", "Host", "Port":
+		e.forbidRO(o.readOnly, "request is read-only")
+		if field == "Scheme" || field == "Host" || field == "Port" {
 			e.failf("%w: cannot modify Request.%s", ErrForbiddenMutation, field)
-		case "Method":
-			o.Method = e.str(v)
-		case "Path":
-			o.Path = e.str(v)
-		case "RawQuery":
-			o.RawQuery = e.str(v)
-		case "Body":
-			o.Body = e.bytes(v)
-		case "Headers":
-			m, ok := v.(map[string][]string)
-			if !ok {
-				e.failf("Request.Headers must be map[string][]string")
-			}
-			o.Headers = m
-		default:
-			e.failf("unknown Request field %q", field)
 		}
+		if fn, ok := reqSetters[field]; ok {
+			fn(e, o, v)
+			return
+		}
+		e.failf("unknown Request field %q", field)
 	case *Response:
 		switch field {
 		case "Status":
 			o.Status = int(e.int(v))
 		case "Body":
-			o.Body = e.bytes(v)
+			b := e.bytes(v)
+			if e.isReadOnlyBytes(b) {
+				e.alloc(int64(len(b)))
+				b = append([]byte(nil), b...)
+			}
+			o.Body = b
 		case "Headers":
-			m, ok := v.(map[string][]string)
-			if !ok {
-				e.failf("Response.Headers must be map[string][]string")
+			m := expect[map[string][]string](e, v, "map[string][]string")
+			if e.isReadOnlyHeaders(m) {
+				cp := make(map[string][]string, len(m))
+				for k, vs := range m {
+					e.alloc(int64(len(k)) + int64(len(vs))*16 + 32)
+					cp[k] = append([]string(nil), vs...)
+				}
+				m = cp
 			}
 			o.Headers = m
 		default:
@@ -529,13 +671,18 @@ func (e *vm) setIndex(col, key, val any) {
 		e.alloc(int64(len(k)) + 32)
 		c[k] = val
 	case map[string][]string:
+		e.forbidRO(e.isReadOnlyHeaders(c), "request headers are read-only")
 		k, vs := e.str(key), e.strSlice(val)
 		e.alloc(int64(len(k)) + int64(len(vs))*16)
 		c[k] = vs
 	case []byte:
+		e.forbidRO(e.isReadOnlyBytes(c), "request body is read-only")
 		c[checkIdx(e.int(key), len(c))] = byte(e.int(val))
 	case []any:
 		c[checkIdx(e.int(key), len(c))] = val
+	case []string:
+		e.forbidRO(e.isReadOnlyHeaderSlice(c), "request headers are read-only")
+		c[checkIdx(e.int(key), len(c))] = e.str(val)
 	default:
 		e.failf("cannot index-assign %T", col)
 	}
@@ -552,36 +699,47 @@ func (e *vm) eval(expr ast.Expr, sc *env) any {
 	e.step()
 	switch x := expr.(type) {
 	case *ast.BasicLit:
+		if e.prog != nil {
+			if v, ok := e.prog.lits[x]; ok {
+				return v
+			}
+		}
 		v, err := parseBasicLit(x)
 		if err != nil {
 			e.fail(err)
 		}
 		return v
 	case *ast.Ident:
-		if x.Name == "true" || x.Name == "false" {
-			return x.Name == "true"
-		}
-		if x.Name == "nil" {
+		switch x.Name {
+		case "true":
+			return true
+		case "false":
+			return false
+		case "nil":
 			return nil
 		}
 		if v, ok := sc.get(x.Name); ok {
 			return v
+		}
+		if e.prog != nil {
+			if v, ok := e.prog.consts[x.Name]; ok {
+				return v
+			}
 		}
 		e.failf("undefined identifier %q", x.Name)
 	case *ast.ParenExpr:
 		return e.eval(x.X, sc)
 	case *ast.UnaryExpr:
 		v := e.eval(x.X, sc)
-		if x.Op == token.NOT {
+		switch x.Op {
+		case token.NOT:
 			return !e.bool(v)
-		}
-		if x.Op == token.SUB {
+		case token.SUB:
 			if f, ok := v.(float64); ok {
 				return -f
 			}
 			return -e.int(v)
-		}
-		if x.Op == token.ADD {
+		case token.ADD:
 			return v
 		}
 		e.failf("unsupported unary op %s", x.Op)
@@ -629,13 +787,36 @@ func cmpOrdered[T cmp.Ordered](op token.Token, a, b T) (bool, bool) {
 	return false, false
 }
 
+var floatOps = map[token.Token]func(float64, float64) float64{
+	token.ADD: func(a, b float64) float64 { return a + b },
+	token.SUB: func(a, b float64) float64 { return a - b },
+	token.MUL: func(a, b float64) float64 { return a * b },
+	token.QUO: func(a, b float64) float64 {
+		if b == 0 {
+			panic("division by zero")
+		}
+		return a / b
+	},
+}
+
 func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 	if op == token.EQL || op == token.NEQ {
-		eq := e.valuesEqual(lv, rv)
-		if op == token.NEQ {
-			return !eq
+		return e.valuesEqual(lv, rv) == (op == token.EQL)
+	}
+	if ln, ok := lv.(int64); ok {
+		if rn, ok := rv.(int64); ok {
+			if res, ok := cmpOrdered(op, ln, rn); ok {
+				return res
+			}
+			switch op {
+			case token.ADD:
+				return boxInt(ln + rn)
+			case token.SUB:
+				return boxInt(ln - rn)
+			case token.MUL:
+				return boxInt(ln * rn)
+			}
 		}
-		return eq
 	}
 	if ls, ok := lv.(string); ok {
 		rs := e.str(rv)
@@ -652,18 +833,8 @@ func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 		if res, ok := cmpOrdered(op, a, b); ok {
 			return res
 		}
-		switch op {
-		case token.ADD:
-			return a + b
-		case token.SUB:
-			return a - b
-		case token.MUL:
-			return a * b
-		case token.QUO:
-			if b == 0 {
-				panic("division by zero")
-			}
-			return a / b
+		if fn, ok := floatOps[op]; ok {
+			return fn(a, b)
 		}
 	}
 	ln, rn := e.int(lv), e.int(rv)
@@ -672,19 +843,19 @@ func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 	}
 	switch op {
 	case token.ADD:
-		return ln + rn
+		return boxInt(ln + rn)
 	case token.SUB:
-		return ln - rn
+		return boxInt(ln - rn)
 	case token.MUL:
-		return ln * rn
+		return boxInt(ln * rn)
 	case token.QUO, token.REM:
 		if rn == 0 {
 			panic("integer divide by zero")
 		}
 		if op == token.QUO {
-			return ln / rn
+			return boxInt(ln / rn)
 		}
-		return ln % rn
+		return boxInt(ln % rn)
 	}
 	e.failf("unsupported binary op %s", op)
 	return nil
@@ -714,8 +885,8 @@ func (e *vm) evalIndex(x *ast.IndexExpr, sc *env) (any, bool) {
 
 func (e *vm) evalSlice(x *ast.SliceExpr, sc *env) any {
 	col := e.eval(x.X, sc)
-	n := int64(valueLen(col))
-	lo, hi := int64(0), n
+	lo, n := int64(0), int64(valueLen(col))
+	hi := n
 	if x.Low != nil {
 		lo = e.int(e.eval(x.Low, sc))
 	}
@@ -782,29 +953,43 @@ func (e *vm) evalCall(x *ast.CallExpr, sc *env) any {
 	if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "make" {
 		return e.evalMake(x.Args, sc)
 	}
-	args := make([]any, len(x.Args))
+	nargs, savedArgTop := len(x.Args), e.argTop
+	var args []any
+	if savedArgTop+nargs <= len(e.argSlab) {
+		args = e.argSlab[savedArgTop : savedArgTop+nargs]
+		e.argTop = savedArgTop + nargs
+	} else {
+		args = make([]any, nargs)
+	}
 	for i, a := range x.Args {
 		args[i] = e.eval(a, sc)
 	}
+	var ret any
 	switch fn := x.Fun.(type) {
 	case *ast.Ident:
 		if allowedBuiltins[fn.Name] {
-			return e.callBuiltin(fn.Name, args)
+			ret = e.callBuiltin(fn.Name, args)
+		} else if decl, ok := e.prog.funcs[fn.Name]; ok {
+			ret = e.callFunc(decl, args)
+		} else {
+			e.failf("undefined function %q", fn.Name)
 		}
-		if decl, ok := e.prog.funcs[fn.Name]; ok {
-			return e.callFunc(decl, args)
-		}
-		e.failf("undefined function %q", fn.Name)
 	case *ast.SelectorExpr:
 		if pid, ok := fn.X.(*ast.Ident); ok {
 			if pkgPath, isImp := e.prog.imports[pid.Name]; isImp {
-				return e.callPkg(pkgPath, fn.Sel.Name, args)
+				ret = e.callPkg(pkgPath, fn.Sel.Name, args)
+				break
 			}
 		}
-		return e.callMethod(e.eval(fn.X, sc), fn.Sel.Name, args)
+		ret = e.callMethod(e.eval(fn.X, sc), fn.Sel.Name, args)
+	default:
+		e.failf("unsupported call target %T", x.Fun)
 	}
-	e.failf("unsupported call target %T", x.Fun)
-	return nil
+	if e.argTop != savedArgTop {
+		clear(e.argSlab[savedArgTop:e.argTop])
+		e.argTop = savedArgTop
+	}
+	return ret
 }
 
 func (e *vm) evalMake(rawArgs []ast.Expr, sc *env) any {
@@ -843,7 +1028,7 @@ func (e *vm) callBuiltin(name string, args []any) any {
 	switch name {
 	case "len", "cap":
 		if len(args) == 1 {
-			return int64(valueLen(args[0]))
+			return boxInt(int64(valueLen(args[0])))
 		}
 	case "append":
 		if len(args) < 2 {
@@ -870,11 +1055,12 @@ func (e *vm) callBuiltin(name string, args []any) any {
 	case "delete":
 		if len(args) == 2 {
 			k := e.str(args[1])
-			if m, ok := args[0].(map[string]any); ok {
+			switch m := args[0].(type) {
+			case map[string]any:
 				delete(m, k)
 				return nil
-			}
-			if m, ok := args[0].(map[string][]string); ok {
+			case map[string][]string:
+				e.forbidRO(e.isReadOnlyHeaders(m), "request headers are read-only")
 				delete(m, k)
 				return nil
 			}
@@ -935,9 +1121,7 @@ func (e *vm) callMethod(obj any, name string, args []any) any {
 			return ""
 		}
 	case "SetHeader", "AddHeader":
-		if readOnly {
-			e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
-		}
+		e.forbidRO(readOnly, "request is read-only")
 		if len(args) == 2 {
 			k, v := e.str(args[0]), e.str(args[1])
 			e.alloc(int64(len(k) + len(v) + 16))
@@ -950,9 +1134,7 @@ func (e *vm) callMethod(obj any, name string, args []any) any {
 			return nil
 		}
 	case "DelHeader":
-		if readOnly {
-			e.failf("%w: request is read-only in response phase", ErrForbiddenMutation)
-		}
+		e.forbidRO(readOnly, "request is read-only")
 		if len(args) == 1 {
 			k := e.str(args[0])
 			for hk := range *hdrs {
@@ -967,59 +1149,44 @@ func (e *vm) callMethod(obj any, name string, args []any) any {
 	return nil
 }
 
+func assertType[T any](v any) (any, bool) { x, ok := v.(T); return x, ok }
+
+var identTypeAsserts = map[string]func(any) (any, bool){
+	"string": assertType[string], "bool": assertType[bool],
+	"float64": assertType[float64], "int": assertType[int64], "int64": assertType[int64],
+}
+
 func (e *vm) evalTypeAssert(x *ast.TypeAssertExpr, sc *env) (any, bool) {
 	v := e.eval(x.X, sc)
 	switch t := x.Type.(type) {
 	case *ast.Ident:
-		switch t.Name {
-		case "string":
-			s, ok := v.(string)
-			return s, ok
-		case "bool":
-			b, ok := v.(bool)
-			return b, ok
-		case "float64":
-			f, ok := v.(float64)
-			return f, ok
-		case "int", "int64":
-			n, ok := v.(int64)
-			return n, ok
+		if fn, ok := identTypeAsserts[t.Name]; ok {
+			return fn(v)
 		}
 	case *ast.MapType:
-		m, ok := v.(map[string]any)
-		return m, ok
+		return assertType[map[string]any](v)
 	case *ast.ArrayType:
 		if elemTypeName(t.Elt) == "byte" {
-			b, ok := v.([]byte)
-			return b, ok
+			return assertType[[]byte](v)
 		}
-		s, ok := v.([]any)
-		return s, ok
+		return assertType[[]any](v)
 	}
 	e.failf("unsupported type assertion %T", x.Type)
 	return nil, false
 }
 
+var reqGetters = map[string]func(*Request) any{
+	"Scheme": func(o *Request) any { return o.Scheme }, "Host": func(o *Request) any { return o.Host },
+	"Port": func(o *Request) any { return o.Port }, "Method": func(o *Request) any { return o.Method },
+	"Path": func(o *Request) any { return o.Path }, "RawQuery": func(o *Request) any { return o.RawQuery },
+	"Headers": func(o *Request) any { return o.Headers }, "Body": func(o *Request) any { return o.Body },
+}
+
 func (e *vm) getField(obj any, field string) any {
 	switch o := obj.(type) {
 	case *Request:
-		switch field {
-		case "Scheme":
-			return o.Scheme
-		case "Host":
-			return o.Host
-		case "Port":
-			return o.Port
-		case "Method":
-			return o.Method
-		case "Path":
-			return o.Path
-		case "RawQuery":
-			return o.RawQuery
-		case "Headers":
-			return o.Headers
-		case "Body":
-			return o.Body
+		if fn, ok := reqGetters[field]; ok {
+			return fn(o)
 		}
 	case *Response:
 		switch field {
@@ -1053,19 +1220,14 @@ func parseBasicLit(l *ast.BasicLit) (any, error) {
 	return nil, fmt.Errorf("unsupported literal %s", l.Kind)
 }
 
+var zeroIdent = map[string]any{
+	"string": "", "int": int64(0), "int64": int64(0), "byte": int64(0), "float64": float64(0), "bool": false,
+}
+
 func zeroValue(t ast.Expr) any {
 	switch x := t.(type) {
 	case *ast.Ident:
-		switch x.Name {
-		case "string":
-			return ""
-		case "int", "int64", "byte":
-			return int64(0)
-		case "float64":
-			return float64(0)
-		case "bool":
-			return false
-		}
+		return zeroIdent[x.Name]
 	case *ast.MapType:
 		return map[string]any(nil)
 	case *ast.ArrayType:
@@ -1106,19 +1268,8 @@ func isNilValue(v any) bool {
 	if v == nil {
 		return true
 	}
-	switch x := v.(type) {
-	case []byte:
-		return x == nil
-	case []any:
-		return x == nil
-	case []string:
-		return x == nil
-	case map[string]any:
-		return x == nil
-	case map[string][]string:
-		return x == nil
-	}
-	return false
+	rv := reflect.ValueOf(v)
+	return (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
 }
 
 func isUncomparable(v any) bool {
@@ -1133,8 +1284,8 @@ func (e *vm) valuesEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return isNilValue(a) && isNilValue(b)
 	}
-	if isUncomparable(a) || isUncomparable(b) {
-		if isUncomparable(a) && isUncomparable(b) {
+	if ua, ub := isUncomparable(a), isUncomparable(b); ua || ub {
+		if ua && ub {
 			e.failf("cannot compare %T and %T", a, b)
 		}
 		return false
@@ -1142,13 +1293,10 @@ func (e *vm) valuesEqual(a, b any) bool {
 	if isFloat(a) || isFloat(b) {
 		af, aok := toFloat(a)
 		bf, bok := toFloat(b)
-		if aok && bok {
-			return af == bf
-		}
-		return false
+		return aok && bok && af == bf
 	}
-	if an, ok := toInt(a); ok {
-		if bn, ok := toInt(b); ok {
+	if an, aok := toInt(a); aok {
+		if bn, bok := toInt(b); bok {
 			return an == bn
 		}
 	}
@@ -1181,20 +1329,18 @@ func toInt(v any) (int64, bool) {
 
 func isFloat(v any) bool { _, ok := v.(float64); return ok }
 
-func (e *vm) bool(v any) bool {
-	if b, ok := v.(bool); ok {
-		return b
+func expect[T any](e *vm, v any, want string) T {
+	if x, ok := v.(T); ok {
+		return x
 	}
-	e.failf("expected bool, got %T", v)
-	return false
+	e.failf("expected %s, got %T", want, v)
+	var zero T
+	return zero
 }
-func (e *vm) str(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	e.failf("expected string, got %T", v)
-	return ""
-}
+
+func (e *vm) bool(v any) bool  { return expect[bool](e, v, "bool") }
+func (e *vm) str(v any) string { return expect[string](e, v, "string") }
+
 func (e *vm) bytes(v any) []byte {
 	if b, ok := v.([]byte); ok {
 		return b
@@ -1206,21 +1352,20 @@ func (e *vm) bytes(v any) []byte {
 	e.failf("expected []byte or string, got %T", v)
 	return nil
 }
+
 func (e *vm) strSlice(v any) []string {
 	if ss, ok := v.([]string); ok {
 		return ss
 	}
-	if sa, ok := v.([]any); ok {
-		e.alloc(int64(len(sa)) * 16)
-		out := make([]string, len(sa))
-		for i, el := range sa {
-			out[i] = e.str(el)
-		}
-		return out
+	sa := expect[[]any](e, v, "[]any of strings")
+	e.alloc(int64(len(sa)) * 16)
+	out := make([]string, len(sa))
+	for i, el := range sa {
+		out[i] = e.str(el)
 	}
-	e.failf("expected []any of strings, got %T", v)
-	return nil
+	return out
 }
+
 func (e *vm) int(v any) int64 {
 	if n, ok := toInt(v); ok {
 		return n
@@ -1228,12 +1373,10 @@ func (e *vm) int(v any) int64 {
 	e.failf("expected int, got %T", v)
 	return 0
 }
+
 func (e *vm) float(v any) float64 {
-	if f, ok := v.(float64); ok {
+	if f, ok := toFloat(v); ok {
 		return f
-	}
-	if n, ok := toInt(v); ok {
-		return float64(n)
 	}
 	e.failf("expected float64, got %T", v)
 	return 0

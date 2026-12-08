@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 
@@ -11,98 +10,61 @@ import (
 const maxTaskAssetRequestBytes = 512 << 10
 
 func writeTaskAssetError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, db.ErrTaskAssetInvalid):
-		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, db.ErrTaskAssetTaskNotFound), errors.Is(err, db.ErrTaskAssetAssetNotFound):
-		writeErr(w, http.StatusNotFound, err.Error())
-	default:
-		writeErr(w, http.StatusInternalServerError, err.Error())
-	}
+	writeMappedErr(w, err, 500,
+		errRule{db.ErrTaskAssetInvalid, 400, ""},
+		errRule{db.ErrTaskAssetTaskNotFound, 404, ""},
+		errRule{db.ErrTaskAssetAssetNotFound, 404, ""},
+	)
 }
 
 func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
-	task, ok := s.m.Task(r.PathValue("id"))
-	if !ok {
-		writeErr(w, http.StatusNotFound, "task not found")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskAssetRequestBytes)
-	var request struct {
+	task, req, ok := taskDecode[struct {
 		AssetIDs      []int64            `json:"asset_ids"`
 		SourceSummary string             `json:"source_summary"`
 		Scope         companyScopeInputs `json:"scope"`
-	}
-	if err := decode(w, r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	}](s, w, r, maxTaskAssetRequestBytes)
+	if !ok || checkCond(w, 400, req.Scope != nil && len(req.AssetIDs) > 0, "scope and asset_ids cannot be submitted together") {
 		return
 	}
-	request.SourceSummary = strings.TrimSpace(request.SourceSummary)
 	taskID, _ := parseTaskID(task.ID)
-	if request.Scope != nil && len(request.AssetIDs) > 0 {
-		writeErr(w, http.StatusBadRequest, "scope and asset_ids cannot be submitted together")
-		return
+	var mutation any
+	var err error
+	if req.Scope != nil {
+		mutation, err = s.m.Assets().RegisterTaskAssetScopes(taskID, req.Scope)
+	} else {
+		mutation, err = s.m.Assets().AttachAssetsToTask(taskID, req.AssetIDs, strings.TrimSpace(req.SourceSummary))
 	}
-	if request.Scope != nil {
-		mutation, err := s.m.Assets().RegisterTaskAssetScopes(taskID, request.Scope)
-		if err != nil {
-			writeTaskAssetError(w, err)
-			return
-		}
-		task.Notify()
-		writeJSON(w, http.StatusOK, mutation)
-		return
-	}
-	mutation, err := s.m.Assets().AttachAssetsToTask(taskID, request.AssetIDs, request.SourceSummary)
 	if err != nil {
 		writeTaskAssetError(w, err)
-		return
+	} else {
+		task.Notify()
+		writeJSON(w, 200, mutation)
 	}
-	task.Notify()
-	writeJSON(w, http.StatusOK, mutation)
 }
 
 func (s *Server) detachTaskAsset(w http.ResponseWriter, r *http.Request) {
-	task, ok := s.m.Task(r.PathValue("id"))
+	task, ok := s.requireTask(w, r)
 	if !ok {
-		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	assetID, ok := pathInt(r, "assetID")
-	if !ok {
-		writeErr(w, http.StatusBadRequest, "bad asset id")
-		return
+	if assetID, ok := pathInt(r, "assetID"); !checkCond(w, 400, !ok, "bad asset id") {
+		taskID, _ := parseTaskID(task.ID)
+		if detached, err := s.m.Assets().DetachAssetFromTask(taskID, assetID); err != nil {
+			writeTaskAssetError(w, err)
+		} else if !checkCond(w, 404, !detached, "asset is not associated with this task") {
+			task.Notify()
+			writeJSON(w, 200, map[string]any{"detached": assetID})
+		}
 	}
-	taskID, _ := parseTaskID(task.ID)
-	detached, err := s.m.Assets().DetachAssetFromTask(taskID, assetID)
-	if err != nil {
-		writeTaskAssetError(w, err)
-		return
-	}
-	if !detached {
-		writeErr(w, http.StatusNotFound, "asset is not associated with this task")
-		return
-	}
-	task.Notify()
-	writeJSON(w, http.StatusOK, map[string]any{"detached": assetID})
 }
 
 func (s *Server) taskIntentAssets(w http.ResponseWriter, r *http.Request) {
-	task, ok := s.m.Task(r.PathValue("id"))
-	if !ok {
-		writeErr(w, http.StatusNotFound, "task not found")
-		return
+	if task, ok := s.requireTask(w, r); ok {
+		taskID, _ := parseTaskID(task.ID)
+		if assets, err := s.m.Assets().IntentAssets(taskID); err != nil {
+			writeTaskAssetError(w, err)
+		} else {
+			writeJSON(w, 200, map[string]any{"assets": assets})
+		}
 	}
-	taskID, _ := parseTaskID(task.ID)
-	assets, err := s.m.Assets().IntentAssets(taskID)
-	if err != nil {
-		writeTaskAssetError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"assets": assets})
 }

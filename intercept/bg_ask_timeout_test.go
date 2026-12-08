@@ -21,6 +21,7 @@ func TestHandleAskAppliesBackgroundTimeoutCap(t *testing.T) {
 
 	t.Setenv("ARTEX_BG_ASK_TIMEOUT_SEC", "1")
 	ic := New(d)
+	ic.SetAskTimeoutUnitForTest(30 * time.Millisecond)
 
 	ctx := WithTaskContext(context.Background(), "bg-timeout-test", "worker", nil)
 	dec := Decision{
@@ -38,7 +39,7 @@ func TestHandleAskAppliesBackgroundTimeoutCap(t *testing.T) {
 	if allowed {
 		t.Fatal("background ask safety cap must fail closed (allowed=false)")
 	}
-	if elapsed < 800*time.Millisecond || elapsed > 5*time.Second {
+	if elapsed < 20*time.Millisecond || elapsed > 2*time.Second {
 		t.Fatalf("unexpected wait duration %v (want ~1s)", elapsed)
 	}
 

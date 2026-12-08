@@ -32,13 +32,17 @@ update_local(){
 
   if [ "${ARTEX_SKIP_TOOLBOX:-0}" != "1" ] && [ -x scripts/fetch-toolbox.sh ]; then
     info "refreshing embedded Go security toolbox..."
-    ./scripts/fetch-toolbox.sh "$(go env GOOS)/$(go env GOARCH)"
+    ./scripts/fetch-toolbox.sh --target "$(go env GOOS)/$(go env GOARCH)"
   fi
 
   if command -v npm >/dev/null 2>&1; then
     info "Rebuilding frontend static assets..."
     ( cd web && npm ci --ignore-scripts && npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
+    if [ -x scripts/precompress-webui.sh ]; then
+      info "Pre-compressing embedded frontend assets (Brotli + Gzip)..."
+      ./scripts/precompress-webui.sh server/webui/dist
+    fi
     info "Recompiling the embedded single binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
   else

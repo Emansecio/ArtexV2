@@ -228,10 +228,10 @@ func TestRuleAtomicFailOpen(t *testing.T) {
 func TestURLRewriteStaysOnHost(t *testing.T) {
 	req := request("GET", "https://user:pw@h.example:8443/a?x=1", nil, "")
 	for value, wantURL := range map[string]string{
-		"http://evil.example/x": "",                                               // not a path: the rule fails
-		"evil.example":          "",                                               // not a path
-		"/a\nb":                 "",                                               // control character
-		"//evil.example/x":      "https://user:pw@h.example:8443//evil.example/x", // a path, still on the host
+		"http://evil.example/x": "", // not a path: the rule fails
+		"evil.example":          "", // not a path
+		"/a\nb":                 "", // control character
+		"//evil.example/x":      "", // scheme-relative URL: rejected with invalid_url
 		"/b?y=2":                "https://user:pw@h.example:8443/b?y=2",
 	} {
 		s := compile(t, Options{}, rule(1, PhaseRequest, 0, Matchers{}, Action{Type: ActionReplaceURL, Regex: `^.*$`, Value: value}))

@@ -191,6 +191,7 @@ func (p *scriptedBashProvider) Complete(ctx context.Context, req llm.CompletionR
 func TestChatAgentMicroCompactSpillsAndConfinesPersistedPath(t *testing.T) {
 	t.Setenv("ARTEX_MICRO_COMPACT_BATCH", "1")
 	t.Setenv("ARTEX_MICRO_COMPACT_STALE_CHARS", "100")
+	t.Setenv("ARTEX_MICRO_CACHE_TTL_SEC", "0")
 
 	workDir := t.TempDir()
 	const sessionID = "conv-micro-spill"

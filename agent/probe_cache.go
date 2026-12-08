@@ -53,13 +53,7 @@ func newTaskProbeCache(ttl time.Duration, maxEntries int, now func() time.Time) 
 	if now == nil {
 		now = time.Now
 	}
-	return &TaskProbeCache{
-		entries:    make(map[string]*list.Element, maxEntries),
-		lru:        list.New(),
-		ttl:        ttl,
-		maxEntries: maxEntries,
-		now:        now,
-	}
+	return &TaskProbeCache{entries: make(map[string]*list.Element, maxEntries), lru: list.New(), ttl: ttl, maxEntries: maxEntries, now: now}
 }
 
 func (c *TaskProbeCache) get(key string) (actool.Result, bool) {
@@ -90,11 +84,9 @@ func (c *TaskProbeCache) set(key string, res actool.Result) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	if elem, exists := c.entries[key]; exists {
 		entry := elem.Value.(*probeCacheEntry)
-		entry.res = cloneToolResult(res)
-		entry.expiresAt = now.Add(c.ttl)
+		entry.res, entry.expiresAt = cloneToolResult(res), now.Add(c.ttl)
 		c.lru.MoveToFront(elem)
 		return
 	}
@@ -103,21 +95,14 @@ func (c *TaskProbeCache) set(key string, res actool.Result) {
 		if back == nil {
 			break
 		}
-		ev := back.Value.(*probeCacheEntry)
-		delete(c.entries, ev.key)
+		delete(c.entries, back.Value.(*probeCacheEntry).key)
 		c.lru.Remove(back)
 	}
-	entry := &probeCacheEntry{
-		key:       key,
-		res:       cloneToolResult(res),
-		expiresAt: now.Add(c.ttl),
-	}
-	c.entries[key] = c.lru.PushFront(entry)
+	c.entries[key] = c.lru.PushFront(&probeCacheEntry{key: key, res: cloneToolResult(res), expiresAt: now.Add(c.ttl)})
 }
 
 func cloneToolResult(r actool.Result) actool.Result {
-	r.Content = slices.Clone(r.Content)
-	r.Extra = slices.Clone(r.Extra)
+	r.Content, r.Extra = slices.Clone(r.Content), slices.Clone(r.Extra)
 	return r
 }
 
@@ -147,8 +132,6 @@ func (t *cachedWebFetchTool) Call(ctx context.Context, input json.RawMessage, tc
 	if cached, ok := t.cache.get(key); ok {
 		return cached, nil
 	}
-	// Deduplicate concurrent in-flight GET probes for the same URL across workers
-	// while isolating per-caller context cancellation.
 	res, err := t.cache.flight.DoContext(ctx, key, func(fctx context.Context) (actool.Result, error) {
 		if cached, ok := t.cache.get(key); ok {
 			return cached, nil
@@ -184,9 +167,7 @@ func probeCacheKey(input json.RawMessage) (string, bool) {
 	}
 	normURL := rawURL
 	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		u.Scheme = strings.ToLower(u.Scheme)
-		u.Host = strings.ToLower(u.Host)
-		u.Fragment = ""
+		u.Scheme, u.Host, u.Fragment = strings.ToLower(u.Scheme), strings.ToLower(u.Host), ""
 		normURL = u.String()
 	}
 	return normURL + "|extract=" + strconv.FormatBool(in.Extract) + "|" + strings.TrimSpace(in.Prompt), true

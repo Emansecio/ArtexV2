@@ -6,19 +6,11 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// ---------- P3 agent triggers (custom agents only) ----------
-
 func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
-	pg, a, ok := s.agentByKey(w, r)
-	if !ok {
-		return
+	if pg, a, ok := s.agentByKey(w, r); ok {
+		trs, err := pg.ListTriggersFor(a.Key)
+		writeJSONOrErr(w, 200, map[string]any{"triggers": trs}, err)
 	}
-	trs, err := pg.ListTriggersFor(a.Key)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"triggers": trs})
 }
 
 type triggerReq struct {
@@ -38,8 +30,6 @@ type triggerReq struct {
 	ToolNames          []string `json:"tool_names"`
 }
 
-// validateTrigger enforces the shared trigger rules for create/update:
-// at least one condition, and on_tool_call requires a non-empty tool set.
 func validateTrigger(req *triggerReq) string {
 	if req.IntervalSec == 0 && !req.OnFinding && !req.OnGoalMet && !req.OnTaskTimeout && !req.OnToolCall && !req.OnTaskCreate {
 		return "select at least one trigger condition (interval/finding/goal met/task timeout/tool call/task create)"
@@ -50,89 +40,42 @@ func validateTrigger(req *triggerReq) string {
 	return ""
 }
 
-func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
-	pg, a, ok := s.agentByKey(w, r)
+func decodeTriggerReq(w http.ResponseWriter, r *http.Request, id int64, agentKey string) (*db.AgentTrigger, bool) {
+	req, ok := decodeJSON[triggerReq](w, r, 0)
 	if !ok {
-		return
+		return nil, false
 	}
-	if a.Builtin {
-		writeErr(w, 400, "triggers are only supported for custom agents")
-		return
+	req.IntervalSec = max(req.IntervalSec, 0)
+	if msg := validateTrigger(&req); checkCond(w, 400, msg != "", msg) {
+		return nil, false
 	}
-	var req triggerReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if req.IntervalSec < 0 {
-		req.IntervalSec = 0
-	}
-	if msg := validateTrigger(&req); msg != "" {
-		writeErr(w, 400, msg)
-		return
-	}
-	tr, err := pg.CreateTrigger(&db.AgentTrigger{
-		AgentKey: a.Key, Enabled: req.Enabled, IntervalSec: req.IntervalSec,
+	return &db.AgentTrigger{
+		ID: id, AgentKey: agentKey, Enabled: req.Enabled, IntervalSec: req.IntervalSec,
 		OnFinding: req.OnFinding, OnGoalMet: req.OnGoalMet, OnTaskTimeout: req.OnTaskTimeout, OnToolCall: req.OnToolCall, OnTaskCreate: req.OnTaskCreate,
-		IntervalMessage: req.IntervalMessage, FindingMessage: req.FindingMessage,
-		GoalMessage: req.GoalMessage, TaskTimeoutMessage: req.TaskTimeoutMessage,
-		ToolCallMessage: req.ToolCallMessage, TaskCreateMessage: req.TaskCreateMessage, ToolNames: req.ToolNames,
-	})
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		IntervalMessage: req.IntervalMessage, FindingMessage: req.FindingMessage, GoalMessage: req.GoalMessage,
+		TaskTimeoutMessage: req.TaskTimeoutMessage, ToolCallMessage: req.ToolCallMessage, TaskCreateMessage: req.TaskCreateMessage, ToolNames: req.ToolNames,
+	}, true
+}
+
+func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
+	if pg, a, ok := s.agentByKey(w, r); ok && !checkCond(w, 400, a.Builtin, "triggers are only supported for custom agents") {
+		if tr, ok := decodeTriggerReq(w, r, 0, a.Key); ok {
+			created, err := pg.CreateTrigger(tr)
+			writeJSONOrErr(w, 200, created, err)
+		}
 	}
-	writeJSON(w, 200, tr)
 }
 
 func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, ok := s.pgAndID(w, r, "id", "bad trigger id", false); ok {
+		if tr, ok := decodeTriggerReq(w, r, id, ""); ok {
+			writeOKOrErr(w, pg.UpdateTrigger(tr))
+		}
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad trigger id")
-		return
-	}
-	var req triggerReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if req.IntervalSec < 0 {
-		req.IntervalSec = 0
-	}
-	if msg := validateTrigger(&req); msg != "" {
-		writeErr(w, 400, msg)
-		return
-	}
-	if err := pg.UpdateTrigger(&db.AgentTrigger{
-		ID: id, Enabled: req.Enabled, IntervalSec: req.IntervalSec,
-		OnFinding: req.OnFinding, OnGoalMet: req.OnGoalMet, OnTaskTimeout: req.OnTaskTimeout, OnToolCall: req.OnToolCall, OnTaskCreate: req.OnTaskCreate,
-		IntervalMessage: req.IntervalMessage, FindingMessage: req.FindingMessage,
-		GoalMessage: req.GoalMessage, TaskTimeoutMessage: req.TaskTimeoutMessage,
-		ToolCallMessage: req.ToolCallMessage, TaskCreateMessage: req.TaskCreateMessage, ToolNames: req.ToolNames,
-	}); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) pgDeleteTrigger(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, ok := s.pgAndID(w, r, "id", "bad trigger id", false); ok {
+		writeJSONOrErr(w, 200, map[string]any{"deleted": id}, pg.DeleteTrigger(id))
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad trigger id")
-		return
-	}
-	if err := pg.DeleteTrigger(id); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": id})
 }

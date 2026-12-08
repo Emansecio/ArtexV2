@@ -33,6 +33,20 @@ var antigravityBuiltinModels = []AntigravityCatalogEntry{
 		ReasoningLevels: []string{"low", "medium", "high", "xhigh"},
 	},
 	{
+		ID:              "gemini-4-argon",
+		DisplayName:     "Gemini 4 Argon",
+		ContextWindow:   1_048_576,
+		MaxOutputTokens: 32_768,
+		ReasoningLevels: []string{"low", "medium", "high"},
+	},
+	{
+		ID:              "gemini-4-hydrogen",
+		DisplayName:     "Gemini 4 Hydrogen",
+		ContextWindow:   1_048_576,
+		MaxOutputTokens: 65_536,
+		ReasoningLevels: []string{"low", "medium", "high"},
+	},
+	{
 		ID:              "gemini-3.8-flash",
 		DisplayName:     "Gemini 3.8 Flash",
 		ContextWindow:   1_000_000,
@@ -43,14 +57,14 @@ var antigravityBuiltinModels = []AntigravityCatalogEntry{
 		ID:              "claude-opus-4-6",
 		DisplayName:     "Claude Opus 4.6 (Antigravity)",
 		ContextWindow:   200_000,
-		MaxOutputTokens: 64_000,
+		MaxOutputTokens: 128_000,
 		ReasoningLevels: []string{"low", "medium", "high"},
 	},
 	{
 		ID:              "claude-sonnet-4-6",
 		DisplayName:     "Claude Sonnet 4.6 (Antigravity)",
 		ContextWindow:   200_000,
-		MaxOutputTokens: 64_000,
+		MaxOutputTokens: 128_000,
 		ReasoningLevels: []string{"low", "medium", "high"},
 	},
 }
@@ -181,6 +195,11 @@ func containsString(slice []string, target string) bool {
 // ProbeAntigravityModels spawns a temporary `agy acp` process, reads the
 // `configOptions[id="model"]` list from `session/new`, and terminates it cleanly.
 func ProbeAntigravityModels(ctx context.Context, client *http.Client, cred AgyCredential) ([]AntigravityCatalogEntry, error) {
+	return ProbeAntigravityModelsWithProxy(ctx, client, cred, "")
+}
+
+// ProbeAntigravityModelsWithProxy is ProbeAntigravityModels with explicit proxy propagation to the spawned CLI.
+func ProbeAntigravityModelsWithProxy(ctx context.Context, client *http.Client, cred AgyCredential, proxy string) ([]AntigravityCatalogEntry, error) {
 	binary, err := ResolveAgyBinary(ctx, client)
 	if err != nil {
 		return nil, err
@@ -197,7 +216,7 @@ func ProbeAntigravityModels(ctx context.Context, client *http.Client, cred AgyCr
 	if err != nil || cwd == "" {
 		cwd = geminiDir
 	}
-	proc, err := spawnAgyProcess(ctx, binary, geminiDir, cwd, "", nil, "", 0, AgyCredentialVersion(cred))
+	proc, err := spawnAgyProcess(ctx, binary, geminiDir, cwd, "", nil, "", 0, AgyCredentialVersion(cred), proxy)
 	if err != nil {
 		return nil, err
 	}

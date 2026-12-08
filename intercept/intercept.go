@@ -24,9 +24,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -119,6 +119,9 @@ type compiledRule struct {
 	db.InterceptRule
 	re           *regexp.Regexp
 	argv         []string
+	argvProgBase string // path.Base(argv[0]) for O(1) compound lookup
+	argvBloom    uint64 // 3-bit bloom mask of argvProgBase
+	argvHasSep   bool   // true when argv[0] contains '/' or '\\'
 	patternB     []byte // precomputed []byte(Pattern) for literal tool_input rules
 	configDigest string // digest of the rule JSON, computed once at compile
 }
@@ -146,6 +149,9 @@ func compileRule(r db.InterceptRule) (compiledRule, bool) {
 			return cr, false
 		}
 		cr.argv = tokens
+		cr.argvHasSep = strings.ContainsAny(tokens[0], "/\\")
+		cr.argvProgBase = fastPathBase(tokens[0])
+		cr.argvBloom = progBloomMask(cr.argvProgBase)
 	}
 	return cr, true
 }
@@ -209,6 +215,24 @@ type Reviewer func(ctx context.Context, profileID int64, prompt string, input Re
 // here, in code; the server layer only carries the text.
 type Completer func(ctx context.Context, profileID int64, system, user string) (text string, usedProfileID int64, err error)
 
+// DefaultUnattendedCeiling is the capability ceiling applied when unattended
+// mode is active and the policy callback returns an empty ceiling.
+const DefaultUnattendedCeiling = "active_bounded"
+
+// UnattendedPolicyFunc reports whether unattended mode is active and which
+// capability ceiling applies (empty defaults to DefaultUnattendedCeiling).
+type UnattendedPolicyFunc func() (on bool, ceiling string)
+
+// UnattendedFastDenyReason formats the auditable reason recorded when a tool
+// call or approval request is fast-denied under unattended mode.
+func UnattendedFastDenyReason(ceiling string) string {
+	ceiling = strings.TrimSpace(ceiling)
+	if ceiling == "" {
+		ceiling = DefaultUnattendedCeiling
+	}
+	return fmt.Sprintf("[UNATTENDED - FAST-DENIED: ceiling=%s]", ceiling)
+}
+
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
@@ -229,6 +253,9 @@ type Interceptor struct {
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
+	// unattended reports whether unattended mode is active and its capability
+	// ceiling (nil = interactive mode). Injected by the server layer.
+	unattended UnattendedPolicyFunc
 	// targets is what the target gate reads and writes; resolve resolves the
 	// names it checks. firstUse holds the exemptions and pin versions whose first
 	// use this process has logged.
@@ -237,7 +264,26 @@ type Interceptor struct {
 	firstUse sync.Map
 	// dial is the base dialer of PinnedDialer: every connection it lets through
 	// is opened here. See SetBaseDialer.
-	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	dial           func(ctx context.Context, network, addr string) (net.Conn, error)
+	askTimeoutUnit time.Duration
+}
+
+// SetAskTimeoutUnitForTest overrides the per-second unit used by HandleAsk and
+// merged target-gate approval rule timers. Passing <= 0 restores time.Second.
+func (i *Interceptor) SetAskTimeoutUnitForTest(d time.Duration) {
+	i.mu.Lock()
+	i.askTimeoutUnit = d
+	i.mu.Unlock()
+}
+
+func (i *Interceptor) askUnit() time.Duration {
+	i.mu.RLock()
+	d := i.askTimeoutUnit
+	i.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return time.Second
 }
 
 // SetUpstreamProxyCheck installs the function that reports whether an upstream
@@ -272,6 +318,38 @@ func (i *Interceptor) SetCompleter(c Completer) {
 	i.mu.Unlock()
 }
 
+// SetUnattendedChecker installs the callback that reports whether unattended
+// mode is active and its capability ceiling. Passing nil disables it.
+func (i *Interceptor) SetUnattendedChecker(fn UnattendedPolicyFunc) {
+	i.mu.Lock()
+	i.unattended = fn
+	i.mu.Unlock()
+}
+
+// UnattendedPolicy returns whether unattended mode is active and the
+// normalized capability ceiling (defaulting to DefaultUnattendedCeiling when
+// active with an empty ceiling).
+func (i *Interceptor) UnattendedPolicy() (on bool, ceiling string) {
+	if i == nil {
+		return false, ""
+	}
+	i.mu.RLock()
+	fn := i.unattended
+	i.mu.RUnlock()
+	if fn == nil {
+		return false, ""
+	}
+	on, ceiling = fn()
+	if !on {
+		return false, ""
+	}
+	ceiling = strings.TrimSpace(ceiling)
+	if ceiling == "" {
+		ceiling = DefaultUnattendedCeiling
+	}
+	return true, ceiling
+}
+
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
 // rule system when no intercept_enabled_tools setting has been saved.
 var defaultEnabledTools = []string{
@@ -280,8 +358,9 @@ var defaultEnabledTools = []string{
 	"Write", "Edit", "MultiEdit",
 	// ExecuteExtraTool dispatches MCP and deferred tools, and Monitor starts a
 	// background command; both execute third-party or shell commands, so they
-	// belong in the default gate with the rest.
-	"ExecuteExtraTool", "Monitor",
+	// belong in the default gate with the rest. install_skill installs remote
+	// skills persistently onto the host.
+	"ExecuteExtraTool", "Monitor", "install_skill",
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
@@ -803,19 +882,24 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 	}
 	i.mu.Lock()
 	i.cached, i.enabledTools = out, tools
+	if i.db == nil && i.judgeCfg == nil {
+		i.judgeCfg = &JudgeConfig{}
+	}
 	i.mu.Unlock()
 }
 
 // matchState caches the decoded Bash command, its derived prefix, and its
-// parsed AST across the rules of a single Match call, so argv rules do not
-// re-unmarshal and re-parse the same input once per rule.
+// flattened compound-command index across the rules of a single Match call, so
+// argv rules do not re-unmarshal, re-parse, or re-walk the same input once per rule.
 type matchState struct {
-	done      bool
-	cmd       string
-	prefix    []string
-	prefixErr bool
-	file      *syntax.File
-	fileErr   bool
+	done         bool
+	cmd          string
+	prefix       []string
+	prefixErr    bool
+	compoundDone bool
+	compound     compoundIndex
+	cmdsBuf      [16]extractedCmd
+	wordBuf      [48]callWord
 }
 
 func (s *matchState) load(toolName string, input []byte) {
@@ -823,7 +907,15 @@ func (s *matchState) load(toolName string, input []byte) {
 		return
 	}
 	s.done = true
-	if toolName != "Bash" {
+	switch toolName {
+	case "Bash", "shell_open", "Monitor":
+	default:
+		return
+	}
+	if cmd, ok := extractCommandJSONFast(input); ok {
+		if strings.TrimSpace(cmd) != "" {
+			s.cmd = cmd
+		}
 		return
 	}
 	var in struct {
@@ -833,6 +925,148 @@ func (s *matchState) load(toolName string, input []byte) {
 		return
 	}
 	s.cmd = in.Command
+}
+
+// extractCommandJSONFast extracts the "command" string from a simple
+// single-field JSON object {"command":"..."} without reflection. Returns
+// ("", false) for any multi-field object, \uXXXX escape, or unusual syntax so
+// the caller falls back to encoding/json.Unmarshal with identical semantics.
+func extractCommandJSONFast(input []byte) (string, bool) {
+	n := len(input)
+	i := 0
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	if i >= n || input[i] != '{' {
+		return "", false
+	}
+	i++
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	const key = `"command"`
+	if i+len(key) > n || string(input[i:i+len(key)]) != key {
+		return "", false
+	}
+	i += len(key)
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	if i >= n || input[i] != ':' {
+		return "", false
+	}
+	i++
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	if i >= n || input[i] != '"' {
+		return "", false
+	}
+	i++
+	valStart := i
+	hasEscape := false
+	for i < n {
+		c := input[i]
+		if c == '"' {
+			break
+		}
+		if c < 0x20 {
+			return "", false
+		}
+		if c == '\\' {
+			hasEscape = true
+			i++
+			if i >= n {
+				return "", false
+			}
+			switch input[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if i+4 >= n {
+					return "", false
+				}
+				r, ok := parseHex4(input[i+1 : i+5])
+				if !ok || (r >= 0xD800 && r <= 0xDFFF) {
+					return "", false
+				}
+				i += 4
+			default:
+				return "", false
+			}
+		}
+		i++
+	}
+	if i >= n || input[i] != '"' {
+		return "", false
+	}
+	valEnd := i
+	i++
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	if i >= n || input[i] != '}' {
+		return "", false
+	}
+	i++
+	for i < n && isJSONSpace(input[i]) {
+		i++
+	}
+	if i != n {
+		return "", false
+	}
+	if !hasEscape {
+		return string(input[valStart:valEnd]), true
+	}
+	buf := make([]byte, 0, valEnd-valStart)
+	for j := valStart; j < valEnd; j++ {
+		if input[j] != '\\' {
+			buf = append(buf, input[j])
+			continue
+		}
+		j++
+		switch input[j] {
+		case '"', '\\', '/':
+			buf = append(buf, input[j])
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'u':
+			r, _ := parseHex4(input[j+1 : j+5])
+			buf = utf8.AppendRune(buf, r)
+			j += 4
+		}
+	}
+	return string(buf), true
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	var v rune
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 func (s *matchState) prefixMatches(tokens []string) bool {
@@ -856,31 +1090,42 @@ func (s *matchState) prefixMatches(tokens []string) bool {
 	return true
 }
 
+func (s *matchState) ensureCompound() {
+	if s.compoundDone {
+		return
+	}
+	s.compoundDone = true
+	s.compound = buildCompoundIndexInto(s.cmd, s.cmdsBuf[:0], s.wordBuf[:0])
+}
+
 func (s *matchState) compoundMatches(tokens []string) bool {
 	if len(tokens) == 0 {
 		return false
 	}
-	if s.file == nil && !s.fileErr {
-		f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(s.cmd), "")
-		if err != nil {
-			s.fileErr = true
-			return false
-		}
-		s.file = f
-	}
-	if s.file == nil {
+	hasSep := strings.ContainsAny(tokens[0], "/\\")
+	base := fastPathBase(tokens[0])
+	return s.compoundMatchesCompiled(tokens, base, hasSep, progBloomMask(base))
+}
+
+func (s *matchState) compoundMatchesCompiled(tokens []string, base string, hasSep bool, bloom uint64) bool {
+	if len(tokens) == 0 {
 		return false
 	}
-	return bashFileMatchesArgv(tokens, s.file, 0)
+	s.ensureCompound()
+	return s.compound.matches(tokens, base, hasSep, bloom)
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte, st *matchState) bool {
 	if r.MatchType == "argv" {
-		// Bash only, on the parsed command; match_target is always tool_input.
+		// Shell command tools (Bash, shell_open, Monitor) only, on the parsed command;
+		// match_target is always tool_input.
 		// Allow rules stay strictly limited to a single simple command with
 		// exact derived prefix and denylist enforcement. Deny and ask rules
-		// walk every call in a compound Bash command, stripping known wrappers
+		// walk every call in a compound shell command, stripping known wrappers
 		// and recursing into eval / shell -c payloads.
+		if r.MatchTarget != "tool_input" {
+			return false
+		}
 		st.load(toolName, input)
 		if st.cmd == "" {
 			return false
@@ -889,10 +1134,10 @@ func ruleMatches(r compiledRule, toolName string, input []byte, st *matchState) 
 			if CheckArgvAllow(r.argv) != nil {
 				return false
 			}
-			return r.MatchTarget == "tool_input" && st.prefixMatches(r.argv)
+			return st.prefixMatches(r.argv)
 		}
 		if r.Action == "deny" || r.Action == "ask" {
-			return r.MatchTarget == "tool_input" && st.compoundMatches(r.argv)
+			return st.compoundMatchesCompiled(r.argv, r.argvProgBase, r.argvHasSep, r.argvBloom)
 		}
 		return false
 	}
@@ -958,6 +1203,25 @@ func backgroundAskTimeoutSeconds() int {
 	return n
 }
 
+func effectiveAskTimeout(convID int64, dec Decision) (enabled bool, secs int, action string) {
+	enabled = dec.TimeoutEnabled
+	secs = dec.TimeoutSeconds
+	action = dec.TimeoutAction
+	if !enabled && convID == 0 {
+		// Non-interactive callers without an active conversation (background
+		// tasks, workers, planner, interval triggers) must not hang indefinitely
+		// on a rule with timeout disabled when no human is watching. Apply a
+		// fail-closed deny ceiling while preserving unbounded waits for
+		// interactive chat sessions (convID != 0).
+		if bgSecs := backgroundAskTimeoutSeconds(); bgSecs > 0 {
+			enabled = true
+			secs = bgSecs
+			action = "deny"
+		}
+	}
+	return enabled, secs, action
+}
+
 // HandleAsk creates a pending approval record and blocks until the user decides
 // (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
 // Returns true if the user approved.
@@ -967,6 +1231,41 @@ func backgroundAskTimeoutSeconds() int {
 // page shows it and the sidebar badge lights up. The worker thread blocks just
 // like in a chat session — the user must visit the approvals page to unblock it.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
+	if on, ceiling := i.UnattendedPolicy(); on {
+		reason := UnattendedFastDenyReason(ceiling)
+		logDec := dec
+		if strings.TrimSpace(dec.Message) != "" {
+			logDec.Message = reason + " " + dec.Message
+		} else {
+			logDec.Message = reason
+		}
+		i.Log(ctx, convID, logDec, toolName, input, "denied")
+		rawInput := json.RawMessage(input)
+		if !json.Valid(rawInput) {
+			rawInput = json.RawMessage("{}")
+		}
+		detail, _ := json.Marshal(map[string]any{
+			"tool":    toolName,
+			"ceiling": ceiling,
+			"reason":  logDec.Message,
+			"input":   rawInput,
+		})
+		activity := db.Activity{
+			Kind:    "text",
+			IsError: true,
+			Summary: fmt.Sprintf("tool %s %s", toolName, reason),
+			Detail:  string(detail),
+		}
+		if convID != 0 {
+			if i.db != nil {
+				_, _ = i.db.AppendConvActivity(convID, activity)
+			}
+		} else if taskEmit := taskEmitFromCtx(ctx); taskEmit != nil {
+			taskEmit(activity)
+		}
+		return false
+	}
+
 	ruleID := dec.RuleID
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
@@ -1007,19 +1306,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		taskEmit(activity)
 	}
 
-	effectiveTimeoutEnabled := dec.TimeoutEnabled
-	secs := dec.TimeoutSeconds
-	timeoutAction := dec.TimeoutAction
-	if !effectiveTimeoutEnabled && convID == 0 && taskID != "" {
-		// Background tasks (workers/planner) must not hang indefinitely on a rule
-		// with timeout disabled when no human is watching. Apply a fail-closed deny
-		// ceiling while preserving unbounded waits for interactive chat sessions.
-		if bgSecs := backgroundAskTimeoutSeconds(); bgSecs > 0 {
-			effectiveTimeoutEnabled = true
-			secs = bgSecs
-			timeoutAction = "deny"
-		}
-	}
+	effectiveTimeoutEnabled, secs, timeoutAction := effectiveAskTimeout(convID, dec)
 
 	if !effectiveTimeoutEnabled {
 		// No timeout: wait indefinitely until user decides or worker stops.
@@ -1036,7 +1323,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	if secs <= 0 {
 		secs = 60
 	}
-	timer := time.NewTimer(time.Duration(secs) * time.Second)
+	timer := time.NewTimer(time.Duration(secs) * i.askUnit())
 	defer timer.Stop()
 	select {
 	case allowed := <-ch:

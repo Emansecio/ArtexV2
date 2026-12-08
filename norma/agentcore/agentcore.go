@@ -180,9 +180,11 @@ type Options struct {
 	// Settlement, when set with a Prompt, runs a bounded wrap-up phase when a budget
 	// (MaxTurns/MaxDuration) is hit — injecting the prompt and hiding DisabledTools —
 	// so a budget-terminated run checkpoints its findings. See harness.Settlement.
-	Settlement     *harness.Settlement
+	Settlement            *harness.Settlement
 	MaxTokens             int
 	Temperature           *float64
+	ReasoningEffort       string
+	Thinking              string
 	MaxConcurrency        int
 	WorkingDir            string
 	MidStreamRetries      int
@@ -218,6 +220,11 @@ type Options struct {
 	// DEBIAN_FRONTEND, which override whatever the agent process inherited for
 	// those keys. Name one here to take it back.
 	BashEnv []string
+
+	// ConfineWorkdir rejects Bash workdir inputs that resolve outside WorkingDir.
+	ConfineWorkdir bool
+	// ShellWrapper optionally wraps shell invocations in Bash, Monitor, and PTY sessions.
+	ShellWrapper tool.ShellCommandWrapper
 
 	// Transcript, when non-nil, persists the conversation to an append-only
 	// JSONL log so the session can be resumed (see Session.Resume). Subagents
@@ -373,6 +380,8 @@ func NewSession(opts Options) *Session {
 					DynamicBoundary: boundary,
 					PromptCacheKey:  s.opts.PromptCacheKey,
 					PromptCacheTTL:  s.opts.PromptCacheTTL,
+					Thinking:        s.opts.Thinking,
+					ReasoningEffort: s.opts.ReasoningEffort,
 					SystemReminder:  buildSystemReminder(extra),
 				}
 			}
@@ -421,6 +430,9 @@ func NewSession(opts Options) *Session {
 	// or by setting Options.DisableBackgroundTasks for this session only.
 	if !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
 		if mgr, err := tool.NewManager(s.sessionID); err == nil {
+			if opts.ShellWrapper != nil {
+				mgr.SetShellWrapper(opts.ShellWrapper)
+			}
 			s.tasks = mgr
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
 		}
@@ -646,6 +658,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		DeferredTools:           s.opts.DeferredTools,
 		MaxTokens:               s.opts.MaxTokens,
 		Temperature:             s.opts.Temperature,
+		ReasoningEffort:         s.opts.ReasoningEffort,
+		Thinking:                s.opts.Thinking,
 		MaxTurns:                s.opts.MaxTurns,
 		MaxDuration:             s.opts.MaxDuration,
 		Settlement:              s.opts.Settlement,
@@ -657,6 +671,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		UntrustedOutputBoundary: s.opts.UntrustedOutputBoundary,
 		Tasks:                   s.tasks,
 		BashEnv:                 s.opts.BashEnv,
+		ConfineWorkdir:          s.opts.ConfineWorkdir,
+		ShellWrapper:            s.opts.ShellWrapper,
 		PermissionMode:          s.opts.PermissionMode,
 		Allowed:                 s.opts.AllowedTools,
 		Disallowed:              s.opts.DisallowedTools,

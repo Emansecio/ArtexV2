@@ -24,7 +24,7 @@ Reference recipes, `config.json` templates, grep patterns, and troubleshooting l
 
 | Mode | Engine | Best for |
 |---|---|---|
-| **depth** | `OUTDIR/runtime_harvest.js` (Patchright headless batch) | Reproducible API inventory, methods/bodies, WS/SSE across routes |
+| **depth** | `runtime_harvest.js` (`puppeteer-core` headless batch) | Reproducible API inventory, methods/bodies, WS/SSE across routes |
 | **coverage** | `patchright-mcp` browser + `OUTDIR/preload.js` | Interactive clicks on tabs, modals, tables, and filters |
 | **both** | `depth` then `coverage` | Highest coverage on complex SPAs |
 
@@ -54,7 +54,7 @@ Capture findings in `OUTDIR/config.json` and adapt `OUTDIR/runtime_harvest.js` /
 
 ### Phase 3: Runtime Capture & Coverage
 Configure 3 stub layers in `config.json`: **L1** exact auth/permission stubs, **L2** negative-code fix-up on JSON responses, **L3** fallback empty success for unmatched `/api` calls.
-- **depth**: run `node OUTDIR/runtime_harvest.js OUTDIR/config.json` -> `runtime_api.json`.
+- **depth**: ensure `puppeteer-core` is installed once (`cd <skill_dir>/scripts && npm install`), then run either `node <skill_dir>/scripts/runtime_harvest.js OUTDIR/config.json` or, if running a customized copy in `OUTDIR/`, `NODE_PATH=<skill_dir>/scripts/node_modules node OUTDIR/runtime_harvest.js OUTDIR/config.json` -> `runtime_api.json` (Chromium is auto-detected across macOS/Linux/Windows or overridden via `config.chromium` / `CHROMIUM`).
 - **coverage**: inject `OUTDIR/preload.js` at document-start in Patchright (`window.__API_RECON_PRELOAD__`), confirm business routes stay inside the shell, then walk nav/sidebar, tabs, table view/edit drawers, and search/filter controls (plus controlled `pushState` on SPAs).
 - **Parameter trigger matrix**: record multiple operations per module (first load, search, advanced filter, create/edit, bulk/sort) into `param_samples.json`, `scan_raw.json`, `api_detail.json`.
 

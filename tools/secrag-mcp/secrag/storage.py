@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import weakref
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,33 @@ FTS_SELECTIVE_DF_CAP = 25_000
 DEFAULT_FTS_TOKENIZE = "porter unicode61 tokenchars '-_'"
 _TOKENIZE_CLAUSE_RE = re.compile(r"tokenize\s*=\s*'((?:''|[^'])*)'", re.IGNORECASE)
 _STEM_CACHE_MAX = 4096
+_ZLIB_MAGIC = b"\x00Z1"
+
+
+def _compress_text(text: str) -> str | bytes:
+    """Losslessly zlib-compress text when >= 64 bytes and compression saves bytes."""
+    if not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) >= 64:
+        comp = zlib.compress(raw, 6)
+        if len(comp) + len(_ZLIB_MAGIC) < len(raw):
+            return _ZLIB_MAGIC + comp
+    return text
+
+
+def _decompress_text(val: object) -> str:
+    """Decode plain text or _ZLIB_MAGIC-prefixed zlib blob back to str."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        if raw.startswith(_ZLIB_MAGIC):
+            return zlib.decompress(raw[len(_ZLIB_MAGIC) :]).decode("utf-8")
+        return raw.decode("utf-8", errors="replace")
+    return str(val)
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "como", "da", "das", "de",
@@ -339,7 +367,6 @@ class KnowledgeStore:
                 UNIQUE(source, rel_path)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_documents_source ON documents(source);
             CREATE INDEX IF NOT EXISTS idx_documents_category ON documents(category);
 
             CREATE TABLE IF NOT EXISTS sections (
@@ -348,7 +375,8 @@ class KnowledgeStore:
                 section_idx INTEGER NOT NULL,
                 heading TEXT NOT NULL,
                 breadcrumb TEXT NOT NULL,
-                content TEXT NOT NULL
+                content TEXT NOT NULL,
+                char_len INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_sections_doc ON sections(doc_id, section_idx);
@@ -381,29 +409,12 @@ class KnowledgeStore:
                 tags,
                 cves,
                 content,
-                content='chunks',
-                content_rowid='id',
+                content='',
+                contentless_delete=1,
                 tokenize='porter unicode61 tokenchars ''-_'''
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, row);
-
-            CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-                INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content)
-                VALUES (new.id, new.title, new.breadcrumb, new.tags, new.cves, new.content);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-                INSERT INTO chunks_fts(chunks_fts, rowid, title, breadcrumb, tags, cves, content)
-                VALUES ('delete', old.id, old.title, old.breadcrumb, old.tags, old.cves, old.content);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF title, breadcrumb, tags, cves, content ON chunks BEGIN
-                INSERT INTO chunks_fts(chunks_fts, rowid, title, breadcrumb, tags, cves, content)
-                VALUES ('delete', old.id, old.title, old.breadcrumb, old.tags, old.cves, old.content);
-                INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content)
-                VALUES (new.id, new.title, new.breadcrumb, new.tags, new.cves, new.content);
-            END;
 
             CREATE TABLE IF NOT EXISTS cve_index (
                 cve_id TEXT NOT NULL,
@@ -413,9 +424,8 @@ class KnowledgeStore:
                 is_kev INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (cve_id, doc_id)
-            );
+            ) WITHOUT ROWID;
 
-            CREATE INDEX IF NOT EXISTS idx_cve_lookup ON cve_index(cve_id);
             CREATE INDEX IF NOT EXISTS idx_cve_doc ON cve_index(doc_id);
 
             CREATE TABLE IF NOT EXISTS deleted_vectors (
@@ -446,9 +456,7 @@ class KnowledgeStore:
                 percentile REAL NOT NULL,
                 model_version TEXT NOT NULL DEFAULT '',
                 epss_date TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_cve_epss_score ON cve_epss(epss DESC);
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS ingestion_state (
                 source TEXT PRIMARY KEY,
@@ -462,35 +470,27 @@ class KnowledgeStore:
             );
             """
         )
-        # Migrate existing DBs whose chunks_au trigger fires on non-text column updates (e.g. embedded=1).
-        au_row = self.conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_au'"
-        ).fetchone()
-        if au_row is not None and "OF title" not in (au_row["sql"] or ""):
-            self.conn.commit()
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                self.conn.execute("DROP TRIGGER IF EXISTS chunks_au")
-                self.conn.execute(
-                    """
-                    CREATE TRIGGER chunks_au AFTER UPDATE OF title, breadcrumb, tags, cves, content ON chunks BEGIN
-                        INSERT INTO chunks_fts(chunks_fts, rowid, title, breadcrumb, tags, cves, content)
-                        VALUES ('delete', old.id, old.title, old.breadcrumb, old.tags, old.cves, old.content);
-                        INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content)
-                        VALUES (new.id, new.title, new.breadcrumb, new.tags, new.cves, new.content);
-                    END
-                    """
-                )
-                self.conn.commit()
-            except BaseException:
-                if self.conn.in_transaction:
-                    self.conn.rollback()
-                raise
-        # Migrate existing DBs using the legacy punctuation-gluing FTS5 tokenizer ('-_.:/').
+        # Lazy ALTER TABLE for existing DBs lacking sections.char_len.
+        sec_cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(sections)").fetchall()
+        }
+        if "char_len" not in sec_cols:
+            self.conn.execute("ALTER TABLE sections ADD COLUMN char_len INTEGER NOT NULL DEFAULT 0")
+        self._has_sec_char_len_cached = True
+
+        # Drop legacy SQL triggers; chunks_fts is maintained directly in Python.
+        for trig_name in ("chunks_ai", "chunks_ad", "chunks_au"):
+            self.conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
+
+        # Migrate existing DBs using legacy tokenizer ('-_.:/') or external-content FTS5 to contentless_delete=1.
         fts_row = self.conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
         ).fetchone()
-        if fts_row is not None and "-_.:/" in (fts_row["sql"] or ""):
+        fts_sql = (fts_row["sql"] or "") if fts_row is not None else ""
+        if fts_row is not None and (
+            "-_.:/" in fts_sql or "contentless_delete=1" not in fts_sql.lower()
+        ):
             self.conn.commit()
             self.conn.execute("BEGIN IMMEDIATE")
             try:
@@ -504,8 +504,8 @@ class KnowledgeStore:
                         tags,
                         cves,
                         content,
-                        content='chunks',
-                        content_rowid='id',
+                        content='',
+                        contentless_delete=1,
                         tokenize='porter unicode61 tokenchars ''-_'''
                     )
                     """
@@ -513,13 +513,44 @@ class KnowledgeStore:
                 self.conn.execute(
                     "CREATE VIRTUAL TABLE chunks_fts_vocab USING fts5vocab(chunks_fts, row)"
                 )
-                self.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+                self._rebuild_fts()
                 self.conn.commit()
             except BaseException:
                 if self.conn.in_transaction:
                     self.conn.rollback()
                 raise
         self.conn.commit()
+
+    def _rebuild_fts(self, batch_size: int = 5000) -> int:
+        """Rebuild contentless chunks_fts from chunks, decompressing content in batches."""
+        self.conn.execute("DELETE FROM chunks_fts")
+        cur = self.conn.cursor()
+        cur.row_factory = None
+        last_id = 0
+        total = 0
+        while True:
+            rows = cur.execute(
+                """
+                SELECT id, title, breadcrumb, tags, cves, content
+                FROM chunks
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (last_id, batch_size),
+            ).fetchall()
+            if not rows:
+                break
+            batch = []
+            for cid, title, breadcrumb, tags, cves, raw_content in rows:
+                last_id = int(cid)
+                batch.append((last_id, title, breadcrumb, tags, cves, _decompress_text(raw_content)))
+            self.conn.executemany(
+                "INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content) VALUES (?, ?, ?, ?, ?, ?)",
+                batch,
+            )
+            total += len(batch)
+        return total
 
     def close(self) -> None:
         with self._vec_lock:
@@ -563,6 +594,66 @@ class KnowledgeStore:
         ).fetchone()
         return row is not None and row["content_hash"] == content_hash
 
+    def _delete_docs_cascade(self, doc_ids: list[int]) -> tuple[list[int], int]:
+        """Delete documents, queue embedded vectors, and remove chunks from contentless FTS5."""
+        removed_chunk_ids: list[int] = []
+        removed_vec_count = 0
+        for start in range(0, len(doc_ids), 500):
+            batch = doc_ids[start : start + 500]
+            ph = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                f"SELECT id, embedded FROM chunks WHERE doc_id IN ({ph})",
+                batch,
+            ).fetchall()
+            if rows:
+                cids = [int(r["id"]) for r in rows]
+                removed_chunk_ids.extend(cids)
+                vec_ids = [(int(r["id"]),) for r in rows if int(r["embedded"]) == 1]
+                if vec_ids:
+                    self.conn.executemany(
+                        "INSERT OR IGNORE INTO deleted_vectors(chunk_id) VALUES (?)",
+                        vec_ids,
+                    )
+                    removed_vec_count += len(vec_ids)
+                self.conn.executemany(
+                    "DELETE FROM chunks_fts WHERE rowid = ?",
+                    [(cid,) for cid in cids],
+                )
+            self.conn.execute(f"DELETE FROM documents WHERE id IN ({ph})", batch)
+        return removed_chunk_ids, removed_vec_count
+
+    def delete_document(self, doc_id: int) -> dict:
+        """Delete one document, its contentless FTS5 entries, and queue embedded vector removals."""
+        if self.read_only:
+            raise RuntimeError("delete_document requires a writable KnowledgeStore")
+        exists = self.conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if exists is None:
+            return {"deleted": False, "doc_id": doc_id, "removed_chunks": 0, "removed_vectors": 0}
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
+        self.conn.execute("SAVEPOINT delete_document")
+        try:
+            removed_chunks, removed_vecs = self._delete_docs_cascade([doc_id])
+            self.conn.execute("RELEASE SAVEPOINT delete_document")
+        except Exception:
+            try:
+                self.conn.execute("ROLLBACK TO SAVEPOINT delete_document")
+                self.conn.execute("RELEASE SAVEPOINT delete_document")
+            except sqlite3.Error:
+                pass
+            raise
+        self.conn.commit()
+        with self._vec_lock:
+            self._meta_cache = None
+            self._stats_cache = None
+            self._stats_cache_key = None
+        return {
+            "deleted": True,
+            "doc_id": doc_id,
+            "removed_chunks": len(removed_chunks),
+            "removed_vectors": removed_vecs,
+        }
+
     def prune_missing_source_docs(self, source: str, keep_rel_paths: set[str]) -> int:
         """Delete documents for `source` whose rel_path is absent from `keep_rel_paths`.
 
@@ -580,19 +671,9 @@ class KnowledgeStore:
         stale_ids = [int(r["id"]) for r in rows if r["rel_path"] not in keep_rel_paths]
         if not stale_ids:
             return 0
-        for start in range(0, len(stale_ids), 500):
-            batch = stale_ids[start : start + 500]
-            ph = ",".join("?" for _ in batch)
-            vec_rows = self.conn.execute(
-                f"SELECT id FROM chunks WHERE doc_id IN ({ph}) AND embedded = 1",
-                batch,
-            ).fetchall()
-            if vec_rows:
-                self.conn.executemany(
-                    "INSERT OR IGNORE INTO deleted_vectors(chunk_id) VALUES (?)",
-                    [(int(r["id"]),) for r in vec_rows],
-                )
-            self.conn.execute(f"DELETE FROM documents WHERE id IN ({ph})", batch)
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
+        self._delete_docs_cascade(stale_ids)
         self.conn.commit()
         with self._vec_lock:
             self._meta_cache = None
@@ -607,6 +688,15 @@ class KnowledgeStore:
         self.conn.commit()
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.conn.execute("VACUUM")
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def maintenance(self) -> None:
+        """Run lightweight FTS5 merge, SQLite query-planner optimize, and WAL truncate."""
+        if self.read_only:
+            raise RuntimeError("maintenance requires a writable KnowledgeStore")
+        self.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+        self.conn.execute("PRAGMA optimize")
+        self.conn.commit()
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def upsert_document(
@@ -654,42 +744,45 @@ class KnowledgeStore:
         self.conn.execute("SAVEPOINT upsert_document")
         try:
             if existing is not None:
-                removed_rows = self.conn.execute(
-                    "SELECT id, embedded FROM chunks WHERE doc_id = ?", (existing["id"],)
-                ).fetchall()
-                removed_chunk_ids = [int(r["id"]) for r in removed_rows]
-                removed_vec_ids = [(int(r["id"]),) for r in removed_rows if int(r["embedded"]) == 1]
-                if removed_vec_ids:
-                    self.conn.executemany(
-                        "INSERT OR IGNORE INTO deleted_vectors(chunk_id) VALUES (?)",
-                        removed_vec_ids,
-                    )
-                self.conn.execute("DELETE FROM documents WHERE id = ?", (existing["id"],))
+                removed_chunk_ids, _ = self._delete_docs_cascade([int(existing["id"])])
+
+            joined = "\n\n".join(
+                sec_content for _, _, sec_content, _ in sections_with_chunks if sec_content
+            )
+            if sections_with_chunks and (
+                full_text.strip() == joined.strip() or len(full_text) <= len(joined) + 4
+            ):
+                stored_full_text: str | bytes = ""
+            else:
+                stored_full_text = _compress_text(full_text)
 
             cur = self.conn.execute(
                 """
                 INSERT INTO documents(source, category, rel_path, title, url, tags, cves, content_hash, full_text, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (source, category, rel_path, title, url, tags_str, cves_str, c_hash, full_text, now),
+                (source, category, rel_path, title, url, tags_str, cves_str, c_hash, stored_full_text, now),
             )
             doc_id = int(cur.lastrowid)
 
             single_section = len(sections_with_chunks) == 1
             new_chunk_ids: list[int] = []
+            fts_rows: list[tuple[int, str, str, str, str, str]] = []
             for idx, (heading, breadcrumb, sec_content, chunk_texts) in enumerate(sections_with_chunks):
+                clean_chunks = [ch.strip() for ch in chunk_texts if ch and ch.strip()]
+                if len(clean_chunks) == 1 and sec_content == clean_chunks[0]:
+                    stored_sec_content: str | bytes = ""
+                else:
+                    stored_sec_content = _compress_text(sec_content)
                 sec_cur = self.conn.execute(
                     """
-                    INSERT INTO sections(doc_id, section_idx, heading, breadcrumb, content)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO sections(doc_id, section_idx, heading, breadcrumb, content, char_len)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (doc_id, idx, heading, breadcrumb, sec_content),
+                    (doc_id, idx, heading, breadcrumb, stored_sec_content, len(sec_content)),
                 )
                 section_id = int(sec_cur.lastrowid)
-                for ch in chunk_texts:
-                    ch_clean = ch.strip()
-                    if not ch_clean:
-                        continue
+                for ch_clean in clean_chunks:
                     ch_cves = extract_cves(breadcrumb + "\n" + ch_clean)
                     if ch_cves:
                         ch_cves_str = " ".join(ch_cves)
@@ -712,12 +805,20 @@ class KnowledgeStore:
                             breadcrumb,
                             tags_str,
                             ch_cves_str,
-                            ch_clean,
-                            sha256_text(ch_clean),
+                            _compress_text(ch_clean),
+                            "",
                             embed_flag,
                         ),
                     )
-                    new_chunk_ids.append(int(ch_cur.lastrowid))
+                    cid = int(ch_cur.lastrowid)
+                    new_chunk_ids.append(cid)
+                    fts_rows.append((cid, title, breadcrumb, tags_str, ch_cves_str, ch_clean))
+
+            if fts_rows:
+                self.conn.executemany(
+                    "INSERT INTO chunks_fts(rowid, title, breadcrumb, tags, cves, content) VALUES (?, ?, ?, ?, ?, ?)",
+                    fts_rows,
+                )
 
             if cve_entries:
                 for cve_id, severity, is_kev, summary in cve_entries:
@@ -905,7 +1006,7 @@ class KnowledgeStore:
                     cve_tokens = r["cves"].split()[:8]
                     if cve_tokens:
                         header = f"{header} [{' '.join(cve_tokens)}]"
-                text = f"{header}\n{r['content']}"
+                text = f"{header}\n{_decompress_text(r['content'])}"
                 batch.append((last_id, text))
             yield batch
 
@@ -1483,41 +1584,432 @@ class KnowledgeStore:
                 breadcrumb=r["breadcrumb"],
                 tags=r["tags"],
                 cves=r["cves"],
-                content=r["content"],
+                content=_decompress_text(r["content"]),
             )
             for r in rows
         }
 
+    def _has_sections_char_len(self) -> bool:
+        if getattr(self, "_has_sec_char_len_cached", False):
+            return True
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(sections)").fetchall()
+        }
+        has_col = "char_len" in cols
+        if has_col:
+            self._has_sec_char_len_cached = True
+        return has_col
+
+    def _resolve_section_content(self, section_id: int, raw_content: object) -> str:
+        """Decode sections.content, falling back to the 1st chunk when deduplicated to ''."""
+        txt = _decompress_text(raw_content)
+        if txt:
+            return txt
+        row = self.conn.execute(
+            "SELECT content FROM chunks WHERE section_id = ? ORDER BY id ASC LIMIT 1",
+            (section_id,),
+        ).fetchone()
+        if row is not None and row["content"]:
+            return _decompress_text(row["content"])
+        return ""
+
     def _load_document_text(self, doc_id: int) -> str:
         row = self.conn.execute("SELECT full_text FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if row is not None and row["full_text"]:
-            return str(row["full_text"])
+            ft = _decompress_text(row["full_text"])
+            if ft:
+                return ft
         sec_rows = self.conn.execute(
-            "SELECT content FROM sections WHERE doc_id = ? ORDER BY section_idx ASC",
+            "SELECT id, content FROM sections WHERE doc_id = ? ORDER BY section_idx ASC",
             (doc_id,),
         ).fetchall()
-        return "\n\n".join(str(r["content"]) for r in sec_rows if r["content"])
+        parts: list[str] = []
+        for r in sec_rows:
+            txt = self._resolve_section_content(int(r["id"]), r["content"])
+            if txt:
+                parts.append(txt)
+        return "\n\n".join(parts)
 
     def compact_redundant_full_text(self) -> int:
-        """Clear documents.full_text for documents that already have sections stored."""
+        """Losslessly clear documents.full_text where sections already capture the full text."""
         if self.read_only:
             raise RuntimeError("compact_redundant_full_text requires a writable KnowledgeStore")
-        cur = self.conn.execute(
-            """
-            UPDATE documents
-            SET full_text = ''
-            WHERE full_text != ''
-              AND EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = documents.id)
-            """
-        )
+        cleared = 0
+        last_id = 0
+        while True:
+            docs = self.conn.execute(
+                """
+                SELECT id, full_text
+                FROM documents
+                WHERE id > ?
+                  AND typeof(full_text) = 'text'
+                  AND full_text != ''
+                  AND EXISTS (SELECT 1 FROM sections s WHERE s.doc_id = documents.id)
+                ORDER BY id ASC
+                LIMIT 2000
+                """,
+                (last_id,),
+            ).fetchall()
+            if not docs:
+                break
+            min_id = int(docs[0]["id"])
+            max_id = int(docs[-1]["id"])
+            sec_by_doc: dict[int, list[str]] = {}
+            for sr in self.conn.execute(
+                "SELECT doc_id, id, content FROM sections WHERE doc_id BETWEEN ? AND ? ORDER BY doc_id ASC, section_idx ASC",
+                (min_id, max_id),
+            ).fetchall():
+                txt = self._resolve_section_content(int(sr["id"]), sr["content"])
+                if txt:
+                    sec_by_doc.setdefault(int(sr["doc_id"]), []).append(txt)
+            to_clear: list[tuple[int]] = []
+            for d in docs:
+                did = int(d["id"])
+                last_id = did
+                secs = sec_by_doc.get(did)
+                if not secs:
+                    continue
+                ft = _decompress_text(d["full_text"])
+                joined = "\n\n".join(secs)
+                if ft.strip() == joined.strip() or len(ft) <= len(joined) + 4:
+                    to_clear.append((did,))
+            if to_clear:
+                self.conn.executemany(
+                    "UPDATE documents SET full_text = '' WHERE id = ?", to_clear
+                )
+                self.conn.commit()
+                cleared += len(to_clear)
+        return cleared
+
+    def compact_storage(self, vacuum: bool = True) -> dict:
+        """Losslessly compact storage (dedup, zlib, contentless FTS5, WITHOUT ROWID, VACUUM)."""
+        if self.read_only:
+            raise RuntimeError("compact_storage requires a writable KnowledgeStore")
+
+        summary: dict = {
+            "full_text_cleared": 0,
+            "full_text_compressed": 0,
+            "sections_char_len_filled": 0,
+            "sections_deduped": 0,
+            "sections_compressed": 0,
+            "chunks_compressed": 0,
+            "chunks_hash_cleared": 0,
+            "fts_migrated": False,
+            "fts_rebuilt_rows": 0,
+            "indexes_dropped": 0,
+            "without_rowid_migrated": [],
+            "deleted_vectors_drained": 0,
+            "vacuumed": False,
+        }
+
         self.conn.commit()
-        return int(cur.rowcount or 0)
+        cur = self.conn.cursor()
+        cur.row_factory = None
+
+        # 1. Ensure sections.char_len exists and drop legacy triggers before bulk updates.
+        if not self._has_sections_char_len():
+            self.conn.execute("ALTER TABLE sections ADD COLUMN char_len INTEGER NOT NULL DEFAULT 0")
+            self._has_sec_char_len_cached = True
+        for trig_name in ("chunks_ai", "chunks_ad", "chunks_au"):
+            self.conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
+        self.conn.commit()
+
+        # 2. Clear redundant documents.full_text or zlib-compress unique documents.full_text.
+        last_doc_id = 0
+        while True:
+            doc_rows = cur.execute(
+                """
+                SELECT id, full_text
+                FROM documents
+                WHERE id > ? AND typeof(full_text) = 'text' AND full_text != ''
+                ORDER BY id ASC
+                LIMIT 5000
+                """,
+                (last_doc_id,),
+            ).fetchall()
+            if not doc_rows:
+                break
+            min_did, max_did = int(doc_rows[0][0]), int(doc_rows[-1][0])
+            sec_by_doc: dict[int, list[str]] = {}
+            for doc_id_s, sec_id_s, raw_sc in cur.execute(
+                "SELECT doc_id, id, content FROM sections WHERE doc_id BETWEEN ? AND ? ORDER BY doc_id ASC, section_idx ASC",
+                (min_did, max_did),
+            ).fetchall():
+                txt = self._resolve_section_content(int(sec_id_s), raw_sc)
+                if txt:
+                    sec_by_doc.setdefault(int(doc_id_s), []).append(txt)
+
+            doc_updates: list[tuple[object, int]] = []
+            for did_raw, raw_ft in doc_rows:
+                did = int(did_raw)
+                last_doc_id = did
+                secs = sec_by_doc.get(did)
+                if secs:
+                    joined = "\n\n".join(secs)
+                    if raw_ft.strip() == joined.strip() or len(raw_ft) <= len(joined) + 4:
+                        doc_updates.append(("", did))
+                        summary["full_text_cleared"] += 1
+                        continue
+                comp_ft = _compress_text(raw_ft)
+                if isinstance(comp_ft, bytes):
+                    doc_updates.append((comp_ft, did))
+                    summary["full_text_compressed"] += 1
+            if doc_updates:
+                self.conn.executemany("UPDATE documents SET full_text = ? WHERE id = ?", doc_updates)
+                self.conn.commit()
+
+        # 3. Fill sections.char_len & deduplicate/compress sections.content.
+        last_sec_id = 0
+        while True:
+            sec_rows = cur.execute(
+                """
+                SELECT id, content, char_len
+                FROM sections
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT 5000
+                """,
+                (last_sec_id,),
+            ).fetchall()
+            if not sec_rows:
+                break
+            min_sid, max_sid = int(sec_rows[0][0]), int(sec_rows[-1][0])
+            chunks_by_sec: dict[int, list[object]] = {}
+            for ch_sid, ch_raw in cur.execute(
+                "SELECT section_id, content FROM chunks WHERE section_id BETWEEN ? AND ? ORDER BY section_id ASC, id ASC",
+                (min_sid, max_sid),
+            ).fetchall():
+                chunks_by_sec.setdefault(int(ch_sid), []).append(ch_raw)
+
+            sec_updates: list[tuple[object, int, int]] = []
+            for sid_raw, raw_sc, cur_clen in sec_rows:
+                sid = int(sid_raw)
+                last_sec_id = sid
+                ch_list = chunks_by_sec.get(sid, [])
+                sec_txt = _decompress_text(raw_sc)
+                if not sec_txt and ch_list:
+                    sec_txt = _decompress_text(ch_list[0])
+                true_len = len(sec_txt)
+
+                if len(ch_list) == 1 and sec_txt == _decompress_text(ch_list[0]):
+                    target_sc: str | bytes = ""
+                else:
+                    target_sc = _compress_text(sec_txt)
+
+                content_changed = type(raw_sc) is not type(target_sc) or raw_sc != target_sc
+                len_changed = int(cur_clen or 0) != true_len
+                if content_changed or len_changed:
+                    sec_updates.append((target_sc, true_len, sid))
+                    if len_changed:
+                        summary["sections_char_len_filled"] += 1
+                    if content_changed:
+                        if target_sc == "":
+                            summary["sections_deduped"] += 1
+                        elif isinstance(target_sc, bytes):
+                            summary["sections_compressed"] += 1
+            if sec_updates:
+                self.conn.executemany(
+                    "UPDATE sections SET content = ?, char_len = ? WHERE id = ?",
+                    sec_updates,
+                )
+                self.conn.commit()
+
+        # 4. Compress chunks.content & clear unused chunks.content_hash.
+        last_chunk_id = 0
+        while True:
+            ch_rows = cur.execute(
+                """
+                SELECT id, content, content_hash
+                FROM chunks
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT 5000
+                """,
+                (last_chunk_id,),
+            ).fetchall()
+            if not ch_rows:
+                break
+            ch_updates: list[tuple[object, str, int]] = []
+            for cid_raw, raw_cc, cur_hash in ch_rows:
+                cid = int(cid_raw)
+                last_chunk_id = cid
+                target_cc = _compress_text(raw_cc) if isinstance(raw_cc, str) else raw_cc
+                cc_changed = type(raw_cc) is not type(target_cc) or raw_cc != target_cc
+                hash_changed = bool(cur_hash)
+                if cc_changed or hash_changed:
+                    ch_updates.append((target_cc, "", cid))
+                    if cc_changed and isinstance(target_cc, bytes):
+                        summary["chunks_compressed"] += 1
+                    if hash_changed:
+                        summary["chunks_hash_cleared"] += 1
+            if ch_updates:
+                self.conn.executemany(
+                    "UPDATE chunks SET content = ?, content_hash = ? WHERE id = ?",
+                    ch_updates,
+                )
+                self.conn.commit()
+
+        # 5. Migrate chunks_fts to content='', contentless_delete=1 if needed and rebuild in Python.
+        fts_row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
+        ).fetchone()
+        fts_sql = (fts_row["sql"] or "") if fts_row is not None else ""
+        if fts_row is None or "-_.:/" in fts_sql or "contentless_delete=1" not in fts_sql.lower():
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute("DROP TABLE IF EXISTS chunks_fts_vocab")
+                self.conn.execute("DROP TABLE IF EXISTS chunks_fts")
+                self.conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                        title,
+                        breadcrumb,
+                        tags,
+                        cves,
+                        content,
+                        content='',
+                        contentless_delete=1,
+                        tokenize='porter unicode61 tokenchars ''-_'''
+                    )
+                    """
+                )
+                self.conn.execute(
+                    "CREATE VIRTUAL TABLE chunks_fts_vocab USING fts5vocab(chunks_fts, row)"
+                )
+                rebuilt = self._rebuild_fts()
+                self.conn.commit()
+                summary["fts_migrated"] = True
+                summary["fts_rebuilt_rows"] = rebuilt
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+
+        # 6. Drop redundant indexes & migrate cve_index / cve_epss to WITHOUT ROWID.
+        for idx_name in ("idx_cve_lookup", "idx_documents_source", "idx_cve_epss_score"):
+            exists_idx = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+                (idx_name,),
+            ).fetchone()
+            if exists_idx is not None:
+                self.conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+                summary["indexes_dropped"] += 1
+
+        cve_idx_row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cve_index'"
+        ).fetchone()
+        if cve_idx_row is not None and "WITHOUT ROWID" not in (cve_idx_row["sql"] or "").upper():
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute("DROP INDEX IF EXISTS idx_cve_doc")
+                self.conn.execute(
+                    """
+                    CREATE TABLE cve_index_new (
+                        cve_id TEXT NOT NULL,
+                        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                        source TEXT NOT NULL,
+                        severity TEXT NOT NULL DEFAULT '',
+                        is_kev INTEGER NOT NULL DEFAULT 0,
+                        summary TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (cve_id, doc_id)
+                    ) WITHOUT ROWID
+                    """
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO cve_index_new(cve_id, doc_id, source, severity, is_kev, summary)
+                    SELECT cve_id, doc_id, source, severity, is_kev, summary FROM cve_index
+                    """
+                )
+                self.conn.execute("DROP TABLE cve_index")
+                self.conn.execute("ALTER TABLE cve_index_new RENAME TO cve_index")
+                self.conn.execute("CREATE INDEX idx_cve_doc ON cve_index(doc_id)")
+                self.conn.commit()
+                summary["without_rowid_migrated"].append("cve_index")
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+
+        epss_row = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cve_epss'"
+        ).fetchone()
+        if epss_row is not None and "WITHOUT ROWID" not in (epss_row["sql"] or "").upper():
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """
+                    CREATE TABLE cve_epss_new (
+                        cve_id TEXT PRIMARY KEY,
+                        epss REAL NOT NULL,
+                        percentile REAL NOT NULL,
+                        model_version TEXT NOT NULL DEFAULT '',
+                        epss_date TEXT NOT NULL DEFAULT ''
+                    ) WITHOUT ROWID
+                    """
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO cve_epss_new(cve_id, epss, percentile, model_version, epss_date)
+                    SELECT cve_id, epss, percentile, model_version, epss_date FROM cve_epss
+                    """
+                )
+                self.conn.execute("DROP TABLE cve_epss")
+                self.conn.execute("ALTER TABLE cve_epss_new RENAME TO cve_epss")
+                self.conn.commit()
+                summary["without_rowid_migrated"].append("cve_epss")
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+
+        # 7. Drain deleted_vectors if any and vector index exists.
+        deleted_ids = self.get_deleted_vector_ids()
+        if deleted_ids and self.vec_path.exists() and self.vec_path.stat().st_size > 0:
+            vec_index = self.open_writable_vector_index()
+            present_deleted = [cid for cid in deleted_ids if cid in vec_index]
+            if present_deleted:
+                vec_index.remove(np.asarray(present_deleted, dtype=np.uint64))
+                self.save_vector_index_atomic(vec_index)
+            self.clear_deleted_vector_ids(deleted_ids)
+            summary["deleted_vectors_drained"] = len(deleted_ids)
+
+        # 8. FTS5 optimize, PRAGMA optimize, WAL truncate, and optional page_size=16384 + VACUUM.
+        cur.close()
+        self.maintenance()
+        if vacuum:
+            cur_page = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+            if cur_page != 16384:
+                self.conn.execute("PRAGMA journal_mode = DELETE").fetchall()
+                self.conn.execute("PRAGMA page_size = 16384")
+                self.conn.execute("VACUUM")
+                self.conn.execute("PRAGMA journal_mode = WAL").fetchall()
+                # Reopen write connection so SQLite pager/mmap resets cleanly to the new 16KB page size.
+                with self._conn_lock:
+                    old_conn = self._write_conn
+                    self._write_conn = None
+                if old_conn is not None:
+                    old_conn.close()
+                self._write_conn = self._open_connection(read_only=False)
+            else:
+                self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            summary["vacuumed"] = True
+
+        with self._vec_lock:
+            self._meta_cache = None
+            self._stats_cache = None
+            self._stats_cache_key = None
+        self._vocab_missing_sig = None
+        self._has_vocab = None
+        return summary
 
     def read_section(
         self,
         doc_id: int,
         section_id: Optional[int] = None,
-        max_chars: int = 5500,
+        max_chars: int = 4000,
         offset: int = 0,
     ) -> Optional[dict]:
         doc = self.conn.execute(
@@ -1527,7 +2019,7 @@ class KnowledgeStore:
         if doc is None:
             return None
 
-        limit = max(500, min(int(max_chars or 5500), 6800))
+        limit = max(500, min(int(max_chars or 4000), 6800))
         start = max(0, int(offset or 0))
         total_sections = int(
             self.conn.execute("SELECT COUNT(*) FROM sections WHERE doc_id = ?", (doc_id,)).fetchone()[0]
@@ -1543,8 +2035,13 @@ class KnowledgeStore:
             return chunk, total, (end if trunc else None), trunc, False
 
         def _load_outline(max_items: int) -> list[dict]:
+            chars_expr = (
+                "CASE WHEN char_len > 0 THEN char_len ELSE length(content) END AS chars"
+                if self._has_sections_char_len()
+                else "length(content) AS chars"
+            )
             rows = self.conn.execute(
-                "SELECT id, section_idx, heading, breadcrumb, length(content) AS chars FROM sections WHERE doc_id = ? ORDER BY section_idx ASC LIMIT ?",
+                f"SELECT id, section_idx, heading, breadcrumb, {chars_expr} FROM sections WHERE doc_id = ? ORDER BY section_idx ASC LIMIT ?",
                 (doc_id, max_items),
             ).fetchall()
             return [
@@ -1603,7 +2100,8 @@ class KnowledgeStore:
                         prev_sec = info
                     elif nidx > cur_idx:
                         next_sec = info
-            chunk, total, next_off, truncated, eof = _slice(sec["content"], start, limit)
+            sec_text = self._resolve_section_content(int(sec["id"]), sec["content"])
+            chunk, total, next_off, truncated, eof = _slice(sec_text, start, limit)
             return {
                 "doc_id": int(doc["id"]),
                 "section_id": int(sec["id"]),
@@ -1804,31 +2302,38 @@ class KnowledgeStore:
 
     def _hydrate_index_rows(self, rows: list[sqlite3.Row], needle: str, seen_docs: set[int]) -> list[dict]:
         doc_ids = [int(r["doc_id"]) for r in rows if int(r["doc_id"]) not in seen_docs]
-        first_sections: dict[int, sqlite3.Row] = {}
+        first_sections: dict[int, tuple[sqlite3.Row, str]] = {}
         if doc_ids:
             placeholders = ",".join("?" for _ in doc_ids)
+            fallback_rows: dict[int, sqlite3.Row] = {}
             for s in self.conn.execute(
                 f"""
                 SELECT doc_id, id, section_idx, breadcrumb, content
                 FROM sections
                 WHERE doc_id IN ({placeholders})
-                  AND (instr(upper(content), ?) > 0 OR instr(upper(breadcrumb), ?) > 0)
                 ORDER BY doc_id ASC, section_idx ASC
                 """,
-                [*doc_ids, needle, needle],
+                doc_ids,
             ).fetchall():
                 did = int(s["doc_id"])
-                if did not in first_sections:
-                    first_sections[did] = s
+                if did in first_sections:
+                    continue
+                if int(s["section_idx"]) == 0 and did not in fallback_rows:
+                    fallback_rows[did] = s
+                bc_up = str(s["breadcrumb"] or "").upper()
+                if needle in bc_up:
+                    txt = self._resolve_section_content(int(s["id"]), s["content"])
+                    first_sections[did] = (s, txt)
+                    continue
+                txt = self._resolve_section_content(int(s["id"]), s["content"])
+                if needle in txt.upper():
+                    first_sections[did] = (s, txt)
 
-            missing_ids = [did for did in doc_ids if did not in first_sections]
-            if missing_ids:
-                m_placeholders = ",".join("?" for _ in missing_ids)
-                for s in self.conn.execute(
-                    f"SELECT doc_id, id, section_idx, breadcrumb, content FROM sections WHERE doc_id IN ({m_placeholders}) AND section_idx = 0",
-                    missing_ids,
-                ).fetchall():
-                    first_sections[int(s["doc_id"])] = s
+            for did in doc_ids:
+                if did not in first_sections and did in fallback_rows:
+                    s = fallback_rows[did]
+                    txt = self._resolve_section_content(int(s["id"]), s["content"])
+                    first_sections[did] = (s, txt)
 
         out: list[dict] = []
         for r in rows:
@@ -1836,7 +2341,9 @@ class KnowledgeStore:
             if did in seen_docs:
                 continue
             seen_docs.add(did)
-            sec = first_sections.get(did)
+            sec_pair = first_sections.get(did)
+            sec = sec_pair[0] if sec_pair else None
+            sec_txt = sec_pair[1] if sec_pair else ""
             out.append(
                 {
                     "doc_id": did,
@@ -1848,7 +2355,7 @@ class KnowledgeStore:
                     "is_kev": bool(r["is_kev"]),
                     "summary": r["summary"],
                     "url": r["url"],
-                    "excerpt": (sec["content"][:650] if sec else ""),
+                    "excerpt": sec_txt[:650],
                 }
             )
         return out
@@ -2080,7 +2587,7 @@ class KnowledgeStore:
             for d in docs:
                 doc_id = int(d["id"])
                 last_id = doc_id
-                doc_text = d["full_text"] or self._load_document_text(doc_id)
+                doc_text = _decompress_text(d["full_text"]) or self._load_document_text(doc_id)
                 parsed_rows = parse_ghsa_affected_markdown(
                     doc_text, d["title"], d["cves"]
                 )

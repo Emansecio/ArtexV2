@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -134,7 +135,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
-		go s.reconcileConcurrency()
+		s.goBG(s.reconcileConcurrency)
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
@@ -216,6 +217,10 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		}
 		if node.State == "running" {
 			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
+				return out, err
+			}
+		} else if node.State == "open" && s.engine != nil && s.engine.hasRunningWork(iid) {
+			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil && !errors.Is(err, errWorkControlConflict) {
 				return out, err
 			}
 		}

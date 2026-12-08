@@ -145,7 +145,11 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 			budget := p.cfg.ThinkingBudget
 			if budget <= 0 {
 				budget = defaultAnthropicThinkingBudget
-			} else if budget < minAnthropicThinkingBudget {
+			}
+			if req.ReasoningEffort == "low" && budget > minAnthropicThinkingBudget {
+				budget = minAnthropicThinkingBudget
+			}
+			if budget < minAnthropicThinkingBudget {
 				budget = minAnthropicThinkingBudget
 			}
 			// Anthropic requires 1024 <= budget_tokens < max_tokens.
@@ -455,6 +459,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			}
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
 			r.Header.Set("accept", "text/event-stream")
+			r.Header.Set("accept-encoding", "identity")
 		}
 		body, err := p.buildBody(req, true)
 		if err != nil {
@@ -480,7 +485,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 		sawStop := false
 		sawDelta := false
 		for {
-			_, data, serr := scan.next()
+			_, data, serr := scan.nextBytes()
 			if serr == io.EOF {
 				if (!sawStop && !sawDelta) || (!sawStop && len(activeTools) > 0) {
 					yield(StreamEvent{}, fmt.Errorf("anthropic: stream ended unexpectedly before message_stop: %w", io.ErrUnexpectedEOF))
@@ -491,10 +496,10 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 				yield(StreamEvent{}, serr)
 				return
 			}
-			if data == "" {
+			if len(data) == 0 {
 				continue
 			}
-			ev, ok, perr := parseAnthropicFrame(data)
+			ev, ok, perr := parseAnthropicFrameBytes(data)
 			if perr != nil {
 				yield(StreamEvent{}, perr)
 				return
@@ -626,6 +631,10 @@ func parseAnthropicResponse(raw []byte) (Message, string, Usage, error) {
 }
 
 func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
+	return parseAnthropicFrameBytes([]byte(data))
+}
+
+func parseAnthropicFrameBytes(data []byte) (StreamEvent, bool, error) {
 	var f struct {
 		Type         string `json:"type"`
 		Index        int    `json:"index"`
@@ -653,7 +662,7 @@ func parseAnthropicFrame(data string) (StreamEvent, bool, error) {
 			Message string        `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(data), &f); err != nil {
+	if err := json.Unmarshal(data, &f); err != nil {
 		return StreamEvent{}, false, nil // tolerate non-JSON keepalives
 	}
 	switch f.Type {

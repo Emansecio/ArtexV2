@@ -182,11 +182,10 @@ func OnResponse(req *Request, resp *Response) error {
 		}
 	})
 
-	t.Run("response_phase_req_headers_index_only_mutates_vm_copy", func(t *testing.T) {
+	t.Run("response_phase_req_headers_index_rejected", func(t *testing.T) {
 		src := `package hook
 func OnResponse(req *Request, resp *Response) error {
 	req.Headers["X-Vm-Only"] = []any{"1"}
-	resp.SetHeader("X-Seen", req.GetHeader("X-Vm-Only"))
 	return nil
 }`
 		prog, err := Compile("response", src)
@@ -195,11 +194,12 @@ func OnResponse(req *Request, resp *Response) error {
 		}
 		vmReq := &Request{Headers: map[string][]string{"X-Orig": {"keep"}}}
 		resp := &Response{Status: 200, Headers: map[string][]string{}}
-		if err := prog.RunResponse(context.Background(), vmReq, resp, RunOptions{}); err != nil {
-			t.Fatalf("RunResponse: %v", err)
+		err = prog.RunResponse(context.Background(), vmReq, resp, RunOptions{})
+		if !errors.Is(err, ErrForbiddenMutation) {
+			t.Fatalf("err = %v, want ErrForbiddenMutation", err)
 		}
-		if len(resp.Headers["X-Seen"]) != 1 || resp.Headers["X-Seen"][0] != "1" {
-			t.Fatalf("expected VM-local mutation visible inside hook, got %v", resp.Headers)
+		if _, exists := vmReq.Headers["X-Vm-Only"]; exists {
+			t.Fatalf("read-only req.Headers was mutated: %v", vmReq.Headers)
 		}
 	})
 }

@@ -6,10 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -18,9 +18,6 @@ const (
 	archiveVersionV2 = 2
 )
 
-// ArchiveSnapshot is the portable traffic subset embedded in one task archive.
-// Large content-addressed bodies are copied alongside this manifest rather than
-// base64-encoded, preserving deduplication and allowing the tar writer to stream.
 type ArchiveSnapshot struct {
 	Version   int               `json:"version"`
 	Exchanges []ArchiveExchange `json:"exchanges"`
@@ -48,9 +45,6 @@ type ArchiveExchange struct {
 	RewriteRuleIDs []int64 `json:"rewrite_rule_ids,omitempty"`
 }
 
-// ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
@@ -62,23 +56,18 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	unique := uniqueArchiveHosts(hosts)
-	placeholders := make([]string, len(unique))
-	args := make([]any, len(unique))
+	placeholders, args := make([]string, len(unique)), make([]any, len(unique))
 	for i, host := range unique {
-		placeholders[i] = "?"
-		args[i] = host
+		placeholders[i], args[i] = "?", host
 	}
+	inClause := strings.Join(placeholders, ",")
 	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,
        b.id,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob
-FROM exchanges e
-LEFT JOIN exchange_bodies b ON b.id = e.id
-WHERE e.host IN (`+strings.Join(placeholders, ",")+`)
-ORDER BY e.ts,e.id`, args...)
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id = e.id WHERE e.host IN (`+inClause+`) ORDER BY e.ts,e.id`, args...)
 	if err != nil {
 		return 0, err
 	}
-	snapshot := ArchiveSnapshot{Version: archiveVersionV2}
-	blobs := map[string]struct{}{}
+	snapshot, blobs := ArchiveSnapshot{Version: archiveVersionV2}, map[string]struct{}{}
 	type legacyEntry struct {
 		index int
 		path  string
@@ -99,12 +88,9 @@ ORDER BY e.ts,e.id`, args...)
 				_ = rows.Close()
 				return 0, sql.ErrNoRows
 			}
-			legacy = append(legacy, legacyEntry{index: len(snapshot.Exchanges), path: legacyPath})
+			legacy = append(legacy, legacyEntry{len(snapshot.Exchanges), legacyPath})
 		} else {
-			item.ReqHead = reqHead.String
-			item.RespHead = respHead.String
-			item.ReqBlob = reqBlob.String
-			item.RespBlob = respBlob.String
+			item.ReqHead, item.RespHead, item.ReqBlob, item.RespBlob = reqHead.String, respHead.String, reqBlob.String, respBlob.String
 		}
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
@@ -120,29 +106,23 @@ ORDER BY e.ts,e.id`, args...)
 	_ = rows.Close()
 
 	for _, le := range legacy {
-		req, readErr := os.ReadFile(filepath.Join(t.dir, le.path, "request.http"))
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return 0, readErr
+		req, err := os.ReadFile(filepath.Join(t.dir, le.path, "request.http"))
+		if err != nil && !os.IsNotExist(err) {
+			return 0, err
 		}
-		resp, readErr := os.ReadFile(filepath.Join(t.dir, le.path, "response.http"))
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return 0, readErr
+		resp, err := os.ReadFile(filepath.Join(t.dir, le.path, "response.http"))
+		if err != nil && !os.IsNotExist(err) {
+			return 0, err
 		}
-		snapshot.Exchanges[le.index].ReqHead = string(req)
-		snapshot.Exchanges[le.index].RespHead = string(resp)
+		snapshot.Exchanges[le.index].ReqHead, snapshot.Exchanges[le.index].RespHead = string(req), string(resp)
 	}
 
 	if len(snapshot.Exchanges) > 0 {
-		rwRows, err := t.db.Query(`SELECT DISTINCT r.exchange_id, r.rule_id
-FROM exchange_rewrites r
-JOIN exchanges e ON e.id = r.exchange_id
-WHERE e.host IN (`+strings.Join(placeholders, ",")+`) AND r.outcome='applied'
-ORDER BY r.exchange_id, r.rule_id`, args...)
+		rwRows, err := t.db.Query(`SELECT DISTINCT r.exchange_id, r.rule_id FROM exchange_rewrites r JOIN exchanges e ON e.id = r.exchange_id WHERE e.host IN (`+inClause+`) AND r.outcome='applied' ORDER BY r.exchange_id, r.rule_id`, args...)
 		if err != nil {
 			return 0, err
 		}
-		rewrittenMap := make(map[string]bool)
-		ruleIDsMap := make(map[string][]int64)
+		rewrittenMap, ruleIDsMap := make(map[string]bool), make(map[string][]int64)
 		for rwRows.Next() {
 			var exID string
 			var rid sql.NullInt64
@@ -161,19 +141,13 @@ ORDER BY r.exchange_id, r.rule_id`, args...)
 		}
 		_ = rwRows.Close()
 		for i := range snapshot.Exchanges {
-			id := snapshot.Exchanges[i].ID
-			if rewrittenMap[id] {
-				snapshot.Exchanges[i].Rewritten = true
-				snapshot.Exchanges[i].RewriteRuleIDs = ruleIDsMap[id]
+			if id := snapshot.Exchanges[i].ID; rewrittenMap[id] {
+				snapshot.Exchanges[i].Rewritten, snapshot.Exchanges[i].RewriteRuleIDs = true, ruleIDsMap[id]
 			}
 		}
 	}
 	if len(blobs) > 0 {
-		snapshot.Blobs = make([]string, 0, len(blobs))
-		for hash := range blobs {
-			snapshot.Blobs = append(snapshot.Blobs, hash)
-		}
-		sort.Strings(snapshot.Blobs)
+		snapshot.Blobs = slices.Sorted(maps.Keys(blobs))
 		for _, hash := range snapshot.Blobs {
 			source, err := t.blobPath(hash)
 			if err != nil {
@@ -198,13 +172,6 @@ ORDER BY r.exchange_id, r.rule_id`, args...)
 	return int64(len(snapshot.Exchanges)), nil
 }
 
-// ImportArchive imports only missing exchange IDs. Current hot rows always win,
-// and repeated restore attempts are safe after a partial external failure.
-// Version 1 archives carry no rewrite provenance (imported as unrewritten).
-// Version 2 archives carry per-exchange rewritten + rewrite_rule_ids and
-// reconstruct minimal applied rows in exchange_rewrites (phase='archived',
-// outcome='applied', rule_snapshot=NULL) so RewriteInfo and the rewritten list
-// filter return the same provenance without inventing a rule snapshot.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -233,19 +200,11 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != hash {
+		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != hash {
 			return 0, fmt.Errorf("traffic blob checksum mismatch: %s", hash)
 		}
-		blobDir := filepath.Join(t.dir, "_blobs", "sha256", hash[:2])
-		destination := filepath.Join(blobDir, hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(blobDir, 0o755); err != nil {
-				return 0, err
-			}
-			if err := writeBlobAtomic(blobDir, destination, hash, data); err != nil {
-				return 0, err
-			}
+		if _, err := t.writeContentBlob(data); err != nil {
+			return 0, err
 		}
 	}
 	tx, err := t.db.Begin()
@@ -256,45 +215,36 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	var imported int64
 	for _, item := range snapshot.Exchanges {
 		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate, item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
 		if err != nil {
 			return imported, err
 		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
+		if n, _ := res.RowsAffected(); n == 0 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
-			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {
+		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob) VALUES(?,?,?,?,?,?,?)`,
+			item.ID, item.ReqHead, item.ReqBody, nullIfZero(item.ReqBlob), item.RespHead, item.RespBody, nullIfZero(item.RespBlob)); err != nil {
 			return imported, err
 		}
-		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
-			if hash != "" {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.ID); err != nil {
-					return imported, err
-				}
-			}
+		if err := insertBlobRefs(tx, item.ID, item.ReqBlob, item.RespBlob); err != nil {
+			return imported, err
 		}
 		if snapshot.Version >= archiveVersionV2 && item.Rewritten {
 			if err := insertArchivedRewriteProvenance(tx, item.ID, item.RewriteRuleIDs); err != nil {
 				return imported, err
 			}
+			t.hasAppliedRewrites.Store(true)
 		}
 		if t.fts {
 			var rowID int64
 			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
 				return imported, err
 			}
-			reqCT := headerValueFromHead(item.ReqHead, "Content-Type")
-			respCT := item.ContentType
+			reqCT, respCT := headerValueFromHead(item.ReqHead, "Content-Type"), item.ContentType
 			if respCT == "" {
 				respCT = headerValueFromHead(item.RespHead, "Content-Type")
 			}
-			reqIdx := t.indexBodyForImport(item.ReqBody, item.ReqBlob, reqCT)
-			respIdx := t.indexBodyForImport(item.RespBody, item.RespBlob, respCT)
-			content := strings.Join([]string{item.URL, item.ReqHead, reqIdx, item.RespHead, respIdx}, "\n")
+			content := strings.Join([]string{item.URL, item.ReqHead, t.indexBodyForImport(item.ReqBody, item.ReqBlob, reqCT), item.RespHead, t.indexBodyForImport(item.RespBody, item.RespBlob, respCT)}, "\n")
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
 				return imported, err
 			}
@@ -306,6 +256,7 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 	}
 	if imported > 0 {
 		t.exchangeCount.Add(imported)
+		t.indexGen.Add(1)
 	}
 	return imported, nil
 }
@@ -332,27 +283,21 @@ func headerValueFromHead(head, name string) string {
 		return ""
 	}
 	for _, line := range strings.Split(rest, "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if ok && strings.EqualFold(strings.TrimSpace(k), name) {
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), name) {
 			return strings.TrimSpace(v)
 		}
 	}
 	return ""
 }
 
-// insertArchivedRewriteProvenance writes minimal applied rows so RewriteInfo
-// and the traffic list's rewritten flag/filter return the exact archived
-// provenance without fabricating a rule snapshot or request/response phase.
 func insertArchivedRewriteProvenance(tx *sql.Tx, exchangeID string, ruleIDs []int64) error {
 	ids := normalizeArchiveRuleIDs(ruleIDs)
 	if len(ids) == 0 {
-		_, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)
-VALUES(?,0,'archived',NULL,'applied','archived')`, exchangeID)
+		_, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason) VALUES(?,0,'archived',NULL,'applied','archived')`, exchangeID)
 		return err
 	}
 	for seq, rid := range ids {
-		if _, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)
-VALUES(?,?,'archived',?,'applied','archived')`, exchangeID, seq, rid); err != nil {
+		if _, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason) VALUES(?,?,'archived',?,'applied','archived')`, exchangeID, seq, rid); err != nil {
 			return err
 		}
 	}
@@ -360,36 +305,25 @@ VALUES(?,?,'archived',?,'applied','archived')`, exchangeID, seq, rid); err != ni
 }
 
 func normalizeArchiveRuleIDs(ids []int64) []int64 {
-	if len(ids) == 0 {
-		return nil
-	}
-	out := make([]int64, 0, len(ids))
+	var out []int64
 	for _, id := range ids {
 		if id > 0 {
 			out = append(out, id)
 		}
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
 }
 
 func uniqueArchiveHosts(hosts []string) []string {
-	seen := make(map[string]struct{}, len(hosts))
-	out := make([]string, 0, len(hosts))
+	seen, out := make(map[string]struct{}, len(hosts)), make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		host = strings.ToLower(strings.TrimSpace(host))
-		if host == "" {
-			continue
+		if _, exists := seen[host]; host != "" && !exists {
+			seen[host] = struct{}{}
+			out = append(out, host)
 		}
-		if _, exists := seen[host]; exists {
-			continue
-		}
-		seen[host] = struct{}{}
-		out = append(out, host)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

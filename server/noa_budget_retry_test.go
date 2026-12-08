@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -96,6 +97,60 @@ func TestMainAgentRetrySkipsSafeguardRefusalAndToolboxNoteScoped(t *testing.T) {
 	}
 }
 
+var (
+	scratchPGMu       sync.Mutex
+	scratchPGAdminDSN string
+	scratchPGTmplName string
+)
+
+func terminatePGDBBackends(conn *sql.DB, dbName string) {
+	_, _ = conn.Exec(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, dbName)
+}
+
+func cleanupScratchTemplateDB() {
+	scratchPGMu.Lock()
+	adminDSN := scratchPGAdminDSN
+	tmplName := scratchPGTmplName
+	scratchPGAdminDSN = ""
+	scratchPGTmplName = ""
+	scratchPGMu.Unlock()
+	if adminDSN == "" || tmplName == "" {
+		return
+	}
+	conn, err := sql.Open("pgx", adminDSN)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	terminatePGDBBackends(conn, tmplName)
+	_, _ = conn.Exec(`DROP DATABASE IF EXISTS "` + tmplName + `" WITH (FORCE)`)
+}
+
+func ensureScratchTemplateDBLocked(t *testing.T, adminConn *sql.DB, u url.URL, baseDB string) string {
+	t.Helper()
+	tmplName := baseDB + "_srv_tmpl"
+	if scratchPGTmplName == tmplName {
+		return tmplName
+	}
+	admin := u
+	admin.Path = "/postgres"
+	terminatePGDBBackends(adminConn, tmplName)
+	if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + tmplName + `" WITH (FORCE)`); err != nil {
+		t.Fatalf("drop template %s: %v", tmplName, err)
+	}
+	tmplURL := u
+	tmplURL.Path = "/" + tmplName
+	tmplPG, err := db.Open(tmplURL.String())
+	if err != nil {
+		t.Fatalf("db.Open(%s): %v", tmplName, err)
+	}
+	_ = tmplPG.Close()
+	terminatePGDBBackends(adminConn, tmplName)
+	scratchPGAdminDSN = admin.String()
+	scratchPGTmplName = tmplName
+	return tmplName
+}
+
 func openScratchPGForServerTest(t *testing.T, suffix string) *db.DB {
 	t.Helper()
 	dsn, _, err := db.DSN()
@@ -106,7 +161,8 @@ func openScratchPGForServerTest(t *testing.T, suffix string) *db.DB {
 	if err != nil || strings.Trim(u.Path, "/") == "" {
 		t.Skip("DSN has no database name")
 	}
-	name := strings.TrimPrefix(u.Path, "/") + "_srv_" + suffix
+	baseDB := strings.TrimPrefix(u.Path, "/")
+	name := baseDB + "_srv_" + suffix
 	admin := *u
 	admin.Path = "/postgres"
 	conn, err := sql.Open("pgx", admin.String())
@@ -118,7 +174,17 @@ func openScratchPGForServerTest(t *testing.T, suffix string) *db.DB {
 		db.SkipPGUnavailable(t, err)
 	}
 	drop := func() { _, _ = conn.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`) }
+
+	scratchPGMu.Lock()
+	tmplName := ensureScratchTemplateDBLocked(t, conn, *u, baseDB)
 	drop()
+	if _, err := conn.Exec(`CREATE DATABASE "` + name + `" WITH TEMPLATE "` + tmplName + `"`); err != nil {
+		scratchPGMu.Unlock()
+		conn.Close()
+		t.Fatalf("create scratch db %s from template %s: %v", name, tmplName, err)
+	}
+	scratchPGMu.Unlock()
+
 	t.Cleanup(func() {
 		drop()
 		conn.Close()

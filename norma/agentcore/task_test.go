@@ -2,6 +2,7 @@ package agentcore
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"os"
 	"path/filepath"
@@ -20,9 +21,14 @@ import (
 // the start of the next prompt, and Close removes the session's task directory.
 func TestBackgroundTaskEndToEnd(t *testing.T) {
 	dir := t.TempDir()
+	gate := filepath.Join(dir, "release")
+	cmdJSON, _ := json.Marshal(map[string]any{
+		"command":           "while [ ! -f '" + gate + "' ]; do sleep 0.02; done; echo e2e-out",
+		"run_in_background": true,
+	})
 
 	turns := [][]llm.StreamEvent{
-		toolTurn("b1", "Bash", `{"command":"sleep 1; echo e2e-out","run_in_background":true}`),
+		toolTurn("b1", "Bash", string(cmdJSON)),
 		textTurn("launched"), // completes prompt #1 while the task is still running
 		textTurn("ack"),      // prompt #2; the notification is drained before this turn
 	}
@@ -71,8 +77,17 @@ func TestBackgroundTaskEndToEnd(t *testing.T) {
 		t.Fatalf("task dir should exist: %v", err)
 	}
 
-	// Wait for the command to finish so its notification is queued.
-	time.Sleep(1500 * time.Millisecond)
+	// Release the background command and wait deterministically for its notification to queue.
+	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write gate: %v", err)
+	}
+	tasks := sess.tasks.List()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 background task, got %d", len(tasks))
+	}
+	if _, ok := sess.tasks.Wait(context.Background(), tasks[0].ID, 2*time.Second); !ok {
+		t.Fatal("background task did not finish within 2s")
+	}
 
 	// Prompt #2: the completion notification is injected before the new turn.
 	for range mustEvents(t, sess, "anything new?") {

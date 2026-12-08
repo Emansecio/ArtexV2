@@ -338,22 +338,36 @@ const declaredScopeFilter = `(ts.source <> 'auto' OR EXISTS (
     )
   ))`
 
-// task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
+// task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID, $2=expID.
+// Materializes eligible_scope once and UNIONs narrow indexed joins per scope kind
+// instead of a 5-way disjunctive OR-join (which forced a nested-loop cross product).
 const covTargetCTE = `
+eligible_scope AS MATERIALIZED (
+  SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
+  FROM task_scope ts
+  WHERE ts.task_id = $1 AND ` + declaredScopeFilter + `
+),
+target_ids AS (
+  SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'company' AND a.company_id IS NOT NULL AND a.company_id = s.company_id
+  UNION
+  SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'root_domain' AND a.root_domain IS NOT NULL AND a.root_domain = s.domain
+  UNION
+  SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'subdomain' AND a.domain IS NOT NULL AND a.domain = s.domain
+  UNION
+  SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind IN ('ip','cidr') AND a.ip IS NOT NULL AND s.net >>= try_inet(a.ip)
+  UNION
+  SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'icp'
+    AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
+    AND (
+      lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = s.value
+      OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = s.value
+    )
+),
 target AS (
-  SELECT DISTINCT a.id, a.type,
+  SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM assets a
-  JOIN task_scope ts ON ts.task_id = $1 AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  ) AND ` + declaredScopeFilter + `
+  FROM target_ids tid
+  JOIN assets a ON a.id = tid.id
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
@@ -435,8 +449,24 @@ type CoverageGraphData struct {
 	Edges []CoverageGraphEdge `json:"edges"`
 }
 
-func assetKey(id int64) string   { return "a:" + strconv.FormatInt(id, 10) }
-func companyKey(id int64) string { return "c:" + strconv.FormatInt(id, 10) }
+func assetKey(id int64) string {
+	var buf [24]byte
+	buf[0] = 'a'
+	buf[1] = ':'
+	return string(strconv.AppendInt(buf[:2], id, 10))
+}
+
+func companyKey(id int64) string {
+	var buf [24]byte
+	buf[0] = 'c'
+	buf[1] = ':'
+	return string(strconv.AppendInt(buf[:2], id, 10))
+}
+
+type coverageHostPortKey struct {
+	host string
+	port int
+}
 
 // hostPortOf returns the (host, port) a service / endpoint node hangs off — the
 // domain if set, otherwise the URL host, otherwise the IP.
@@ -464,166 +494,157 @@ func (s *AssetStore) BuildCoverageGraph(taskID, _ int64) (*CoverageGraphData, er
 	if taskID <= 0 {
 		return g, nil
 	}
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
-SELECT a.id, a.type, COALESCE(a.company_id,0),
-       COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''),
-       COALESCE(a.url,''), COALESCE(a.port,0), COALESCE(a.service_type,''),
-       COALESCE(a.app_name,''), COALESCE(a.page_title,''), COALESCE(a.status_code,0),
-       (a.id IN (SELECT asset_id FROM tested)) AS tested
-FROM assets a JOIN target t ON t.id = a.id
-ORDER BY a.id`, taskID)
+	rows, err := s.db.Query(`WITH `+contextCoverageIDsCTE+`,
+in_scope_assets AS MATERIALIZED (
+  SELECT a.id, a.type, COALESCE(a.company_id,0) AS company_id,
+         COALESCE(a.domain,'') AS domain, COALESCE(a.root_domain,'') AS root_domain,
+         COALESCE(a.ip,'') AS ip, COALESCE(a.url,'') AS url,
+         COALESCE(a.port,0) AS port, COALESCE(a.service_type,'') AS service_type,
+         COALESCE(a.app_name,'') AS app_name, COALESCE(a.page_title,'') AS page_title,
+         COALESCE(a.status_code,0) AS status_code,
+         (te.asset_id IS NOT NULL) AS tested
+  FROM target_ids t
+  JOIN assets a ON a.id = t.id
+  LEFT JOIN tested te ON te.asset_id = t.id
+),
+missing_roots AS (
+  SELECT DISTINCT root_domain AS domain
+  FROM in_scope_assets
+  WHERE type = 'subdomain' AND root_domain <> ''
+  EXCEPT
+  SELECT domain
+  FROM in_scope_assets
+  WHERE type = 'root_domain' AND domain <> ''
+),
+connector_roots AS MATERIALIZED (
+  SELECT DISTINCT ON (a.domain) a.id, a.domain, COALESCE(a.company_id,0) AS company_id
+  FROM assets a
+  JOIN missing_roots mr ON a.type = 'root_domain' AND a.domain = mr.domain
+  ORDER BY a.domain, a.id
+),
+ref_companies AS (
+  SELECT company_id FROM in_scope_assets WHERE company_id > 0
+  UNION
+  SELECT company_id FROM connector_roots WHERE company_id > 0
+)
+SELECT 0 AS row_kind, id, type, company_id, domain, root_domain, ip, url, port, service_type, app_name, page_title, status_code, tested
+FROM in_scope_assets
+UNION ALL
+SELECT 1 AS row_kind, id, 'root_domain', company_id, domain, '', '', '', 0, '', '', '', 0, false
+FROM connector_roots
+UNION ALL
+SELECT 2 AS row_kind, 0::bigint, 'company', c.id, '', '', '', '', 0, '', c.name, '', 0, false
+FROM companies c
+JOIN ref_companies rc ON rc.company_id = c.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	byKey := map[string]*CoverageGraphNode{}
-	rootByDomain := map[string]string{} // root domain → node key
-	subByDomain := map[string]string{}  // subdomain    → node key
-	ipByAddr := map[string]string{}     // ip literal   → node key
-	svcByHostPort := map[string]string{}
-	svcByHost := map[string]string{}
-	companyIDs := map[int64]bool{} // referenced company ids (need a node)
+	byKey := make(map[string]struct{}, 64)
+	rootByDomain := make(map[string]string, 32)
+	subByDomain := make(map[string]string, 64)
+	ipByAddr := make(map[string]string, 32)
+	svcByHostPort := make(map[coverageHostPortKey]string, 64)
+	svcByHost := make(map[string]string, 64)
 
-	add := func(n CoverageGraphNode) *CoverageGraphNode {
+	add := func(n CoverageGraphNode) {
 		if _, ok := byKey[n.Key]; ok {
-			return byKey[n.Key]
+			return
 		}
 		g.Nodes = append(g.Nodes, n)
-		p := &g.Nodes[len(g.Nodes)-1]
-		byKey[n.Key] = p
-		return p
+		byKey[n.Key] = struct{}{}
 	}
 
+	var missingRoots map[string]struct{}
+	var rowKind int
+	var n CoverageGraphNode
+	var companyID int64
+
 	for rows.Next() {
-		var n CoverageGraphNode
-		var companyID int64
-		if err := rows.Scan(&n.AssetID, &n.Kind, &companyID,
+		n = CoverageGraphNode{}
+		companyID = 0
+		if err := rows.Scan(&rowKind, &n.AssetID, &n.Kind, &companyID,
 			&n.Domain, &n.RootDomain, &n.IP, &n.URL, &n.Port, &n.ServiceType,
 			&n.AppName, &n.PageTitle, &n.StatusCode, &n.Tested); err != nil {
 			return nil, err
 		}
-		n.Key = assetKey(n.AssetID)
-		n.CompanyID = companyID
-		n.InScope = true
-		n.Label = coverageNodeLabel(&n)
-		p := add(n)
-		switch n.Kind {
-		case "root_domain":
-			if n.Domain != "" {
-				rootByDomain[n.Domain] = p.Key
+		switch rowKind {
+		case 0:
+			n.Key = assetKey(n.AssetID)
+			n.CompanyID = companyID
+			n.InScope = true
+			n.Label = coverageNodeLabel(&n)
+			add(n)
+			switch n.Kind {
+			case "root_domain":
+				if n.Domain != "" {
+					rootByDomain[n.Domain] = n.Key
+				}
+			case "subdomain":
+				if n.Domain != "" {
+					subByDomain[n.Domain] = n.Key
+				}
+			case "ip":
+				if n.IP != "" {
+					ipByAddr[n.IP] = n.Key
+				}
+			case "service":
+				host, port := hostPortOf(&n)
+				if host != "" {
+					svcByHost[host] = n.Key
+					svcByHostPort[coverageHostPortKey{host: host, port: port}] = n.Key
+				}
 			}
-		case "subdomain":
-			if n.Domain != "" {
-				subByDomain[n.Domain] = p.Key
-			}
-		case "ip":
-			if n.IP != "" {
-				ipByAddr[n.IP] = p.Key
-			}
-		case "service":
-			host, port := hostPortOf(p)
-			if host != "" {
-				svcByHost[host] = p.Key
-				svcByHostPort[host+"|"+strconv.Itoa(port)] = p.Key
-			}
-		}
-		if companyID > 0 {
-			companyIDs[companyID] = true
+		case 1:
+			n.Key = assetKey(n.AssetID)
+			n.CompanyID = companyID
+			n.Label = n.Domain
+			add(n)
+			rootByDomain[n.Domain] = n.Key
+		case 2:
+			key := companyKey(companyID)
+			add(CoverageGraphNode{
+				Key:       key,
+				Kind:      "company",
+				CompanyID: companyID,
+				Label:     n.AppName,
+				AssetID:   0,
+			})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	// Connector root domains: any subdomain whose root domain is not itself an
-	// in-scope node. Pull the real asset row if one exists (so the drawer shows
-	// real detail), else synthesize a bare "r:<domain>" placeholder. Both gray.
-	missingRoots := map[string]bool{}
-	for _, n := range g.Nodes {
+	// Synthesize placeholder "r:<domain>" connector roots for subdomains whose
+	// root domain had no real root_domain asset row.
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
 		if n.Kind == "subdomain" && n.RootDomain != "" {
 			if _, ok := rootByDomain[n.RootDomain]; !ok {
-				missingRoots[n.RootDomain] = true
+				if missingRoots == nil {
+					missingRoots = make(map[string]struct{}, 16)
+				}
+				missingRoots[n.RootDomain] = struct{}{}
 			}
 		}
 	}
-	// One query for every missing root instead of one per root.
-	roots := make([]string, 0, len(missingRoots))
-	for root := range missingRoots {
-		roots = append(roots, root)
-	}
-	sort.Strings(roots)
-	type rootRow struct{ id, companyID int64 }
-	rootRows := map[string]rootRow{}
-	if len(roots) > 0 {
-		rrows, err := s.db.Query(`SELECT domain, id, COALESCE(company_id,0) FROM assets
-WHERE type='root_domain' AND domain=ANY($1::text[]) ORDER BY id`, roots)
-		if err != nil {
-			return nil, err
+	if len(missingRoots) > 0 {
+		roots := make([]string, 0, len(missingRoots))
+		for root := range missingRoots {
+			roots = append(roots, root)
 		}
-		for rrows.Next() {
-			var domain string
-			var r rootRow
-			if err := rrows.Scan(&domain, &r.id, &r.companyID); err != nil {
-				rrows.Close()
-				return nil, err
-			}
-			if _, ok := rootRows[domain]; !ok {
-				rootRows[domain] = r
-			}
-		}
-		err = rrows.Err()
-		rrows.Close()
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, root := range roots {
-		var node CoverageGraphNode
-		if r, ok := rootRows[root]; ok && r.id > 0 {
-			node = CoverageGraphNode{Key: assetKey(r.id), Kind: "root_domain", AssetID: r.id,
-				CompanyID: r.companyID, Domain: root, Label: root}
-			if r.companyID > 0 {
-				companyIDs[r.companyID] = true
-			}
-		} else {
-			node = CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
-		}
-		add(node)
-		rootByDomain[root] = node.Key
-	}
-
-	// Company nodes for every referenced company id — always gray context. One
-	// query for all of them; an id with no company row gets no node.
-	ids := make([]int64, 0, len(companyIDs))
-	for id := range companyIDs {
-		if _, ok := byKey[companyKey(id)]; !ok {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) > 0 {
-		crows, err := s.db.Query(`SELECT id, name FROM companies WHERE id=ANY($1::bigint[]) ORDER BY id`, ids)
-		if err != nil {
-			return nil, err
-		}
-		for crows.Next() {
-			var id int64
-			var name string
-			if err := crows.Scan(&id, &name); err != nil {
-				crows.Close()
-				return nil, err
-			}
-			add(CoverageGraphNode{Key: companyKey(id), Kind: "company", CompanyID: id,
-				Label: name, AssetID: 0})
-		}
-		err = crows.Err()
-		crows.Close()
-		if err != nil {
-			return nil, err
+		sort.Strings(roots)
+		for _, root := range roots {
+			key := "r:" + root
+			add(CoverageGraphNode{Key: key, Kind: "root_domain", Domain: root, Label: root})
+			rootByDomain[root] = key
 		}
 	}
 
 	// Derived containment edges (only when the parent node exists).
+	g.Edges = make([]CoverageGraphEdge, 0, len(g.Nodes))
 	link := func(childKey, parentKey string) {
 		if parentKey == "" || parentKey == childKey {
 			return
@@ -633,15 +654,12 @@ WHERE type='root_domain' AND domain=ANY($1::text[]) ORDER BY id`, roots)
 		}
 		g.Edges = append(g.Edges, CoverageGraphEdge{Src: childKey, Dst: parentKey})
 	}
-	firstOf := func(keys ...string) string {
-		for _, k := range keys {
-			if k != "" {
-				if _, ok := byKey[k]; ok {
-					return k
-				}
-			}
+	pick := func(k string) bool {
+		if k == "" {
+			return false
 		}
-		return ""
+		_, ok := byKey[k]
+		return ok
 	}
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
@@ -653,13 +671,35 @@ WHERE type='root_domain' AND domain=ANY($1::text[]) ORDER BY id`, roots)
 				link(n.Key, companyKey(n.CompanyID))
 			}
 		case "service":
-			link(n.Key, firstOf(subByDomain[n.Domain], ipByAddr[n.IP], rootByDomain[n.RootDomain]))
+			var parent string
+			switch {
+			case pick(subByDomain[n.Domain]):
+				parent = subByDomain[n.Domain]
+			case pick(ipByAddr[n.IP]):
+				parent = ipByAddr[n.IP]
+			case pick(rootByDomain[n.RootDomain]):
+				parent = rootByDomain[n.RootDomain]
+			}
+			link(n.Key, parent)
 		case "endpoint":
 			host, port := hostPortOf(n)
-			parent := firstOf(
-				svcByHostPort[host+"|"+strconv.Itoa(port)], svcByHost[host],
-				subByDomain[host], subByDomain[n.Domain], ipByAddr[host], ipByAddr[n.IP],
-				rootByDomain[n.RootDomain])
+			var parent string
+			switch {
+			case pick(svcByHostPort[coverageHostPortKey{host: host, port: port}]):
+				parent = svcByHostPort[coverageHostPortKey{host: host, port: port}]
+			case pick(svcByHost[host]):
+				parent = svcByHost[host]
+			case pick(subByDomain[host]):
+				parent = subByDomain[host]
+			case pick(subByDomain[n.Domain]):
+				parent = subByDomain[n.Domain]
+			case pick(ipByAddr[host]):
+				parent = ipByAddr[host]
+			case pick(ipByAddr[n.IP]):
+				parent = ipByAddr[n.IP]
+			case pick(rootByDomain[n.RootDomain]):
+				parent = rootByDomain[n.RootDomain]
+			}
 			link(n.Key, parent)
 		}
 	}

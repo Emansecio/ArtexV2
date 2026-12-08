@@ -347,11 +347,11 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 }
 
 // Regression test for Task 1 / Task 2 Read & LS failures:
-// - Read/LS/Glob/Grep inside a task run dir (tasks/<id>/main or tasks/<id>/i<N>)
-//   can read tasks/<id>/uploads/* and sibling worker dirs (tasks/<id>/i<M>/*).
-// - Write/Edit/MultiEdit remain strictly confined to the current run dir.
-// - Cross-task paths (tasks/<otherID>), chat sibling sessions (sessions/s2),
-//   server secrets, escaping symlinks, and external hard links stay refused.
+//   - Read/LS/Glob/Grep inside a task run dir (tasks/<id>/main or tasks/<id>/i<N>)
+//     can read tasks/<id>/uploads/* and sibling worker dirs (tasks/<id>/i<M>/*).
+//   - Write/Edit/MultiEdit remain strictly confined to the current run dir.
+//   - Cross-task paths (tasks/<otherID>), chat sibling sessions (sessions/s2),
+//     server secrets, escaping symlinks, and external hard links stay refused.
 func TestConfinedFileToolsTaskScopeReadAndWriteBoundary(t *testing.T) {
 	base := t.TempDir()
 	task2Uploads := filepath.Join(base, "tasks", "2", "uploads")

@@ -493,6 +493,7 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 	largeAwk := `awk 'BEGIN{print "HEAD_MARKER_START"; for(i=1;i<=1200;i++) printf "line-%05d-0123456789abcdefghijklmnopqrstuvwxyz\n", i; print "TAIL_MARKER_END"}'`
 
 	t.Run("managed_nonzero_exit", func(t *testing.T) {
+		t.Parallel()
 		m := newTestManager(t)
 		spillDir := t.TempDir()
 		tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 2000}
@@ -519,12 +520,13 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 	})
 
 	t.Run("managed_timeout_killed", func(t *testing.T) {
+		t.Parallel()
 		m := newTestManager(t)
 		spillDir := t.TempDir()
 		tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 2000}
 		// Leading `sleep` keeps the command on disallowedAutoBackground so timeout kills and captures inline.
 		cmd := "sleep 0 && " + largeAwk + " && sleep 1"
-		res := runTC(t, NewBash(), tc, map[string]any{"command": cmd, "timeout_ms": 250})
+		res := runTC(t, NewBash(), tc, map[string]any{"command": cmd, "timeout_ms": 150})
 		if !res.IsError {
 			t.Fatal("expected IsError=true for timed-out sleep command")
 		}
@@ -550,6 +552,7 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 	})
 
 	t.Run("sync_nonzero_exit", func(t *testing.T) {
+		t.Parallel()
 		spillDir := t.TempDir()
 		tc := &ToolContext{OutputDir: spillDir, MaxOutputChars: 2000}
 		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + "; exit 9"})
@@ -572,9 +575,10 @@ func TestBashLargeErrorAndTimeoutKeepPersistedOutputSuffix(t *testing.T) {
 	})
 
 	t.Run("sync_timeout", func(t *testing.T) {
+		t.Parallel()
 		spillDir := t.TempDir()
 		tc := &ToolContext{OutputDir: spillDir, MaxOutputChars: 2000}
-		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + " && sleep 1", "timeout_ms": 250})
+		res := runTC(t, NewBash(), tc, map[string]any{"command": largeAwk + " && exec sleep 5", "timeout_ms": 150})
 		if !res.IsError {
 			t.Fatal("expected IsError=true for sync timeout")
 		}

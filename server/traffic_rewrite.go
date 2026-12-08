@@ -14,17 +14,8 @@ import (
 	"github.com/Autumn-27/artex/traffic/rewrite"
 )
 
-// --- capture-proxy rewrite rules ---
-//
-// Global rules, admin only, never an agent tool. This layer stores, validates
-// and compiles them and hands the compiled snapshot to the proxy; the proxy
-// does not apply rewrite rules yet.
+// Capture-proxy rewrite rules (admin only); sensitive action values are masked on read.
 
-// rewriteActionDTO is an action on the wire. The value of a sensitive action is
-// never returned: a read leaves Value out and sets ValueSet. On update, a
-// sensitive action sent without a value keeps the stored one, provided the
-// stored rule has exactly one sensitive action of the same type, canonical
-// header name and regex, wherever it stands; none or several is refused.
 type rewriteActionDTO struct {
 	Type      string  `json:"type"`
 	Name      string  `json:"name,omitempty"`
@@ -55,18 +46,14 @@ type rewriteRuleDTO struct {
 	Note      string             `json:"note"`
 	CreatedAt time.Time          `json:"created_at"`
 	UpdatedAt time.Time          `json:"updated_at"`
-	// LoadError is why an enabled rule is left out of the running snapshot.
-	LoadError string `json:"load_error,omitempty"`
-	// LastError is the rule's most recent run-time error, kept in memory only.
+	LoadError string             `json:"load_error,omitempty"`
 	LastError *rewrite.LastError `json:"last_error,omitempty"`
 }
 
-// errRewriteInvalid marks a rule the validation refuses (HTTP 400).
 var errRewriteInvalid = errors.New("invalid rewrite rule")
 
 const rewriteUndecodable = "the stored rule cannot be decoded"
 
-// decodeRewriteRule turns a stored row into the engine's rule.
 func decodeRewriteRule(row db.TrafficRewriteRule) (rewrite.Rule, error) {
 	r := rewrite.Rule{ID: row.ID, Name: row.Name, Enabled: row.Enabled, Phase: rewrite.Phase(row.Phase), Priority: row.Priority, Note: row.Note}
 	if err := json.Unmarshal(row.Matchers, &r.Matchers); err != nil {
@@ -81,13 +68,7 @@ func encodeRewriteRule(r rewrite.Rule) db.TrafficRewriteRule {
 	return db.TrafficRewriteRule{Name: r.Name, Enabled: r.Enabled, Phase: string(r.Phase), Priority: r.Priority, Matchers: matchers, Actions: actions, Note: r.Note}
 }
 
-// rule builds the rule a request describes. stored is the rule being updated,
-// nil on create: it supplies the sensitive values the request left out.
-//
-// A stored sensitive value is not written to a new destination: when one is
-// kept, the host matcher must not change (compared case-insensitively). The
-// url_regex matcher is not compared, an accepted limit: a kept value can follow
-// a rule whose url_regex changes on the same host.
+// Builds a rule from a request; refuses keeping a stored secret if the host matcher changes.
 func (req rewriteRuleReq) rule(stored *rewrite.Rule) (rewrite.Rule, error) {
 	r := rewrite.Rule{Name: req.Name, Enabled: req.Enabled, Phase: req.Phase, Priority: req.Priority, Matchers: req.Matchers, Note: req.Note}
 	kept := false
@@ -109,8 +90,7 @@ func (req rewriteRuleReq) rule(stored *rewrite.Rule) (rewrite.Rule, error) {
 			if len(match) != 1 {
 				return r, fmt.Errorf("action %d (%s): %d stored sensitive actions match its type, header name and regex, exactly one is needed to keep a value: send the value", i+1, a.Type, len(match))
 			}
-			out.Value = match[0].Value
-			kept = true
+			out.Value, kept = match[0].Value, true
 		}
 		r.Actions = append(r.Actions, out)
 	}
@@ -120,7 +100,6 @@ func (req rewriteRuleReq) rule(stored *rewrite.Rule) (rewrite.Rule, error) {
 	return r, nil
 }
 
-// rewriteRuleDTO renders a stored row without the value of any sensitive action.
 func (m *Manager) rewriteRuleDTO(row db.TrafficRewriteRule) rewriteRuleDTO {
 	out := rewriteRuleDTO{ID: row.ID, Name: row.Name, Enabled: row.Enabled, Phase: row.Phase, Priority: row.Priority,
 		Actions: []rewriteActionDTO{}, Note: row.Note, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}
@@ -147,9 +126,6 @@ func (m *Manager) rewriteRuleDTO(row db.TrafficRewriteRule) rewriteRuleDTO {
 	return out
 }
 
-// reloadRewriteRules compiles the stored rules and publishes the snapshot to
-// the proxy. It runs at startup once the traffic store is open, and after every
-// rule change. On a read failure the previous snapshot stays.
 func (m *Manager) reloadRewriteRules() {
 	m.rewriteMu.Lock()
 	defer m.rewriteMu.Unlock()
@@ -160,12 +136,11 @@ func (m *Manager) reloadRewriteRules() {
 	}
 	rules := make([]rewrite.Rule, 0, len(rows))
 	for _, row := range rows {
-		r, err := decodeRewriteRule(row)
-		if err != nil {
+		if r, err := decodeRewriteRule(row); err != nil {
 			log.Printf("[traffic] rewrite rule %d not loaded: %s", row.ID, rewriteUndecodable)
-			continue
+		} else {
+			rules = append(rules, r)
 		}
-		rules = append(rules, r)
 	}
 	set := rewrite.Compile(rules, rewrite.Options{TraceKey: db.TrafficTraceKey(), Errors: &m.rewriteErrors})
 	for id, reason := range set.LoadErrors() {
@@ -177,143 +152,92 @@ func (m *Manager) reloadRewriteRules() {
 	}
 }
 
-// rewriteWriteErr answers a failed rule write.
 func rewriteWriteErr(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		writeErr(w, 404, "rewrite rule not found")
-	case errors.Is(err, errRewriteInvalid), errors.Is(err, db.ErrTrafficRewriteRuleLimit), errors.Is(err, db.ErrTrafficRewriteEnabledLimit):
-		writeErr(w, 400, err.Error())
-	default:
-		writeErr(w, 500, err.Error())
-	}
+	writeMappedErr(w, err, 500,
+		errRule{sql.ErrNoRows, 404, "rewrite rule not found"},
+		errRule{db.ErrTaskScopedRule, 400, ""},
+		errRule{errRewriteInvalid, 400, ""},
+		errRule{db.ErrTrafficRewriteRuleLimit, 400, ""},
+		errRule{db.ErrTrafficRewriteEnabledLimit, 400, ""},
+	)
 }
 
 func rewriteInvalid(err error) error { return fmt.Errorf("%w: %v", errRewriteInvalid, err) }
 
-func (s *Server) rewriteListRules(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	rows, err := pg.ListTrafficRewriteRules()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	rules := make([]rewriteRuleDTO, 0, len(rows))
-	for _, row := range rows {
-		rules = append(rules, s.m.rewriteRuleDTO(row))
-	}
-	writeJSON(w, 200, map[string]any{"rules": rules})
-}
-
-// rewriteCreateRule creates a rule disabled, whatever the request says: a rule
-// is enabled by the toggle or by an update.
-func (s *Server) rewriteCreateRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req rewriteRuleReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := req.rule(nil)
-	if err == nil {
-		rule.Enabled = false
-		err = rewrite.Validate(rule)
-	}
-	if err != nil {
-		rewriteWriteErr(w, rewriteInvalid(err))
-		return
-	}
-	row, err := pg.CreateTrafficRewriteRule(encodeRewriteRule(rule))
+func (s *Server) finishRewriteWrite(w http.ResponseWriter, row db.TrafficRewriteRule, err error, forgetID int64) {
 	if err != nil {
 		rewriteWriteErr(w, err)
 		return
+	}
+	if forgetID > 0 {
+		s.m.rewriteErrors.Forget(forgetID)
 	}
 	s.m.reloadRewriteRules()
 	writeJSON(w, 200, s.m.rewriteRuleDTO(row))
 }
 
-func (s *Server) rewriteUpdateRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	var req rewriteRuleReq
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	row, err := pg.UpdateTrafficRewriteRule(id, func(stored db.TrafficRewriteRule) (db.TrafficRewriteRule, error) {
-		var keep *rewrite.Rule
-		if old, err := decodeRewriteRule(stored); err == nil {
-			keep = &old
+func (s *Server) rewriteListRules(w http.ResponseWriter, _ *http.Request) {
+	if pg := s.pg(w); pg != nil {
+		if rows, err := pg.ListTrafficRewriteRules(); !checkErr(w, err) {
+			writeJSON(w, 200, map[string]any{"rules": mapSlice(rows, s.m.rewriteRuleDTO)})
 		}
-		rule, err := req.rule(keep)
+	}
+}
+
+func (s *Server) rewriteCreateRule(w http.ResponseWriter, r *http.Request) {
+	if pg, req, ok := pgDecode[rewriteRuleReq](s, w, r, 0); ok {
+		rule, err := req.rule(nil)
 		if err == nil {
+			rule.Enabled = false
 			err = rewrite.Validate(rule)
 		}
 		if err != nil {
-			return stored, rewriteInvalid(err)
+			rewriteWriteErr(w, rewriteInvalid(err))
+			return
 		}
-		return encodeRewriteRule(rule), nil
-	})
-	if err != nil {
-		rewriteWriteErr(w, err)
-		return
+		row, err := pg.CreateTrafficRewriteRule(encodeRewriteRule(rule))
+		s.finishRewriteWrite(w, row, err, 0)
 	}
-	s.m.rewriteErrors.Forget(id)
-	s.m.reloadRewriteRules()
-	writeJSON(w, 200, s.m.rewriteRuleDTO(row))
+}
+
+func (s *Server) rewriteUpdateRule(w http.ResponseWriter, r *http.Request) {
+	if pg, id, req, ok := pgIDDecode[rewriteRuleReq](s, w, r, "id", "bad rule id", false, 0); ok {
+		row, err := pg.UpdateTrafficRewriteRule(id, func(stored db.TrafficRewriteRule) (db.TrafficRewriteRule, error) {
+			var keep *rewrite.Rule
+			if old, err := decodeRewriteRule(stored); err == nil {
+				keep = &old
+			}
+			rule, err := req.rule(keep)
+			if err == nil {
+				err = rewrite.Validate(rule)
+			}
+			if err != nil {
+				return stored, rewriteInvalid(err)
+			}
+			return encodeRewriteRule(rule), nil
+		})
+		s.finishRewriteWrite(w, row, err, id)
+	}
 }
 
 func (s *Server) rewriteDeleteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
+	if pg, id, ok := s.pgAndID(w, r, "id", "bad rule id", false); ok {
+		if err := pg.DeleteTrafficRewriteRule(id); err != nil {
+			rewriteWriteErr(w, err)
+		} else {
+			s.m.rewriteErrors.Forget(id)
+			s.m.reloadRewriteRules()
+			writeJSON(w, 200, map[string]any{"deleted": id})
+		}
 	}
-	id, ok := pathInt(r, "id")
-	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	if err := pg.DeleteTrafficRewriteRule(id); err != nil {
-		rewriteWriteErr(w, err)
-		return
-	}
-	s.m.rewriteErrors.Forget(id)
-	s.m.reloadRewriteRules()
-	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
 func (s *Server) rewriteToggleRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	id, ok := pathInt(r, "id")
+	pg, id, req, ok := pgIDDecode[toggleEnabledReq](s, w, r, "id", "bad rule id", false, 0)
 	if !ok {
-		writeErr(w, 400, "bad rule id")
-		return
-	}
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
 		return
 	}
 	if req.Enabled {
-		// A rule saved under older validation rules is checked again before it runs.
 		stored, err := pg.GetTrafficRewriteRule(id)
 		if err != nil {
 			rewriteWriteErr(w, err)

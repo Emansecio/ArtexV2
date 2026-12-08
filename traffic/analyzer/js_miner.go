@@ -1,9 +1,9 @@
 package analyzer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/url"
 	"strings"
 
@@ -13,26 +13,106 @@ import (
 )
 
 const (
-	maxASTJSBytes             = 1536 * 1024 // 1.5 MiB selective AST cap
+	maxASTJSBytes             = 1536 * 1024
 	maxSourceMapContentBudget = 2 * 1024 * 1024
 	maxJSRoutesPerFile        = 60
 )
 
-var vendorMarkers = []string{
-	"node_modules", "/vendor.", "vendor-", "chunk-vendors", "react-dom",
-	"lodash", "jquery", "bootstrap", "polyfill", "core-js", "moment.",
+var (
+	vendorMarkers = []string{"node_modules", "/vendor.", "vendor-", "chunk-vendors", "react-dom", "lodash", "jquery", "bootstrap", "polyfill", "core-js", "moment."}
+	boplaKeys     = map[string]bool{
+		"role": true, "roles": true, "isadmin": true, "is_admin": true,
+		"admin": true, "plan": true, "tier": true, "tenantid": true,
+		"tenant_id": true, "orgid": true, "org_id": true, "balance": true,
+		"credits": true, "verified": true, "isverified": true, "permissions": true,
+		"scope": true, "scopes": true, "privileges": true,
+	}
+	rbacMarkers = []string{"hasrole", "isadmin", "haspermission", "checkrole", "canaccess", "is_superuser", "superuser"}
+)
+
+func equalFoldASCIIBytes(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		if c := lower[i]; c >= 'a' && c <= 'z' {
+			if (b[i] | 0x20) != c {
+				return false
+			}
+		} else if b[i] != c {
+			return false
+		}
+	}
+	return true
 }
 
-var boplaKeys = map[string]bool{
-	"role": true, "roles": true, "isadmin": true, "is_admin": true,
-	"admin": true, "plan": true, "tier": true, "tenantid": true,
-	"tenant_id": true, "orgid": true, "org_id": true, "balance": true,
-	"credits": true, "verified": true, "isverified": true, "permissions": true,
-	"scope": true, "scopes": true, "privileges": true,
+func matchRBACMarkerBytes(b []byte) bool {
+	if len(b) < 7 || len(b) > 13 {
+		return false
+	}
+	for _, m := range rbacMarkers {
+		if equalFoldASCIIBytes(b, m) {
+			return true
+		}
+	}
+	return false
 }
 
-var rbacMarkers = []string{
-	"hasrole", "isadmin", "haspermission", "checkrole", "canaccess", "is_superuser", "superuser",
+// isStage2TokenBytes checks zero-alloc whether b matches any Stage-2 AST sink/key/marker.
+func isStage2TokenBytes(b []byte) bool {
+	switch len(b) {
+	case 4:
+		return equalFoldASCIIBytes(b, "open") || equalFoldASCIIBytes(b, "path") || equalFoldASCIIBytes(b, "role") || equalFoldASCIIBytes(b, "plan") || equalFoldASCIIBytes(b, "tier")
+	case 5:
+		return equalFoldASCIIBytes(b, "fetch") || equalFoldASCIIBytes(b, "axios") || equalFoldASCIIBytes(b, "route") || equalFoldASCIIBytes(b, "roles") || equalFoldASCIIBytes(b, "admin") || equalFoldASCIIBytes(b, "orgid") || equalFoldASCIIBytes(b, "scope")
+	case 6:
+		return equalFoldASCIIBytes(b, "org_id") || equalFoldASCIIBytes(b, "scopes")
+	case 7:
+		return equalFoldASCIIBytes(b, "isadmin") || equalFoldASCIIBytes(b, "balance") || equalFoldASCIIBytes(b, "credits") || equalFoldASCIIBytes(b, "hasrole")
+	case 8:
+		return equalFoldASCIIBytes(b, "endpoint") || equalFoldASCIIBytes(b, "is_admin") || equalFoldASCIIBytes(b, "tenantid") || equalFoldASCIIBytes(b, "verified")
+	case 9:
+		return equalFoldASCIIBytes(b, "tenant_id") || equalFoldASCIIBytes(b, "checkrole") || equalFoldASCIIBytes(b, "canaccess") || equalFoldASCIIBytes(b, "superuser")
+	case 10:
+		return equalFoldASCIIBytes(b, "isverified") || equalFoldASCIIBytes(b, "privileges")
+	case 11:
+		return equalFoldASCIIBytes(b, "permissions")
+	case 12:
+		return equalFoldASCIIBytes(b, "is_superuser")
+	case 13:
+		return equalFoldASCIIBytes(b, "haspermission")
+	}
+	return false
+}
+
+func isJSIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+func hasJSStage2Keyword(body []byte) bool {
+	for i, n := 0, len(body); i < n; {
+		if !isJSIdentByte(body[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i++; i < n && isJSIdentByte(body[i]); i++ {
+		}
+		if isStage2TokenBytes(body[start:i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func unquoteJSBytes(raw []byte) []byte {
+	if len(raw) < 2 {
+		return nil
+	}
+	if q := raw[0]; (q == '"' || q == '\'' || q == '`') && raw[len(raw)-1] == q {
+		return raw[1 : len(raw)-1]
+	}
+	return raw
 }
 
 func isLikelyJS(ex traffic.ObservedExchange) bool {
@@ -40,17 +120,15 @@ func isLikelyJS(ex traffic.ObservedExchange) bool {
 	if strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") {
 		return true
 	}
-	u, err := url.Parse(ex.URL)
-	if err == nil {
-		lowPath := strings.ToLower(u.Path)
-		return strings.HasSuffix(lowPath, ".js") || strings.HasSuffix(lowPath, ".mjs")
+	if u, err := url.Parse(ex.URL); err == nil {
+		p := strings.ToLower(u.Path)
+		return strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs")
 	}
 	return false
 }
 
 func isLikelySourceMap(ex traffic.ObservedExchange, body []byte) bool {
-	u, err := url.Parse(ex.URL)
-	if err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".map") {
+	if u, err := url.Parse(ex.URL); err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".map") {
 		return len(body) > 0 && body[0] == '{'
 	}
 	if len(body) > 16 && body[0] == '{' && strings.Contains(strings.ToLower(ex.ContentType), "json") {
@@ -61,11 +139,8 @@ func isLikelySourceMap(ex traffic.ObservedExchange, body []byte) bool {
 }
 
 func isVendorChunk(rawURL string, body []byte) bool {
-	lowURL := strings.ToLower(rawURL)
-	for _, m := range vendorMarkers {
-		if strings.Contains(lowURL, m) {
-			return true
-		}
+	if hasAnySubstr(strings.ToLower(rawURL), vendorMarkers) {
+		return true
 	}
 	head := strings.ToLower(string(body[:min(1024, len(body))]))
 	return strings.Contains(head, "copyright react") || strings.Contains(head, "lodash") || strings.Contains(head, "jquery foundation")
@@ -75,43 +150,28 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 	if len(body) == 0 {
 		return nil, nil, nil
 	}
-	addSig := func(s Signal) {
-		s.TaskID = ex.TaskID
-		s.Host = ex.Host
-		if s.Method == "" {
-			s.Method = ex.Method
-		}
-		if s.URLTemplate == "" {
-			s.URLTemplate = tmpl
-		}
-		s.ExchangeID = ex.ID
-		signals = append(signals, s)
-	}
-
 	if isVendorChunk(ex.URL, body) {
-		// Vendor chunks run Tier-1 secret checks only; skip AST/route extraction.
-		for _, sig := range scanSecrets(body, false) {
-			addSig(sig)
-		}
+		return stampSignals(ex, tmpl, scanSecrets(body, false)), nil, nil
+	}
+	signals = stampSignals(ex, tmpl, scanSecrets(body, true))
+
+	// Fast path: skip lexing and AST parsing when no quotes, sourcemap directive,
+	// unicode escapes, or Stage-2 keywords exist.
+	if bytes.IndexAny(body, "\"'`") < 0 && !bytes.Contains(body, []byte("sourceMappingURL=")) && !bytes.Contains(body, []byte("\\u")) && !hasJSStage2Keyword(body) {
 		return signals, nil, nil
 	}
 
-	// First-party JS runs Tier-1 + Tier-2 secrets.
-	for _, sig := range scanSecrets(body, true) {
-		addSig(sig)
-	}
-
+	baseURL, _ := url.Parse(ex.URL)
 	seenRoute := make(map[string]bool)
 	addRoute := func(method, rawTarget, source string, params []map[string]any) {
 		if len(routes) >= maxJSRoutesPerFile {
 			return
 		}
-		fullURL, cleanP, ok := cleanDiscoveredCandidate(ex.URL, rawTarget)
+		fullURL, cleanP, ok := cleanDiscoveredCandidateParsed(baseURL, rawTarget)
 		if !ok {
 			return
 		}
-		method = strings.ToUpper(strings.TrimSpace(method))
-		if method == "" {
+		if method = strings.ToUpper(strings.TrimSpace(method)); method == "" {
 			method = "GET"
 		}
 		key := method + " " + cleanP
@@ -123,17 +183,13 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 			_ = normalizer.Normalize(ex.Host, cleanP)
 		}
 		routes = append(routes, DiscoveredRoute{
-			TaskID:   ex.TaskID,
-			Host:     ex.Host,
-			URL:      fullURL,
-			Method:   method,
-			Source:   source,
-			Params:   params,
-			Priority: isHighInterestRoute(cleanP),
+			TaskID: ex.TaskID, Host: ex.Host, URL: fullURL, Method: method,
+			Source: source, Params: params, Priority: isHighInterestRoute(cleanP),
 		})
 	}
 
-	// Stage 1: streaming tdewolff/parse/v2/js lexer.
+	// Stage 1: streaming JS lexer; tracks whether Stage-2 AST walking is needed.
+	needAST := false
 	lex := js.NewLexer(parse.NewInputBytes(body))
 	for {
 		if ctx.Err() != nil {
@@ -141,77 +197,62 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 		}
 		tt, text := lex.Next()
 		if tt == js.ErrorToken {
-			if lex.Err() == io.EOF || lex.Err() != nil {
-				break
-			}
 			break
 		}
 		switch tt {
+		case js.IdentifierToken:
+			if !needAST && isStage2TokenBytes(text) {
+				needAST = true
+			}
 		case js.CommentToken:
-			s := string(text)
-			if idx := strings.Index(s, "sourceMappingURL="); idx >= 0 {
-				mapRef := strings.TrimSpace(s[idx+len("sourceMappingURL="):])
-				mapRef = strings.TrimRight(mapRef, "*/ \t\r\n")
+			if _, after, ok := strings.Cut(string(text), "sourceMappingURL="); ok {
+				mapRef := strings.TrimRight(strings.TrimSpace(after), "*/ \t\r\n")
 				if mapRef != "" && !strings.HasPrefix(strings.ToLower(mapRef), "data:") {
-					if resolved := resolveRelativeURL(ex.URL, mapRef); resolved != "" {
-						// Record route hint only; bare .map reference does not emit medium+.
-						routes = append(routes, DiscoveredRoute{
-							TaskID: ex.TaskID,
-							Host:   ex.Host,
-							URL:    resolved,
-							Method: "GET",
-							Source: "js_sourcemap_ref",
-						})
+					if resolved := resolveRelativeURLParsed(baseURL, mapRef); resolved != "" {
+						routes = append(routes, DiscoveredRoute{TaskID: ex.TaskID, Host: ex.Host, URL: resolved, Method: "GET", Source: "js_sourcemap_ref"})
 					}
 				}
 			}
 		case js.StringToken, js.TemplateToken:
-			unq := unquoteJSString(string(text))
-			if unq == "" {
+			rawInner := unquoteJSBytes(text)
+			if len(rawInner) == 0 {
 				continue
 			}
-			if looksLikeEmbeddedGraphQL(unq) && len(gqlDocs) < 16 {
-				gqlDocs = append(gqlDocs, unq)
+			if !needAST && tt == js.StringToken && isStage2TokenBytes(rawInner) {
+				needAST = true
 			}
-			if strings.HasPrefix(unq, "/") || strings.HasPrefix(unq, "http://") || strings.HasPrefix(unq, "https://") {
+			if rawInner[0] == '/' || bytes.HasPrefix(rawInner, []byte("http://")) || bytes.HasPrefix(rawInner, []byte("https://")) {
+				unq := string(rawInner)
+				if looksLikeEmbeddedGraphQL(unq) && len(gqlDocs) < 16 {
+					gqlDocs = append(gqlDocs, unq)
+				}
 				addRoute("GET", unq, "js_lexer", nil)
+			} else if len(gqlDocs) < 16 && bytes.IndexByte(rawInner, '{') >= 0 {
+				if unq := string(rawInner); looksLikeEmbeddedGraphQL(unq) {
+					gqlDocs = append(gqlDocs, unq)
+				}
 			}
 		}
 	}
 
-	// Stage 2: selective AST walk for HTTP call sinks, route tables, BOPLA keys, and RBAC checks.
-	if len(body) <= maxASTJSBytes && ctx.Err() == nil {
+	// Stage 2: selective AST walk for HTTP call sinks, route tables, BOPLA, and RBAC.
+	if needAST && len(body) <= maxASTJSBytes && ctx.Err() == nil {
 		if astTree, err := js.Parse(parse.NewInputBytes(body), js.Options{}); err == nil && astTree != nil {
-			w := &jsASTWalker{
-				ctx:      ctx,
-				addRoute: addRoute,
-				boplaHit: make(map[string]bool),
-				rbacHit:  make(map[string]bool),
-			}
+			w := &jsASTWalker{ctx: ctx, addRoute: addRoute, boplaHit: make(map[string]bool), rbacHit: make(map[string]bool)}
 			js.Walk(w, astTree)
 			if len(w.boplaHit) >= 2 && len(routes) > 0 {
 				keys := mapKeysSorted(w.boplaHit, 8)
-				addSig(Signal{
-					RuleID:          "js_bopla_client_schema",
-					Category:        "mass_assignment",
-					Severity:        SeverityMedium,
-					Title:           "Frontend JS references privileged payload fields (" + strings.Join(keys, ", ") + ")",
-					Detail:          "Client-side JS payload/schema references privileged attributes near API calls; test Mass Assignment / BOPLA by injecting these fields on state-changing requests.",
-					EvidencePreview: "fields=" + strings.Join(keys, ","),
-					Metadata:        map[string]any{"fields": keys},
-				})
+				signals = append(signals, newSignal(ex, tmpl, "js_bopla_client_schema", "mass_assignment", SeverityMedium,
+					"Frontend JS references privileged payload fields ("+strings.Join(keys, ", ")+")",
+					"Client-side JS payload/schema references privileged attributes near API calls; test Mass Assignment / BOPLA by injecting these fields on state-changing requests.",
+					"fields="+strings.Join(keys, ","), map[string]any{"fields": keys}))
 			}
 			if len(w.rbacHit) > 0 {
 				checks := mapKeysSorted(w.rbacHit, 6)
-				addSig(Signal{
-					RuleID:          "js_client_rbac_gating",
-					Category:        "authz_surface",
-					Severity:        SeverityMedium,
-					Title:           "Client-side RBAC/admin gating detected in JS (" + strings.Join(checks, ", ") + ")",
-					Detail:          "Bundle implements role/admin UI checks; inspect backend endpoints behind guarded routes for missing server-side BFLA enforcement.",
-					EvidencePreview: "checks=" + strings.Join(checks, ","),
-					Metadata:        map[string]any{"checks": checks},
-				})
+				signals = append(signals, newSignal(ex, tmpl, "js_client_rbac_gating", "authz_surface", SeverityMedium,
+					"Client-side RBAC/admin gating detected in JS ("+strings.Join(checks, ", ")+")",
+					"Bundle implements role/admin UI checks; inspect backend endpoints behind guarded routes for missing server-side BFLA enforcement.",
+					"checks="+strings.Join(checks, ","), map[string]any{"checks": checks}))
 			}
 		}
 	}
@@ -225,17 +266,11 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 		}
 	}
 	if len(privRoutes) > 0 {
-		addSig(Signal{
-			RuleID:          "js_hidden_privileged_routes",
-			Category:        "js_surface",
-			Severity:        SeverityMedium,
-			Title:           "Privileged/API routes uncovered in JS bundle",
-			Detail:          "Client JS revealed high-interest API or admin routes not yet confirmed safe on the backend.",
-			EvidencePreview: strings.Join(privRoutes, "; "),
-			Metadata:        map[string]any{"routes": privRoutes, "total_routes": len(routes)},
-		})
+		signals = append(signals, newSignal(ex, tmpl, "js_hidden_privileged_routes", "js_surface", SeverityMedium,
+			"Privileged/API routes uncovered in JS bundle",
+			"Client JS revealed high-interest API or admin routes not yet confirmed safe on the backend.",
+			strings.Join(privRoutes, "; "), map[string]any{"routes": privRoutes, "total_routes": len(routes)}))
 	}
-
 	return signals, routes, gqlDocs
 }
 
@@ -256,20 +291,12 @@ func (w *jsASTWalker) Enter(n js.INode) js.IVisitor {
 	case *js.ObjectExpr:
 		w.inspectObject(node)
 	case *js.DotExpr:
-		if v, ok := node.Y.(*js.Var); ok {
-			name := strings.ToLower(string(v.Data))
-			for _, m := range rbacMarkers {
-				if name == m {
-					w.rbacHit[string(v.Data)] = true
-				}
-			}
+		if v, ok := node.Y.(*js.Var); ok && matchRBACMarkerBytes(v.Data) {
+			w.rbacHit[string(v.Data)] = true
 		}
 	case *js.Var:
-		name := strings.ToLower(string(node.Data))
-		for _, m := range rbacMarkers {
-			if name == m {
-				w.rbacHit[string(node.Data)] = true
-			}
+		if matchRBACMarkerBytes(node.Data) {
+			w.rbacHit[string(node.Data)] = true
 		}
 	}
 	return w
@@ -290,8 +317,7 @@ func (w *jsASTWalker) inspectCall(c *js.CallExpr) {
 			if len(c.Args.List) > 1 {
 				if obj, ok := c.Args.List[1].Value.(*js.ObjectExpr); ok {
 					for _, prop := range obj.List {
-						k := strings.ToLower(propName(prop.Name))
-						if k == "method" {
+						if strings.EqualFold(propName(prop.Name), "method") {
 							if m, ok := extractStringExpr(prop.Value); ok {
 								method = m
 							}
@@ -302,10 +328,9 @@ func (w *jsASTWalker) inspectCall(c *js.CallExpr) {
 			}
 			w.addRoute(method, u, "js_ast_fetch", params)
 		}
-	case callee == "axios" && len(c.Args.List) >= 1:
+	case callee == "axios":
 		if obj, ok := c.Args.List[0].Value.(*js.ObjectExpr); ok {
-			method := "GET"
-			var target string
+			method, target := "GET", ""
 			for _, prop := range obj.List {
 				switch strings.ToLower(propName(prop.Name)) {
 				case "url":
@@ -321,12 +346,10 @@ func (w *jsASTWalker) inspectCall(c *js.CallExpr) {
 			}
 		}
 	case strings.HasPrefix(callee, "axios."):
-		method := strings.TrimPrefix(callee, "axios.")
-		if method == "request" || method == "create" {
-			return
-		}
-		if u, ok := extractStringExpr(c.Args.List[0].Value); ok {
-			w.addRoute(method, u, "js_ast_axios", nil)
+		if method := strings.TrimPrefix(callee, "axios."); method != "request" && method != "create" {
+			if u, ok := extractStringExpr(c.Args.List[0].Value); ok {
+				w.addRoute(method, u, "js_ast_axios", nil)
+			}
 		}
 	case strings.HasSuffix(callee, ".open") && len(c.Args.List) >= 2:
 		if m, ok := extractStringExpr(c.Args.List[0].Value); ok {
@@ -357,26 +380,24 @@ func (w *jsASTWalker) inspectObject(obj *js.ObjectExpr) {
 
 func extractBodyObjectKeys(fetchOpts *js.ObjectExpr) []map[string]any {
 	for _, prop := range fetchOpts.List {
-		if strings.EqualFold(propName(prop.Name), "body") {
-			if inner, ok := prop.Value.(*js.ObjectExpr); ok {
+		if !strings.EqualFold(propName(prop.Name), "body") {
+			continue
+		}
+		if inner, ok := prop.Value.(*js.ObjectExpr); ok {
+			return keysToParams(inner)
+		}
+		if call, ok := prop.Value.(*js.CallExpr); ok && len(call.Args.List) == 1 {
+			if inner, ok := call.Args.List[0].Value.(*js.ObjectExpr); ok {
 				return keysToParams(inner)
-			}
-			// JSON.stringify({ ... })
-			if call, ok := prop.Value.(*js.CallExpr); ok && len(call.Args.List) == 1 {
-				if inner, ok := call.Args.List[0].Value.(*js.ObjectExpr); ok {
-					return keysToParams(inner)
-				}
 			}
 		}
 	}
 	return nil
 }
 
-func keysToParams(obj *js.ObjectExpr) []map[string]any {
-	var out []map[string]any
+func keysToParams(obj *js.ObjectExpr) (out []map[string]any) {
 	for _, p := range obj.List {
-		k := propName(p.Name)
-		if k != "" {
+		if k := propName(p.Name); k != "" {
 			out = append(out, map[string]any{"location": "body", "name": k})
 		}
 	}
@@ -388,53 +409,34 @@ func exprCalleeName(x js.IExpr) string {
 	case *js.Var:
 		return string(e.Data)
 	case *js.DotExpr:
-		left := exprCalleeName(e.X)
-		right := exprCalleeName(e.Y)
+		left, right := exprCalleeName(e.X), exprCalleeName(e.Y)
 		if left != "" && right != "" {
 			return left + "." + right
 		}
 		return right
 	case *js.LiteralExpr:
-		return unquoteJSString(string(e.Data))
-	default:
-		return ""
-	}
-}
-
-func propName(p *js.PropertyName) string {
-	if p == nil {
-		return ""
-	}
-	if len(p.Literal.Data) > 0 {
-		if p.Literal.TokenType == js.StringToken {
-			return unquoteJSString(string(p.Literal.Data))
-		}
-		return string(p.Literal.Data)
+		return string(unquoteJSBytes(e.Data))
 	}
 	return ""
 }
 
-func extractStringExpr(x js.IExpr) (string, bool) {
-	lit, ok := x.(*js.LiteralExpr)
-	if !ok {
-		return "", false
-	}
-	if lit.TokenType != js.StringToken && lit.TokenType != js.TemplateToken {
-		return "", false
-	}
-	s := unquoteJSString(string(lit.Data))
-	return s, s != ""
-}
-
-func unquoteJSString(raw string) string {
-	if len(raw) < 2 {
+func propName(p *js.PropertyName) string {
+	if p == nil || len(p.Literal.Data) == 0 {
 		return ""
 	}
-	q := raw[0]
-	if (q == '"' || q == '\'' || q == '`') && raw[len(raw)-1] == q {
-		return raw[1 : len(raw)-1]
+	if p.Literal.TokenType == js.StringToken {
+		return string(unquoteJSBytes(p.Literal.Data))
 	}
-	return raw
+	return string(p.Literal.Data)
+}
+
+func extractStringExpr(x js.IExpr) (string, bool) {
+	lit, ok := x.(*js.LiteralExpr)
+	if !ok || (lit.TokenType != js.StringToken && lit.TokenType != js.TemplateToken) {
+		return "", false
+	}
+	s := string(unquoteJSBytes(lit.Data))
+	return s, s != ""
 }
 
 func resolveRelativeURL(baseRaw, rel string) string {
@@ -442,15 +444,21 @@ func resolveRelativeURL(baseRaw, rel string) string {
 	if err != nil {
 		return ""
 	}
+	return resolveRelativeURLParsed(base, rel)
+}
+
+func resolveRelativeURLParsed(base *url.URL, rel string) string {
+	if base == nil {
+		return ""
+	}
 	ref, err := url.Parse(rel)
 	if err != nil {
 		return ""
 	}
-	u := base.ResolveReference(ref)
-	if !sameSiteish(base.Hostname(), u.Hostname()) {
-		return ""
+	if u := base.ResolveReference(ref); sameSiteish(base.Hostname(), u.Hostname()) {
+		return u.String()
 	}
-	return u.String()
+	return ""
 }
 
 type sourceMapV3 struct {
@@ -460,38 +468,25 @@ type sourceMapV3 struct {
 	SourcesContent []string `json:"sourcesContent"`
 }
 
-func analyzeSourceMap(ctx context.Context, ex traffic.ObservedExchange, tmpl string, body []byte, normalizer *HostPathNormalizer) ([]Signal, []DiscoveredRoute, []string) {
+func analyzeSourceMap(ctx context.Context, ex traffic.ObservedExchange, tmpl string, body []byte, normalizer *HostPathNormalizer) (signals []Signal, routes []DiscoveredRoute, gqlDocs []string) {
 	var sm sourceMapV3
 	if json.Unmarshal(body, &sm) != nil || sm.Version != 3 || len(sm.Sources) == 0 {
 		return nil, nil, nil
 	}
-
-	var signals []Signal
-	var routes []DiscoveredRoute
-	var gqlDocs []string
 	var privSources []string
 	for _, src := range sm.Sources {
 		low := strings.ToLower(src)
-		if strings.Contains(low, "node_modules") {
-			continue
-		}
-		if strings.Contains(low, "admin") || strings.Contains(low, "internal") || strings.Contains(low, "auth") || strings.Contains(low, "billing") {
-			if len(privSources) < 8 {
-				privSources = append(privSources, src)
-			}
+		if !strings.Contains(low, "node_modules") && len(privSources) < 8 &&
+			(strings.Contains(low, "admin") || strings.Contains(low, "internal") || strings.Contains(low, "auth") || strings.Contains(low, "billing")) {
+			privSources = append(privSources, src)
 		}
 	}
-
 	budget := maxSourceMapContentBudget
-	var minedSignals []Signal
 	for i, content := range sm.SourcesContent {
 		if ctx.Err() != nil || budget <= 0 {
 			break
 		}
-		if i < len(sm.Sources) && strings.Contains(strings.ToLower(sm.Sources[i]), "node_modules") {
-			continue
-		}
-		if content == "" {
+		if content == "" || (i < len(sm.Sources) && strings.Contains(strings.ToLower(sm.Sources[i]), "node_modules")) {
 			continue
 		}
 		if len(content) > budget {
@@ -499,7 +494,7 @@ func analyzeSourceMap(ctx context.Context, ex traffic.ObservedExchange, tmpl str
 		}
 		budget -= len(content)
 		sigs, rts, gqs := analyzeJSExchange(ctx, ex, tmpl, []byte(content), normalizer)
-		minedSignals = append(minedSignals, sigs...)
+		signals = append(signals, sigs...)
 		for _, r := range rts {
 			if len(routes) < maxJSRoutesPerFile {
 				r.Source = "sourcemap"
@@ -508,44 +503,11 @@ func analyzeSourceMap(ctx context.Context, ex traffic.ObservedExchange, tmpl str
 		}
 		gqlDocs = append(gqlDocs, gqs...)
 	}
-
-	if len(privSources) > 0 || len(minedSignals) > 0 || len(routes) > 0 {
-		signals = append(signals, minedSignals...)
-		if len(privSources) > 0 {
-			signals = append(signals, Signal{
-				TaskID:          ex.TaskID,
-				RuleID:          "sourcemap_internal_sources_exposed",
-				Category:        "sourcemap",
-				Severity:        SeverityMedium,
-				Host:            ex.Host,
-				Method:          ex.Method,
-				URLTemplate:     tmpl,
-				Title:           "Production JS SourceMap exposes internal application modules",
-				Detail:          "SourceMap v3 reveals internal/admin source paths and client logic; inspect recovered routes and secrets.",
-				EvidencePreview: strings.Join(privSources, ", "),
-				ExchangeID:      ex.ID,
-				Metadata:        map[string]any{"sources": privSources, "recovered_routes": len(routes)},
-			})
-		}
+	if len(privSources) > 0 {
+		signals = append(signals, newSignal(ex, tmpl, "sourcemap_internal_sources_exposed", "sourcemap", SeverityMedium,
+			"Production JS SourceMap exposes internal application modules",
+			"SourceMap v3 reveals internal/admin source paths and client logic; inspect recovered routes and secrets.",
+			strings.Join(privSources, ", "), map[string]any{"sources": privSources, "recovered_routes": len(routes)}))
 	}
 	return signals, routes, gqlDocs
-}
-
-func mapKeysSorted(m map[string]bool, limit int) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	// Deterministic short sort without importing sort for tiny slices.
-	for i := 0; i < len(out); i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j] < out[i] {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
-	}
-	if len(out) > limit {
-		return out[:limit]
-	}
-	return out
 }

@@ -156,7 +156,7 @@ func NewShellOpen() CoreTool {
 		case "interactive":
 			by := s.waitComplete(ctx, 0, quiet, grace, ms(0, sessWaitCapMs), pr, "")
 			out, cur, _ := s.readSince(0, 0, sessDefReadByte*4, false)
-			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": out, "cursor": cur, "running": s.running()})
+			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": CompressToolOutput(out), "cursor": cur, "running": s.running()})
 		case "dispatch":
 			go m.dispatchWaiter(s, quiet, grace, ms(0, sessWaitCapMs))
 			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "dispatched": true})
@@ -251,7 +251,7 @@ func NewShellSend() CoreTool {
 		}
 		by := s.waitComplete(ctx, before, ms(a.QuietMs, sessDefQuietMs), 0, ms(a.TimeoutMs, sessWaitCapMs), pr, "")
 		out, cur, omitted := s.readSince(before, 0, sessDefReadByte, false)
-		return jsonResult(map[string]any{"session_id": s.id, "output": out, "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
+		return jsonResult(map[string]any{"session_id": s.id, "output": CompressToolOutput(out), "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
 	})
 }
 
@@ -305,7 +305,7 @@ func NewShellRead() CoreTool {
 		}
 		out, cur, omitted := s.readSince(from, maxLines, maxBytes, a.Drain)
 		s.setReadCursor(cur)
-		res := map[string]any{"view": "stream", "output": out, "cursor": cur, "running": s.running(), "omitted": omitted}
+		res := map[string]any{"view": "stream", "output": CompressToolOutput(out), "cursor": cur, "running": s.running(), "omitted": omitted}
 		if ec := s.exit(); ec != nil {
 			res["exit_code"] = *ec
 		}

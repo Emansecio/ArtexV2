@@ -50,68 +50,47 @@ var reasonHint = map[harness.TerminalReason]string{
 // refusalHint explains a turn the provider declined (see IsRefusalStop).
 const refusalHint = "the provider's safety system declined this request, so the model produced no output; the intent was not completed, and resending the same request unchanged is expected to be refused again. With LLM Recording on, the raw response carries the provider's stop details"
 
-// terminalText renders a terminal event with no final text into a compact summary
-// and a Markdown detail block.
 func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (string, string) {
 	if errors.Is(context.Cause(ctx), AbortWaitingForOperator) {
 		sum := "(paused: waiting for operator input" + progressSuffix(term, tr) + ")"
 		var b strings.Builder
-		b.WriteString(sum)
-		b.WriteString("\n\n")
+		b.WriteString(sum + "\n\n")
 		fmt.Fprintf(&b, "- **Status**: `%s` - %s\n", AbortWaitingForOperator.Code, AbortWaitingForOperator.Text)
-		if term.Turns > 0 {
-			fmt.Fprintf(&b, "- **Executed**: %d model turns\n", term.Turns)
-		}
-		if !tr.startedAt.IsZero() {
-			fmt.Fprintf(&b, "- **Run duration**: %s\n", roundDur(time.Since(tr.startedAt)))
-		}
-		if u := term.Usage; u.InputTokens+u.OutputTokens+u.CacheReadTokens+u.CacheWriteTokens > 0 {
-			fmt.Fprintf(&b, "- **Total tokens**: input %d / output %d / cache read %d / cache write %d\n",
-				u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
-		}
+		writeRunStats(&b, term, tr)
 		return sum, b.String()
 	}
 	reason := term.Reason
-	aborted := reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools
-	// Prompt may return ctx.Err directly without a terminal event. Preserve the
-	// cancellation cause instead of falling back to an empty/unknown terminal reason.
-	if reason == "" && ctx.Err() != nil {
-		aborted = true
-	}
-	// A provider refusal has no text and no tool calls, so the harness ends it as
-	// ReasonCompleted. Only the recorded stop reason tells the two apart.
+	aborted := reason == harness.ReasonAbortedStreaming || reason == harness.ReasonAbortedTools || (reason == "" && ctx.Err() != nil)
 	stop := LastStopReason(ctx)
 	refused := reason == harness.ReasonRefusal || (reason == harness.ReasonCompleted && IsRefusalStop(stop))
 	safeguardRefused := reason == harness.ReasonModelError && llm.IsSafeguardRefusal(term.Err)
 
 	var sum string
-	if aborted {
+	switch {
+	case aborted:
 		_, short, _, ok := AbortReason(ctx)
 		if !ok {
 			short = "cancellation reason unavailable"
 		}
 		stage := "mid-execution"
-		switch reason {
-		case harness.ReasonAbortedStreaming:
+		if reason == harness.ReasonAbortedStreaming {
 			stage = "the model output stage"
-		case harness.ReasonAbortedTools:
+		} else if reason == harness.ReasonAbortedTools {
 			stage = "the tool execution stage"
 		}
 		sum = "(run interrupted: " + short + "; stopped during " + stage + progressSuffix(term, tr) + ", unfinished)"
-	} else if reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout {
+	case reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout:
 		sum = "(run budget cap reached (" + string(reason) + "); wrap-up wrote back facts" + progressSuffix(term, tr) + "; no text summary this run)"
-	} else if refused {
+	case refused:
 		sum = "(no text summary; provider refusal (stop_reason " + stop + "): " + firstLine(refusalHint, 80) + ")"
-	} else if safeguardRefused {
+	case safeguardRefused:
 		sum = "(no text summary; provider safeguard refusal: " + firstLine(refusalHint, 80) + ")"
-	} else {
-		hint := terminalReasonHint(reason)
-		sum = "(no text summary; terminal state " + terminalReasonLabel(reason) + ": " + firstLine(hint, 80) + ")"
+	default:
+		sum = "(no text summary; terminal state " + terminalReasonLabel(reason) + ": " + firstLine(terminalReasonHint(reason), 80) + ")"
 	}
 
 	var b strings.Builder
-	b.WriteString(sum)
-	b.WriteString("\n\n")
+	b.WriteString(sum + "\n\n")
 	displayReason := terminalReasonLabel(reason)
 	if refused {
 		fmt.Fprintf(&b, "- **Terminal state**: `%s`, but the last model call ended with stop_reason `%s` - %s\n", displayReason, stop, refusalHint)
@@ -121,8 +100,7 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		fmt.Fprintf(&b, "- **Terminal state**: `%s` - %s\n", displayReason, terminalReasonHint(reason))
 	}
 	if aborted {
-		code, _, why, ok := AbortReason(ctx)
-		if ok {
+		if code, _, why, ok := AbortReason(ctx); ok {
 			fmt.Fprintf(&b, "- **Interruption cause** (`%s`): %s\n", code, why)
 		} else {
 			b.WriteString("- **Interruption cause**: unavailable; the cancelling side may not have attached a named cause via context.WithCancelCause\n")
@@ -132,20 +110,9 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		fmt.Fprintf(&b, "- **Underlying error**: `%s`\n", formatInlineCodeErr(term.Err))
 	}
 	if aborted && strings.TrimSpace(term.Text) != "" {
-		b.WriteString("- **Partial output generated before cancellation**:\n\n")
-		b.WriteString(term.Text)
-		b.WriteString("\n\n")
+		b.WriteString("- **Partial output generated before cancellation**:\n\n" + term.Text + "\n\n")
 	}
-	if term.Turns > 0 {
-		fmt.Fprintf(&b, "- **Executed**: %d model turns\n", term.Turns)
-	}
-	if !tr.startedAt.IsZero() {
-		fmt.Fprintf(&b, "- **Run duration**: %s\n", roundDur(time.Since(tr.startedAt)))
-	}
-	if u := term.Usage; u.InputTokens+u.OutputTokens+u.CacheReadTokens+u.CacheWriteTokens > 0 {
-		fmt.Fprintf(&b, "- **Total tokens**: input %d / output %d / cache read %d / cache write %d\n",
-			u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
-	}
+	writeRunStats(&b, term, tr)
 	if tr.name == "" {
 		b.WriteString("- **Tool calls**: the run ended before any tool call was made\n")
 	} else if tr.pending {
@@ -155,6 +122,19 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		fmt.Fprintf(&b, "- **Last tool before interruption**: `%s` (returned normally)\n", tr.name)
 	}
 	return sum, b.String()
+}
+
+func writeRunStats(b *strings.Builder, term *harness.Terminal, tr *runTrace) {
+	if term.Turns > 0 {
+		fmt.Fprintf(b, "- **Executed**: %d model turns\n", term.Turns)
+	}
+	if !tr.startedAt.IsZero() {
+		fmt.Fprintf(b, "- **Run duration**: %s\n", roundDur(time.Since(tr.startedAt)))
+	}
+	if u := term.Usage; u.InputTokens+u.OutputTokens+u.CacheReadTokens+u.CacheWriteTokens > 0 {
+		fmt.Fprintf(b, "- **Total tokens**: input %d / output %d / cache read %d / cache write %d\n",
+			u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
+	}
 }
 
 func terminalReasonLabel(reason harness.TerminalReason) string {

@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,42 +14,32 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// bbotMaxLineBytes caps one line of a bbot JSONL file, its newline included. A
-// longer line is skipped and counted, never buffered whole: the reader holds at
-// most one capped line in memory.
 const bbotMaxLineBytes = 64 << 10
 
-// readBbotJSONL reads bbot JSONL from r one line at a time and parses each line
-// through parseBbotJSONL. It returns the merged result and the number of lines
-// skipped for exceeding bbotMaxLineBytes. Total buffered events are capped at
-// scanMaxItems to prevent unbounded memory growth.
+// readBbotJSONL streams bbot JSONL line-by-line (capping lines at bbotMaxLineBytes and items at scanMaxItems).
 func readBbotJSONL(r io.Reader) (bbotIngest, int, error) {
 	var out bbotIngest
+	var parser bbotLineParser
 	oversized, err := readJSONLines(r, func(line []byte) {
-		res, _ := parseBbotJSONL(bytes.NewReader(line)) // a bytes.Reader never fails
-		out.Skipped += res.Skipped
-		for _, ev := range res.InScope {
-			if len(out.InScope)+len(out.Intel) < scanMaxItems {
-				out.InScope = append(out.InScope, ev)
-			} else {
-				out.OverCap++
-				out.Truncated = true
-			}
+		ev, inScope, ok := parser.parseLine(line)
+		if !ok {
+			out.Skipped++
+			return
 		}
-		for _, ev := range res.Intel {
-			if len(out.InScope)+len(out.Intel) < scanMaxItems {
-				out.Intel = append(out.Intel, ev)
-			} else {
-				out.OverCap++
-				out.Truncated = true
-			}
+		if len(out.InScope)+len(out.Intel) >= scanMaxItems {
+			out.OverCap++
+			out.Truncated = true
+			return
+		}
+		if inScope {
+			out.InScope = append(out.InScope, ev)
+		} else {
+			out.Intel = append(out.Intel, ev)
 		}
 	})
 	return out, oversized, err
 }
 
-// bbotIntelFact builds the record_fact item for an intel event from its typed
-// fields only. The free text goes in detail as the inert Go-quoted string.
 func bbotIntelFact(ev bbotEvent) factItem {
 	typ, dist := ev.Type, "missing"
 	if typ == "" {
@@ -66,11 +55,7 @@ func bbotIntelFact(ev bbotEvent) factItem {
 	return factItem{Summary: summary, Detail: ev.Quoted, Source: factSourceThirdPartyIntel}
 }
 
-// openBbotOutput opens the bbot output file p through the run's working directory
-// dir under base, the confinement of the file tools (filetools.go). The server
-// reads the file as root while the agent names the path, so an absolute path
-// outside the working directory, "..", a symlink and a hard-linked file are
-// refused. Without a data directory or a working directory it fails closed.
+// openBbotOutput opens p confined under dir (below base) via os.Root, refusing escapes, symlinks, and hard links.
 func openBbotOutput(base, dir, p string) (*os.File, error) {
 	if strings.TrimSpace(base) == "" {
 		return nil, errors.New("no data directory for this run")
@@ -79,43 +64,14 @@ func openBbotOutput(base, dir, p string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer w.Close() // a file opened in the root stays open
+	defer w.Close()
 	rel, err := w.rel(p)
 	if err != nil {
 		return nil, fmt.Errorf("%s is %w %s", p, err, w.dir)
 	}
-	// Lstat: a symlink is refused even when it stays inside the working directory,
-	// and a FIFO is not opened (that would block).
-	if fi, err := w.Lstat(rel); err != nil {
-		return nil, err
-	} else if !fi.Mode().IsRegular() {
-		return nil, errNotRegular
-	} else if fi.Size() > scanMaxFileBytes {
-		return nil, fmt.Errorf("file is %d bytes, over the %d byte cap", fi.Size(), scanMaxFileBytes)
-	}
-	f, err := w.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkOpened(f); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if st, err := f.Stat(); err != nil {
-		f.Close()
-		return nil, err
-	} else if st.Size() > scanMaxFileBytes {
-		f.Close()
-		return nil, fmt.Errorf("file is %d bytes, over the %d byte cap", st.Size(), scanMaxFileBytes)
-	}
-	return f, nil
+	return w.openRegularNoFollow(rel, scanMaxFileBytes)
 }
 
-// ingestBbot reads a bbot output file and splits it by the typed scope_distance:
-// in-scope asset events go through the insert_assets handler, every other event
-// becomes a third_party_intel fact. Intel never reaches insert_assets or
-// task_scope. It needs the run's working directory, so it reads the ToolContext
-// that writeExpTool does not pass on; the exploration guard is the same.
 func (t *ToolSet) ingestBbot() actool.CoreTool {
 	const name = "ingest_bbot"
 	return actool.Build(actool.Spec{

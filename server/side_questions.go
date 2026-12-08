@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,14 +32,13 @@ type sideRun struct {
 }
 type sideQuestionState struct {
 	mu           sync.Mutex
-	commands     sync.Mutex // short admission / clear operations only, never inference
+	commands     sync.Mutex // short admission/clear only, never inference
 	flushMu      sync.Mutex // serializes snapshot flushes without blocking commands
 	pending      map[string]sidequestion.Snapshot
 	latest       map[string]sidequestion.Snapshot
 	seen         map[string][2]int64
 	runs         map[string]sideRun
-	wake         chan struct{}
-	done         chan struct{}
+	wake, done   chan struct{}
 	outputTokens int
 }
 
@@ -47,19 +47,15 @@ func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
 	h := sha256.Sum256(b)
 	return sidequestion.Model{ProfileID: id, Name: name, Format: string(cfg.Format), Model: cfg.Model, Identity: hex.EncodeToString(h[:]), Streaming: cfg.Stream, WindowTokens: cfg.ContextWindowTokens()}
 }
-
 func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) llm.Provider {
 	return sidequestion.Bind(p, sideModel(cfg, id, name))
 }
 
 func (s *Server) initSideQuestions() {
 	s.side = &sideQuestionState{
-		pending: map[string]sidequestion.Snapshot{},
-		latest:  map[string]sidequestion.Snapshot{},
-		seen:    map[string][2]int64{},
-		runs:    map[string]sideRun{},
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{},
+		seen: map[string][2]int64{}, runs: map[string]sideRun{},
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
@@ -72,74 +68,39 @@ func (s *Server) initSideQuestions() {
 		log.Printf("[btw] recover: %v", err)
 	}
 	s.ctx = sidequestion.WithPublisher(s.ctx, func(snap sidequestion.Snapshot) {
-		s.side.mu.Lock()
-		key := snap.Parent.Key()
-		old, ok := s.side.seen[key]
-		if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
-			s.side.mu.Unlock()
-			return
-		}
-		s.side.latest[key] = snap
-		s.side.seen[key] = [2]int64{snap.RunID, snap.Version}
-		s.side.pending[key] = snap
-		s.side.mu.Unlock()
-		select {
-		case s.side.wake <- struct{}{}:
-		default:
+		if withLockVal(&s.side.mu, func() bool {
+			key := snap.Parent.Key()
+			if old, ok := s.side.seen[key]; ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
+				return false
+			}
+			s.side.latest[key], s.side.seen[key], s.side.pending[key] = snap, [2]int64{snap.RunID, snap.Version}, snap
+			return true
+		}) {
+			trySend(s.side.wake, struct{}{})
 		}
 	})
 	ctx := s.ctx
 	go func() {
 		defer close(s.side.done)
-		const (
-			normalFlushDelay = 250 * time.Millisecond
-			initialRetry     = time.Second
-			maxRetry         = 30 * time.Second
-		)
-		var (
-			flushTimer *time.Timer
-			flushC     <-chan time.Time
-			retryDelay time.Duration
-		)
-		armTimer := func(d time.Duration) {
-			if flushTimer == nil {
-				flushTimer = time.NewTimer(d)
-			} else {
-				if !flushTimer.Stop() {
-					select {
-					case <-flushTimer.C:
-					default:
-					}
-				}
-				flushTimer.Reset(d)
-			}
-			flushC = flushTimer.C
-		}
-		defer func() {
-			if flushTimer != nil {
-				flushTimer.Stop()
-			}
-		}()
+		timer := time.NewTimer(time.Hour)
+		timer.Stop()
+		defer timer.Stop()
+		var flushC <-chan time.Time
+		var retry time.Duration
+		arm := func(d time.Duration) { timer.Reset(d); flushC = timer.C }
 		for {
 			select {
 			case <-s.side.wake:
 				if flushC == nil {
-					armTimer(normalFlushDelay)
+					arm(250 * time.Millisecond)
 				}
 			case <-flushC:
 				flushC = nil
 				if s.flushSideSnapshots() {
-					if retryDelay == 0 {
-						retryDelay = initialRetry
-					} else if retryDelay < maxRetry {
-						retryDelay *= 2
-						if retryDelay > maxRetry {
-							retryDelay = maxRetry
-						}
-					}
-					armTimer(retryDelay)
+					retry = min(max(retry*2, time.Second), 30*time.Second)
+					arm(retry)
 				} else {
-					retryDelay = 0
+					retry = 0
 				}
 			case <-ctx.Done():
 				s.flushSideSnapshots()
@@ -153,110 +114,104 @@ func (s *Server) flushSideSnapshots() bool {
 	if s.side == nil || s.m.pg == nil {
 		return false
 	}
-	// Serialize flushes on flushMu (separate from commands so POST/DELETE
-	// handlers remain unblocked) so drainTaskSideQuestions waits for any
-	// in-flight background flush to finish and re-queue failed writes before
-	// inspecting s.side.pending.
 	s.side.flushMu.Lock()
 	defer s.side.flushMu.Unlock()
-	s.side.mu.Lock()
-	pending := s.side.pending
-	s.side.pending = map[string]sidequestion.Snapshot{}
-	s.side.mu.Unlock()
+	pending := withLockVal(&s.side.mu, func() map[string]sidequestion.Snapshot {
+		p := s.side.pending
+		s.side.pending = map[string]sidequestion.Snapshot{}
+		return p
+	})
 	for key, snap := range pending {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		err := s.m.pg.SaveSideSnapshot(ctx, snap)
 		cancel()
-		s.side.mu.Lock()
-		if err == nil || errors.Is(err, db.ErrSideParentGone) {
-			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
-				delete(s.side.latest, key)
+		withLock(&s.side.mu, func() {
+			if err == nil || errors.Is(err, db.ErrSideParentGone) {
+				if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
+					delete(s.side.latest, key)
+				}
+			} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
+				s.side.pending[key] = snap
 			}
-		} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
-			s.side.pending[key] = snap
-		}
-		s.side.mu.Unlock()
+		})
 		if err != nil && !errors.Is(err, db.ErrSideParentGone) {
 			log.Printf("[btw] checkpoint persistence: %v", err)
 		}
 	}
-	s.side.mu.Lock()
-	remaining := len(s.side.pending) > 0
-	s.side.mu.Unlock()
-	return remaining
+	return withLockVal(&s.side.mu, func() bool { return len(s.side.pending) > 0 })
 }
 
 func (s *Server) sideSnapshot(ctx context.Context, p sidequestion.Parent) (*sidequestion.Snapshot, error) {
-	s.side.mu.Lock()
-	snap, ok := s.side.latest[p.Key()]
-	s.side.mu.Unlock()
-	if ok {
-		return &snap, nil
+	if snap := withLockVal(&s.side.mu, func() *sidequestion.Snapshot {
+		if v, ok := s.side.latest[p.Key()]; ok {
+			return &v
+		}
+		return nil
+	}); snap != nil {
+		return snap, nil
 	}
 	return s.m.pg.SideSnapshot(ctx, p.Key())
 }
-
 func (s *Server) cancelSideWhere(match func(sidequestion.Parent) bool) []<-chan struct{} {
 	if s.side == nil {
 		return nil
 	}
-	s.side.mu.Lock()
-	defer s.side.mu.Unlock()
-	var done []<-chan struct{}
-	for _, run := range s.side.runs {
-		if match(run.parent) {
-			run.cancel()
-			done = append(done, run.done)
+	return withLockVal(&s.side.mu, func() (done []<-chan struct{}) {
+		for _, run := range s.side.runs {
+			if match(run.parent) {
+				run.cancel()
+				done = append(done, run.done)
+			}
 		}
-	}
-	return done
+		return done
+	})
 }
-
-// Called after the task admission barrier closes and the main loops drain.
-// Wait for final answer/usage writes before taking the archive snapshot.
-func (s *Server) drainTaskSideQuestions(ctx context.Context, taskID string) error {
-	if s.side == nil {
-		return nil
-	}
-	id, _ := strconv.ParseInt(taskID, 10, 64)
-	s.side.commands.Lock()
-	done := s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.TaskID == id })
-	s.side.commands.Unlock()
-	for _, ch := range done {
+func waitDoneChans(ctx context.Context, chans []<-chan struct{}) error {
+	for _, ch := range chans {
 		select {
 		case <-ch:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	s.flushSideSnapshots()
-	// A failed flush must not silently leave the latest checkpoint out of archive.
-	s.side.mu.Lock()
-	defer s.side.mu.Unlock()
-	for _, snap := range s.side.pending {
-		if snap.Parent.TaskID == id {
-			return errors.New("side-question context is not saved yet, please retry")
-		}
-	}
 	return nil
 }
-
-// waitSideQuestions waits for all active side-question runs to finish persisting
-// their terminal state and for the snapshot flusher goroutine to exit, bounded by ctx.
+func (s *Server) drainTaskSideQuestions(ctx context.Context, taskID string) error {
+	if s.side == nil {
+		return nil
+	}
+	id, _ := strconv.ParseInt(taskID, 10, 64)
+	done := withLockVal(&s.side.commands, func() []<-chan struct{} {
+		return s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.TaskID == id })
+	})
+	if err := waitDoneChans(ctx, done); err != nil {
+		return err
+	}
+	s.flushSideSnapshots()
+	return withLockVal(&s.side.mu, func() error {
+		for _, snap := range s.side.pending {
+			if snap.Parent.TaskID == id {
+				return errors.New("side-question context is not saved yet, please retry")
+			}
+		}
+		return nil
+	})
+}
 func (s *Server) waitSideQuestions(ctx context.Context) error {
 	if s == nil || s.side == nil {
 		return nil
 	}
 	for {
-		s.side.mu.Lock()
-		var done []<-chan struct{}
-		for _, run := range s.side.runs {
-			if run.done != nil {
-				done = append(done, run.done)
+		var busy int
+		done := withLockVal(&s.side.mu, func() (out []<-chan struct{}) {
+			busy = len(s.side.runs)
+			for _, run := range s.side.runs {
+				if run.done != nil {
+					out = append(out, run.done)
+				}
 			}
-		}
-		busy := len(s.side.runs)
-		s.side.mu.Unlock()
+			return out
+		})
 		if busy == 0 {
 			break
 		}
@@ -268,115 +223,73 @@ func (s *Server) waitSideQuestions(ctx context.Context) error {
 				return ctx.Err()
 			case <-timer.C:
 			}
-			continue
-		}
-		for _, ch := range done {
-			select {
-			case <-ch:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		} else if err := waitDoneChans(ctx, done); err != nil {
+			return err
 		}
 	}
 	if s.side.done != nil {
-		select {
-		case <-s.side.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return waitDoneChans(ctx, []<-chan struct{}{s.side.done})
 	}
 	return nil
 }
-
 func (s *Server) cancelWorkerSide(taskID string, expID, iid int64) {
 	if s.side == nil {
 		return
 	}
 	id, _ := strconv.ParseInt(taskID, 10, 64)
 	p := sidequestion.Parent{TaskID: id, ExplorationID: expID, IntentID: iid}
-	s.side.commands.Lock()
-	defer s.side.commands.Unlock()
-	s.cancelSideWhere(func(parent sidequestion.Parent) bool { return parent == p })
+	withLock(&s.side.commands, func() { s.cancelSideWhere(func(parent sidequestion.Parent) bool { return parent == p }) })
 }
 
 func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
+	const errChanged = "the model profile was deleted or changed; run the main Agent first to refresh the context"
 	var p llm.Provider
 	var cfg agent.Config
 	var ok bool
 	if model.ProfileID > 0 {
-		// Validate the persisted reference even if a previous provider is cached.
-		current, exists := s.loadProfileConfig(model.ProfileID)
-		if !exists || sideModel(current, model.ProfileID, model.Name).Identity != model.Identity {
-			return nil, errors.New("the model profile was deleted or changed; run the main Agent first to refresh the context")
+		if cur, exists := s.loadProfileConfig(model.ProfileID); !exists || sideModel(cur, model.ProfileID, model.Name).Identity != model.Identity {
+			return nil, errors.New(errChanged)
 		}
 		p, cfg, ok = s.providerForProfile(model.ProfileID)
 	} else {
-		s.cfgMu.Lock()
-		p, cfg, ok = s.llmDirect, s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
+		withLock(&s.cfgMu, func() { p, cfg, ok = s.llmDirect, s.llmCfg, s.llmOn })
 	}
 	if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
-		return nil, errors.New("the model profile was deleted or changed; run the main Agent first to refresh the context")
+		return nil, errors.New(errChanged)
 	}
 	return p, nil
 }
 
 func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string) (sidequestion.Parent, bool) {
-	p := sidequestion.Parent{}
-	if s.side == nil || s.m.pg == nil {
-		writeErr(w, 503, "side-question service unavailable")
+	var p sidequestion.Parent
+	if rejectIf(w, s.side == nil || s.m.pg == nil, 503, "side-question service unavailable") {
 		return p, false
 	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeErr(w, 400, "bad id")
+	id, ok := requirePathID(w, r, "id", "id")
+	if !ok {
 		return p, false
 	}
 	if kind == "conversation" {
-		c, err := s.m.pg.GetConversation(id)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return p, false
-		}
-		if c == nil {
-			writeErr(w, 404, "conversation not found")
+		if c, err := s.m.pg.GetConversation(id); checkErr(w, err) || rejectIf(w, c == nil, 404, "conversation not found") {
 			return p, false
 		}
 		p.ConversationID = id
 		return p, true
 	}
-	t, ok := s.m.Task(r.PathValue("id"))
+	t, ok := s.requireTask(w, r)
 	if !ok {
-		writeErr(w, 404, "task not found")
 		return p, false
 	}
-	pt, err := s.m.pg.GetTask(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return p, false
-	}
-	if pt == nil || s.engine.IsDeleting(t.ID) {
-		writeErr(w, 409, "task is archived or being deleted")
+	if pt, err := s.m.pg.GetTask(id); checkErr(w, err) || rejectIf(w, pt == nil || s.engine.IsDeleting(t.ID), 409, "task is archived or being deleted") {
 		return p, false
 	}
 	p.TaskID, p.ExplorationID = id, t.ExpID
 	if kind == "worker" {
-		iid, err := strconv.ParseInt(r.PathValue("iid"), 10, 64)
-		if err != nil || iid <= 0 {
-			writeErr(w, 400, "bad intent id")
+		iid, ok := requirePathID(w, r, "iid", "intent id")
+		if !ok {
 			return p, false
 		}
-		n, err := t.Store.GetNode(iid)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return p, false
-		}
-		if n == nil || n.Kind != db.KindIntent {
-			writeErr(w, 404, "intent not found")
-			return p, false
-		}
-		if n.State == "stopped" {
-			writeErr(w, 409, "Worker already deleted")
+		if n, err := t.Store.GetNode(iid); checkErr(w, err) || rejectIf(w, n == nil || n.Kind != db.KindIntent, 404, "intent not found") || rejectIf(w, n.State == db.StateIntentDeleted, 409, "Worker already deleted") {
 			return p, false
 		}
 		p.IntentID = iid
@@ -385,11 +298,12 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 }
 
 func (s *Server) registerSideRoutes(mux *http.ServeMux) {
-	for _, route := range []struct{ path, kind string }{{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/intents/{iid}", "worker"}} {
+	for _, route := range []struct{ path, kind string }{
+		{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/intents/{iid}", "worker"},
+	} {
 		for _, method := range []string{"GET", "POST", "DELETE"} {
 			mux.HandleFunc(method+" "+route.path+"/side-questions", func(w http.ResponseWriter, r *http.Request) {
-				p, ok := s.sideParent(w, r, route.kind)
-				if ok {
+				if p, ok := s.sideParent(w, r, route.kind); ok {
 					s.handleSideQuestions(w, r, p)
 				}
 			})
@@ -399,45 +313,60 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/side-questions/{requestID}/cancel", s.cancelSideRequest)
 }
 
+func (s *Server) sideSlotErr(p sidequestion.Parent, key string) (int, string) {
+	if p.TaskID > 0 && s.engine.IsDeleting(i64s(p.TaskID)) {
+		return 409, "task is being archived or deleted"
+	}
+	var full, busy bool
+	withLock(&s.side.mu, func() {
+		full = len(s.side.runs) >= 4
+		for _, run := range s.side.runs {
+			if run.key == key {
+				busy = true
+				break
+			}
+		}
+	})
+	if busy {
+		return 409, db.ErrSideBusy.Error()
+	}
+	if full {
+		return 429, "side-question requests hit the concurrency limit, please retry later"
+	}
+	return 0, ""
+}
+
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {
 	key := p.Key()
 	if r.Method == "DELETE" {
-		s.side.commands.Lock()
-		defer s.side.commands.Unlock()
-		s.side.mu.Lock()
-		for _, run := range s.side.runs {
-			if run.key == key {
-				run.cancel()
-			}
-		}
-		s.side.mu.Unlock()
-		if err := s.m.pg.ClearSideHistory(r.Context(), key); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]bool{"cleared": true})
+		withLock(&s.side.commands, func() {
+			withLock(&s.side.mu, func() {
+				for _, run := range s.side.runs {
+					if run.key == key {
+						run.cancel()
+					}
+				}
+			})
+			writeJSONOrErr(w, 200, map[string]bool{"cleared": true}, s.m.pg.ClearSideHistory(r.Context(), key))
+		})
 		return
 	}
 	snap, err := s.sideSnapshot(r.Context(), p)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if checkErr(w, err) {
 		return
 	}
 	if r.Method == "GET" {
 		before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 		items, err := s.m.pg.SideHistory(r.Context(), key, before, 21)
-		if err != nil {
-			writeErr(w, 500, err.Error())
+		if checkErr(w, err) {
 			return
 		}
 		var next int64
 		if len(items) > 20 {
-			items = items[:20]
-			next = items[len(items)-1].Ordinal
+			items, next = items[:20], items[19].Ordinal
 		}
 		current, err := s.m.pg.CurrentSideRequest(r.Context(), key)
-		if err != nil {
-			writeErr(w, 500, err.Error())
+		if checkErr(w, err) {
 			return
 		}
 		var meta any
@@ -457,38 +386,23 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		Question string `json:"question"`
 		ClientID string `json:"client_request_id"`
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil {
-		writeErr(w, 400, "bad json")
+	if rejectIf(w, json.NewDecoder(r.Body).Decode(&in) != nil, 400, "bad json") {
 		return
 	}
 	in.Question = strings.TrimSpace(in.Question)
-	if in.Question == "" || len([]rune(in.Question)) > 4000 || !validWorkerMessageRequestID(in.ClientID) {
-		writeErr(w, 400, "question must be 1–4000 characters with a valid request ID")
+	if rejectIf(w, in.Question == "" || len([]rune(in.Question)) > 4000 || !validWorkerMessageRequestID(in.ClientID), 400, "question must be 1–4000 characters with a valid request ID") ||
+		rejectIf(w, p.TaskID > 0 && s.engine.IsDeleting(i64s(p.TaskID)), 409, "task is being archived or deleted") {
 		return
 	}
-	// Everything up to StartSideRequest is read-only preparation or an
-	// idempotent write — running it under the global commands lock serialized
-	// every side-question POST behind several Postgres round-trips (profile
-	// load, mention expansion, snapshot write). StartSideRequest is itself
-	// transactional (FOR UPDATE + client-id dedup), so the lock only guards the
-	// insert+register critical section against a concurrent DELETE/clear.
-	if p.TaskID > 0 && s.engine.IsDeleting(strconv.FormatInt(p.TaskID, 10)) {
-		writeErr(w, 409, "task is being archived or deleted")
-		return
-	}
-	if existing, err := s.m.pg.ExistingSideRequest(r.Context(), key, in.ClientID); err != nil {
-		writeErr(w, 500, err.Error())
+	if existing, err := s.m.pg.ExistingSideRequest(r.Context(), key, in.ClientID); checkErr(w, err) {
 		return
 	} else if existing != nil {
-		if existing.Question != in.Question {
-			writeErr(w, 409, "the same request ID cannot be used for a different question")
-			return
+		if !rejectIf(w, existing.Question != in.Question, 409, "the same request ID cannot be used for a different question") {
+			writeJSON(w, 200, existing)
 		}
-		writeJSON(w, 200, existing)
 		return
 	}
-	if snap == nil {
-		writeErr(w, 409, "no context snapshot yet; run the main Agent first")
+	if rejectIf(w, snap == nil, 409, "no context snapshot yet; run the main Agent first") {
 		return
 	}
 	provider, err := s.sideProvider(snap.Model)
@@ -496,96 +410,56 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 409, err.Error())
 		return
 	}
-	s.side.mu.Lock()
-	full := len(s.side.runs) >= 4
-	busy := false
-	for _, run := range s.side.runs {
-		if run.key == key {
-			busy = true
-		}
-	}
-	s.side.mu.Unlock()
-	if busy {
-		writeErr(w, 409, db.ErrSideBusy.Error())
-		return
-	}
-	if full {
-		writeErr(w, 429, "side-question requests hit the concurrency limit, please retry later")
+	if code, msg := s.sideSlotErr(p, key); rejectIf(w, code != 0, code, msg) {
 		return
 	}
 	agentQuestion, ok := s.prepareChatMentionMessage(w, in.Question)
-	if !ok {
+	if !ok || checkErr(w, s.m.pg.SaveSideSnapshot(r.Context(), *snap)) {
 		return
 	}
-	if err = s.m.pg.SaveSideSnapshot(r.Context(), *snap); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	s.side.commands.Lock()
-	if p.TaskID > 0 && s.engine.IsDeleting(strconv.FormatInt(p.TaskID, 10)) {
-		s.side.commands.Unlock()
-		writeErr(w, 409, "task is being archived or deleted")
-		return
-	}
-	s.side.mu.Lock()
-	full = len(s.side.runs) >= 4
-	busy = false
-	for _, run := range s.side.runs {
-		if run.key == key {
-			busy = true
+	var e *sidequestion.Exchange
+	var code int
+	var msg string
+	withLock(&s.side.commands, func() {
+		if code, msg = s.sideSlotErr(p, key); code != 0 {
+			return
 		}
+		var created bool
+		if e, created, err = s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question); err != nil {
+			code, msg = 409, err.Error()
+			return
+		}
+		if created {
+			ctx, cancel := context.WithTimeout(s.ctx, 120*time.Second)
+			withLock(&s.side.mu, func() { s.side.runs[e.ID] = sideRun{key, p, cancel, make(chan struct{})} })
+			go s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
+		}
+	})
+	if !rejectIf(w, code != 0, code, msg) {
+		writeJSON(w, 202, e)
 	}
-	s.side.mu.Unlock()
-	if busy {
-		s.side.commands.Unlock()
-		writeErr(w, 409, db.ErrSideBusy.Error())
-		return
-	}
-	if full {
-		s.side.commands.Unlock()
-		writeErr(w, 429, "side-question requests hit the concurrency limit, please retry later")
-		return
-	}
-	e, created, err := s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
-	if err != nil {
-		s.side.commands.Unlock()
-		writeErr(w, 409, err.Error())
-		return
-	}
-	if created {
-		ctx, cancel := context.WithTimeout(s.ctx, 120*time.Second)
-		s.side.mu.Lock()
-		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
-		s.side.mu.Unlock()
-		go s.runSide(ctx, cancel, *e, p, provider, *snap, agentQuestion)
-	}
-	s.side.commands.Unlock()
-	writeJSON(w, 202, e)
+}
+
+type sideDeltaFrame struct {
+	ID       string                   `json:"id"`
+	Sequence int64                    `json:"sequence"`
+	Append   string                   `json:"append"`
+	Context  sidequestion.ContextInfo `json:"context"`
 }
 
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
 	defer cancel()
-	defer func() {
-		s.side.mu.Lock()
+	defer withLock(&s.side.mu, func() {
 		if run, ok := s.side.runs[e.ID]; ok {
 			close(run.done)
 		}
 		delete(s.side.runs, e.ID)
-		s.side.mu.Unlock()
-	}()
-	sideSess := e.SessionKey
-	if sideSess == "" {
-		sideSess = e.ID
-	}
-	ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-btw-%s", parent.ExplorationID, sideSess))
-	// Keep session-sticky cache routing on the parent's shard: the btw id only
-	// distinguishes this sidechain in transcripts/llmrec.
-	ctx = transcript.WithSessionHeaderID(ctx, sideSess)
+	})
+	sideSess := cmp.Or(e.SessionKey, e.ID)
+	ctx = transcript.WithSessionHeaderID(transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-btw-%s", parent.ExplorationID, sideSess)), sideSess)
 	if parent.TaskID > 0 {
-		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(parent.TaskID, 10))
+		ctx = llmrec.WithTaskID(ctx, i64s(parent.TaskID))
 	}
-	// Deletions are cancelled immediately via s.side.runs; keep a light 5s DB
-	// fallback in case a deletion happened externally before registration.
 	go func() {
 		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
@@ -594,24 +468,24 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				row, err := s.m.pg.SideRequest(ctx, e.ID)
-				if err == nil && (row == nil || !row.Running()) {
+				if row, err := s.m.pg.SideRequest(ctx, e.ID); err == nil && (row == nil || !row.Running()) {
 					cancel()
 					return
 				}
 			}
 		}
 	}()
-	lastPush := time.Time{}
-	var saveMu sync.Mutex
-	var pendingSave *sidequestion.Exchange
-	var pendingImmediate bool
-	var flushWaiters []chan struct{}
-	saveWake := make(chan struct{}, 1)
-	saveImmediate := make(chan struct{}, 1)
-	saveStop := make(chan struct{})
-	saveDone := make(chan struct{})
 
+	var (
+		lastPush         time.Time
+		saveMu           sync.Mutex
+		pendingSave      *sidequestion.Exchange
+		pendingImmediate bool
+		flushWaiters     []chan struct{}
+		saveWake         = make(chan struct{}, 1)
+		saveStop         = make(chan struct{})
+		saveDone         = make(chan struct{})
+	)
 	persistSync := func(ex sidequestion.Exchange) (bool, error) {
 		writeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 		defer stop()
@@ -622,102 +496,83 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 		}
 		return ok, nil
 	}
-
-	closeWaiters := func(waiters []chan struct{}) {
-		for _, ch := range waiters {
+	closeWaiters := func(ws []chan struct{}) {
+		for _, ch := range ws {
 			close(ch)
 		}
 	}
-
 	go func() {
 		defer func() {
-			saveMu.Lock()
-			waiters := flushWaiters
-			flushWaiters = nil
-			saveMu.Unlock()
-			closeWaiters(waiters)
+			closeWaiters(withLockVal(&saveMu, func() []chan struct{} { w := flushWaiters; flushWaiters = nil; return w }))
 			close(saveDone)
 		}()
-		lastWrite := time.Time{}
+		var lastWrite time.Time
 		for {
-			var immediate bool
 			select {
 			case <-saveStop:
 				return
-			case <-saveImmediate:
-				immediate = true
 			case <-saveWake:
-				saveMu.Lock()
-				immediate = pendingImmediate
-				saveMu.Unlock()
 			}
-			if !immediate {
-				if d := time.Second - time.Since(lastWrite); d > 0 && !lastWrite.IsZero() {
+			imm := withLockVal(&saveMu, func() bool { return pendingImmediate })
+			if !imm && !lastWrite.IsZero() {
+				if d := time.Second - time.Since(lastWrite); d > 0 {
 					t := time.NewTimer(d)
-					select {
-					case <-saveStop:
-						t.Stop()
-						return
-					case <-saveImmediate:
-						t.Stop()
-					case <-t.C:
+					for !imm {
+						select {
+						case <-saveStop:
+							t.Stop()
+							return
+						case <-t.C:
+							imm = true
+						case <-saveWake:
+							imm = withLockVal(&saveMu, func() bool { return pendingImmediate })
+						}
 					}
+					t.Stop()
 				}
 			}
-			saveMu.Lock()
-			next := pendingSave
-			pendingSave = nil
-			pendingImmediate = false
-			waiters := flushWaiters
-			flushWaiters = nil
-			saveMu.Unlock()
+			var next *sidequestion.Exchange
+			var ws []chan struct{}
+			withLock(&saveMu, func() {
+				next, ws, pendingSave, pendingImmediate, flushWaiters = pendingSave, flushWaiters, nil, false, nil
+			})
 			if next != nil {
 				lastWrite = time.Now()
 				ok, _ := persistSync(*next)
-				closeWaiters(waiters)
+				closeWaiters(ws)
 				if !ok {
 					cancel()
 					return
 				}
 			} else {
-				closeWaiters(waiters)
+				closeWaiters(ws)
 			}
 		}
 	}()
-
 	queuePersist := func(ex sidequestion.Exchange, flush bool) {
 		cp := ex
 		var done chan struct{}
-		saveMu.Lock()
-		pendingSave = &cp
-		if flush {
-			pendingImmediate = true
-			done = make(chan struct{})
-			flushWaiters = append(flushWaiters, done)
-		}
-		saveMu.Unlock()
-		if flush {
-			select {
-			case saveImmediate <- struct{}{}:
-			default:
+		withLock(&saveMu, func() {
+			pendingSave = &cp
+			if flush {
+				pendingImmediate, done = true, make(chan struct{})
+				flushWaiters = append(flushWaiters, done)
 			}
+		})
+		trySend(saveWake, struct{}{})
+		if flush {
 			select {
 			case <-done:
 			case <-saveDone:
 			}
-			return
-		}
-		select {
-		case saveWake <- struct{}{}:
-		default:
 		}
 	}
 
 	memory, runErr := s.m.pg.SideMemory(ctx, e)
 	var answer sidequestion.Answer
 	if runErr == nil {
-		summaryProv, _, _ := agent.SummaryProviderFromEnv()
-		var answerBuf strings.Builder
+		summaryProv, _, _ := agent.SummaryProviderFromEnvWithOAuth(s.ensureOAuth())
+		var answerBuf, pendingDelta strings.Builder
 		answerSynced := true
 		answer, e.Context, runErr = (sidequestion.SideQuestionService{Provider: provider, SummaryProvider: summaryProv}).Respond(ctx, snapshot, agentQuestion, sidequestion.Replay{
 			Memory: memory,
@@ -729,51 +584,49 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			},
 		}, sidequestion.ContextOptions{OutputTokens: s.side.outputTokens}, func(a sidequestion.Answer, info sidequestion.ContextInfo) {
 			phaseChanged := e.Context.Phase != info.Phase
-			// Append the streamed delta; the full answer is materialized into
-			// e.Answer only when a throttled push actually fires — rebuilding
-			// the whole string per token made streaming O(N²).
 			if a.Delta != "" {
 				answerBuf.WriteString(a.Delta)
+				pendingDelta.WriteString(a.Delta)
 				answerSynced = false
 			}
 			e.Usage, e.Context = a.Usage, info
-			if phaseChanged || lastPush.IsZero() || time.Since(lastPush) >= 40*time.Millisecond {
+			firstPush := lastPush.IsZero()
+			if phaseChanged || firstPush || time.Since(lastPush) >= 40*time.Millisecond {
 				lastPush = time.Now()
 				if !answerSynced {
-					e.Answer = answerBuf.String()
-					answerSynced = true
+					e.Answer, answerSynced = answerBuf.String(), true
 				}
 				e.Sequence++
-				snap := e
 				if s.deltaHub != nil {
-					s.deltaHub.Publish("side:"+e.ID, DeltaMsg{Event: "side", Data: snap})
+					if phaseChanged || firstPush || pendingDelta.Len() == 0 {
+						s.deltaHub.Publish("side:"+e.ID, DeltaMsg{Event: "side", Data: e})
+					} else {
+						s.deltaHub.Publish("side:"+e.ID, DeltaMsg{Event: "delta", Data: sideDeltaFrame{
+							ID: e.ID, Sequence: e.Sequence, Append: pendingDelta.String(), Context: e.Context,
+						}})
+					}
 				}
-				queuePersist(snap, phaseChanged)
+				pendingDelta.Reset()
+				queuePersist(e, phaseChanged && info.Phase != "answering")
 			}
 		})
 	}
 	close(saveStop)
-	e.Answer, e.Usage = answer.Text, answer.Usage
-	e.Status = "completed"
+	e.Answer, e.Usage, e.Status = answer.Text, answer.Usage, "completed"
 	if ctx.Err() != nil {
-		e.Status = "cancelled"
-		e.Error = "answer stopped"
+		e.Status, e.Error = "cancelled", "answer stopped"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			e.Status = "failed"
-			e.Error = "side-question answer exceeded 120 seconds and was stopped"
+			e.Status, e.Error = "failed", "side-question answer exceeded 120 seconds and was stopped"
 		}
 	} else if runErr != nil {
-		e.Status = "failed"
-		e.Error = runErr.Error()
+		e.Status, e.Error = "failed", runErr.Error()
 	}
 	e.Sequence++
-	// Deliver the terminal state to SSE subscribers BEFORE draining the queued
-	// intermediate writes — subscribers waited on the save backlog otherwise.
 	if s.deltaHub != nil {
 		s.deltaHub.Publish("side:"+e.ID, DeltaMsg{Event: "side", Data: e})
 	}
 	<-saveDone
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if _, err := persistSync(e); err == nil {
 			break
 		}
@@ -783,47 +636,32 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	}
 }
 
+func (s *Server) requireSidePG(w http.ResponseWriter) bool {
+	return s.pg(w) != nil && !rejectIf(w, s.side == nil, 503, errDataSourceUnavailable)
+}
 func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
-		return
-	}
-	if s.side == nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+	if !s.requireSidePG(w) {
 		return
 	}
 	e, err := s.m.pg.SideRequest(r.Context(), r.PathValue("requestID"))
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if checkErr(w, err) || rejectIf(w, e == nil, 404, "side question not found") {
 		return
 	}
-	if e == nil {
-		writeErr(w, 404, "side question not found")
-		return
-	}
-	s.side.mu.Lock()
-	if run, ok := s.side.runs[e.ID]; ok {
-		run.cancel()
-	}
-	s.side.mu.Unlock()
+	withLock(&s.side.mu, func() {
+		if run, ok := s.side.runs[e.ID]; ok {
+			run.cancel()
+		}
+	})
 	writeJSON(w, 200, map[string]bool{"cancelled": true})
 }
 
 func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
-	if s.pg(w) == nil {
-		return
-	}
-	if s.side == nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
 	tok := extractToken(r)
-	if !s.sessionOK(tok) {
-		writeErr(w, 401, "token is invalid or expired")
+	if !s.requireSidePG(w) || rejectIf(w, !s.sessionOK(tok), 401, "token is invalid or expired") {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, 500, "streaming unavailable")
+	if rejectIf(w, !ok, 500, "streaming unavailable") {
 		return
 	}
 	id := r.PathValue("requestID")
@@ -834,23 +672,12 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		defer dunsub()
 	}
 	first, err := s.m.pg.SideRequest(r.Context(), id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if checkErr(w, err) || rejectIf(w, first == nil, 404, "side question not found") {
 		return
 	}
-	if first == nil {
-		writeErr(w, 404, "side question not found")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-
+	writeSSEHeaders(w, false)
 	seq := int64(-1)
-	lastText := ""
-	lastPhase := ""
-	lastStatus := ""
-
+	var lastText, lastPhase, lastStatus string
 	sendExchange := func(e *sidequestion.Exchange) bool {
 		if e == nil {
 			fmt.Fprint(w, "event: cleared\ndata: {}\n\n")
@@ -860,40 +687,26 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		if e.Sequence > seq {
 			if lastText != "" && e.Status == lastStatus && e.Context.Phase == lastPhase &&
 				len(e.Answer) > len(lastText) && strings.HasPrefix(e.Answer, lastText) {
-				payload := struct {
-					ID       string                  `json:"id"`
-					Sequence int64                   `json:"sequence"`
-					Append   string                  `json:"append"`
-					Usage    llm.Usage               `json:"usage"`
+				writeSSE(w, e.Sequence, "delta", struct {
+					ID       string                   `json:"id"`
+					Sequence int64                    `json:"sequence"`
+					Append   string                   `json:"append"`
+					Usage    llm.Usage                `json:"usage"`
 					Context  sidequestion.ContextInfo `json:"context"`
-				}{
-					ID:       e.ID,
-					Sequence: e.Sequence,
-					Append:   e.Answer[len(lastText):],
-					Usage:    e.Usage,
-					Context:  e.Context,
-				}
-				b, _ := json.Marshal(payload)
-				fmt.Fprintf(w, "id: %d\nevent: delta\ndata: %s\n\n", e.Sequence, b)
+				}{e.ID, e.Sequence, e.Answer[len(lastText):], e.Usage, e.Context})
 			} else {
-				b, _ := json.Marshal(e)
-				fmt.Fprintf(w, "id: %d\nevent: snapshot\ndata: %s\n\n", e.Sequence, b)
+				writeSSE(w, e.Sequence, "snapshot", e)
 			}
 			flusher.Flush()
-			seq = e.Sequence
-			lastText = e.Answer
-			lastPhase = e.Context.Phase
-			lastStatus = e.Status
+			seq, lastText, lastPhase, lastStatus = e.Sequence, e.Answer, e.Context.Phase, e.Status
 		}
 		return !e.Running()
 	}
-
 	if sendExchange(first) {
 		return
 	}
-	tick := time.NewTicker(5 * time.Second)
+	tick, heartbeat := time.NewTicker(5*time.Second), time.NewTicker(15*time.Second)
 	defer tick.Stop()
-	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
 		select {
@@ -905,20 +718,21 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok || !s.sessionOK(tok) {
 				return
 			}
-			if ex, isEx := msg.Data.(sidequestion.Exchange); isEx {
-				if sendExchange(&ex) {
-					return
-				}
+			if ex, isEx := msg.Data.(sidequestion.Exchange); isEx && sendExchange(&ex) {
+				return
+			}
+			if df, isDelta := msg.Data.(sideDeltaFrame); isDelta && df.Sequence > seq {
+				writeSSE(w, df.Sequence, "delta", df)
+				flusher.Flush()
+				seq = df.Sequence
+				lastText += df.Append
+				lastPhase = df.Context.Phase
 			}
 		case <-tick.C:
 			if !s.sessionOK(tok) {
 				return
 			}
-			e, err := s.m.pg.SideRequest(r.Context(), id)
-			if err != nil {
-				return
-			}
-			if sendExchange(e) {
+			if e, err := s.m.pg.SideRequest(r.Context(), id); err != nil || sendExchange(e) {
 				return
 			}
 		case <-heartbeat.C:

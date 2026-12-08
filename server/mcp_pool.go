@@ -31,13 +31,35 @@ const (
 	mcpCircuitBaseBackoff   = 15 * time.Second
 	mcpCircuitMaxBackoff    = 5 * time.Minute
 	mcpLatencyWindowSize    = 64
+	defaultMaxTaskBrowsers  = 4
 )
 
-// mcpServerRuntime is the live runtime telemetry & circuit-breaker snapshot
-// returned by GET /api/mcp, POST /api/mcp/{id}/test, and /reset-circuit.
+type mcpPoolKey struct {
+	serverID int64
+	scope    string
+}
+
+func maxTaskBrowsers() int {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_MAX_TASK_BROWSERS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxTaskBrowsers
+}
+
+func parseTaskScopeID(scope string) int64 {
+	if idStr, ok := strings.CutPrefix(scope, "task:"); ok {
+		if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
+			return id
+		}
+	}
+	return 0
+}
+
 type mcpServerRuntime struct {
-	State               string     `json:"state"` // connected | idle | circuit_open | half_open | error
-	CircuitState        string     `json:"circuit_state"` // closed | open | half_open
+	State               string     `json:"state"`
+	CircuitState        string     `json:"circuit_state"`
 	RetryAfterMS        int64      `json:"retry_after_ms"`
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	InFlight            int64      `json:"in_flight"`
@@ -53,51 +75,31 @@ type mcpServerRuntime struct {
 	Protocol            string     `json:"protocol,omitempty"`
 	Instructions        string     `json:"instructions,omitempty"`
 }
-
-// mcpServerStats tracks per-server runtime metrics and circuit breaker state
-// under mcpPool.mu.
 type mcpServerStats struct {
-	consecutiveFailures int
-	openUntil           time.Time
-	totalCalls          int64
-	errorCount          int64
-	timeoutCount        int64
-	reconnects          int64
-	lastLatencyMS       int64
-	lastError           string
-	lastErrorAt         *time.Time
-	protocol            string
-	instructions        string
-	latencies           [mcpLatencyWindowSize]int64
-	latIdx              int
-	latCount            int
+	consecutiveFailures, latIdx, latCount            int
+	openUntil                                        time.Time
+	totalCalls, errorCount, timeoutCount, reconnects int64
+	lastLatencyMS                                    int64
+	lastError, protocol, instructions                string
+	lastErrorAt                                      *time.Time
+	latencies                                        [mcpLatencyWindowSize]int64
 }
 
 func (st *mcpServerStats) addLatency(ms int64) {
-	if ms < 0 {
-		ms = 0
-	}
-	st.lastLatencyMS = ms
-	st.latencies[st.latIdx] = ms
+	ms = max(ms, 0)
+	st.lastLatencyMS, st.latencies[st.latIdx] = ms, ms
 	st.latIdx = (st.latIdx + 1) % mcpLatencyWindowSize
-	if st.latCount < mcpLatencyWindowSize {
-		st.latCount++
-	}
+	st.latCount = min(st.latCount+1, mcpLatencyWindowSize)
 }
-
-func (st *mcpServerStats) percentiles() (p50, p95 int64) {
+func (st *mcpServerStats) percentiles() (int64, int64) {
 	if st.latCount == 0 {
 		return 0, 0
 	}
-	vals := make([]int64, st.latCount)
-	copy(vals, st.latencies[:st.latCount])
+	vals := append(make([]int64, 0, st.latCount), st.latencies[:st.latCount]...)
 	sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
-	p50Idx := (len(vals) - 1) * 50 / 100
-	p95Idx := (len(vals) - 1) * 95 / 100
-	return vals[p50Idx], vals[p95Idx]
+	return vals[(len(vals)-1)*50/100], vals[(len(vals)-1)*95/100]
 }
 
-// MCPTestResult is returned by mcpPool.TestServer for POST /api/mcp/{id}/test.
 type MCPTestResult struct {
 	OK           bool              `json:"ok"`
 	LatencyMS    int64             `json:"latency_ms"`
@@ -108,188 +110,126 @@ type MCPTestResult struct {
 	Error        string            `json:"error,omitempty"`
 	Runtime      *mcpServerRuntime `json:"runtime,omitempty"`
 }
-
-// MCPCallResult is returned by mcpPool.CallTool for POST /api/mcp/{id}/call.
 type MCPCallResult struct {
 	Output     string `json:"output"`
 	IsError    bool   `json:"is_error"`
 	DurationMS int64  `json:"duration_ms"`
 }
-
 type pooledMCPEntry struct {
-	id           int64
-	fingerprint  string
-	client       mcpClient
-	tools        []actool.CoreTool
-	toolsAt      time.Time
-	instructions string
-	protocol     string
-
-	mu           sync.Mutex
-	lastUsed     int64
-	inFlight     int64
-	closed       bool
-	closeOnDrain bool
-
-	closeOnce sync.Once
+	id, lastUsed, inFlight              int64
+	scope                               string
+	fingerprint, instructions, protocol string
+	client                              mcpClient
+	tools                               []actool.CoreTool
+	toolsAt                             time.Time
+	mu                                  sync.Mutex
+	closed, closeOnDrain                bool
+	closeOnce                           sync.Once
 }
 
-func (e *pooledMCPEntry) touch() {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	e.lastUsed = time.Now().UnixNano()
-	e.mu.Unlock()
-}
-
+func (e *pooledMCPEntry) touch() { e.setLastUsedForTest(time.Now().UnixNano()) }
 func (e *pooledMCPEntry) setLastUsedForTest(ts int64) {
-	if e == nil {
-		return
+	if e != nil {
+		e.mu.Lock()
+		e.lastUsed = ts
+		e.mu.Unlock()
 	}
-	e.mu.Lock()
-	e.lastUsed = ts
-	e.mu.Unlock()
 }
-
 func (e *pooledMCPEntry) isClosed() bool {
 	if e == nil {
 		return true
 	}
 	e.mu.Lock()
-	c := e.closed
-	e.mu.Unlock()
-	return c
+	defer e.mu.Unlock()
+	return e.closed
 }
-
 func (e *pooledMCPEntry) markClosed() {
-	if e == nil {
-		return
+	if e != nil {
+		e.mu.Lock()
+		e.closed = true
+		e.mu.Unlock()
 	}
-	e.mu.Lock()
-	e.closed = true
-	e.mu.Unlock()
 }
-
-// beginCall atomically checks that the entry is still open and increments
-// inFlight, eliminating any race window with reapIdle.
+func (e *pooledMCPEntry) isFresh(fp string) bool {
+	return e != nil && !e.isClosed() && e.fingerprint == fp && time.Since(e.toolsAt) < mcpToolsCacheTTL
+}
 func (e *pooledMCPEntry) beginCall() bool {
 	if e == nil {
 		return false
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.closed {
-		e.mu.Unlock()
 		return false
 	}
 	e.inFlight++
 	e.lastUsed = time.Now().UnixNano()
-	e.mu.Unlock()
 	return true
 }
-
-func (e *pooledMCPEntry) endCall() {
-	e.endCallTouch(true)
-}
-
+func (e *pooledMCPEntry) endCall() { e.endCallTouch(true) }
 func (e *pooledMCPEntry) endCallTouch(updateLastUsed bool) {
 	if e == nil {
 		return
 	}
 	shouldClose := false
 	e.mu.Lock()
-	if e.inFlight > 0 {
-		e.inFlight--
-	}
+	e.inFlight = max(e.inFlight-1, 0)
 	if updateLastUsed && !e.closed {
 		e.lastUsed = time.Now().UnixNano()
 	}
 	if e.closeOnDrain && e.inFlight == 0 {
-		e.closeOnDrain = false
-		shouldClose = true
+		e.closeOnDrain, shouldClose = false, true
 	}
 	e.mu.Unlock()
 	if shouldClose {
-		go func(ent *pooledMCPEntry) { _ = ent.closeClient() }(e)
+		go func() { _ = e.closeClient() }()
 	}
 }
-
-// retire marks the entry closed and closes its client once all in-flight calls
-// have drained (or immediately if idle or already dead).
 func (e *pooledMCPEntry) retire() {
 	if e == nil {
 		return
 	}
 	alive := e.clientAlive()
-	closeNow := false
 	e.mu.Lock()
 	e.closed = true
-	if e.inFlight == 0 || !alive {
-		e.closeOnDrain = false
-		closeNow = true
-	} else {
-		e.closeOnDrain = true
-	}
+	closeNow := e.inFlight == 0 || !alive
+	e.closeOnDrain = !closeNow
 	e.mu.Unlock()
 	if closeNow {
-		go func(ent *pooledMCPEntry) { _ = ent.closeClient() }(e)
+		go func() { _ = e.closeClient() }()
 	}
 }
-
 func (e *pooledMCPEntry) inFlightCount() int64 {
 	if e == nil {
 		return 0
 	}
 	e.mu.Lock()
-	n := e.inFlight
-	e.mu.Unlock()
-	return n
+	defer e.mu.Unlock()
+	return e.inFlight
 }
-
 func (e *pooledMCPEntry) clientAlive() bool {
 	if e == nil {
 		return false
 	}
-	if e.client == nil {
-		return true
-	}
-	if ac, ok := e.client.(interface{ Alive() bool }); ok {
-		return ac.Alive()
-	}
-	return true
+	ac, ok := e.client.(interface{ Alive() bool })
+	return !ok || ac.Alive()
 }
-
-// tryEvictDead atomically marks a dead entry closed if it has no in-flight calls.
-func (e *pooledMCPEntry) tryEvictDead() bool {
+func (e *pooledMCPEntry) tryEvict(cond func() bool) bool {
 	if e == nil {
 		return false
 	}
 	e.mu.Lock()
-	if e.closed || e.inFlight > 0 {
-		e.mu.Unlock()
+	defer e.mu.Unlock()
+	if e.closed || e.inFlight > 0 || (cond != nil && !cond()) {
 		return false
 	}
 	e.closed = true
-	e.mu.Unlock()
 	return true
 }
-
-// tryEvictIdle atomically marks the entry closed if it has no in-flight calls
-// and has been idle since before cutoff.
+func (e *pooledMCPEntry) tryEvictDead() bool { return e.tryEvict(nil) }
 func (e *pooledMCPEntry) tryEvictIdle(cutoff int64) bool {
-	if e == nil {
-		return false
-	}
-	e.mu.Lock()
-	if e.closed || e.inFlight > 0 || e.lastUsed == 0 || e.lastUsed >= cutoff {
-		e.mu.Unlock()
-		return false
-	}
-	e.closed = true
-	e.mu.Unlock()
-	return true
+	return e.tryEvict(func() bool { return e.lastUsed != 0 && e.lastUsed < cutoff })
 }
-
 func (e *pooledMCPEntry) closeClient() error {
 	if e == nil {
 		return nil
@@ -305,28 +245,18 @@ func (e *pooledMCPEntry) closeClient() error {
 }
 
 func mcpIdleTTL() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("ARTEX_MCP_IDLE_TTL_MIN"))
-	if raw == "" {
-		return defaultMCPIdleTTL
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("ARTEX_MCP_IDLE_TTL_MIN"))); err == nil {
+		return time.Duration(max(n, 0)) * time.Minute
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		return defaultMCPIdleTTL
-	}
-	if n <= 0 {
-		return 0
-	}
-	return time.Duration(n) * time.Minute
+	return defaultMCPIdleTTL
 }
 
-// mcpPool keeps connected MCP clients (stdio subprocesses and HTTP/SSE clients)
-// warm across agent runs so planner rounds, workers, and chat turns do not pay
-// process-spawn + initialize + tools/list + teardown on every single turn.
 type mcpPool struct {
 	ctx                  context.Context
 	mu                   sync.Mutex
 	entries              map[int64]*pooledMCPEntry
-	gen                  map[int64]uint64
+	scopedEntries        map[mcpPoolKey]*pooledMCPEntry
+	gen                  map[mcpPoolKey]uint64
 	syncedToolSig        map[int64]string
 	stats                map[int64]*mcpServerStats
 	circuitBaseBackoff   time.Duration
@@ -334,6 +264,7 @@ type mcpPool struct {
 	sf                   singleflight.Group
 	connectFn            func(context.Context, *db.MCPServer, ExecPrivilege) (mcpClient, error)
 	lookupFn             func(id int64) (*db.MCPServer, bool)
+	browserConfigFn      func(base *db.MCPServer, taskID int64) *db.MCPServer
 	onToolsSynced        func(serverID int64, tools []db.MCPTool)
 	onInstructionsSynced func(serverID int64, instructions string)
 }
@@ -343,67 +274,74 @@ func newMCPPool(ctx context.Context) *mcpPool {
 		ctx = context.Background()
 	}
 	p := &mcpPool{
-		ctx:                ctx,
-		entries:            map[int64]*pooledMCPEntry{},
-		gen:                map[int64]uint64{},
-		syncedToolSig:      map[int64]string{},
-		stats:              map[int64]*mcpServerStats{},
-		circuitBaseBackoff: mcpCircuitBaseBackoff,
-		connectFn:          connectMCP,
+		ctx: ctx, entries: map[int64]*pooledMCPEntry{}, scopedEntries: map[mcpPoolKey]*pooledMCPEntry{},
+		gen: map[mcpPoolKey]uint64{}, syncedToolSig: map[int64]string{}, stats: map[int64]*mcpServerStats{},
+		circuitBaseBackoff: mcpCircuitBaseBackoff, connectFn: connectMCP,
 	}
 	if ttl := mcpIdleTTL(); ttl > 0 {
-		interval := ttl
-		if interval > mcpReapMaxInterval {
-			interval = mcpReapMaxInterval
-		}
-		go p.reapLoop(interval, ttl)
+		go p.reapLoop(min(ttl, mcpReapMaxInterval), ttl)
 	}
 	return p
 }
 
+func (p *mcpPool) entryLocked(k mcpPoolKey) *pooledMCPEntry {
+	if k.scope == "" {
+		return p.entries[k.serverID]
+	}
+	return p.scopedEntries[k]
+}
+
+func (p *mcpPool) setEntryLocked(k mcpPoolKey, ent *pooledMCPEntry) {
+	if k.scope == "" {
+		if p.entries == nil {
+			p.entries = map[int64]*pooledMCPEntry{}
+		}
+		p.entries[k.serverID] = ent
+		return
+	}
+	if p.scopedEntries == nil {
+		p.scopedEntries = map[mcpPoolKey]*pooledMCPEntry{}
+	}
+	p.scopedEntries[k] = ent
+}
+
+func (p *mcpPool) deleteEntryLocked(k mcpPoolKey) {
+	if k.scope == "" {
+		delete(p.entries, k.serverID)
+		return
+	}
+	delete(p.scopedEntries, k)
+}
 func (p *mcpPool) statsLocked(id int64) *mcpServerStats {
 	if p.stats == nil {
 		p.stats = map[int64]*mcpServerStats{}
 	}
-	st, ok := p.stats[id]
-	if !ok {
-		st = &mcpServerStats{}
-		p.stats[id] = st
+	if st := p.stats[id]; st != nil {
+		return st
 	}
+	st := &mcpServerStats{}
+	p.stats[id] = st
 	return st
 }
-
 func (p *mcpPool) circuitBackoff(failures int) time.Duration {
 	base := p.circuitBaseBackoff
 	if base <= 0 {
 		base = mcpCircuitBaseBackoff
 	}
-	shift := failures - mcpCircuitOpenThreshold
-	if shift < 0 {
-		shift = 0
-	}
-	if shift > 6 {
-		shift = 6
-	}
-	d := base << shift
-	if d > mcpCircuitMaxBackoff {
-		d = mcpCircuitMaxBackoff
-	}
-	return d
+	return min(base<<min(max(failures-mcpCircuitOpenThreshold, 0), 6), mcpCircuitMaxBackoff)
 }
-
+func (p *mcpPool) tripCircuitLocked(st *mcpServerStats, now time.Time) {
+	if st.consecutiveFailures++; st.consecutiveFailures >= mcpCircuitOpenThreshold {
+		st.openUntil = now.Add(p.circuitBackoff(st.consecutiveFailures))
+	}
+}
 func (p *mcpPool) checkCircuitLocked(id int64, name string) error {
 	st := p.stats[id]
 	if st == nil || st.consecutiveFailures < mcpCircuitOpenThreshold {
 		return nil
 	}
-	rem := time.Until(st.openUntil)
-	if rem > 0 {
-		secs := int(rem.Seconds())
-		if secs < 1 {
-			secs = 1
-		}
-		reason := st.lastError
+	if rem := time.Until(st.openUntil); rem > 0 {
+		secs, reason := max(int(rem.Seconds()), 1), st.lastError
 		if len(reason) > 120 {
 			reason = reason[:120] + "..."
 		}
@@ -414,15 +352,13 @@ func (p *mcpPool) checkCircuitLocked(id int64, name string) error {
 	}
 	return nil
 }
-
 func (p *mcpPool) recordConnectSuccess(id int64, protocol, instructions string) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	st := p.statsLocked(id)
-	st.consecutiveFailures = 0
-	st.openUntil = time.Time{}
+	st.consecutiveFailures, st.openUntil = 0, time.Time{}
 	if protocol != "" {
 		st.protocol = protocol
 	}
@@ -431,7 +367,6 @@ func (p *mcpPool) recordConnectSuccess(id int64, protocol, instructions string) 
 	}
 	p.mu.Unlock()
 }
-
 func (p *mcpPool) recordConnectFailure(id int64, err error) {
 	if p == nil || err == nil {
 		return
@@ -439,15 +374,10 @@ func (p *mcpPool) recordConnectFailure(id int64, err error) {
 	now := time.Now()
 	p.mu.Lock()
 	st := p.statsLocked(id)
-	st.consecutiveFailures++
-	st.lastError = err.Error()
-	st.lastErrorAt = &now
-	if st.consecutiveFailures >= mcpCircuitOpenThreshold {
-		st.openUntil = now.Add(p.circuitBackoff(st.consecutiveFailures))
-	}
+	st.lastError, st.lastErrorAt = err.Error(), &now
+	p.tripCircuitLocked(st, now)
 	p.mu.Unlock()
 }
-
 func (p *mcpPool) recordCallOutcome(id int64, latencyMS int64, isErr, isTimeout, isTransport, reconnected bool, errMsg string) {
 	if p == nil {
 		return
@@ -466,66 +396,53 @@ func (p *mcpPool) recordCallOutcome(id int64, latencyMS int64, isErr, isTimeout,
 	if isErr {
 		st.errorCount++
 		if errMsg != "" {
-			st.lastError = errMsg
-			st.lastErrorAt = &now
+			st.lastError, st.lastErrorAt = errMsg, &now
 		}
 		if isTransport {
-			st.consecutiveFailures++
-			if st.consecutiveFailures >= mcpCircuitOpenThreshold {
-				st.openUntil = now.Add(p.circuitBackoff(st.consecutiveFailures))
-			}
+			p.tripCircuitLocked(st, now)
 		}
 	} else {
-		st.consecutiveFailures = 0
-		st.openUntil = time.Time{}
+		st.consecutiveFailures, st.openUntil = 0, time.Time{}
 	}
 	p.mu.Unlock()
 }
-
-// ResetCircuit clears an open circuit breaker for one server so the next
-// acquire, test, or agent run connects immediately.
 func (p *mcpPool) ResetCircuit(id int64) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	if st := p.stats[id]; st != nil {
-		st.consecutiveFailures = 0
-		st.openUntil = time.Time{}
-		st.lastError = ""
-		st.lastErrorAt = nil
+		st.consecutiveFailures, st.openUntil, st.lastError, st.lastErrorAt = 0, time.Time{}, "", nil
 	}
 	p.mu.Unlock()
 }
 
-// RuntimeSnapshot returns the live runtime state, circuit status, and latency
-// metrics for one MCP server.
 func (p *mcpPool) RuntimeSnapshot(id int64) *mcpServerRuntime {
-	snap := &mcpServerRuntime{
-		State:        "idle",
-		CircuitState: "closed",
-	}
+	snap := &mcpServerRuntime{State: "idle", CircuitState: "closed"}
 	if p == nil {
 		return snap
 	}
 	p.mu.Lock()
-	ent := p.entries[id]
-	st := p.stats[id]
-	if ent != nil && !ent.isClosed() && ent.clientAlive() {
-		snap.State = "connected"
-		snap.InFlight = ent.inFlightCount()
-		snap.Protocol = ent.protocol
-		snap.Instructions = ent.instructions
+	defer p.mu.Unlock()
+	if ent := p.entries[id]; ent != nil && !ent.isClosed() && ent.clientAlive() {
+		snap.State, snap.InFlight, snap.Protocol, snap.Instructions = "connected", ent.inFlightCount(), ent.protocol, ent.instructions
 	}
-	if st != nil {
-		snap.ConsecutiveFailures = st.consecutiveFailures
-		snap.TotalCalls = st.totalCalls
-		snap.ErrorCount = st.errorCount
-		snap.TimeoutCount = st.timeoutCount
-		snap.Reconnects = st.reconnects
-		snap.LastLatencyMS = st.lastLatencyMS
+	for k, ent := range p.scopedEntries {
+		if k.serverID == id && ent != nil && !ent.isClosed() && ent.clientAlive() {
+			snap.State = "connected"
+			snap.InFlight += ent.inFlightCount()
+			if snap.Protocol == "" {
+				snap.Protocol = ent.protocol
+			}
+			if snap.Instructions == "" {
+				snap.Instructions = ent.instructions
+			}
+		}
+	}
+	if st := p.stats[id]; st != nil {
+		snap.ConsecutiveFailures, snap.TotalCalls, snap.ErrorCount = st.consecutiveFailures, st.totalCalls, st.errorCount
+		snap.TimeoutCount, snap.Reconnects, snap.LastLatencyMS, snap.LastError = st.timeoutCount, st.reconnects, st.lastLatencyMS, st.lastError
 		snap.P50MS, snap.P95MS = st.percentiles()
-		snap.LastError = st.lastError
 		if st.lastErrorAt != nil {
 			t := *st.lastErrorAt
 			snap.LastErrorAt = &t
@@ -538,9 +455,7 @@ func (p *mcpPool) RuntimeSnapshot(id int64) *mcpServerRuntime {
 		}
 		if st.consecutiveFailures >= mcpCircuitOpenThreshold {
 			if rem := time.Until(st.openUntil); rem > 0 {
-				snap.CircuitState = "open"
-				snap.RetryAfterMS = rem.Milliseconds()
-				snap.State = "circuit_open"
+				snap.CircuitState, snap.RetryAfterMS, snap.State = "open", rem.Milliseconds(), "circuit_open"
 			} else {
 				snap.CircuitState = "half_open"
 				if snap.State != "connected" {
@@ -551,7 +466,6 @@ func (p *mcpPool) RuntimeSnapshot(id int64) *mcpServerRuntime {
 			snap.State = "error"
 		}
 	}
-	p.mu.Unlock()
 	return snap
 }
 
@@ -567,7 +481,6 @@ func (p *mcpPool) reapLoop(interval, ttl time.Duration) {
 		}
 	}
 }
-
 func (p *mcpPool) reapIdle(ttl time.Duration) {
 	cutoff := time.Now().Add(-ttl).UnixNano()
 	var stale []*pooledMCPEntry
@@ -575,11 +488,17 @@ func (p *mcpPool) reapIdle(ttl time.Duration) {
 	for id, ent := range p.entries {
 		if ent == nil {
 			delete(p.entries, id)
-			continue
-		}
-		if ent.tryEvictIdle(cutoff) || (!ent.clientAlive() && ent.tryEvictDead()) {
+		} else if ent.tryEvictIdle(cutoff) || (!ent.clientAlive() && ent.tryEvictDead()) {
 			stale = append(stale, ent)
 			delete(p.entries, id)
+		}
+	}
+	for k, ent := range p.scopedEntries {
+		if ent == nil {
+			delete(p.scopedEntries, k)
+		} else if ent.tryEvictIdle(cutoff) || (!ent.clientAlive() && ent.tryEvictDead()) {
+			stale = append(stale, ent)
+			delete(p.scopedEntries, k)
 		}
 	}
 	p.mu.Unlock()
@@ -601,7 +520,6 @@ func cloneMCPServer(m *db.MCPServer) *db.MCPServer {
 	}
 	return &cp
 }
-
 func mcpFingerprint(m *db.MCPServer, priv ExecPrivilege) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d|%s|%s|%s|%s|%s|%s|%v|%d|%v|%d|%d",
@@ -609,10 +527,75 @@ func mcpFingerprint(m *db.MCPServer, priv ExecPrivilege) string {
 		priv.Enabled, priv.UID, priv.GID)
 	return hex.EncodeToString(h.Sum(nil))
 }
+func (p *mcpPool) checkGenLocked(k mcpPoolKey, startGen uint64) error {
+	if p.closed {
+		return fmt.Errorf("mcp pool closed")
+	}
+	if p.gen[k] != startGen {
+		return fmt.Errorf("mcp server invalidated during connect")
+	}
+	return nil
+}
+func (p *mcpPool) evictDeadLocked(k mcpPoolKey) (*pooledMCPEntry, *pooledMCPEntry) {
+	if ent := p.entryLocked(k); ent != nil && !ent.isClosed() && !ent.clientAlive() {
+		ent.markClosed()
+		p.deleteEntryLocked(k)
+		return nil, ent
+	}
+	return p.entryLocked(k), nil
+}
 
-// Acquire returns wrapped CoreTools for an enabled MCP server, reusing the warm
-// client and cached tools/list whenever the server configuration matches.
+func (p *mcpPool) evictTaskBrowserLRULocked(keep mcpPoolKey) []*pooledMCPEntry {
+	limit := maxTaskBrowsers()
+	type scopedItem struct {
+		key      mcpPoolKey
+		ent      *pooledMCPEntry
+		lastUsed int64
+		inFlight int64
+	}
+	var active []scopedItem
+	for k, ent := range p.scopedEntries {
+		if strings.HasPrefix(k.scope, "task:") && ent != nil && !ent.isClosed() {
+			ent.mu.Lock()
+			lu, inf := ent.lastUsed, ent.inFlight
+			ent.mu.Unlock()
+			active = append(active, scopedItem{key: k, ent: ent, lastUsed: lu, inFlight: inf})
+		}
+	}
+	if len(active) <= limit {
+		return nil
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if (active[i].inFlight == 0) != (active[j].inFlight == 0) {
+			return active[i].inFlight == 0
+		}
+		return active[i].lastUsed < active[j].lastUsed
+	})
+	var evicted []*pooledMCPEntry
+	remaining := len(active)
+	for _, it := range active {
+		if remaining <= limit {
+			break
+		}
+		if it.key == keep {
+			continue
+		}
+		if p.gen == nil {
+			p.gen = map[mcpPoolKey]uint64{}
+		}
+		p.gen[it.key]++
+		delete(p.scopedEntries, it.key)
+		evicted = append(evicted, it.ent)
+		remaining--
+	}
+	return evicted
+}
+
 func (p *mcpPool) Acquire(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) ([]actool.CoreTool, error) {
+	return p.AcquireScoped(ctx, m, priv, "")
+}
+
+func (p *mcpPool) AcquireScoped(ctx context.Context, m *db.MCPServer, priv ExecPrivilege, scope string) ([]actool.CoreTool, error) {
 	if p == nil {
 		cl, err := connectMCP(ctx, m, priv)
 		if err != nil {
@@ -623,34 +606,80 @@ func (p *mcpPool) Acquire(ctx context.Context, m *db.MCPServer, priv ExecPrivile
 			_ = cl.Close()
 			return nil, fmt.Errorf("tools/list: %w", err)
 		}
-		// Without a pool, close would leak if not managed; caller shouldn't hit nil here.
 		return ts, nil
 	}
 	srvCopy := cloneMCPServer(m)
-	ent, tools, err := p.acquireEntry(ctx, srvCopy, priv)
+	ent, tools, err := p.acquireEntryScoped(ctx, srvCopy, priv, scope)
 	if err != nil {
 		return nil, err
 	}
-	return wrapPooledTools(p, srvCopy, priv, ent, tools), nil
+	return wrapPooledToolsScoped(p, srvCopy, priv, ent, tools, scope), nil
+}
+
+func (p *mcpPool) tryReuseOrRefresh(m *db.MCPServer, fp string, key mcpPoolKey, startGen uint64) (*pooledMCPEntry, []actool.CoreTool, error) {
+	p.mu.Lock()
+	if err := p.checkGenLocked(key, startGen); err != nil {
+		p.mu.Unlock()
+		return nil, nil, err
+	}
+	cur, dead := p.evictDeadLocked(key)
+	if dead != nil {
+		defer func() { go func() { _ = dead.closeClient() }() }()
+	}
+	if cur == nil || cur.isClosed() || cur.fingerprint != fp {
+		p.mu.Unlock()
+		return nil, nil, nil
+	}
+	if time.Since(cur.toolsAt) < mcpToolsCacheTTL {
+		cur.touch()
+		tools := cur.tools
+		p.mu.Unlock()
+		return cur, tools, nil
+	}
+	if !cur.beginCall() {
+		err := p.checkGenLocked(key, startGen)
+		p.mu.Unlock()
+		return nil, nil, err
+	}
+	p.mu.Unlock()
+	tctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
+	ts, terr := cur.client.Tools(tctx)
+	cancel()
+	if terr != nil {
+		cur.endCallTouch(false)
+		p.evictIfMatchScoped(key, cur)
+		p.mu.Lock()
+		err := p.checkGenLocked(key, startGen)
+		p.mu.Unlock()
+		return nil, nil, err
+	}
+	p.mu.Lock()
+	cur.endCall()
+	if !p.closed && p.gen[key] == startGen && p.entryLocked(key) == cur && !cur.isClosed() {
+		cur.tools, cur.toolsAt = ts, time.Now()
+		p.mu.Unlock()
+		p.syncToolsAsync(m, ts)
+		return cur, ts, nil
+	}
+	err := p.checkGenLocked(key, startGen)
+	p.mu.Unlock()
+	return nil, nil, err
 }
 
 func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (*pooledMCPEntry, []actool.CoreTool, error) {
-	fp := mcpFingerprint(m, priv)
+	return p.acquireEntryScoped(ctx, m, priv, "")
+}
 
-	var deadFast *pooledMCPEntry
+func (p *mcpPool) acquireEntryScoped(ctx context.Context, m *db.MCPServer, priv ExecPrivilege, scope string) (*pooledMCPEntry, []actool.CoreTool, error) {
+	fp := mcpFingerprint(m, priv)
+	key := mcpPoolKey{serverID: m.ID, scope: scope}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, nil, fmt.Errorf("mcp pool closed")
 	}
-	ent := p.entries[m.ID]
-	if ent != nil && !ent.isClosed() && !ent.clientAlive() {
-		ent.markClosed()
-		delete(p.entries, m.ID)
-		deadFast = ent
-		ent = nil
-	}
-	if ent != nil && !ent.isClosed() && ent.fingerprint == fp && time.Since(ent.toolsAt) < mcpToolsCacheTTL {
+	ent, deadFast := p.evictDeadLocked(key)
+	if ent.isFresh(fp) {
 		ent.touch()
 		tools := ent.tools
 		p.mu.Unlock()
@@ -660,103 +689,22 @@ func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer, priv ExecPr
 		p.mu.Unlock()
 		return nil, nil, cerr
 	}
-	startGen := p.gen[m.ID]
+	startGen := p.gen[key]
 	p.mu.Unlock()
 	if deadFast != nil {
-		go func(e *pooledMCPEntry) { _ = e.closeClient() }(deadFast)
+		go func() { _ = deadFast.closeClient() }()
 	}
 
 	type acquiredMCP struct {
 		ent   *pooledMCPEntry
 		tools []actool.CoreTool
 	}
-	key := fmt.Sprintf("%d:%d:%s", m.ID, startGen, fp)
-	ch := p.sf.DoChan(key, func() (any, error) {
-		var deadSF *pooledMCPEntry
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return nil, fmt.Errorf("mcp pool closed")
+	ch := p.sf.DoChan(fmt.Sprintf("%d:%s:%d:%s", m.ID, scope, startGen, fp), func() (any, error) {
+		if ent, ts, err := p.tryReuseOrRefresh(m, fp, key, startGen); err != nil {
+			return nil, err
+		} else if ent != nil {
+			return acquiredMCP{ent: ent, tools: ts}, nil
 		}
-		if p.gen[m.ID] != startGen {
-			p.mu.Unlock()
-			return nil, fmt.Errorf("mcp server invalidated during connect")
-		}
-		cur := p.entries[m.ID]
-		if cur != nil && !cur.isClosed() && !cur.clientAlive() {
-			cur.markClosed()
-			delete(p.entries, m.ID)
-			deadSF = cur
-			cur = nil
-		}
-		if cur != nil && !cur.isClosed() && cur.fingerprint == fp {
-			if time.Since(cur.toolsAt) < mcpToolsCacheTTL {
-				cur.touch()
-				res := acquiredMCP{ent: cur, tools: cur.tools}
-				p.mu.Unlock()
-				return res, nil
-			}
-			// Same client, refresh tools list only. Hold inFlight across the
-			// Tools() RPC so reapIdle cannot evict and close cur mid-refresh.
-			if cur.beginCall() {
-				p.mu.Unlock()
-				tctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
-				ts, terr := cur.client.Tools(tctx)
-				cancel()
-				if terr == nil {
-					p.mu.Lock()
-					cur.endCall()
-					if !p.closed && p.gen[m.ID] == startGen && p.entries[m.ID] == cur && !cur.isClosed() {
-						cur.tools = ts
-						cur.toolsAt = time.Now()
-						p.mu.Unlock()
-						p.syncToolsAsync(m, ts)
-						return acquiredMCP{ent: cur, tools: ts}, nil
-					}
-					if p.closed {
-						p.mu.Unlock()
-						return nil, fmt.Errorf("mcp pool closed")
-					}
-					if p.gen[m.ID] != startGen {
-						p.mu.Unlock()
-						return nil, fmt.Errorf("mcp server invalidated during connect")
-					}
-					p.mu.Unlock()
-				} else {
-					cur.endCallTouch(false)
-					// Broken connection: evict and reconnect below unless invalidated/closed.
-					p.evictIfMatch(m.ID, cur)
-					p.mu.Lock()
-					if p.closed {
-						p.mu.Unlock()
-						return nil, fmt.Errorf("mcp pool closed")
-					}
-					if p.gen[m.ID] != startGen {
-						p.mu.Unlock()
-						return nil, fmt.Errorf("mcp server invalidated during connect")
-					}
-					p.mu.Unlock()
-				}
-			} else {
-				if p.closed {
-					p.mu.Unlock()
-					return nil, fmt.Errorf("mcp pool closed")
-				}
-				if p.gen[m.ID] != startGen {
-					p.mu.Unlock()
-					return nil, fmt.Errorf("mcp server invalidated during connect")
-				}
-				p.mu.Unlock()
-			}
-		} else {
-			p.mu.Unlock()
-		}
-		if deadSF != nil {
-			go func(e *pooledMCPEntry) { _ = e.closeClient() }(deadSF)
-		}
-
-		// Dial using pool-lifetime context so cancelling one agent run does not
-		// terminate shared MCP connections or stdio subprocesses.
 		dialCtx, cancel := context.WithTimeout(p.ctx, 45*time.Second)
 		defer cancel()
 		dial := p.connectFn
@@ -786,32 +734,29 @@ func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer, priv ExecPr
 		if ins != "" && p.onInstructionsSynced != nil && m.ID > 0 && ins != m.Instructions {
 			go p.onInstructionsSynced(m.ID, ins)
 		}
-
 		next := &pooledMCPEntry{
-			id:           m.ID,
-			fingerprint:  fp,
-			client:       cl,
-			tools:        ts,
-			toolsAt:      time.Now(),
-			instructions: ins,
-			protocol:     proto,
+			id: m.ID, scope: scope, fingerprint: fp, client: cl, tools: ts,
+			toolsAt: time.Now(), instructions: ins, protocol: proto,
 		}
 		next.touch()
 		p.mu.Lock()
-		if p.closed || p.gen[m.ID] != startGen {
-			wasClosed := p.closed
+		if err := p.checkGenLocked(key, startGen); err != nil {
 			p.mu.Unlock()
 			_ = cl.Close()
-			if wasClosed {
-				return nil, fmt.Errorf("mcp pool closed")
-			}
-			return nil, fmt.Errorf("mcp server invalidated during connect")
+			return nil, err
 		}
-		old := p.entries[m.ID]
-		p.entries[m.ID] = next
+		old := p.entryLocked(key)
+		p.setEntryLocked(key, next)
+		var lruEvicted []*pooledMCPEntry
+		if scope != "" && (m.Name == browserMCPName || strings.HasPrefix(scope, "task:")) {
+			lruEvicted = p.evictTaskBrowserLRULocked(key)
+		}
 		p.mu.Unlock()
 		if old != nil {
 			old.retire()
+		}
+		for _, ev := range lruEvicted {
+			ev.retire()
 		}
 		return acquiredMCP{ent: next, tools: ts}, nil
 	})
@@ -828,57 +773,92 @@ func (p *mcpPool) acquireEntry(ctx context.Context, m *db.MCPServer, priv ExecPr
 }
 
 func (p *mcpPool) Instructions(id int64) string {
+	return p.InstructionsScoped(id, "")
+}
+
+func (p *mcpPool) InstructionsScoped(id int64, scope string) string {
 	if p == nil {
 		return ""
 	}
 	p.mu.Lock()
-	ent := p.entries[id]
+	ent := p.entryLocked(mcpPoolKey{serverID: id, scope: scope})
 	p.mu.Unlock()
 	if ent == nil {
 		return ""
 	}
 	return ent.instructions
 }
-
 func (p *mcpPool) evictIfMatch(id int64, ent *pooledMCPEntry) {
+	p.evictIfMatchScoped(mcpPoolKey{serverID: id}, ent)
+}
+func (p *mcpPool) evictIfMatchScoped(key mcpPoolKey, ent *pooledMCPEntry) {
+	ent.markClosed()
 	if p == nil {
-		if ent != nil {
-			ent.markClosed()
-		}
 		return
 	}
-	if ent != nil {
-		ent.markClosed()
-	}
 	p.mu.Lock()
-	cur := p.entries[id]
+	cur := p.entryLocked(key)
 	if cur != ent {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.entries, id)
+	p.deleteEntryLocked(key)
 	p.mu.Unlock()
-	if cur != nil {
-		cur.retire()
-	}
+	cur.retire()
 }
-
 func (p *mcpPool) Invalidate(id int64) {
 	if p == nil {
 		return
 	}
+	var toClose []*pooledMCPEntry
 	p.mu.Lock()
 	if p.gen == nil {
-		p.gen = map[int64]uint64{}
+		p.gen = map[mcpPoolKey]uint64{}
 	}
-	p.gen[id]++
-	cur := p.entries[id]
+	p.gen[mcpPoolKey{serverID: id}]++
+	if cur := p.entries[id]; cur != nil {
+		toClose = append(toClose, cur)
+	}
 	delete(p.entries, id)
+	for k, cur := range p.scopedEntries {
+		if k.serverID == id {
+			p.gen[k]++
+			if cur != nil {
+				toClose = append(toClose, cur)
+			}
+			delete(p.scopedEntries, k)
+		}
+	}
 	delete(p.syncedToolSig, id)
 	p.mu.Unlock()
-	if cur != nil {
+	for _, cur := range toClose {
 		cur.markClosed()
-		go func(e *pooledMCPEntry) { _ = e.closeClient() }(cur)
+		go func(c *pooledMCPEntry) { _ = c.closeClient() }(cur)
+	}
+}
+
+func (p *mcpPool) InvalidateScope(scope string) {
+	if p == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	var toClose []*pooledMCPEntry
+	p.mu.Lock()
+	if p.gen == nil {
+		p.gen = map[mcpPoolKey]uint64{}
+	}
+	for k, cur := range p.scopedEntries {
+		if k.scope == scope {
+			p.gen[k]++
+			if cur != nil {
+				toClose = append(toClose, cur)
+			}
+			delete(p.scopedEntries, k)
+		}
+	}
+	p.mu.Unlock()
+	for _, cur := range toClose {
+		cur.markClosed()
+		go func(c *pooledMCPEntry) { _ = c.closeClient() }(cur)
 	}
 }
 
@@ -887,15 +867,12 @@ func mcpToolNamesSig(names []string) string {
 	sort.Strings(cp)
 	return strings.Join(cp, "\x00")
 }
-
 func extractDBMCPTools(ts []actool.CoreTool) []db.MCPTool {
 	dbTools := make([]db.MCPTool, 0, len(ts))
 	for _, t := range ts {
-		var schemaRaw json.RawMessage
+		var schemaRaw, annRaw json.RawMessage
 		if s := t.InputSchema(); len(s) > 0 {
-			if b, err := json.Marshal(s); err == nil {
-				schemaRaw = b
-			}
+			schemaRaw, _ = json.Marshal(s)
 		}
 		ann := map[string]bool{}
 		if t.IsReadOnly(nil) {
@@ -907,35 +884,22 @@ func extractDBMCPTools(ts []actool.CoreTool) []db.MCPTool {
 		if ds, ok := t.(interface{ IsDestructive() bool }); ok && ds.IsDestructive() {
 			ann["destructiveHint"] = true
 		}
-		var annRaw json.RawMessage
 		if len(ann) > 0 {
-			if b, err := json.Marshal(ann); err == nil {
-				annRaw = b
-			}
+			annRaw, _ = json.Marshal(ann)
 		}
-		dbTools = append(dbTools, db.MCPTool{
-			Name:        t.Name(),
-			Description: t.Description(),
-			InputSchema: schemaRaw,
-			Annotations: annRaw,
-		})
+		dbTools = append(dbTools, db.MCPTool{Name: t.Name(), Description: t.Description(), InputSchema: schemaRaw, Annotations: annRaw})
 	}
 	return dbTools
 }
-
-// syncToolsAsync persists tool-list deltas discovered by the runtime pool back
-// to mcp_tools_cache so UI and DB queries stay in sync with newly added tools.
 func (p *mcpPool) syncToolsAsync(m *db.MCPServer, ts []actool.CoreTool) {
 	if p == nil || p.onToolsSynced == nil || m == nil || m.ID <= 0 {
 		return
 	}
-	names := make([]string, 0, len(ts))
-	dbTools := extractDBMCPTools(ts)
-	for _, t := range ts {
-		names = append(names, t.Name())
+	names := make([]string, len(ts))
+	for i, t := range ts {
+		names[i] = t.Name()
 	}
-	newSig := mcpToolNamesSig(names)
-
+	dbTools, newSig := extractDBMCPTools(ts), mcpToolNamesSig(names)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -948,31 +912,29 @@ func (p *mcpPool) syncToolsAsync(m *db.MCPServer, ts []actool.CoreTool) {
 	if !seen {
 		prevSig = mcpToolNamesSig(m.Tools)
 	}
-	if prevSig == newSig {
-		p.syncedToolSig[m.ID] = newSig
-		p.mu.Unlock()
-		return
-	}
 	p.syncedToolSig[m.ID] = newSig
 	cb := p.onToolsSynced
 	p.mu.Unlock()
-
-	go cb(m.ID, dbTools)
+	if prevSig != newSig {
+		go cb(m.ID, dbTools)
+	}
 }
-
 func (p *mcpPool) CloseAll() {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	p.closed = true
-	all := make([]*pooledMCPEntry, 0, len(p.entries))
+	all := make([]*pooledMCPEntry, 0, len(p.entries)+len(p.scopedEntries))
 	for id, ent := range p.entries {
-		if ent != nil {
-			ent.markClosed()
-		}
+		ent.markClosed()
 		all = append(all, ent)
 		delete(p.entries, id)
+	}
+	for k, ent := range p.scopedEntries {
+		ent.markClosed()
+		all = append(all, ent)
+		delete(p.scopedEntries, k)
 	}
 	p.mu.Unlock()
 	for _, ent := range all {
@@ -990,12 +952,18 @@ type pooledMCPTool struct {
 	server *db.MCPServer
 	priv   ExecPrivilege
 	id     int64
+	scope  string
+	taskID int64
 	ent    *pooledMCPEntry
 }
 
-// isMCPTransportError identifies genuine transport-level failures returned by
-// stdio/HTTP/SSE MCP clients (as opposed to domain-level tool errors whose text
-// may incidentally contain words like "disclosed", "port closed", or "eof").
+var mcpTransportNeedles = []string{
+	"mcp: connection closed", "broken pipe", "connection refused", "connection reset",
+	"use of closed network connection", "file already closed", "mcp sse stream:",
+	"mcp http 404", "mcp http 502", "mcp http 503", "mcp http 504", "mcp sse http 404",
+	"context deadline exceeded", "i/o timeout", "server closed", "process already finished", "unexpected eof",
+}
+
 func isMCPTransportError(res actool.Result) bool {
 	if !res.IsError {
 		return false
@@ -1005,106 +973,78 @@ func isMCPTransportError(res actool.Result) bool {
 		if !strings.HasPrefix(low, "error:") {
 			continue
 		}
-		if strings.Contains(low, "mcp: connection closed") ||
-			strings.Contains(low, "broken pipe") ||
-			strings.Contains(low, "connection refused") ||
-			strings.Contains(low, "connection reset") ||
-			strings.Contains(low, "use of closed network connection") ||
-			strings.Contains(low, "file already closed") ||
-			strings.Contains(low, "mcp sse stream:") ||
-			strings.Contains(low, "mcp http 404") ||
-			strings.Contains(low, "mcp http 502") ||
-			strings.Contains(low, "mcp http 503") ||
-			strings.Contains(low, "mcp http 504") ||
-			strings.Contains(low, "mcp sse http 404") ||
-			strings.Contains(low, "context deadline exceeded") ||
-			strings.Contains(low, "i/o timeout") ||
-			strings.Contains(low, "server closed") ||
-			strings.Contains(low, "process already finished") ||
-			strings.HasSuffix(low, ": eof") ||
-			strings.HasSuffix(low, " eof") ||
-			strings.Contains(low, "unexpected eof") {
+		if strings.HasSuffix(low, ": eof") || strings.HasSuffix(low, " eof") {
 			return true
+		}
+		for _, needle := range mcpTransportNeedles {
+			if strings.Contains(low, needle) {
+				return true
+			}
 		}
 	}
 	return false
 }
-
-// isSafePreExecMCPError identifies transport errors where the remote MCP server
-// rejected the request before executing the tool (expired Streamable HTTP or
-// legacy SSE session returning HTTP 404), making a single reconnect-and-retry
-// safe even for non-readOnly tools per the MCP Streamable HTTP specification.
 func isSafePreExecMCPError(res actool.Result) bool {
 	if !res.IsError {
 		return false
 	}
 	for _, b := range res.Content {
 		low := strings.ToLower(strings.TrimSpace(b.Text))
-		if !strings.HasPrefix(low, "error:") {
-			continue
-		}
-		if strings.Contains(low, "mcp http 404: session expired") ||
-			strings.Contains(low, "mcp sse http 404") {
+		if strings.HasPrefix(low, "error:") && (strings.Contains(low, "mcp http 404: session expired") || strings.Contains(low, "mcp sse http 404")) {
 			return true
 		}
 	}
 	return false
 }
-
 func findToolByName(tools []actool.CoreTool, name string) actool.CoreTool {
-	for _, candidate := range tools {
-		if candidate.Name() == name {
-			return candidate
+	for _, c := range tools {
+		if c.Name() == name {
+			return c
 		}
 	}
 	return nil
 }
 
-// activeServerConfig resolves the latest config when lookupFn is wired, ensuring
-// disabled or deleted MCP servers are never respawned by an older session.
 func (t pooledMCPTool) activeServerConfig() (*db.MCPServer, error) {
 	if t.pool != nil && t.pool.lookupFn != nil {
-		fresh, ok := t.pool.lookupFn(t.id)
-		if !ok || fresh == nil || !fresh.Enabled {
-			name := ""
-			if t.server != nil {
-				name = t.server.Name
+		if fresh, ok := t.pool.lookupFn(t.id); ok && fresh != nil && fresh.Enabled {
+			cloned := cloneMCPServer(fresh)
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID = parseTaskScopeID(t.scope)
 			}
-			return nil, fmt.Errorf("mcp server %q is disabled or removed", name)
+			if taskID > 0 && t.pool.browserConfigFn != nil && cloned.Name == browserMCPName {
+				cloned = t.pool.browserConfigFn(cloned, taskID)
+			}
+			return cloned, nil
 		}
-		return cloneMCPServer(fresh), nil
+		name := ""
+		if t.server != nil {
+			name = t.server.Name
+		}
+		return nil, fmt.Errorf("mcp server %q is disabled or removed", name)
 	}
 	return t.server, nil
 }
-
-// resolveAndBegin returns an active pooled entry (with inFlight already
-// incremented via beginCall) and CoreTool for this tool name. If the originally
-// captured entry was reaped for idleness, invalidated, or crashed mid-session,
-// it transparently re-acquires a fresh client from the pool.
 func (t pooledMCPTool) resolveAndBegin(ctx context.Context, forceReacquire bool) (*pooledMCPEntry, actool.CoreTool, *db.MCPServer, error) {
+	key := mcpPoolKey{serverID: t.id, scope: t.scope}
 	if !forceReacquire && t.ent != nil {
 		if !t.ent.clientAlive() {
-			if t.pool != nil {
-				t.pool.evictIfMatch(t.id, t.ent)
-			} else {
-				t.ent.markClosed()
-			}
+			t.pool.evictIfMatchScoped(key, t.ent)
 		} else if t.ent.beginCall() {
 			return t.ent, t.CoreTool, t.server, nil
 		}
 	}
 	if t.pool == nil || t.server == nil {
-		if t.ent != nil {
-			t.ent.beginCall()
-		}
+		t.ent.beginCall()
 		return t.ent, t.CoreTool, t.server, nil
 	}
 	srv, err := t.activeServerConfig()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	for retry := 0; retry < 2; retry++ {
-		ent, tools, aerr := t.pool.acquireEntry(ctx, srv, t.priv)
+	for range 2 {
+		ent, tools, aerr := t.pool.acquireEntryScoped(ctx, srv, t.priv, t.scope)
 		if aerr != nil {
 			return nil, nil, nil, aerr
 		}
@@ -1113,7 +1053,7 @@ func (t pooledMCPTool) resolveAndBegin(ctx context.Context, forceReacquire bool)
 			return nil, nil, nil, fmt.Errorf("mcp tool %s not advertised after reconnect", t.Name())
 		}
 		if !ent.clientAlive() {
-			t.pool.evictIfMatch(t.id, ent)
+			t.pool.evictIfMatchScoped(key, ent)
 			continue
 		}
 		if ent.beginCall() {
@@ -1122,21 +1062,14 @@ func (t pooledMCPTool) resolveAndBegin(ctx context.Context, forceReacquire bool)
 	}
 	return nil, nil, nil, fmt.Errorf("mcp entry closed during reconnect")
 }
-
 func (t pooledMCPTool) IsIdempotent() bool {
-	if id, ok := t.CoreTool.(interface{ IsIdempotent() bool }); ok {
-		return id.IsIdempotent()
-	}
-	return false
+	id, ok := t.CoreTool.(interface{ IsIdempotent() bool })
+	return ok && id.IsIdempotent()
 }
-
 func (t pooledMCPTool) IsDestructive() bool {
-	if ds, ok := t.CoreTool.(interface{ IsDestructive() bool }); ok {
-		return ds.IsDestructive()
-	}
-	return false
+	ds, ok := t.CoreTool.(interface{ IsDestructive() bool })
+	return ok && ds.IsDestructive()
 }
-
 func mcpResultText(res actool.Result) string {
 	var parts []string
 	for _, b := range res.Content {
@@ -1146,7 +1079,6 @@ func mcpResultText(res actool.Result) string {
 	}
 	return strings.Join(parts, "\n")
 }
-
 func isMCPTimeoutResult(callErr error, callCtx context.Context, res actool.Result) bool {
 	if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return true
@@ -1159,22 +1091,17 @@ func isMCPTimeoutResult(callErr error, callCtx context.Context, res actool.Resul
 }
 
 func (t pooledMCPTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	readOnly := t.IsReadOnly(input)
-	idempotent := t.IsIdempotent()
-	start := time.Now()
-	reconnected := false
+	readOnly, idempotent, start, reconnected := t.IsReadOnly(input), t.IsIdempotent(), time.Now(), false
+	record := func(isErr, isTimeout, isTransport bool, msg string) {
+		t.pool.recordCallOutcome(t.id, time.Since(start).Milliseconds(), isErr, isTimeout, isTransport, reconnected, msg)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			reconnected = true
-		}
-		ent, live, srv, err := t.resolveAndBegin(ctx, attempt > 0)
+		reconnected = attempt > 0
+		ent, live, srv, err := t.resolveAndBegin(ctx, reconnected)
 		if err != nil {
-			if t.pool != nil {
-				t.pool.recordCallOutcome(t.id, time.Since(start).Milliseconds(), true, false, false, reconnected, err.Error())
-			}
+			record(true, false, false, err.Error())
 			return actool.Errorf("Error: mcp reconnect failed: " + err.Error()), nil
 		}
-
 		callTimeout := defaultMCPCallTimeout
 		if srv != nil && srv.TimeoutSeconds > 0 {
 			callTimeout = time.Duration(srv.TimeoutSeconds) * time.Second
@@ -1184,43 +1111,33 @@ func (t pooledMCPTool) Call(ctx context.Context, input json.RawMessage, tc *acto
 		isTimeout := isMCPTimeoutResult(callErr, callCtx, res)
 		cancel()
 		isTransport := callErr != nil || isMCPTransportError(res)
-		if ent != nil {
-			ent.endCallTouch(!isTransport)
-		}
-
+		ent.endCallTouch(!isTransport)
+		canRetry := attempt == 0 && ctx.Err() == nil && t.pool != nil && t.server != nil
 		if callErr != nil {
-			t.pool.evictIfMatch(t.id, ent)
-			if attempt == 0 && (readOnly || idempotent) && ctx.Err() == nil && t.pool != nil && t.server != nil {
+			t.pool.evictIfMatchScoped(mcpPoolKey{serverID: t.id, scope: t.scope}, ent)
+			if canRetry && (readOnly || idempotent) {
 				continue
 			}
-			if t.pool != nil {
-				t.pool.recordCallOutcome(t.id, time.Since(start).Milliseconds(), true, isTimeout, true, reconnected, callErr.Error())
-			}
+			record(true, isTimeout, true, callErr.Error())
 			return res, callErr
 		}
 		if isTransport {
-			t.pool.evictIfMatch(t.id, ent)
-			if attempt == 0 && (readOnly || idempotent || isSafePreExecMCPError(res)) && ctx.Err() == nil && t.pool != nil && t.server != nil {
+			t.pool.evictIfMatchScoped(mcpPoolKey{serverID: t.id, scope: t.scope}, ent)
+			if canRetry && (readOnly || idempotent || isSafePreExecMCPError(res)) {
 				continue
 			}
 		}
-		if t.pool != nil {
-			errMsg := ""
-			if res.IsError {
-				errMsg = mcpResultText(res)
-			}
-			t.pool.recordCallOutcome(t.id, time.Since(start).Milliseconds(), res.IsError, isTimeout, isTransport, reconnected, errMsg)
+		errMsg := ""
+		if res.IsError {
+			errMsg = mcpResultText(res)
 		}
+		record(res.IsError, isTimeout, isTransport, errMsg)
 		return res, nil
 	}
-	if t.pool != nil {
-		t.pool.recordCallOutcome(t.id, time.Since(start).Milliseconds(), true, false, true, reconnected, "mcp call failed after reconnect")
-	}
+	record(true, false, true, "mcp call failed after reconnect")
 	return actool.Errorf("Error: mcp call failed after reconnect"), nil
 }
 
-// TestServer performs an explicit live connectivity check (bypassing any open
-// circuit), runs ping when supported, refreshes tools, and returns diagnostics.
 func (p *mcpPool) TestServer(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) MCPTestResult {
 	start := time.Now()
 	if p == nil || m == nil {
@@ -1228,14 +1145,12 @@ func (p *mcpPool) TestServer(ctx context.Context, m *db.MCPServer, priv ExecPriv
 	}
 	srvCopy := cloneMCPServer(m)
 	p.ResetCircuit(srvCopy.ID)
+	fail := func(msg string) MCPTestResult {
+		return MCPTestResult{OK: false, LatencyMS: time.Since(start).Milliseconds(), Error: msg, Runtime: p.RuntimeSnapshot(srvCopy.ID)}
+	}
 	ent, tools, err := p.acquireEntry(ctx, srvCopy, priv)
 	if err != nil {
-		return MCPTestResult{
-			OK:        false,
-			LatencyMS: time.Since(start).Milliseconds(),
-			Error:     err.Error(),
-			Runtime:   p.RuntimeSnapshot(srvCopy.ID),
-		}
+		return fail(err.Error())
 	}
 	if ent != nil && ent.client != nil {
 		if pinger, ok := ent.client.(interface{ Ping(context.Context) error }); ok && ent.beginCall() {
@@ -1244,42 +1159,25 @@ func (p *mcpPool) TestServer(ctx context.Context, m *db.MCPServer, priv ExecPriv
 			cancel()
 			ent.endCallTouch(perr == nil)
 			if perr != nil {
-				// Some older MCP servers do not implement ping (-32601 Method not found);
-				// treat method-not-found as non-fatal since tools/list just succeeded.
-				low := strings.ToLower(perr.Error())
-				if !strings.Contains(low, "method not found") && !strings.Contains(low, "-32601") {
+				if low := strings.ToLower(perr.Error()); !strings.Contains(low, "method not found") && !strings.Contains(low, "-32601") {
 					p.evictIfMatch(srvCopy.ID, ent)
 					p.recordConnectFailure(srvCopy.ID, perr)
-					return MCPTestResult{
-						OK:        false,
-						LatencyMS: time.Since(start).Milliseconds(),
-						Error:     "ping: " + perr.Error(),
-						Runtime:   p.RuntimeSnapshot(srvCopy.ID),
-					}
+					return fail("ping: " + perr.Error())
 				}
 			}
 		}
 	}
 	dbTools := extractDBMCPTools(tools)
-	proto := ""
-	ins := ""
+	var proto, ins string
 	if ent != nil {
-		proto = ent.protocol
-		ins = ent.instructions
+		proto, ins = ent.protocol, ent.instructions
 	}
 	return MCPTestResult{
-		OK:           true,
-		LatencyMS:    time.Since(start).Milliseconds(),
-		Protocol:     proto,
-		Instructions: ins,
-		ToolCount:    len(dbTools),
-		Tools:        dbTools,
-		Runtime:      p.RuntimeSnapshot(srvCopy.ID),
+		OK: true, LatencyMS: time.Since(start).Milliseconds(), Protocol: proto, Instructions: ins,
+		ToolCount: len(dbTools), Tools: dbTools, Runtime: p.RuntimeSnapshot(srvCopy.ID),
 	}
 }
 
-// CallTool executes a single tool on an MCP server on behalf of the interactive
-// MCP test runner UI, validating input against the tool's JSON schema first.
 func (p *mcpPool) CallTool(ctx context.Context, m *db.MCPServer, priv ExecPrivilege, toolName string, rawArgs json.RawMessage) (MCPCallResult, error) {
 	if p == nil || m == nil {
 		return MCPCallResult{}, fmt.Errorf("mcp server not configured")
@@ -1292,9 +1190,9 @@ func (p *mcpPool) CallTool(ctx context.Context, m *db.MCPServer, priv ExecPrivil
 	}
 	want := strings.TrimSpace(toolName)
 	var target actool.CoreTool
-	for _, candidate := range tools {
-		if candidate.Name() == want || strings.HasSuffix(candidate.Name(), "__"+want) {
-			target = candidate
+	for _, c := range tools {
+		if c.Name() == want || strings.HasSuffix(c.Name(), "__"+want) {
+			target = c
 			break
 		}
 	}
@@ -1316,15 +1214,9 @@ func (p *mcpPool) CallTool(ctx context.Context, m *db.MCPServer, priv ExecPrivil
 	if cerr != nil {
 		return MCPCallResult{Output: cerr.Error(), IsError: true, DurationMS: dur}, nil
 	}
-	return MCPCallResult{
-		Output:     mcpResultText(res),
-		IsError:    res.IsError,
-		DurationMS: dur,
-	}, nil
+	return MCPCallResult{Output: mcpResultText(res), IsError: res.IsError, DurationMS: dur}, nil
 }
 
-// PrewarmEnabled warms enabled MCP servers in the background (at most 2
-// concurrently) so the first agent turn hits a live pooled connection.
 func (p *mcpPool) PrewarmEnabled(ctx context.Context, servers []*db.MCPServer, priv ExecPrivilege) {
 	if p == nil || len(servers) == 0 {
 		return
@@ -1332,7 +1224,7 @@ func (p *mcpPool) PrewarmEnabled(ctx context.Context, servers []*db.MCPServer, p
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for _, srv := range servers {
-		if srv == nil || !srv.Enabled {
+		if srv == nil || !srv.Enabled || srv.Name == browserMCPName {
 			continue
 		}
 		if ctx != nil && ctx.Err() != nil {
@@ -1359,17 +1251,19 @@ func (p *mcpPool) PrewarmEnabled(ctx context.Context, servers []*db.MCPServer, p
 	}
 	wg.Wait()
 }
-
 func wrapPooledTools(p *mcpPool, server *db.MCPServer, priv ExecPrivilege, ent *pooledMCPEntry, tools []actool.CoreTool) []actool.CoreTool {
+	return wrapPooledToolsScoped(p, server, priv, ent, tools, "")
+}
+
+func wrapPooledToolsScoped(p *mcpPool, server *db.MCPServer, priv ExecPrivilege, ent *pooledMCPEntry, tools []actool.CoreTool, scope string) []actool.CoreTool {
+	taskID := parseTaskScopeID(scope)
 	out := make([]actool.CoreTool, len(tools))
 	for i, t := range tools {
-		out[i] = pooledMCPTool{CoreTool: t, pool: p, server: server, priv: priv, id: server.ID, ent: ent}
+		out[i] = pooledMCPTool{CoreTool: t, pool: p, server: server, priv: priv, id: server.ID, scope: scope, taskID: taskID, ent: ent}
 	}
 	return out
 }
 
-// skillsCache caches loadSkillsConfined(skillDir) with a short TTL + directory
-// mtime check so parallel workers do not walk the filesystem on every launch.
 type cachedSkillsEntry struct {
 	reg       *skill.Registry
 	dirMtime  int64
@@ -1379,6 +1273,12 @@ type cachedSkillsEntry struct {
 var skillsCache struct {
 	mu sync.Mutex
 	m  map[string]cachedSkillsEntry
+}
+
+func invalidateSkillsCache() {
+	skillsCache.mu.Lock()
+	clear(skillsCache.m)
+	skillsCache.mu.Unlock()
 }
 
 func loadSkillsCached(dir string) (*skill.Registry, error) {
@@ -1400,15 +1300,11 @@ func loadSkillsCached(dir string) (*skill.Registry, error) {
 		}
 	}
 	skillsCache.mu.Lock()
-	if skillsCache.m != nil {
-		if ent, ok := skillsCache.m[dir]; ok && ent.dirMtime == mtime && time.Since(ent.fetchedAt) < 5*time.Second {
-			reg := ent.reg
-			skillsCache.mu.Unlock()
-			return reg, nil
-		}
+	if ent, ok := skillsCache.m[dir]; ok && ent.dirMtime == mtime && time.Since(ent.fetchedAt) < 5*time.Second {
+		skillsCache.mu.Unlock()
+		return ent.reg, nil
 	}
 	skillsCache.mu.Unlock()
-
 	reg, err := loadSkillsConfined(dir)
 	if err != nil {
 		return nil, err

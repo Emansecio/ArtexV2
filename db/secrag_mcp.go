@@ -1,13 +1,16 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 const (
 	secragMCPName            = "secrag"
 	secragMCPCommand         = "secrag-mcp"
 	secragMCPSeedSetting     = "secrag_mcp_seed_v1"
+	secragMCPDataDirSeedV2   = "secrag_mcp_seed_v2"
 	secragMCPAutoVisSeedV2   = "secrag_mcp_auto_vis_v1"
 	secragMCPRetesterVisSeed = "secrag_mcp_retester_vis_v1"
 )
@@ -120,4 +123,33 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, retesterID); err != nil {
 		return fmt.Errorf("cybersec-kb skill visibility agent retester: %w", err)
 	}
 	return d.SetSetting(secragMCPRetesterVisSeed, "done")
+}
+
+// EnsureSecragMCPDataDir populates --data-dir on the built-in secrag MCP row once
+// when args is still empty ('[]'), aligning MCP reads with server-side playbook exports
+// without overwriting operator customizations.
+func (d *DB) EnsureSecragMCPDataDir(dataDir string) error {
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return nil
+	}
+	if v, _, _ := d.GetSetting(secragMCPDataDirSeedV2); v == "done" {
+		return nil
+	}
+	argsJSON, err := json.Marshal([]string{"--data-dir", dataDir})
+	if err != nil {
+		return err
+	}
+	res, err := d.Exec(`
+UPDATE mcp_servers
+   SET args = $2::jsonb, updated_at = now()
+ WHERE name = $1 AND (args IS NULL OR args = '[]'::jsonb OR args = '""'::jsonb)`,
+		secragMCPName, string(argsJSON))
+	if err != nil {
+		return fmt.Errorf("update secrag mcp data-dir: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		d.InvalidateMCPCache()
+	}
+	return d.SetSetting(secragMCPDataDirSeedV2, "done")
 }

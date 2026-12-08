@@ -15,7 +15,6 @@ import {
 } from "@/lib/preferences/layout";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
 import { cn } from "@/lib/utils";
-import { subscribeWS } from "@/lib/ws";
 
 import { MainContent } from "./_components/main-content";
 
@@ -38,20 +37,11 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     if (auth.getToken()) {
       setAuthed(true);
     } else {
-      // When the client-side guard sees a logged-out state, the cookie must be cleared too: otherwise proxy.ts, going
-      // by "cookie exists" alone, would bounce us from /login back to the main UI and ping-pong with this guard
-      // in an infinite redirect → blank screen (triggered when cookie and localStorage disagree).
+      // Clear the auth cookie as well when localStorage is empty so both stay in sync.
       auth.clearToken();
       window.location.href = "/welcome";
     }
   }, []);
-
-  React.useEffect(() => {
-    if (!authed) return;
-    // Keep one lightweight multiplexed WS connection open across all pages so
-    // background pollers automatically relax from 3-5s to 30s.
-    return subscribeWS("global", { onEvent: () => {} });
-  }, [authed]);
 
   const defaultOpen = typeof document === "undefined" ? true : getClientCookie("sidebar_state") !== "false";
   const variant = readPref<SidebarVariant>(

@@ -26,7 +26,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,9 +86,21 @@ type Config struct {
 	CustomSummaryPrompt string
 	// SummaryMaxTokens optionally caps the summary output tokens and summary reservation.
 	SummaryMaxTokens int
+	// CompactToolInputs, when true, lets MicroCompact also shrink oversized stale
+	// Write, Edit, and Bash tool_use inputs outside MicroKeepRecent, spilling
+	// large Bash commands to MicroSpillDir when configured.
+	CompactToolInputs bool
 	// SpeculativePreCompact, when true, starts AutoCompact summarization in the
 	// background at 80% of autoThreshold so AutoCompact splices with zero stall.
 	SpeculativePreCompact bool
+	// MicroCacheTTL, when > 0, gates eager MicroCompact so it only mutates
+	// older history when the provider's prompt cache has likely expired
+	// (>= MicroCacheTTL since the previous Pre call) or right before AutoCompact.
+	MicroCacheTTL time.Duration
+	// RestatementFn, when non-nil, returns a short anchoring reminder appended
+	// after AutoCompact or Reactive succeeds to keep the active goal, intent,
+	// recorded facts, and sessions in focus.
+	RestatementFn func() string
 }
 
 func (c *Config) defaults() {
@@ -131,11 +145,15 @@ type speculativeJob struct {
 
 // Compactor applies the strategy. Construct with New.
 type Compactor struct {
-	cfg         Config
-	summarize   Summarizer
-	compactable map[string]bool
-	failures    int
-	tripped     bool
+	cfg              Config
+	cfgMu            sync.RWMutex
+	autoThresholdCap int
+	summarize        Summarizer
+	compactable      map[string]bool
+	failures         int
+	tripped          bool
+	lastPreAt        time.Time
+	nowFn            func() time.Time
 
 	specMu sync.Mutex
 	spec   *speculativeJob
@@ -153,7 +171,7 @@ func New(cfg Config, summarize Summarizer) *Compactor {
 			comp[name] = true
 		}
 	}
-	return &Compactor{cfg: cfg, summarize: summarize, compactable: comp}
+	return &Compactor{cfg: cfg, summarize: summarize, compactable: comp, nowFn: time.Now}
 }
 
 func (c *Compactor) isCompactableTool(name string) bool {
@@ -211,11 +229,22 @@ func (c *Compactor) reservedForSummary() int {
 	}
 	return r
 }
-func (c *Compactor) effectiveWindow() int { return c.cfg.ContextWindow - c.reservedForSummary() }
+func (c *Compactor) contextWindow() int {
+	c.cfgMu.RLock()
+	w := c.cfg.ContextWindow
+	c.cfgMu.RUnlock()
+	return w
+}
+
+func (c *Compactor) effectiveWindow() int { return c.contextWindow() - c.reservedForSummary() }
 
 // buffer tiers off the EFFECTIVE window (== claude-code getAutocompactBufferTokens).
 func (c *Compactor) buffer() int {
-	switch ew := c.effectiveWindow(); {
+	return bufferForEffectiveWindow(c.effectiveWindow())
+}
+
+func bufferForEffectiveWindow(ew int) int {
+	switch {
 	case ew >= 800000:
 		return 50000
 	case ew >= 400000:
@@ -224,7 +253,38 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
-func (c *Compactor) autoThreshold() int { return c.effectiveWindow() - c.buffer() }
+
+func (c *Compactor) autoThresholdLocked() int {
+	ew := c.cfg.ContextWindow - c.reservedForSummary()
+	thr := ew - bufferForEffectiveWindow(ew)
+	if thr <= 0 {
+		thr = max(ew/2, max(c.cfg.ContextWindow/2, 512))
+	}
+	if c.autoThresholdCap > 0 && c.autoThresholdCap < thr {
+		return c.autoThresholdCap
+	}
+	return thr
+}
+
+func (c *Compactor) autoThreshold() int {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.autoThresholdLocked()
+}
+
+// AutoThreshold returns the current AutoCompact token threshold.
+func (c *Compactor) AutoThreshold() int { return c.autoThreshold() }
+
+// OverflowBudget returns the active token budget used by deterministic overflow fallback.
+func (c *Compactor) OverflowBudget() int { return c.autoThreshold() }
+
+// Tripped reports whether AutoCompact's circuit breaker has tripped.
+func (c *Compactor) Tripped() bool {
+	c.cfgMu.RLock()
+	t := c.tripped
+	c.cfgMu.RUnlock()
+	return t
+}
 func (c *Compactor) microThreshold() int {
 	if c.cfg.MicroThresholdRatio > 0 && c.cfg.MicroThresholdRatio < 0.95 {
 		return int(float64(c.effectiveWindow()) * c.cfg.MicroThresholdRatio)
@@ -286,20 +346,31 @@ func blockChars(b llm.ContentBlock) int {
 	}
 }
 
+func (c *Compactor) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
 // Pre conditions the history before a model request: MicroCompact to clear stale
 // tool results, then AutoCompact at the threshold (or predictively). Both are
 // non-destructive. lastInputTokens is the previous response's total token size
 // (0 if none yet), used as the initial gate count.
 func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message {
-	if c.cfg.ContextWindow <= 0 {
+	if c.contextWindow() <= 0 {
 		return msgs
 	}
+	now := c.now()
+	cacheWarm := c.cfg.MicroCacheTTL > 0 && !c.lastPreAt.IsZero() && now.Sub(c.lastPreAt) < c.cfg.MicroCacheTTL
+	defer func() { c.lastPreAt = now }()
+
 	tok := c.count(msgs, lastInputTokens)
 	overRatio := tok > c.microThreshold()
-	overStale := !overRatio && c.cfg.MicroStaleMaxChars > 0 && c.staleCompactableChars(msgs) >= c.cfg.MicroStaleMaxChars
+	needMicro := !cacheWarm && (overRatio || (c.cfg.MicroStaleMaxChars > 0 && c.staleCompactableChars(msgs) >= c.cfg.MicroStaleMaxChars))
 	needAuto := tok >= c.autoThreshold() || c.predictiveOver(tok)
-	needSpec := !needAuto && c.cfg.SpeculativePreCompact && !c.tripped && c.summarize != nil && tok >= int(float64(c.autoThreshold())*0.90)
-	if !overRatio && !overStale && !needAuto && !needSpec {
+	needSpec := !needAuto && c.cfg.SpeculativePreCompact && !c.Tripped() && c.summarize != nil && tok >= int(float64(c.autoThreshold())*0.90)
+	if !needMicro && !needAuto && !needSpec {
 		return msgs
 	}
 	preAuto := msgs
@@ -308,7 +379,7 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
 	// re-estimate when it actually changed the array; otherwise the gate count
 	// (which prefers the accurate last-response size) still holds.
-	if overRatio || overStale {
+	if needMicro {
 		if out, changed := c.microCompactWithOptions(msgs, false, false); changed {
 			msgs = out
 			microChanged = true
@@ -339,7 +410,7 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 			c.cfg.OnCompact("micro")
 		}
 		return msgs
-	} else if c.cfg.SpeculativePreCompact && !c.tripped && c.summarize != nil {
+	} else if c.cfg.SpeculativePreCompact && !c.Tripped() && c.summarize != nil {
 		// 0.90 (not 0.80): speculative summarization is a full-context LLM
 		// call — starting it at 80% burned a mostly-discarded summary on runs
 		// that finished before ever reaching autoThreshold.
@@ -462,7 +533,59 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 }
 
 // IsOverflow is the method form (satisfies the harness Compactor interface).
-func (c *Compactor) IsOverflow(err error) bool { return IsOverflow(err) }
+// When err reports a numeric context window limit, it dynamically recalibrates
+// autoThreshold downward for this compactor instance.
+func (c *Compactor) IsOverflow(err error) bool {
+	if !IsOverflow(err) {
+		return false
+	}
+	if err != nil {
+		c.recalibrateOnOverflow(ParseOverflowWindow(err.Error()))
+	}
+	return true
+}
+
+func (c *Compactor) recalibrateOnOverflow(limit int) {
+	c.cfgMu.Lock()
+	defer c.cfgMu.Unlock()
+	if c.cfg.ContextWindow <= 0 {
+		return
+	}
+	if limit > 0 && limit < c.cfg.ContextWindow {
+		c.cfg.ContextWindow = limit
+		if c.autoThresholdCap > 0 && c.autoThresholdCap > c.autoThresholdLocked() {
+			c.autoThresholdCap = 0
+		}
+		return
+	}
+	cur := c.autoThresholdLocked()
+	next := max(cur*85/100, 512)
+	if c.autoThresholdCap == 0 || next < c.autoThresholdCap {
+		c.autoThresholdCap = next
+	}
+}
+
+var overflowWindowPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)>\s*(\d{4,})\s*(?:maximum|max|tokens?)`),
+	regexp.MustCompile(`(?i)tokens?\s*>\s*(\d{4,})`),
+	regexp.MustCompile(`(?i)maximum context length is (\d{4,})`),
+	regexp.MustCompile(`(?i)context (?:window|length) (?:of|is) (\d{4,})`),
+	regexp.MustCompile(`(?i)maximum number of tokens[^0-9]{0,25}(\d{4,})`),
+	regexp.MustCompile(`(?i)max(?:imum)?[ _-]?tokens?[^0-9]{0,20}(\d{4,})`),
+	regexp.MustCompile(`(?i)limit(?:ed)? to (\d{4,}) tokens`),
+}
+
+// ParseOverflowWindow extracts a model's numeric token limit from an overflow error string.
+func ParseOverflowWindow(msg string) int {
+	for _, re := range overflowWindowPatterns {
+		if m := re.FindStringSubmatch(msg); len(m) > 1 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
 
 // IsOverflow reports whether err is a context-length / prompt-too-long failure.
 func IsOverflow(err error) bool {
@@ -472,6 +595,8 @@ func IsOverflow(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
 		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
+		strings.Contains(s, "exceeds the model") || strings.Contains(s, "maximum number of tokens") ||
+		strings.Contains(s, "context window") || strings.Contains(s, "prompt is too large") ||
 		strings.Contains(s, "status 413")
 }
 
@@ -573,13 +698,23 @@ func (c *Compactor) microCompactWithOptions(msgs []llm.Message, forceFlush, emit
 	for _, id := range ids[:len(ids)-keep] {
 		clearSet[id] = true
 	}
-	// Count newly-clearable results so batching can avoid invalidating the
-	// prompt cache prefix every single turn.
+	// Count newly-clearable results (and oversized stale tool_use inputs when
+	// CompactToolInputs is enabled) so batching avoids breaking prompt-cache
+	// prefixes every single turn while counting each tool call at most once.
 	pendingNew := 0
+	countedIDs := make(map[string]bool, len(clearSet))
 	for i := start; i < len(msgs); i++ {
 		for _, b := range msgs[i].Content {
 			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
-				pendingNew++
+				if !countedIDs[b.ToolUseID] {
+					countedIDs[b.ToolUseID] = true
+					pendingNew++
+				}
+			} else if c.cfg.CompactToolInputs && b.Type == llm.BlockToolUse && clearSet[b.ID] && isCompactableToolInput(b) {
+				if !countedIDs[b.ID] {
+					countedIDs[b.ID] = true
+					pendingNew++
+				}
 			}
 		}
 	}
@@ -608,6 +743,15 @@ func (c *Compactor) microCompactWithOptions(msgs []llm.Message, forceFlush, emit
 				}
 				nc[j].Content = []llm.ContentBlock{llm.TextBlock(replacement)}
 				changed = true
+			} else if c.cfg.CompactToolInputs && b.Type == llm.BlockToolUse && clearSet[b.ID] {
+				if compacted, ok, spilled := c.compactToolUseInput(b.ID, resolveUseToolName(b), b.Input); ok {
+					if nc == nil {
+						nc = append([]llm.ContentBlock(nil), out[i].Content...)
+					}
+					nc[j].Input = compacted
+					changed = true
+					wroteSpill = wroteSpill || spilled
+				}
 			}
 		}
 		if nc != nil {
@@ -627,8 +771,15 @@ func (c *Compactor) microCompactWithOptions(msgs []llm.Message, forceFlush, emit
 }
 
 const (
-	microSpillMinChars      = 1500
-	microKBSpillMinChars    = 256
+	microSpillMinChars     = 1500
+	microKBSpillMinChars   = 256
+	compactWriteMinChars   = 600
+	compactEditMinChars    = 1000
+	compactBashCmdMinChars = 1000
+	compactBashHeadRunes   = 240
+	compactBashSpillMarker = "[command compacted"
+	compactWritePrefix     = "[written to "
+	compactEditPlaceholder = "[compacted]"
 )
 
 func (c *Compactor) staleCompactableChars(msgs []llm.Message) int {
@@ -657,10 +808,137 @@ func (c *Compactor) staleCompactableChars(msgs []llm.Message) int {
 		for _, b := range msgs[i].Content {
 			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] && !isCleared(b.Content) {
 				total += blockChars(b)
+			} else if c.cfg.CompactToolInputs && b.Type == llm.BlockToolUse && clearSet[b.ID] && isCompactableToolInput(b) {
+				total += len(b.Input)
 			}
 		}
 	}
 	return total
+}
+
+func isCompactableToolInput(b llm.ContentBlock) bool {
+	if b.Type != llm.BlockToolUse || len(b.Input) <= compactWriteMinChars {
+		return false
+	}
+	switch resolveUseToolName(b) {
+	case "Write":
+		var in map[string]any
+		if json.Unmarshal(b.Input, &in) != nil {
+			return false
+		}
+		content, _ := in["content"].(string)
+		return len(content) > compactWriteMinChars && !strings.HasPrefix(content, compactWritePrefix)
+	case "Edit":
+		var in map[string]any
+		if json.Unmarshal(b.Input, &in) != nil {
+			return false
+		}
+		oldS, _ := in["old_string"].(string)
+		newS, _ := in["new_string"].(string)
+		return len(oldS)+len(newS) > compactEditMinChars && oldS != compactEditPlaceholder
+	case "Bash":
+		var in map[string]any
+		if json.Unmarshal(b.Input, &in) != nil {
+			return false
+		}
+		cmd, _ := in["command"].(string)
+		return len(cmd) > compactBashCmdMinChars && !strings.Contains(cmd, compactBashSpillMarker)
+	default:
+		return false
+	}
+}
+
+func headRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	i := 0
+	for idx := range s {
+		if i == maxRunes {
+			return s[:idx]
+		}
+		i++
+	}
+	return s
+}
+
+func (c *Compactor) compactToolUseInput(toolUseID, toolName string, raw json.RawMessage) (json.RawMessage, bool, bool) {
+	if len(raw) <= compactWriteMinChars {
+		return raw, false, false
+	}
+	var in map[string]any
+	if err := json.Unmarshal(raw, &in); err != nil || in == nil {
+		return raw, false, false
+	}
+	spilled := false
+	switch toolName {
+	case "Write":
+		content, _ := in["content"].(string)
+		if len(content) <= compactWriteMinChars || strings.HasPrefix(content, compactWritePrefix) {
+			return raw, false, false
+		}
+		path, _ := in["file_path"].(string)
+		if path == "" {
+			path, _ = in["path"].(string)
+		}
+		if path == "" {
+			path = "file"
+		}
+		in["content"] = fmt.Sprintf("%s%s; %d chars, use Read to inspect]", compactWritePrefix, path, len(content))
+	case "Edit":
+		oldS, _ := in["old_string"].(string)
+		newS, _ := in["new_string"].(string)
+		if len(oldS)+len(newS) <= compactEditMinChars || oldS == compactEditPlaceholder {
+			return raw, false, false
+		}
+		path, _ := in["file_path"].(string)
+		if path == "" {
+			path, _ = in["path"].(string)
+		}
+		if path == "" {
+			path = "file"
+		}
+		in["old_string"] = compactEditPlaceholder
+		in["new_string"] = fmt.Sprintf("[edited %s; %d chars, use Read to inspect]", path, len(oldS)+len(newS))
+	case "Bash":
+		cmd, _ := in["command"].(string)
+		if len(cmd) <= compactBashCmdMinChars || strings.Contains(cmd, compactBashSpillMarker) {
+			return raw, false, false
+		}
+		head := headRunes(cmd, compactBashHeadRunes)
+		if path := writeMicroSpillFile(c.cfg.MicroSpillDir, "mc-cmd", toolUseID, cmd); path != "" {
+			spilled = true
+			in["command"] = head + "\n... " + compactBashSpillMarker + "; full script saved at " + path + "]"
+		} else {
+			in["command"] = fmt.Sprintf("%s\n... %s; %d chars]", head, compactBashSpillMarker, len(cmd))
+		}
+	default:
+		return raw, false, false
+	}
+	out, err := json.Marshal(in)
+	if err != nil {
+		return raw, false, false
+	}
+	return out, true, spilled
+}
+
+func writeMicroSpillFile(spillDir, namePrefix, toolUseID, body string) string {
+	if spillDir == "" || body == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(spillDir)
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return ""
+	}
+	name := fmt.Sprintf("%s-%s-%d-%d.txt", namePrefix, sanitizeSpillID(toolUseID), time.Now().Unix(), microSpillSeq.Add(1))
+	path := filepath.Join(abs, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		return ""
+	}
+	return path
 }
 
 func (c *Compactor) spillClearedResult(toolUseID string, blocks []llm.ContentBlock) string {
@@ -688,19 +966,7 @@ func (c *Compactor) spillClearedResultForTool(toolUseID, toolName string, blocks
 	if sb.Len() < minChars {
 		return ""
 	}
-	abs, err := filepath.Abs(c.cfg.MicroSpillDir)
-	if err != nil {
-		return ""
-	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return ""
-	}
-	name := fmt.Sprintf("mc-%s-%d-%d.txt", sanitizeSpillID(toolUseID), time.Now().Unix(), microSpillSeq.Add(1))
-	path := filepath.Join(abs, name)
-	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
-		return ""
-	}
-	return path
+	return writeMicroSpillFile(c.cfg.MicroSpillDir, "mc", toolUseID, sb.String())
 }
 
 func sanitizeSpillID(id string) string {
@@ -823,7 +1089,7 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 }
 
 func (c *Compactor) autoCompactWithTail(ctx context.Context, sumSrc, tailSrc []llm.Message, preTok int, trigger string, keep int) ([]llm.Message, bool) {
-	if c.summarize == nil || c.tripped {
+	if c.summarize == nil || c.Tripped() {
 		return tailSrc, false
 	}
 	if len(tailSrc) != len(sumSrc) {
@@ -849,15 +1115,19 @@ func (c *Compactor) autoCompactWithTail(ctx context.Context, sumSrc, tailSrc []l
 				// Caller context cancellation is not a summarizer fault; do not trip
 				// the permanent circuit breaker on user pause/abort.
 				if ctx == nil || ctx.Err() == nil {
+					c.cfgMu.Lock()
 					c.failures++
 					if c.failures >= maxAutoCompactFails {
 						c.tripped = true
 					}
+					c.cfgMu.Unlock()
 				}
 				return tailSrc, false
 			}
 		}
+		c.cfgMu.Lock()
 		c.failures = 0
+		c.cfgMu.Unlock()
 
 		reinjected := reinjectSkills(sumSrc, tailStart)
 		boundary := llm.BoundaryMessage(llm.BoundaryMeta{
@@ -869,11 +1139,16 @@ func (c *Compactor) autoCompactWithTail(ctx context.Context, sumSrc, tailSrc []l
 		summaryMsg := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.TextBlock(compactContinuationPreamble + summary),
 		}}
-		out := make([]llm.Message, 0, len(tailSrc)+2+len(reinjected))
+		out := make([]llm.Message, 0, len(tailSrc)+3+len(reinjected))
 		out = append(out, tailSrc[:tailStart]...)
 		out = append(out, boundary, summaryMsg)
 		out = append(out, reinjected...)
 		out = append(out, tailSrc[tailStart:]...)
+		if c.cfg.RestatementFn != nil {
+			if restate := strings.TrimSpace(c.cfg.RestatementFn()); restate != "" {
+				out = append(out, llm.UserText(restate))
+			}
+		}
 		if c.cfg.OnCompact != nil {
 			c.cfg.OnCompact(trigger)
 		}

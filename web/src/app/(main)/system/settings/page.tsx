@@ -382,8 +382,6 @@ export default function SystemSettingsPage() {
 
         <NoiseProfileCard />
 
-        <StopLossSettingsCard />
-
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
@@ -532,6 +530,8 @@ export default function SystemSettingsPage() {
             </div>
           </CardContent>
         </Card>
+
+        <StopLossSettingsCard />
 
         <Card>
           <CardHeader>

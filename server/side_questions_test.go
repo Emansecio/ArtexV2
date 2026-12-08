@@ -532,3 +532,71 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
 	}
 }
+
+func TestSideQuestionWSBroadcastsIncrementalDelta(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	f.s.deltaHub = NewDeltaHub()
+	p, path := f.conversation(t)
+	f.checkpoint(t, p)
+
+	var streamed bool
+	f.provider = &sideHTTPProvider{started: make(chan llm.CompletionRequest, 4), release: make(chan struct{})}
+	prov := &deltaChunkProvider{inner: f.provider, onStream: func(y func(llm.StreamEvent, error) bool) {
+		streamed = true
+		_ = y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 10}}, nil)
+		time.Sleep(55 * time.Millisecond)
+		_ = y(llm.StreamEvent{Type: llm.SETextDelta, Text: "chunk1 "}, nil)
+		time.Sleep(55 * time.Millisecond)
+		_ = y(llm.StreamEvent{Type: llm.SETextDelta, Text: "chunk2"}, nil)
+		_ = y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}}
+	f.s.llmDirect = prov
+
+	ch, unsub := f.s.deltaHub.Subscribe("side:")
+	unsub()
+	_ = ch
+
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "stream delta", "client_request_id": "delta-1"}, 202))
+	sub, stop := f.s.deltaHub.Subscribe("side:" + e.ID)
+	defer stop()
+
+	var events []DeltaMsg
+	deadline := time.After(3 * time.Second)
+	for done := false; !done; {
+		select {
+		case msg := <-sub:
+			events = append(events, msg)
+			if ex, ok := msg.Data.(sidequestion.Exchange); ok && !ex.Running() {
+				done = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for side delta completion; got %d events: %+v", len(events), events)
+		}
+	}
+	if !streamed {
+		t.Fatal("expected deltaChunkProvider stream to run")
+	}
+	var sawIncremental bool
+	for _, ev := range events {
+		if ev.Event == "delta" {
+			if df, ok := ev.Data.(sideDeltaFrame); ok && df.Append == "chunk2" {
+				sawIncremental = true
+			}
+		}
+	}
+	if !sawIncremental {
+		t.Fatalf("expected incremental 'delta' frame with Append='chunk2', got events=%+v", events)
+	}
+}
+
+type deltaChunkProvider struct {
+	inner    llm.Provider
+	onStream func(func(llm.StreamEvent, error) bool)
+}
+
+func (d *deltaChunkProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(y func(llm.StreamEvent, error) bool) { d.onStream(y) }
+}
+func (d *deltaChunkProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return d.inner.Complete(ctx, req)
+}

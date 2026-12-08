@@ -107,3 +107,24 @@ func TestR6_SRV04_CloseCancelsBeforeDBUpsert(t *testing.T) {
 	e.doHTTP(context.Background(), 1, "http://127.0.0.1:1/test")
 	e.doDNS(1, "example.com")
 }
+
+func TestCooldownPrunesExpiredEntries(t *testing.T) {
+	e := &Engine{}
+	expired := time.Now().Add(-cooldown - time.Second)
+	for i := int64(1); i <= maxCooldownEntries; i++ {
+		e.cool.Store("0:"+itoa(i), expired)
+	}
+	e.coolCount.Store(maxCooldownEntries)
+
+	if e.onCooldown(job{kind: jobDNS, id: maxCooldownEntries + 1}) {
+		t.Fatal("fresh job unexpectedly treated as on cooldown")
+	}
+	var kept int
+	e.cool.Range(func(_, _ any) bool {
+		kept++
+		return true
+	})
+	if kept != 1 {
+		t.Fatalf("expected expired cooldown entries to be pruned, kept=%d want 1", kept)
+	}
+}

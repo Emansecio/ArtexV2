@@ -111,6 +111,10 @@ func TestEvidenceHeadsBackfillAndKeyChecks(t *testing.T) {
 		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { d.Close() })
+	// Remove residual sealed snapshots from prior interrupted test runs (including those bound to deleted-task findings)
+	// so InitSecrets' single-row startup sample deterministically hits this fixture's row.
+	_, _ = d.Exec(`DELETE FROM finding_traffic_bindings WHERE snapshot_id IN (SELECT id FROM traffic_evidence_snapshots WHERE req_head LIKE 'enc:v1:%' OR resp_head LIKE 'enc:v1:%')`)
+	_, _ = d.Exec(`DELETE FROM traffic_evidence_snapshots WHERE req_head LIKE 'enc:v1:%' OR resp_head LIKE 'enc:v1:%'`)
 	_, fid, s := evidenceFixture(t, d, "legacy", true)
 	t.Setenv(secretKeyEnv, base64.StdEncoding.EncodeToString(testSecretKey))
 	if err := d.InitSecrets(t.TempDir()); err != nil {

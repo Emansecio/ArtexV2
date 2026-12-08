@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,149 +14,80 @@ import (
 const maxFindingFollowUpRunes = 4000
 
 func findingPaginationParam(raw string, fallback, upperBound int) int {
-	value := atoiDefault(raw, fallback)
-	if value <= 0 {
-		value = fallback
+	v := atoiDefault(raw, fallback)
+	if v <= 0 {
+		v = fallback
 	}
-	if upperBound > 0 && value > upperBound {
-		value = upperBound
+	if upperBound > 0 {
+		v = min(v, upperBound)
 	}
-	return value
+	return v
 }
 
-// findingFilterFromQuery builds the shared findings filter from a request's
-// query string. The list / grouping / asset tree / export all share one parsing path; new filter options only change here.
 func findingFilterFromQuery(q url.Values) db.FindingFilter {
+	eq := strings.TrimSpace(q.Get("exclude_quarantined"))
 	return db.FindingFilter{
-		Severity:           normFilter(q.Get("severity")),
-		Status:             normFilter(q.Get("status")),
-		ReportState:        normFilter(q.Get("report_state")),
-		VerificationStatus: normFilter(q.Get("verification_status")),
-		VulnClass:          normFilter(q.Get("vulnclass")),
-		// task_id (independent of the task param, which switches to the per-task-node branch): filters the global table by task.
-		TaskID:             normFilter(q.Get("task_id")),
-		Query:              q.Get("q"),
-		Sort:               q.Get("sort"),
-		AssetScope:         strings.TrimSpace(q.Get("asset_scope")),
-		ExcludeQuarantined: strings.EqualFold(strings.TrimSpace(q.Get("exclude_quarantined")), "true") || strings.TrimSpace(q.Get("exclude_quarantined")) == "1",
+		Severity: normFilter(q.Get("severity")), Status: normFilter(q.Get("status")),
+		ReportState: normFilter(q.Get("report_state")), VerificationStatus: normFilter(q.Get("verification_status")),
+		VulnClass: normFilter(q.Get("vulnclass")), TaskID: normFilter(q.Get("task_id")),
+		Query: q.Get("q"), Sort: q.Get("sort"), AssetScope: strings.TrimSpace(q.Get("asset_scope")),
+		ExcludeQuarantined: strings.EqualFold(eq, "true") || eq == "1",
 	}
 }
 
-// findingAssetTree serves the "by asset" view's left-hand tree: every asset that
-// carries at least one matching finding, plus the ancestors needed to place it.
 func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
 	tree, err := s.m.pg.BuildFindingAssetTree(findingFilterFromQuery(r.URL.Query()))
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, tree)
+	writeJSONOrErr(w, 200, tree, err)
 }
 
-// findingGroups serves the task-group page used by the global findings view.
-// Findings inside a group continue to use the existing flat findings endpoint,
-// preserving dashboard/export clients and giving every expanded group its own
-// independent page cursor.
 func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page := findingPaginationParam(q.Get("page"), 1, 0)
-	limit := findingPaginationParam(q.Get("limit"), 10, 100)
+	page, limit := findingPaginationParam(q.Get("page"), 1, 0), findingPaginationParam(q.Get("limit"), 10, 100)
 	groups, total, findingTotal, err := s.m.pg.ListFindingGroups(findingFilterFromQuery(q), page, limit)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if checkErr(w, err) {
 		return
 	}
-	// PostgreSQL owns paused/queued persistence. The live engine adds the same
-	// derived running/idle view used by task DTOs, so finding groups do not lag
-	// behind the task list while an Agent is actively executing.
 	if s.engine != nil {
 		for i := range groups {
-			if groups[i].TaskID == nil {
-				continue
-			}
-			if task, ok := s.m.Task(i64s(*groups[i].TaskID)); ok {
-				groups[i].TaskStatus = s.resolvedTaskStatus(task)
+			if groups[i].TaskID != nil {
+				if task, ok := s.m.Task(i64s(*groups[i].TaskID)); ok {
+					groups[i].TaskStatus = s.resolvedTaskStatus(task)
+				}
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{
-		"items":         groups,
-		"total":         total,
-		"finding_total": findingTotal,
-		"page":          page,
-		"page_size":     limit,
-	})
+	writeJSON(w, 200, map[string]any{"items": groups, "total": total, "finding_total": findingTotal, "page": page, "page_size": limit})
 }
 
-// deepenFinding creates a high-priority human Worker intent under the finding's
-// original task. The DB write validates and links the live finding node; task
-// admission then revives or queues the task through the shared concurrency path.
 func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
-	id := int64(atoiDefault(r.PathValue("id"), 0))
-	if id <= 0 {
-		writeErr(w, 400, "bad finding id")
+	id, ok := requirePathID(w, r, "id", "finding id")
+	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
-	var req struct {
+	req, ok := decodeJSON[struct {
 		Description string `json:"description"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
-		}
+	}](w, r, 32<<10)
+	if !ok {
 		return
 	}
 	description := strings.TrimSpace(req.Description)
-	switch {
-	case description == "":
-		writeErr(w, 400, "description is required")
-		return
-	case utf8.RuneCountInString(description) > maxFindingFollowUpRunes:
-		writeErr(w, 400, fmt.Sprintf("description must be at most %d characters", maxFindingFollowUpRunes))
+	if checkCond(w, 400, description == "", "description is required") ||
+		checkCond(w, 400, utf8.RuneCountInString(description) > maxFindingFollowUpRunes, fmt.Sprintf("description must be at most %d characters", maxFindingFollowUpRunes)) {
 		return
 	}
-
 	finding, err := s.m.pg.GetFinding(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if finding == nil {
-		writeErr(w, 404, "finding not found")
-		return
-	}
-	if finding.TaskID == nil || finding.NodeID == nil {
-		writeErr(w, 409, "finding origin task or node is no longer available")
+	if !checkFound(w, finding, err, "finding not found") || checkCond(w, 409, finding.TaskID == nil || finding.NodeID == nil, "finding origin task or node is no longer available") {
 		return
 	}
 	t, ok := s.m.Task(i64s(*finding.TaskID))
-	if !ok || t == nil {
-		writeErr(w, 409, "finding origin task is no longer available")
-		return
-	}
-	if !s.engine.beginTaskOperation(t.ID) {
-		writeErr(w, 409, "task is being deleted")
+	if checkCond(w, 409, !ok || t == nil, "finding origin task is no longer available") || checkCond(w, 409, !s.engine.beginTaskOperation(t.ID), "task is being deleted") {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
-
-	audit := db.Activity{
-		Worker:  "system",
-		Kind:    "text",
-		Summary: "manually submitted vulnerability deep-exploitation intent",
-		Detail:  description,
-	}
+	audit := db.Activity{Worker: "system", Kind: "text", Summary: "manually submitted vulnerability deep-exploitation intent", Detail: description}
 	intentID, audit, err := t.Store.AddFindingFollowUpIntent(id, *finding.NodeID, description, audit)
-	if errors.Is(err, db.ErrFindingOriginUnavailable) {
-		writeErr(w, 409, "finding origin task or node is no longer available")
-		return
-	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeMappedErr(w, err, 500, errRule{db.ErrFindingOriginUnavailable, 409, "finding origin task or node is no longer available"})
 		return
 	}
 	queued, err := s.admitTask(t, "resume")
@@ -168,22 +98,12 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// The audit row committed atomically with the intent. Publish that exact row;
-	// emitActivity would insert a second copy and break DB/SSE correspondence.
+	// Publish the exact DB-committed audit row so DB and SSE stay 1:1.
 	s.engine.Broadcaster().Publish(t.ID, audit)
 	s.engine.touch(t.ID)
-	// Admission can wake a Worker immediately. Report the persisted intent state
-	// observed at response time instead of always claiming it is still open. The
-	// task-level queued flag remains separate because a queued task intentionally
-	// keeps its Worker intent open until it receives a concurrency slot.
 	state := "open"
 	if current, stateErr := t.Store.GetNode(intentID); stateErr == nil && current != nil {
 		state = current.State
 	}
-	writeJSON(w, 200, map[string]any{
-		"task_id":   t.ID,
-		"intent_id": i64s(intentID),
-		"state":     state,
-		"queued":    queued,
-	})
+	writeJSON(w, 200, map[string]any{"task_id": t.ID, "intent_id": i64s(intentID), "state": state, "queued": queued})
 }

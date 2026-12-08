@@ -93,7 +93,9 @@ if want_go; then
   check_gofmt() {
     local -a files=()
     local out
-    mapfile -t files < <(git ls-files '*.go')
+    while IFS= read -r f; do
+      [ -n "$f" ] && files+=("$f")
+    done < <(git ls-files '*.go')
     if [ "${#files[@]}" -eq 0 ]; then
       return 0
     fi
@@ -108,14 +110,17 @@ if want_go; then
   run_step "go build" go build ./...
   run_step "go vet" go vet ./...
   run_step "go test -p 1" go test -p 1 ./...
+  run_step "norma go test" bash -c 'cd norma && go test ./...'
 
   if [ "$FULL" -eq 1 ]; then
     RACE_PKGS=(
-      ./agent ./cmd/artex ./config ./db ./evidence ./guard
-      ./intercept ./llmpool ./llmrec ./mcphttp ./notify ./server
-      ./sidequestion ./traffic ./traffic/rewrite
+      ./agent ./archivestore ./cmd/artex ./config ./db ./egress ./enrich
+      ./evidence ./guard ./intercept ./llmpool ./llmrec ./mcphttp ./notify
+      ./oauth ./report ./server ./sidequestion ./skills ./toolbox ./traffic
+      ./traffic/analyzer ./traffic/hookvm ./traffic/rewrite
     )
     run_step "go test -race -p 1" go test -race -p 1 "${RACE_PKGS[@]}"
+    run_step "norma go test -race" bash -c 'cd norma && go test -race ./...'
   fi
 fi
 
@@ -127,9 +132,7 @@ if want_web; then
     run_step "npm ci" npm --prefix web ci
   fi
   run_step "tsc --noEmit" bash -c 'cd web && npx tsc --noEmit'
-  run_step "web polling tests" bash -c 'cd web && npm run test:polling'
-  run_step "web replay tests" bash -c 'cd web && npm run test:replay'
-  run_step "web upload tests" bash -c 'cd web && npm run test:upload'
+  run_step "web tests" bash -c 'cd web && npm test'
   if [ "$FULL" -eq 1 ]; then
     run_step "web static build" bash -c 'cd web && npm run build:static'
   fi
@@ -141,10 +144,11 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
   require_cmd python3
   if command -v shellcheck >/dev/null 2>&1; then
     run_step "shellcheck" shellcheck -S warning \
-      install.sh update.sh start.sh scripts/backup.sh scripts/verify.sh \
+      build.sh dev.sh install.sh update.sh start.sh scripts/backup.sh \
+      scripts/fetch-toolbox.sh scripts/precompress-webui.sh scripts/verify.sh \
       reset-password.sh scripts/extract-changelog-section.sh \
-      scripts/test-extract-changelog-section.sh .github/scripts/bot.sh \
-      scripts/test-bot-context.sh
+      scripts/test-extract-changelog-section.sh desktop/macos/build_app.sh \
+      .github/scripts/bot.sh scripts/test-bot-context.sh
   else
     printf 'note: shellcheck is not installed; skipping the shellcheck step\n'
   fi

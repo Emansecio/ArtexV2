@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -65,8 +66,8 @@ type oaThinking struct {
 }
 
 type oaReq struct {
-	Model    string `json:"model"`
-	Messages any    `json:"messages"`
+	Model    string   `json:"model"`
+	Messages any      `json:"messages"`
 	Tools    []oaTool `json:"tools,omitempty"`
 	// MaxTokens and MaxCompletionTokens are mutually exclusive: buildBody fills
 	// exactly one of them per Config.MaxTokensField, and omitempty drops the
@@ -288,11 +289,10 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
-	if p.cfg.StripOldReasoning {
-		stripOldOAReasoning(msgs, thinking, p.cfg.OpenAICacheControl)
-	}
-
 	useCache := p.cfg.promptCacheEnabled()
+	if p.cfg.StripOldReasoning && !(p.cfg.PreserveCachedReasoning && useCache && req.PromptCacheKey != "") {
+		stripOldOAReasoning(msgs, thinking, useCache || p.cfg.OpenAICacheControl)
+	}
 	var wireMsgs any = msgs
 	var sysParts []oaContentPart
 	var ccStable, ccTail map[string]any
@@ -386,14 +386,24 @@ func stripOldOAReasoning(msgs []oaMessage, thinking, preserveToolLoop bool) {
 
 // toOAWireMessages renders the wire messages with cache_control breakpoints:
 // on the system message (sysParts, when DynamicBoundary split it into
-// static+dynamic parts, or ccStable on the whole system message) and on the
-// last user/tool content block (ccTail).
+// static+dynamic parts, or ccStable on the whole system message) and up to two
+// sliding breakpoints on the latest and penultimate user/tool content blocks
+// (ccTail).
 func toOAWireMessages(msgs []oaMessage, ccStable, ccTail map[string]any, sysParts []oaContentPart) []oaWireMessage {
 	lastCacheIdx := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if (msgs[i].Role == "user" || msgs[i].Role == "tool") && msgs[i].Content != "" {
 			lastCacheIdx = i
 			break
+		}
+	}
+	prevCacheIdx := -1
+	if lastCacheIdx >= 2 {
+		for i := lastCacheIdx - 2; i >= 0; i-- {
+			if (msgs[i].Role == "user" || msgs[i].Role == "tool") && msgs[i].Content != "" {
+				prevCacheIdx = i
+				break
+			}
 		}
 	}
 	out := make([]oaWireMessage, len(msgs))
@@ -404,7 +414,7 @@ func toOAWireMessages(msgs []oaMessage, ccStable, ccTail map[string]any, sysPart
 			content = sysParts
 		case m.Content != "" && m.Role == "system" && ccStable != nil:
 			content = []oaContentPart{{Type: "text", Text: m.Content, CacheControl: ccStable}}
-		case m.Content != "" && i == lastCacheIdx && ccTail != nil:
+		case m.Content != "" && (i == lastCacheIdx || i == prevCacheIdx) && ccTail != nil:
 			content = []oaContentPart{{Type: "text", Text: m.Content, CacheControl: ccTail}}
 		case m.Content != "":
 			content = m.Content
@@ -449,6 +459,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				r.Header.Set("content-type", "application/json")
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 				r.Header.Set("accept", "text/event-stream")
+				r.Header.Set("accept-encoding", "identity")
 			}, "openai")
 			if err != nil {
 				yield(StreamEvent{}, err)
@@ -484,7 +495,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				return true
 			}
 			for {
-				_, data, serr := scan.next()
+				_, data, serr := scan.nextBytes()
 				if serr == io.EOF {
 					break
 				}
@@ -492,15 +503,15 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 					streamErr = serr
 					break
 				}
-				data = strings.TrimSpace(data)
-				if data == "" {
+				data = bytes.TrimSpace(data)
+				if len(data) == 0 {
 					continue
 				}
-				if data == "[DONE]" {
+				if bytes.Equal(data, []byte("[DONE]")) {
 					sawDone = true
 					break
 				}
-				evs, sr, u, ok, ferr := parseOpenAIFrame(data, toolState)
+				evs, sr, u, ok, ferr := parseOpenAIFrameBytes(data, toolState)
 				if ferr != nil {
 					streamErr = ferr
 					break
@@ -786,6 +797,10 @@ func (s *openAIToolStreamState) resolve(tc oaToolCall) (outIdx int, isNew bool) 
 }
 
 func parseOpenAIFrame(data string, toolState *openAIToolStreamState) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool, frameErr error) {
+	return parseOpenAIFrameBytes([]byte(data), toolState)
+}
+
+func parseOpenAIFrameBytes(data []byte, toolState *openAIToolStreamState) (evs []StreamEvent, stopReason string, usage Usage, hasUsage bool, frameErr error) {
 	if toolState == nil {
 		toolState = newOpenAIToolStreamState()
 	}
@@ -816,13 +831,13 @@ func parseOpenAIFrame(data string, toolState *openAIToolStreamState) (evs []Stre
 			Code    wireErrorCode `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(data), &f); err != nil {
+	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, "", Usage{}, false, nil
 	}
 	if f.Error != nil {
 		errCode := string(f.Error.Code)
 		status := openAIErrorStatus(f.Error.Type, errCode)
-		return nil, "", Usage{}, false, providerPayloadError("openai", status, f.Error.Type, errCode, f.Error.Message, truncate(data, 500))
+		return nil, "", Usage{}, false, providerPayloadError("openai", status, f.Error.Type, errCode, f.Error.Message, truncate(string(data), 500))
 	}
 	if f.Usage != nil {
 		cached := f.Usage.PromptTokensDetails.CachedTokens

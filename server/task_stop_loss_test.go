@@ -238,8 +238,8 @@ func TestStopLossPauseAndResumeRebasesWindow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.engine.stopLossDrainGraceOverride = 50 * time.Millisecond
-	if stopped := s.engine.evaluateAndEnforceStopLoss(ctx, task, "tokens"); !stopped {
-		t.Fatal("expected stop-loss pause to fire")
+	if stopped := s.engine.evaluateAndEnforceStopLoss(ctx, task, "tokens"); stopped {
+		t.Fatal("stop-loss pause must return stopped=false to keep deadlineCoordinator alive")
 	}
 	lc := task.lifecycleSnapshot()
 	if !lc.Paused || lc.EndReason != db.EndReasonNoResultPaused {
@@ -257,8 +257,8 @@ func TestStopLossPauseAndResumeRebasesWindow(t *testing.T) {
 	}
 
 	// Pause again via stop-loss, then resume with disable=true.
-	if stopped := s.engine.evaluateAndEnforceStopLoss(ctx, task, "time"); !stopped {
-		t.Fatal("expected second stop-loss pause to fire after reset")
+	if stopped := s.engine.evaluateAndEnforceStopLoss(ctx, task, "tokens"); stopped {
+		t.Fatal("second stop-loss pause must return stopped=false to keep deadlineCoordinator alive")
 	}
 	code, out = doAuthedJSON(t, s, token, http.MethodPost, "/api/tasks/"+task.ID+"/stop-loss/resume", `{"disable":true}`)
 	if code != 200 {

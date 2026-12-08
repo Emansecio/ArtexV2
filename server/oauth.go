@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -14,69 +15,78 @@ import (
 )
 
 type ollamaHealthCache struct {
-	mu     sync.Mutex
-	at     time.Time
-	state  string
-	detail string
+	mu            sync.Mutex
+	key           string
+	at            time.Time
+	state, detail string
 }
 
 var ollamaProbe ollamaHealthCache
 
-func probeOllamaStatus(ctx context.Context, baseURL string, force bool) map[string]any {
-	const ttl = 30 * time.Second
+func probeOllamaStatus(ctx context.Context, baseURL, proxyRaw string, force bool) map[string]any {
+	base := firstNonEmpty(strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(baseURL), "/"), "/v1"), "http://127.0.0.1:11434")
+	proxyRaw = strings.TrimSpace(proxyRaw)
+	cacheKey := base + "\x00" + proxyRaw
 	ollamaProbe.mu.Lock()
-	if !force && !ollamaProbe.at.IsZero() && time.Since(ollamaProbe.at) < ttl {
+	if !force && ollamaProbe.key == cacheKey && !ollamaProbe.at.IsZero() && time.Since(ollamaProbe.at) < 30*time.Second {
 		st, det := ollamaProbe.state, ollamaProbe.detail
 		ollamaProbe.mu.Unlock()
 		return map[string]any{"state": st, "detail": det}
 	}
 	ollamaProbe.mu.Unlock()
-
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" {
-		base = "http://127.0.0.1:11434"
-	}
-	base = strings.TrimSuffix(base, "/v1")
 	pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+"/api/tags", nil)
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	if proxyRaw != "" {
+		if pu, perr := url.Parse(proxyRaw); perr == nil && pu.Host != "" {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = http.ProxyURL(pu)
+			defer tr.CloseIdleConnections()
+			client.Transport = tr
+		}
+	}
 	state, detail := "disconnected", "Ollama offline"
-	if err == nil {
-		resp, derr := (&http.Client{Timeout: 1500 * time.Millisecond}).Do(req)
-		if derr == nil {
+	if req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+"/api/tags", nil); err == nil {
+		if resp, derr := client.Do(req); derr == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				state, detail = "connected", "Ollama online"
 			} else {
 				state, detail = "error", fmt.Sprintf("HTTP %d", resp.StatusCode)
 			}
-		} else {
-			state, detail = "disconnected", "Ollama offline"
 		}
 	}
 	ollamaProbe.mu.Lock()
-	ollamaProbe.at = time.Now()
-	ollamaProbe.state = state
-	ollamaProbe.detail = detail
+	ollamaProbe.key, ollamaProbe.at, ollamaProbe.state, ollamaProbe.detail = cacheKey, time.Now(), state, detail
 	ollamaProbe.mu.Unlock()
 	return map[string]any{"state": state, "detail": detail}
 }
 
 func (s *Server) ensureOAuth() *oauth.Manager {
-	if s.oauth != nil {
-		return s.oauth
+	if s.oauth == nil {
+		var st oauth.Store
+		if s.m != nil && s.m.pg != nil {
+			st = s.m.pg
+		}
+		mgr := oauth.NewManager(st)
+		mgr.SetLoginObserver(s.onOAuthAsyncLogin)
+		s.oauth = mgr
 	}
-	var st oauth.Store
-	if s.m != nil && s.m.pg != nil {
-		st = s.m.pg
-	}
-	s.oauth = oauth.NewManager(st)
 	return s.oauth
 }
 
-// attachOAuth binds the server's OAuth manager to cfg when cfg uses an OAuth format.
-// Returns ok=false if the format requires OAuth and the account is not signed in,
-// or if a non-canonical custom base_url is configured.
+func (s *Server) onOAuthAsyncLogin(provider string) {
+	if s == nil {
+		return
+	}
+	s.invalidateModelCatalogCache(provider)
+	s.invalidateProfileAgents()
+	if !s.reapplyActiveProfile() {
+		s.wakeRunnableTasks()
+	}
+}
+
+// attachOAuth binds OAuth when required; rejects unsigned accounts or non-canonical base_url.
 func (s *Server) attachOAuth(cfg *agent.Config) bool {
 	prov := cfg.OAuthProvider()
 	if prov == "" {
@@ -94,93 +104,89 @@ func (s *Server) attachOAuth(cfg *agent.Config) bool {
 }
 
 func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
-	mgr := s.ensureOAuth()
-	verify := r.URL.Query().Get("verify") == "1" || r.URL.Query().Get("verify") == "true"
-	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
-	var providers []oauth.Status
+	mgr, q := s.ensureOAuth(), r.URL.Query()
+	verify := q.Get("verify") == "1" || q.Get("verify") == "true"
+	force := q.Get("force") == "1" || q.Get("force") == "true"
 	if verify || force {
-		providers = mgr.VerifyAll(r.Context(), force)
+		ollamaBase, ollamaProxy := s.resolveOllamaEndpoint()
+		writeJSON(w, 200, map[string]any{"providers": mgr.VerifyAll(r.Context(), force), "ollama": probeOllamaStatus(r.Context(), ollamaBase, ollamaProxy, force)})
 	} else {
-		providers = mgr.Statuses()
+		writeJSON(w, 200, map[string]any{"providers": mgr.Statuses()})
 	}
-	resp := map[string]any{
-		"providers": providers,
+}
+
+func (s *Server) resolveOllamaEndpoint() (baseURL, proxy string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "", ""
 	}
-	if verify || force {
-		resp["ollama"] = probeOllamaStatus(r.Context(), "", force)
+	ps, err := s.m.pg.ListProfiles()
+	if err != nil {
+		return "", ""
 	}
-	writeJSON(w, 200, resp)
+	for _, p := range ps {
+		if p != nil && p.Format == "ollama" && p.IsDefault {
+			return p.BaseURL, p.Proxy
+		}
+	}
+	for _, p := range ps {
+		if p != nil && p.Format == "ollama" {
+			return p.BaseURL, p.Proxy
+		}
+	}
+	return "", ""
+}
+
+func rejectDirectAnthropicOAuth(w http.ResponseWriter, prov string) bool {
+	return checkCond(w, 400, prov == oauth.ProviderAnthropic, `direct Anthropic OAuth has been consolidated into Claude Code CLI ("claude-cli")`)
 }
 
 func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
-	var req struct {
+	if req, ok := decodeJSON[struct {
 		Provider string `json:"provider"`
+	}](w, r, 0); ok {
+		if prov := strings.TrimSpace(req.Provider); !rejectDirectAnthropicOAuth(w, prov) {
+			if res, err := s.ensureOAuth().StartLogin(prov); !checkStatusErr(w, 400, err) {
+				s.invalidateModelCatalogCache(prov)
+				writeJSON(w, 200, res)
+			}
+		}
 	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	prov := strings.TrimSpace(req.Provider)
-	if prov == oauth.ProviderAnthropic {
-		writeErr(w, 400, `direct Anthropic OAuth has been consolidated into Claude Code CLI ("claude-cli")`)
-		return
-	}
-	res, err := s.ensureOAuth().StartLogin(prov)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	s.invalidateModelCatalogCache(prov)
-	writeJSON(w, 200, res)
 }
 
 func (s *Server) oauthComplete(w http.ResponseWriter, r *http.Request) {
-	var req struct {
+	if req, ok := decodeJSON[struct {
 		Provider string `json:"provider"`
 		Input    string `json:"input"`
+	}](w, r, 0); ok {
+		if prov := strings.TrimSpace(req.Provider); !rejectDirectAnthropicOAuth(w, prov) {
+			if st, err := s.ensureOAuth().CompleteManual(r.Context(), prov, req.Input); !checkStatusErr(w, 400, err) {
+				s.invalidateModelCatalogCache(prov)
+				s.invalidateProfileAgents()
+				if !s.reapplyActiveProfile() {
+					s.wakeRunnableTasks()
+				}
+				writeJSON(w, 200, st)
+			}
+		}
 	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	prov := strings.TrimSpace(req.Provider)
-	if prov == oauth.ProviderAnthropic {
-		writeErr(w, 400, `direct Anthropic OAuth has been consolidated into Claude Code CLI ("claude-cli")`)
-		return
-	}
-	st, err := s.ensureOAuth().CompleteManual(r.Context(), prov, req.Input)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	s.invalidateModelCatalogCache(prov)
-	s.invalidateProfileAgents()
-	if !s.reapplyActiveProfile() {
-		s.wakeRunnableTasks()
-	}
-	writeJSON(w, 200, st)
 }
 
 func (s *Server) oauthLogout(w http.ResponseWriter, r *http.Request) {
-	var req struct {
+	if req, ok := decodeJSON[struct {
 		Provider string `json:"provider"`
+	}](w, r, 0); ok {
+		prov := strings.TrimSpace(req.Provider)
+		if !checkStatusErr(w, 400, s.ensureOAuth().SignOut(prov)) {
+			if prov == oauth.ProviderAntigravity {
+				llm.ShutdownAntigravityAccount("")
+			}
+			if prov == oauth.ProviderClaudeCLI {
+				llm.ShutdownClaudeCLIPool()
+			}
+			s.invalidateModelCatalogCache(prov)
+			s.invalidateProfileAgents()
+			s.reapplyActiveProfile()
+			writeOK(w)
+		}
 	}
-	if err := decode(w, r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	prov := strings.TrimSpace(req.Provider)
-	if err := s.ensureOAuth().SignOut(prov); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if prov == oauth.ProviderAntigravity {
-		llm.ShutdownAntigravityAccount("")
-	}
-	if prov == oauth.ProviderClaudeCLI {
-		llm.ShutdownClaudeCLIPool()
-	}
-	s.invalidateModelCatalogCache(prov)
-	s.invalidateProfileAgents()
-	writeJSON(w, 200, map[string]any{"ok": true})
 }

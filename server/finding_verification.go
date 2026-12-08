@@ -137,7 +137,7 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 	}
 	var bb boundBody
 	if snap.RespHead != "" {
-		bb.headText = normalizeEvidenceText(snap.RespHead)
+		bb.headText = normalizeEvidenceHeaders(snap.RespHead)
 	}
 	if len(raw) > verificationReadCap {
 		bb.truncated = true
@@ -172,13 +172,20 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if err != nil {
 		return db.VerificationNotAssessed, "binding read error: " + err.Error()
 	}
-	var proofs []db.FindingTrafficBinding
+	var snaps []db.TrafficEvidenceSnapshot
 	for _, b := range tr.Bindings {
 		if b.Role == "proof" || b.Role == "verification" {
-			proofs = append(proofs, b)
+			snaps = append(snaps, b.Snapshot)
 		}
 	}
-	if len(proofs) == 0 {
+	return s.assessSnapshotsVerification(snaps, poe, quotes)
+}
+
+// assessSnapshotsVerification verifies S1 receipt rules (bound proof/verification
+// snapshots, POE >= 3, and verbatim normalized evidence quotes) against an
+// explicit slice of traffic snapshots.
+func (s *Server) assessSnapshotsVerification(snaps []db.TrafficEvidenceSnapshot, poe int, quotes []string) (status, note string) {
+	if len(snaps) == 0 {
 		return db.VerificationUnverified, "no proof traffic bound"
 	}
 	if poe < verificationMinPOE {
@@ -197,9 +204,9 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 		return db.VerificationUnverified, "evidence quote too short"
 	}
 	store := s.evidenceStore()
-	bodies := make([]boundBody, 0, len(proofs))
-	for _, b := range proofs {
-		bb, err := readBoundResponse(store, b.Snapshot)
+	bodies := make([]boundBody, 0, len(snaps))
+	for _, snap := range snaps {
+		bb, err := readBoundResponse(store, snap)
 		if err != nil {
 			// Fail closed: an unreadable body is never an "unverified" verdict.
 			return db.VerificationNotAssessed, "evidence body unreadable: " + err.Error()
@@ -226,16 +233,78 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	return db.VerificationVerified, ""
 }
 
+// assessFixedSnapshots verifies that fresh retest proof snapshots for a "fixed"
+// verdict have readable responses and match any supplied verbatim quotes without
+// requiring an exploitation PoE floor (fixes commonly return concise 403/404s).
+func (s *Server) assessFixedSnapshots(snaps []db.TrafficEvidenceSnapshot, quotes []string) (bool, string) {
+	if len(snaps) == 0 {
+		return false, "no fresh proof traffic bound"
+	}
+	store := s.evidenceStore()
+	bodies := make([]boundBody, 0, len(snaps))
+	for _, snap := range snaps {
+		bb, err := readBoundResponse(store, snap)
+		if err != nil {
+			return false, "evidence body unreadable: " + err.Error()
+		}
+		bodies = append(bodies, bb)
+	}
+	for _, q := range quotes {
+		nq := normalizeEvidenceText(q)
+		if utf8.RuneCountInString(nq) < verificationMinQuoteRunes {
+			continue
+		}
+		if quoteInBodies(nq, bodies) {
+			continue
+		}
+		for _, bb := range bodies {
+			if bb.nonText {
+				return false, "non-text evidence"
+			}
+		}
+		for _, bb := range bodies {
+			if bb.truncated {
+				return false, "quote not found within read cap of bound evidence"
+			}
+		}
+		return false, "quote not found in bound evidence: " + shortQuote(q)
+	}
+	return true, ""
+}
+
 func quoteInBodies(nq string, bodies []boundBody) bool {
 	for _, bb := range bodies {
 		if !bb.nonText && strings.Contains(bb.text, nq) {
 			return true
 		}
-		if bb.headText != "" && strings.Contains(bb.headText, nq) {
+		if bb.headText != "" && strings.Contains(nq, ":") && strings.Contains(bb.headText, nq) {
 			return true
 		}
 	}
 	return false
+}
+
+// normalizeEvidenceHeaders keeps non-transport response headers (dropping the
+// status line and generic framing headers like Content-Type/Content-Encoding)
+// so S1 verification can match security headers (CORS, Set-Cookie, Location)
+// without letting empty HEAD/304 responses satisfy arbitrary short quotes.
+func normalizeEvidenceHeaders(respHead string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(respHead, "\n") {
+		name, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "content-type", "content-encoding", "content-length", "transfer-encoding", "connection", "date":
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(normalizeEvidenceText(line))
+	}
+	return b.String()
 }
 
 // shortQuote returns the first verificationNoteQuoteLen runes of the trimmed

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -314,5 +315,85 @@ func TestTrafficRewriteRuleBackfillAndKeyChecks(t *testing.T) {
 	}
 	if err := d.InitSecrets(t.TempDir()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTaskScopedRewriteRulesIsolationAndCleanup(t *testing.T) {
+	d := openRewriteRules(t)
+	task1, err := d.CreateTask("rw task 1", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task1.ID) })
+	task2, err := d.CreateTask("rw task 2", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task2.ID) })
+
+	globalRule, err := d.CreateTrafficRewriteRule(rewriteRule("t-rw-global", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTrafficRewriteRule(globalRule.ID) })
+
+	agentRule, err := d.CreateTaskRewriteRule(task1.ID, rewriteRule("t-rw-task1-agent", true))
+	if err != nil {
+		t.Fatalf("CreateTaskRewriteRule: %v", err)
+	}
+	if agentRule.TaskID == nil || *agentRule.TaskID != task1.ID || agentRule.CreatedBy != "agent" {
+		t.Fatalf("unexpected task rule metadata: %+v", agentRule)
+	}
+
+	userTaskRule := rewriteRule("t-rw-task1-user", true)
+	userTaskRule.CreatedBy = "user"
+	userRule, err := d.CreateTaskRewriteRule(task1.ID, userTaskRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Expired rule must be hidden by ListTaskRewriteRules.
+	expiredAt := time.Now().UTC().Add(-1 * time.Minute)
+	expRule := rewriteRule("t-rw-task1-expired", true)
+	expRule.ExpiresAt = &expiredAt
+	if _, err := d.CreateTaskRewriteRule(task1.ID, expRule); err != nil {
+		t.Fatal(err)
+	}
+
+	// Global listing must ONLY include task_id IS NULL rules.
+	globals, err := d.ListTrafficRewriteRules()
+	if err != nil || len(globals) != 1 || globals[0].ID != globalRule.ID {
+		t.Fatalf("ListTrafficRewriteRules = %+v err=%v, want only global rule", globals, err)
+	}
+
+	// Task listing returns only non-expired rules for task1, and none for task2.
+	t1Rules, err := d.ListTaskRewriteRules(task1.ID)
+	if err != nil || len(t1Rules) != 2 {
+		t.Fatalf("ListTaskRewriteRules(task1) = %+v err=%v, want 2", t1Rules, err)
+	}
+	t2Rules, err := d.ListTaskRewriteRules(task2.ID)
+	if err != nil || len(t2Rules) != 0 {
+		t.Fatalf("ListTaskRewriteRules(task2) = %+v err=%v, want 0", t2Rules, err)
+	}
+
+	// Cross-task toggle/delete must fail with sql.ErrNoRows.
+	if err := d.ToggleTaskRewriteRule(task2.ID, agentRule.ID, false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-task toggle err=%v, want sql.ErrNoRows", err)
+	}
+	if err := d.DeleteTaskRewriteRule(task2.ID, agentRule.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-task delete err=%v, want sql.ErrNoRows", err)
+	}
+	if err := d.ToggleTaskRewriteRule(task1.ID, agentRule.ID, false); err != nil {
+		t.Fatalf("ToggleTaskRewriteRule: %v", err)
+	}
+
+	// DeleteTaskAgentRewriteRules removes only created_by='agent' rows for task1.
+	deleted, err := d.DeleteTaskAgentRewriteRules(task1.ID)
+	if err != nil || deleted != 2 { // agentRule + expRule
+		t.Fatalf("DeleteTaskAgentRewriteRules = %d err=%v, want 2", deleted, err)
+	}
+	remaining, err := d.ListTaskRewriteRules(task1.ID)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != userRule.ID {
+		t.Fatalf("remaining task1 rules = %+v err=%v, want only userRule", remaining, err)
 	}
 }

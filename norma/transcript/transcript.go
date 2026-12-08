@@ -26,8 +26,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,12 +51,20 @@ type Record struct {
 	Boundary    *llm.BoundaryMeta `json:"boundary,omitempty"` // Type=="boundary"
 }
 
+// Codec provides transparent compression and decompression for closed transcript files.
+type Codec interface {
+	Ext() string
+	NewReader(io.Reader) (io.ReadCloser, error)
+	NewWriter(io.Writer) (io.WriteCloser, error)
+}
+
 type txWriteReq struct {
 	path      string
 	data      []byte
 	flushCh   chan error
 	flushPath string // non-empty: flush and report error only for this path; empty: flush all
 	closeAll  bool
+	op        func(handles map[string]*openTranscript) error
 }
 
 type openTranscript struct {
@@ -69,6 +80,9 @@ type openTranscript struct {
 type Store struct {
 	dir string
 
+	codecMu sync.RWMutex
+	codec   Codec
+
 	stateMu sync.Mutex
 	started bool
 	closed  bool
@@ -80,6 +94,21 @@ type Store struct {
 
 	errMu      sync.Mutex
 	errsByPath map[string]error
+}
+
+// SetCodec configures an optional compression codec used for CompactPath,
+// CompactIdle, transparent Load fallback, and decompression on resume.
+func (s *Store) SetCodec(c Codec) {
+	s.codecMu.Lock()
+	s.codec = c
+	s.codecMu.Unlock()
+}
+
+func (s *Store) getCodec() Codec {
+	s.codecMu.RLock()
+	c := s.codec
+	s.codecMu.RUnlock()
+	return c
 }
 
 // NewStore returns a Store rooted at dir (created lazily on first write).
@@ -188,6 +217,9 @@ func (s *Store) runWriter() {
 	writePath := func(path string, data []byte) error {
 		h := handles[path]
 		if h == nil {
+			if err := s.decompressIfNeeded(path); err != nil {
+				return err
+			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				return err
 			}
@@ -277,7 +309,9 @@ func (s *Store) runWriter() {
 		}
 		if req.flushCh != nil {
 			var err error
-			if req.closeAll {
+			if req.op != nil {
+				err = req.op(handles)
+			} else if req.closeAll {
 				err = closeAll()
 				stopFlush()
 				stopIdle()
@@ -450,35 +484,404 @@ func (s *Store) Close() error {
 	return s.popAnyErr()
 }
 
-// Load reads all records from a transcript file. A missing file yields no
-// records and no error (a fresh session).
+// Load reads all records from a transcript file. When path is missing and a
+// Codec is configured, Load transparently falls back to path + codec.Ext().
+// A missing file yields no records and no error (a fresh session).
 func (s *Store) Load(path string) ([]Record, error) {
 	if err := s.flushPath(path); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(path)
+	var rc io.ReadCloser
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		c := s.getCodec()
+		if c == nil || c.Ext() == "" {
 			return nil, nil
 		}
-		return nil, err
+		cf, cerr := os.Open(path + c.Ext())
+		if cerr != nil {
+			if errors.Is(cerr, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, cerr
+		}
+		f = cf
+		rc, cerr = c.NewReader(f)
+		if cerr != nil {
+			_ = f.Close()
+			return nil, cerr
+		}
 	}
 	defer f.Close()
+	var r io.Reader = f
+	if rc != nil {
+		r = rc
+	}
 	var recs []Record
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024) // tolerate large tool results
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
 		}
-		var r Record
-		if err := json.Unmarshal(line, &r); err != nil {
+		var rec Record
+		if err := json.Unmarshal(line, &rec); err != nil {
+			if rc != nil {
+				_ = rc.Close()
+			}
 			return nil, fmt.Errorf("transcript: corrupt line: %w", err)
 		}
-		recs = append(recs, r)
+		recs = append(recs, rec)
 	}
-	return recs, sc.Err()
+	if err := sc.Err(); err != nil {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		return nil, err
+	}
+	if rc != nil {
+		if err := rc.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return recs, nil
+}
+
+// runWriterOp runs fn inside the writer goroutine when running, or falls back
+// to running fn(nil) synchronously when the writer goroutine is not active.
+func (s *Store) runWriterOp(fn func(handles map[string]*openTranscript) error) error {
+	s.stateMu.Lock()
+	if !s.started {
+		// Hold stateMu across the short unstarted op so Append cannot start runWriter concurrently.
+		defer s.stateMu.Unlock()
+		return fn(nil)
+	}
+	if s.closed {
+		s.stateMu.Unlock()
+		<-s.doneCh
+		return fn(nil)
+	}
+	s.sendWG.Add(1)
+	s.stateMu.Unlock()
+
+	ch := make(chan error, 1)
+	sent := false
+	select {
+	case s.reqCh <- txWriteReq{flushCh: ch, op: fn}:
+		sent = true
+	case <-s.stopCh:
+	}
+	s.sendWG.Done()
+	if !sent {
+		<-s.doneCh
+		return fn(nil)
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-s.doneCh:
+		return fn(nil)
+	}
+}
+
+func closeTranscriptHandle(handles map[string]*openTranscript, path string) error {
+	h := handles[path]
+	if h == nil {
+		return nil
+	}
+	var flushErr error
+	if h.dirty {
+		flushErr = h.w.Flush()
+		if flushErr == nil {
+			h.dirty = false
+		}
+	}
+	closeErr := h.f.Close()
+	delete(handles, path)
+	return errors.Join(flushErr, closeErr)
+}
+
+// ClosePath flushes and closes any open writer handle for path.
+func (s *Store) ClosePath(path string) error {
+	clean := filepath.Clean(path)
+	return s.runWriterOp(func(handles map[string]*openTranscript) error {
+		if handles == nil {
+			return nil
+		}
+		return closeTranscriptHandle(handles, clean)
+	})
+}
+
+func (s *Store) openHandlePaths() (map[string]struct{}, error) {
+	var open map[string]struct{}
+	err := s.runWriterOp(func(handles map[string]*openTranscript) error {
+		if len(handles) == 0 {
+			return nil
+		}
+		open = make(map[string]struct{}, len(handles))
+		for p := range handles {
+			open[filepath.Clean(p)] = struct{}{}
+		}
+		return nil
+	})
+	return open, err
+}
+
+func (s *Store) decompressIfNeeded(path string) error {
+	c := s.getCodec()
+	if c == nil || c.Ext() == "" {
+		return nil
+	}
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	zstPath := path + c.Ext()
+	f, err := os.Open(zstPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	rc, err := c.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		_ = rc.Close()
+		_ = f.Close()
+		return err
+	}
+	tmpPath := path + ".dec.tmp"
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = rc.Close()
+		_ = f.Close()
+		return err
+	}
+	_, copyErr := io.Copy(tmp, rc)
+	rcErr := rc.Close()
+	_ = f.Close()
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if err := errors.Join(copyErr, rcErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Remove(zstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) preparePathForAppend(path string) error {
+	clean := filepath.Clean(path)
+	return s.runWriterOp(func(handles map[string]*openTranscript) error {
+		if handles != nil && handles[clean] != nil {
+			return nil
+		}
+		return s.decompressIfNeeded(clean)
+	})
+}
+
+// CompactPath compresses the closed JSONL transcript at path using the store's
+// configured Codec, returning the bytes saved. If no Codec is configured, path
+// does not exist, or path is empty/already compressed, CompactPath returns (0, nil).
+func (s *Store) CompactPath(path string) (int64, error) {
+	_, saved, err := s.compactPath(path, false)
+	return saved, err
+}
+
+func (s *Store) compactPath(path string, skipIfOpen bool) (bool, int64, error) {
+	c := s.getCodec()
+	if c == nil || c.Ext() == "" {
+		return false, 0, nil
+	}
+	clean := filepath.Clean(path)
+	ext := c.Ext()
+	if strings.HasSuffix(clean, ext) {
+		return false, 0, nil
+	}
+	if skipIfOpen {
+		open, err := s.openHandlePaths()
+		if err != nil {
+			return false, 0, err
+		}
+		if _, isOpen := open[clean]; isOpen {
+			return false, 0, nil
+		}
+	} else {
+		if err := s.ClosePath(clean); err != nil {
+			return false, 0, err
+		}
+	}
+	st1, err := os.Stat(clean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if st1.IsDir() || st1.Size() == 0 {
+		return false, 0, nil
+	}
+
+	dstPath := clean + ext
+	tmpPath := dstPath + ".tmp"
+	src, err := os.Open(clean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = src.Close()
+		return false, 0, err
+	}
+	zw, err := c.NewWriter(tmp)
+	if err != nil {
+		_ = tmp.Close()
+		_ = src.Close()
+		_ = os.Remove(tmpPath)
+		return false, 0, err
+	}
+	_, copyErr := io.Copy(zw, src)
+	zwCloseErr := zw.Close()
+	syncErr := tmp.Sync()
+	tmpCloseErr := tmp.Close()
+	_ = src.Close()
+	if err := errors.Join(copyErr, zwCloseErr, syncErr, tmpCloseErr); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, 0, err
+	}
+	stTmp, err := os.Stat(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return false, 0, err
+	}
+	dstSize := stTmp.Size()
+
+	committed := false
+	err = s.runWriterOp(func(handles map[string]*openTranscript) error {
+		if handles != nil && handles[clean] != nil {
+			if skipIfOpen {
+				return nil
+			}
+			if cerr := closeTranscriptHandle(handles, clean); cerr != nil {
+				return cerr
+			}
+		}
+		st2, err := os.Stat(clean)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if st2.Size() != st1.Size() || !st2.ModTime().Equal(st1.ModTime()) {
+			return nil
+		}
+		if err := os.Rename(tmpPath, dstPath); err != nil {
+			return err
+		}
+		if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	if err != nil || !committed {
+		_ = os.Remove(tmpPath)
+		return false, 0, err
+	}
+	return true, st1.Size() - dstSize, nil
+}
+
+// CompactIdle walks the store directory and compresses closed .jsonl transcripts
+// older than minAge, skipping open writer handles and any paths (or ancestor
+// directories) present in activePaths.
+func (s *Store) CompactIdle(activePaths map[string]struct{}, minAge time.Duration) (int, int64, error) {
+	c := s.getCodec()
+	if c == nil || c.Ext() == "" || s.dir == "" {
+		return 0, 0, nil
+	}
+	activeClean := make(map[string]struct{}, len(activePaths))
+	for p := range activePaths {
+		activeClean[filepath.Clean(p)] = struct{}{}
+	}
+	openHandles, err := s.openHandlePaths()
+	if err != nil {
+		return 0, 0, err
+	}
+	now := time.Now()
+	var (
+		files      int
+		savedBytes int64
+		errs       []error
+	)
+	walkErr := filepath.WalkDir(s.dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		cp := filepath.Clean(p)
+		if d.IsDir() {
+			if _, active := activeClean[cp]; active {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		if _, active := activeClean[cp]; active {
+			return nil
+		}
+		if _, open := openHandles[cp]; open {
+			return nil
+		}
+		if minAge > 0 {
+			info, err := d.Info()
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+				return nil
+			}
+			if now.Sub(info.ModTime()) < minAge {
+				return nil
+			}
+		}
+		compacted, saved, cerr := s.compactPath(cp, true)
+		if cerr != nil {
+			errs = append(errs, cerr)
+			return nil
+		}
+		if compacted {
+			files++
+			savedBytes += saved
+		}
+		return nil
+	})
+	if walkErr != nil {
+		errs = append(errs, walkErr)
+	}
+	return files, savedBytes, errors.Join(errs...)
 }
 
 // Messages reconstructs the raw conversation and cumulative usage from records.
@@ -524,8 +927,10 @@ type Writer struct {
 	err  error
 }
 
-// NewWriter returns a Writer for a fresh transcript file. agentID == "" writes
-// the main session file; a non-empty agentID writes a subagent sidechain.
+// NewWriter returns a Writer for a fresh or resumed transcript file. agentID == ""
+// writes the main session file; a non-empty agentID writes a subagent sidechain.
+// If only a compressed transcript exists on disk, it is atomically decompressed
+// before subsequent appends.
 func (s *Store) NewWriter(sessionID, agentID string) *Writer {
 	w := &Writer{store: s, sessionID: sessionID, agentID: agentID, now: time.Now}
 	if agentID == "" {
@@ -533,6 +938,10 @@ func (s *Store) NewWriter(sessionID, agentID string) *Writer {
 	} else {
 		w.path = s.AgentPath(sessionID, agentID)
 		w.isSidechain = true
+	}
+	if err := s.preparePathForAppend(w.path); err != nil {
+		w.err = err
+		s.recordErr(w.path, err)
 	}
 	return w
 }

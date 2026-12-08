@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -52,8 +53,9 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
-	once   sync.Once
+	cool      sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	coolCount atomic.Int64
+	once      sync.Once
 	closed chan struct{}
 	wg     sync.WaitGroup
 }
@@ -216,16 +218,36 @@ func (e *Engine) worker() {
 	}
 }
 
+const maxCooldownEntries = 4096
+
 // onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
 func (e *Engine) onCooldown(j job) bool {
+	now := time.Now()
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
 	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
+		if t, ok := v.(time.Time); ok && now.Sub(t) < cooldown {
 			return true
 		}
+	} else {
+		if e.coolCount.Add(1) > maxCooldownEntries {
+			e.pruneCooldown(now)
+		}
 	}
-	e.cool.Store(key, time.Now())
+	e.cool.Store(key, now)
 	return false
+}
+
+func (e *Engine) pruneCooldown(now time.Time) {
+	var remaining int64
+	e.cool.Range(func(k, v any) bool {
+		if t, ok := v.(time.Time); !ok || now.Sub(t) >= cooldown {
+			e.cool.Delete(k)
+			return true
+		}
+		remaining++
+		return true
+	})
+	e.coolCount.Store(remaining)
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
@@ -233,7 +255,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
+	if e.as == nil || e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
@@ -309,12 +331,17 @@ func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
-		URL:           rawURL,
-		StatusCode:    &statusCode,
-		ContentLength: &bodyLen,
-		PageTitle:     title,
-	})
+	techs := detectTechnologies(resp.Header, body, nil)
+	preArmEgressForHost(rawURL, resp.Header, body)
+	if e.as != nil {
+		_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL:           rawURL,
+			Technologies:  techs,
+			StatusCode:    &statusCode,
+			ContentLength: &bodyLen,
+			PageTitle:     title,
+		})
+	}
 }
 
 func extractTitle(body []byte) string {

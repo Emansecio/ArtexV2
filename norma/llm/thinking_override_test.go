@@ -112,3 +112,23 @@ func TestOpenAIPerRequestThinkingOverride(t *testing.T) {
 		t.Fatalf("empty override should inherit config, got %q", thinkingType(m2))
 	}
 }
+
+func TestAnthropicClassicThinkingScalesBudgetOnLowEffort(t *testing.T) {
+	stub := sse(`data: {"type":"message_stop"}`, ``)
+	req := CompletionRequest{
+		ReasoningEffort: "low",
+		Messages:        []Message{UserText("hi")},
+	}
+	_, m := captureReq(t, Config{
+		Format:         FormatAnthropic,
+		ThinkingType:   "enabled",
+		ThinkingBudget: 10000,
+	}, req, stub)
+	th, _ := m["thinking"].(map[string]any)
+	if th == nil {
+		t.Fatalf("expected thinking block, got %v", m["thinking"])
+	}
+	if got, _ := th["budget_tokens"].(float64); int(got) != minAnthropicThinkingBudget {
+		t.Fatalf("budget_tokens=%v, want %d on low reasoning effort", th["budget_tokens"], minAnthropicThinkingBudget)
+	}
+}

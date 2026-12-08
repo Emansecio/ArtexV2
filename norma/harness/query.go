@@ -19,14 +19,14 @@ import (
 
 // QueryInput is a fully-resolved request to run the loop.
 type QueryInput struct {
-	Provider        llm.Provider
-	System          []string
+	Provider           llm.Provider
+	System             []string
 	DynamicBoundary    int
 	PromptCacheKey     string
 	PromptCacheTTL     string
 	PromptCacheTailTTL string
 	SessionID          string
-	Messages        []llm.Message // conversation including the latest user turn
+	Messages           []llm.Message // conversation including the latest user turn
 	// SystemReminder, when non-empty, is prepended as the first message on each
 	// model call. It is not stored in conversation history — the host builds it
 	// fresh per Prompt call so it never accumulates across turns.
@@ -35,9 +35,11 @@ type QueryInput struct {
 	// DeferredTools names tools whose schemas are withheld from the model's tool
 	// list (they stay in Tools and are invoked via ExecuteExtraTool). Empty = all
 	// tool schemas sent as usual.
-	DeferredTools []string
-	MaxTokens     int
-	Temperature   *float64
+	DeferredTools   []string
+	MaxTokens       int
+	Temperature     *float64
+	ReasoningEffort string
+	Thinking        string
 	// MaxTurns bounds tool-turns (0 = off). MaxDuration bounds wall-clock time,
 	// checked at the turn boundary so a turn is never aborted mid-stream — unlike
 	// cancelling ctx, which cuts an in-flight stream/tool (0 = off).
@@ -85,6 +87,11 @@ type QueryInput struct {
 	// non-interactive defaults (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND);
 	// see tool.ToolContext.Env.
 	BashEnv []string
+
+	// ConfineWorkdir rejects Bash workdir inputs that resolve outside WorkingDir.
+	ConfineWorkdir bool
+	// ShellWrapper optionally wraps shell invocations in Bash, Monitor, and PTY sessions.
+	ShellWrapper tool.ShellCommandWrapper
 
 	// Permission policy.
 	PermissionMode     permission.Mode
@@ -322,6 +329,7 @@ type loop struct {
 	maxOutputTokensOverride      int
 	maxOutputTokensRecoveryCount int
 	hasAttemptedReactiveCompact  bool
+	hasAttemptedOverflowFallback bool
 	stopHookActive               bool
 	budget                       budgetTracker
 	lastContinue                 ContinueReason
@@ -506,16 +514,32 @@ func (l *loop) run() {
 				return
 			}
 			isOverflow := l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr)
-			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
+			// Reactive recovery from prompt-too-long: one forced AutoCompact, falling
+			// back to deterministic head-drop + per-message capping when Reactive fails
+			// or the compactor's circuit breaker has tripped.
 			if isOverflow && !l.hasAttemptedReactiveCompact {
 				l.hasAttemptedReactiveCompact = true
-				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
+				if !isCompactorTripped(l.in.Compactor) {
+					if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
+						l.messages = msgs
+						l.lastInputTokens = 0
+						l.recordNewBoundary()
+						l.lastContinue = ContinueReactiveCompactRetry
+						continue
+					}
+				}
+				if msgs, ok := l.deterministicOverflowFallback(); ok {
+					l.hasAttemptedOverflowFallback = true
 					l.messages = msgs
 					l.lastInputTokens = 0
 					l.recordNewBoundary()
 					l.lastContinue = ContinueReactiveCompactRetry
 					continue
 				}
+				l.finish(ReasonPromptTooLong, streamErr, "")
+				return
+			}
+			if isOverflow && l.hasAttemptedOverflowFallback {
 				l.finish(ReasonPromptTooLong, streamErr, "")
 				return
 			}
@@ -774,6 +798,216 @@ func (l *loop) beginSettlement(reason TerminalReason) bool {
 	return true
 }
 
+type compactorTripper interface {
+	Tripped() bool
+}
+
+type overflowBudgetProvider interface {
+	OverflowBudget() int
+}
+
+func isCompactorTripped(c Compactor) bool {
+	if t, ok := c.(compactorTripper); ok {
+		return t.Tripped()
+	}
+	return false
+}
+
+const (
+	defaultOverflowFallbackBudget = 64000
+	overflowFallbackKeepTurns     = 4
+)
+
+// deterministicOverflowFallback performs a lossless-boundary head-drop when
+// LLM-based compaction cannot run (Reactive failed or Compactor tripped): it
+// preserves the system prompt (held separately in l.in.System), keeps at most
+// the last 4 turns, and caps each retained message to budget/4 tokens.
+func (l *loop) deterministicOverflowFallback() ([]llm.Message, bool) {
+	working := llm.MessagesForAPI(l.messages)
+	if len(working) == 0 {
+		return nil, false
+	}
+	budget := defaultOverflowFallbackBudget
+	if bp, ok := l.in.Compactor.(overflowBudgetProvider); ok {
+		if b := bp.OverflowBudget(); b > 0 {
+			budget = b
+		}
+	}
+	msgTokCap := max(budget/4, 256)
+	msgCharCap := msgTokCap * 3
+
+	cut := lastNTurnsStart(working, overflowFallbackKeepTurns)
+	tail := working[cut:]
+	capped := make([]llm.Message, 0, len(tail))
+	truncatedAny := false
+	for _, m := range tail {
+		cm, changed := capMessageChars(m, msgCharCap)
+		if changed {
+			truncatedAny = true
+		}
+		capped = append(capped, cm)
+	}
+	if cut == 0 && !truncatedAny {
+		return nil, false
+	}
+	// Ensure the new post-boundary API view starts with RoleUser (required by Anthropic/Gemini).
+	var prefix []llm.Message
+	if len(capped) > 0 && capped[0].Role != llm.RoleUser {
+		prefix = append(prefix, llm.UserText("[Context trimmed deterministically after compaction fallback; older turns omitted.]"))
+	}
+	if totalMessageChars(prefix)+totalMessageChars(capped) >= totalMessageChars(working) && cut == 0 {
+		return nil, false
+	}
+	boundary := llm.BoundaryMessage(llm.BoundaryMeta{
+		Trigger:            "deterministic_overflow",
+		MessagesSummarized: cut,
+	})
+	out := make([]llm.Message, 0, len(l.messages)+1+len(prefix)+len(capped))
+	out = append(out, l.messages...)
+	out = append(out, boundary)
+	out = append(out, prefix...)
+	out = append(out, capped...)
+	return out, true
+}
+
+func lastNTurnsStart(msgs []llm.Message, keepTurns int) int {
+	if len(msgs) == 0 || keepTurns <= 0 {
+		return len(msgs)
+	}
+	turns := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		switch msgs[i].Role {
+		case llm.RoleAssistant:
+			turns++
+		case llm.RoleUser:
+			if i == 0 || msgs[i-1].Role != llm.RoleAssistant {
+				turns++
+			}
+		default:
+			turns++
+		}
+		if turns >= keepTurns {
+			return i
+		}
+	}
+	return 0
+}
+
+func totalMessageChars(msgs []llm.Message) int {
+	n := 0
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			n += contentBlockChars(b)
+		}
+	}
+	return n
+}
+
+func contentBlockChars(b llm.ContentBlock) int {
+	switch b.Type {
+	case llm.BlockText:
+		return len(b.Text)
+	case llm.BlockThinking:
+		return len(b.Thinking)
+	case llm.BlockToolUse:
+		return len(b.Name) + len(b.Input)
+	case llm.BlockToolResult:
+		n := 0
+		for _, cb := range b.Content {
+			n += contentBlockChars(cb)
+		}
+		return n
+	default:
+		return len(b.Text)
+	}
+}
+
+func capMessageChars(m llm.Message, maxChars int) (llm.Message, bool) {
+	if maxChars <= 0 {
+		maxChars = 256
+	}
+	total := totalMessageChars([]llm.Message{m})
+	if total <= maxChars {
+		return m, false
+	}
+	rem := maxChars
+	nc := make([]llm.ContentBlock, len(m.Content))
+	for i, b := range m.Content {
+		cb, used := capContentBlock(b, rem)
+		nc[i] = cb
+		rem -= used
+		if rem < 0 {
+			rem = 0
+		}
+	}
+	cp := m
+	cp.Content = nc
+	return cp, true
+}
+
+func capContentBlock(b llm.ContentBlock, budget int) (llm.ContentBlock, int) {
+	const suffix = "\n...[truncated]"
+	switch b.Type {
+	case llm.BlockText:
+		if len(b.Text) <= budget {
+			return b, len(b.Text)
+		}
+		b.Text = truncateUTF8(b.Text, budget) + suffix
+		return b, len(b.Text)
+	case llm.BlockThinking:
+		if len(b.Thinking) <= budget {
+			return b, len(b.Thinking)
+		}
+		b.Thinking = truncateUTF8(b.Thinking, budget) + suffix
+		return b, len(b.Thinking)
+	case llm.BlockToolUse:
+		if len(b.Input) <= budget {
+			return b, len(b.Name) + len(b.Input)
+		}
+		b.Input = json.RawMessage(`{"_truncated":true}`)
+		return b, len(b.Name) + len(b.Input)
+	case llm.BlockToolResult:
+		if contentBlockChars(b) <= budget {
+			return b, contentBlockChars(b)
+		}
+		rem := budget
+		nc := make([]llm.ContentBlock, len(b.Content))
+		for i, inner := range b.Content {
+			cb, used := capContentBlock(inner, rem)
+			nc[i] = cb
+			rem -= used
+			if rem < 0 {
+				rem = 0
+			}
+		}
+		b.Content = nc
+		return b, contentBlockChars(b)
+	default:
+		if len(b.Text) <= budget {
+			return b, len(b.Text)
+		}
+		b.Text = truncateUTF8(b.Text, budget) + suffix
+		return b, len(b.Text)
+	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for idx := range s {
+		if idx > maxBytes {
+			break
+		}
+		cut = idx
+	}
+	return s[:cut]
+}
+
 type speculativeCanceler interface {
 	CancelSpeculative()
 }
@@ -955,10 +1189,13 @@ func (l *loop) requestMessages() []llm.Message {
 }
 
 func (l *loop) reasoningEffort() string {
-	if l.settling || l.lastContinue == ContinueMaxOutputTokensEscalate || l.lastContinue == ContinueMaxOutputTokensRecovery {
+	if l.lastContinue == ContinueMaxOutputTokensEscalate || l.lastContinue == ContinueMaxOutputTokensRecovery {
 		return "low"
 	}
-	return ""
+	if l.settling && (l.in.PromptCacheKey == "" || len(l.messages) < 6) {
+		return "low"
+	}
+	return l.in.ReasoningEffort
 }
 
 func (l *loop) streamAndExecute(turnCtx context.Context, schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted, sawMidStream, sawText bool) {
@@ -968,13 +1205,14 @@ func (l *loop) streamAndExecute(turnCtx context.Context, schemas []llm.ToolSchem
 		msgs = append([]llm.Message{llm.UserText(l.in.SystemReminder)}, msgs...)
 	}
 	req := llm.CompletionRequest{
-		System:          l.in.System,
-		DynamicBoundary: l.in.DynamicBoundary,
-		Messages:        msgs,
-		Tools:           schemas,
-		MaxTokens:       l.maxTokens(),
-		Temperature:     l.in.Temperature,
-		ReasoningEffort: l.reasoningEffort(),
+		System:             l.in.System,
+		DynamicBoundary:    l.in.DynamicBoundary,
+		Messages:           msgs,
+		Tools:              schemas,
+		MaxTokens:          l.maxTokens(),
+		Temperature:        l.in.Temperature,
+		Thinking:           l.in.Thinking,
+		ReasoningEffort:    l.reasoningEffort(),
 		PromptCacheKey:     l.in.PromptCacheKey,
 		PromptCacheTTL:     l.in.PromptCacheTTL,
 		PromptCacheTailTTL: l.in.PromptCacheTailTTL,

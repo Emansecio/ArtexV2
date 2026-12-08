@@ -12,11 +12,10 @@ import (
 	"time"
 )
 
-// The update check is opt-in: only ARTEX_UPDATE_CHECK=1 (or true/on/yes) lets
-// the backend ask the public GitHub releases API for the latest ARTEX tag.
-// Unset, it makes no request at all and the UI shows no banner.
-const updateCheckURL = "https://api.github.com/repos/BaaRai/ARTEX/releases/latest"
-const updateCheckInterval = 24 * time.Hour
+const (
+	updateCheckURL      = "https://api.github.com/repos/BaaRai/ARTEX/releases/latest"
+	updateCheckInterval = 24 * time.Hour
+)
 
 func updateCheckEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_UPDATE_CHECK"))) {
@@ -26,8 +25,6 @@ func updateCheckEnabled() bool {
 	return false
 }
 
-// updateCheck caches the last check (time + latest tag) in memory. A failed
-// check also stamps the time, so it is not retried within the same 24 h.
 type updateCheck struct {
 	enabled   bool
 	fetch     func(context.Context) (string, error)
@@ -38,8 +35,6 @@ type updateCheck struct {
 
 var updates = &updateCheck{enabled: updateCheckEnabled(), fetch: fetchLatestRelease}
 
-// newerVersion returns the latest release tag when it is newer than current,
-// fetching it at most once per updateCheckInterval; "" otherwise.
 func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current string) string {
 	if !u.enabled {
 		return ""
@@ -47,8 +42,7 @@ func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current s
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.checkedAt.IsZero() || now.Sub(u.checkedAt) >= updateCheckInterval {
-		u.checkedAt = now
-		u.tag = ""
+		u.checkedAt, u.tag = now, ""
 		if tag, err := u.fetch(ctx); err == nil {
 			u.tag = tag
 		}
@@ -59,8 +53,6 @@ func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current s
 	return ""
 }
 
-// fetchLatestRelease sends only a generic User-Agent: no cookies, no host or
-// user identifiers.
 func fetchLatestRelease(ctx context.Context) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateCheckURL, nil)
 	if err != nil {
@@ -82,12 +74,9 @@ func fetchLatestRelease(ctx context.Context) (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return "", err
 	}
-	return body.TagName, nil // "" shows nothing: parseVersion rejects it
+	return body.TagName, nil
 }
 
-// versionLess reports whether a < b, comparing the leading numeric
-// major.minor.patch of each ("v2.2.0-3-gabc" reads as 2.2.0). A version
-// without a leading number (for example "dev") never compares as older.
 func versionLess(a, b string) bool {
 	pa, oka := parseVersion(a)
 	pb, okb := parseVersion(b)

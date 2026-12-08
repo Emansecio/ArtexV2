@@ -68,6 +68,7 @@ func parallel(n int, f func(i int)) {
 }
 
 func TestOffIsStrictPassthrough(t *testing.T) {
+	t.Setenv("ARTEX_EGRESS_ADAPTIVE", "off")
 	g := New(Profile{Name: "off"})
 	if g.Transport("test", http.DefaultTransport) != http.DefaultTransport {
 		t.Fatal("off: Transport must return the base transport itself")
@@ -85,6 +86,58 @@ func TestOffIsStrictPassthrough(t *testing.T) {
 	}
 	if calls.Load() != 2 || len(g.report()) != 0 {
 		t.Fatalf("off: Do calls = %d, report %v; want 2 calls, no counter", calls.Load(), g.report())
+	}
+}
+
+func TestOffWithAdaptiveEnforcesControlsWithoutCoalescing(t *testing.T) {
+	t.Setenv("ARTEX_EGRESS_ADAPTIVE", "true")
+	g := New(Profile{Name: "off"})
+	g.SetAIMDCooldownForTest(time.Nanosecond)
+
+	var hits atomic.Int64
+	var return429 atomic.Bool
+	s := newServer(t, 0, func(_ int64, w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if return429.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	})
+	u, _ := url.Parse(s.URL)
+	hk := HostKey(u)
+
+	// 1. PreArm lowers concurrency ceiling under off profile.
+	g.PreArm(hk, "cloudflare")
+	if lim := g.HostLimit(hk); lim != 2 {
+		t.Fatalf("PreArm(cloudflare) under off: HostLimit = %d, want 2", lim)
+	}
+
+	// 2. Transport does not coalesce GETs under off, and feeds 429 into ObserveResponse (AIMD).
+	return429.Store(true)
+	code, _ := do(t, g, task("t1"), "GET", s.URL+"/a")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", code)
+	}
+	if lim := g.HostLimit(hk); lim != 1 {
+		t.Fatalf("429 via Transport under off did not halve HostLimit: got %d, want 1", lim)
+	}
+	return429.Store(false)
+	do(t, g, task("t1"), "GET", s.URL+"/a")
+	do(t, g, task("t1"), "GET", s.URL+"/a")
+	if hits.Load() != 3 {
+		t.Fatalf("off Transport coalesced/cached GETs: hits=%d, want 3", hits.Load())
+	}
+
+	// 3. Quarantine blocks both Transport and Do under off profile.
+	g.QuarantineHost(hk, time.Minute)
+	req, _ := http.NewRequestWithContext(task("t1"), "GET", s.URL+"/q", nil)
+	if resp, err := (&http.Client{Transport: g.Transport("test", nil)}).Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("Transport allowed request to quarantined host under off profile")
+	}
+	if _, err := Do(g, task("t1"), u, func() (int, error) { return 1, nil }); err != ErrHostQuarantined {
+		t.Fatalf("Do on quarantined host under off = %v, want ErrHostQuarantined", err)
 	}
 }
 
@@ -115,7 +168,26 @@ func TestProfilesRespectRateBurstConcurrency(t *testing.T) {
 }
 
 func TestBackoff(t *testing.T) {
+	t.Parallel()
 	g := New(open)
+	var clockMu sync.Mutex
+	now := time.Now()
+	var sleeps []time.Duration
+	g.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	g.sleepFn = func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		clockMu.Lock()
+		sleeps = append(sleeps, d)
+		now = now.Add(d)
+		clockMu.Unlock()
+		return nil
+	}
 	s := newServer(t, 0, func(n int64, w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/once" && n == 1:
@@ -128,9 +200,12 @@ func TestBackoff(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	})
-	start := time.Now()
-	if code, _ := do(t, g, context.Background(), "GET", s.URL+"/once"); code != 200 || s.hits.Load() != 2 || time.Since(start) < 950*time.Millisecond {
-		t.Fatalf("Retry-After 1: status %d, hits %d, %s", code, s.hits.Load(), time.Since(start))
+	start := g.now()
+	if code, _ := do(t, g, context.Background(), "GET", s.URL+"/once"); code != 200 || s.hits.Load() != 2 || g.now().Sub(start) < 950*time.Millisecond {
+		t.Fatalf("Retry-After 1: status %d, hits %d, %s", code, s.hits.Load(), g.now().Sub(start))
+	}
+	if len(sleeps) == 0 || sleeps[len(sleeps)-1] < 950*time.Millisecond || sleeps[len(sleeps)-1] > time.Second {
+		t.Fatalf("Retry-After 1 requested sleep %v, want ~1s", sleeps)
 	}
 	if code, _ := do(t, g, context.Background(), "GET", s.URL+"/always"); code != 503 || s.hits.Load() != 5 {
 		t.Fatalf("bounded: status %d, hits %d; want 503 after 1+2 more hits", code, s.hits.Load())
@@ -141,7 +216,7 @@ func TestBackoff(t *testing.T) {
 	if code, _ := do(t, g, context.Background(), "GET", s.URL+"/far"); code != 429 || s.hits.Load() != 7 {
 		t.Fatalf("Retry-After beyond MaxDelay: status %d, hits %d; want no retry", code, s.hits.Load())
 	}
-	h := http.Header{"Retry-After": {time.Now().Add(2 * time.Second).UTC().Format(http.TimeFormat)}}
+	h := http.Header{"Retry-After": {g.now().Add(2 * time.Second).UTC().Format(http.TimeFormat)}}
 	if d, ok := g.backoff(h, 0); !ok || d <= 0 || d > 2*time.Second {
 		t.Fatalf("HTTP-date Retry-After: %s, %v", d, ok)
 	}
@@ -152,10 +227,11 @@ func TestBackoff(t *testing.T) {
 }
 
 func TestDedupeAndCache(t *testing.T) {
+	t.Parallel()
 	p := open
-	p.CacheTTL = 200 * time.Millisecond
+	p.CacheTTL = 40 * time.Millisecond
 	g := New(p)
-	s := newServer(t, 50*time.Millisecond, nil)
+	s := newServer(t, 15*time.Millisecond, nil)
 	parallel(5, func(int) {
 		if _, body := do(t, g, task("t1"), "GET", s.URL); body != "ok" {
 			t.Errorf("body = %q", body)
@@ -167,7 +243,7 @@ func TestDedupeAndCache(t *testing.T) {
 	}
 	do(t, g, task("t2"), "GET", s.URL)           // another task
 	do(t, g, context.Background(), "GET", s.URL) // no task
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	do(t, g, task("t1"), "GET", s.URL) // expired
 	if s.hits.Load() != 4 {
 		t.Fatalf("other task, no task, expired: hits %d, want 4", s.hits.Load())
@@ -183,7 +259,7 @@ func TestDedupeAndCache(t *testing.T) {
 	// WebFetch path: Do paces, and neither coalesces nor caches.
 	var calls atomic.Int64
 	u, _ := url.Parse(s.URL)
-	fn := func() (string, error) { calls.Add(1); time.Sleep(50 * time.Millisecond); return "r", nil }
+	fn := func() (string, error) { calls.Add(1); time.Sleep(15 * time.Millisecond); return "r", nil }
 	parallel(3, func(int) {
 		if v, _ := Do(g, task("t1"), u, fn); v != "r" {
 			t.Errorf("value = %q", v)
