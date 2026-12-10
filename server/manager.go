@@ -334,6 +334,7 @@ type Manager struct {
 	oob                                                                 *OOBManager
 	passiveIntel                                                        *passiveIntelBridge
 	enrich                                                              *enrich.Engine
+	bountyScope                                                         *bountyScopeRuntime
 	interceptor                                                         *intercept.Interceptor
 	rewriteSet                                                          atomic.Pointer[rewrite.Set]
 	rewriteErrors                                                       rewrite.ErrorLog
@@ -594,6 +595,7 @@ func NewManager(dir, proxyAddr string) (mgr *Manager, err error) {
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	m.initBountyScope()
 	m.bootstrapAutoCapabilities()
 	m.syncBrowserMCPProxy()
 	managersByPG.Store(pg, m)
@@ -1292,6 +1294,7 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 
 func (m *Manager) Close() error {
 	m.closing.Store(true)
+	m.closeBountyScope()
 	m.bgWG.Wait()
 	m.taskRewriteMu.Lock()
 	for id, tm := range m.taskRewriteTimers {

@@ -76,6 +76,89 @@ type BootstrapSeed struct {
 // "httpx", or "katana") with args and stdin lines, returning stdout lines.
 type BootToolRunner func(ctx context.Context, tool string, args []string, stdinLines []string) ([]string, error)
 
+// ScopeDecision classifies a candidate host or URL for pre-recon filtering and prioritization.
+type ScopeDecision struct {
+	OutOfScope        bool
+	EligibleForBounty bool
+	Priority          int
+}
+
+// ScopeEvaluator evaluates a candidate host or URL for taskID against an external
+// scope index (such as a local bug bounty catalog). Implementations must be concurrency-safe.
+type ScopeEvaluator func(taskID int64, hostOrURL string) ScopeDecision
+
+type scopeEvalCtxKey struct{}
+
+var engineScopeEvaluators sync.Map // *Engine -> ScopeEvaluator
+
+// WithScopeEvaluator attaches an optional ScopeEvaluator to ctx for BootstrapPreReconTargets
+// and RunPreRecon. Passing nil clears any inherited evaluator on ctx.
+func WithScopeEvaluator(ctx context.Context, fn ScopeEvaluator) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, scopeEvalCtxKey{}, fn)
+}
+
+// SetScopeEvaluator registers (or clears when fn == nil) the optional ScopeEvaluator for e.
+func (e *Engine) SetScopeEvaluator(fn ScopeEvaluator) {
+	if e == nil {
+		return
+	}
+	if fn == nil {
+		engineScopeEvaluators.Delete(e)
+		return
+	}
+	engineScopeEvaluators.Store(e, fn)
+}
+
+func (e *Engine) resolveScopeEvaluator(ctx context.Context) ScopeEvaluator {
+	if ctx != nil {
+		if v := ctx.Value(scopeEvalCtxKey{}); v != nil {
+			if fn, ok := v.(ScopeEvaluator); ok && fn != nil {
+				return fn
+			}
+		}
+	}
+	if e != nil {
+		if v, ok := engineScopeEvaluators.Load(e); ok {
+			if fn, ok := v.(ScopeEvaluator); ok && fn != nil {
+				return fn
+			}
+		}
+	}
+	return nil
+}
+
+func filterAndPrioritizeCandidates(taskID int64, items []string, eval ScopeEvaluator) []string {
+	if eval == nil || len(items) == 0 {
+		return items
+	}
+	type scored struct {
+		val string
+		dec ScopeDecision
+	}
+	kept := make([]scored, 0, len(items))
+	for _, item := range items {
+		dec := eval(taskID, item)
+		if dec.OutOfScope {
+			continue
+		}
+		kept = append(kept, scored{val: item, dec: dec})
+	}
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].dec.EligibleForBounty != kept[j].dec.EligibleForBounty {
+			return kept[i].dec.EligibleForBounty
+		}
+		return kept[i].dec.Priority > kept[j].dec.Priority
+	})
+	out := make([]string, len(kept))
+	for i, k := range kept {
+		out[i] = k.val
+	}
+	return out
+}
+
 // PreReconSurfaceItem is one prioritized entry on the ranked attack surface.
 type PreReconSurfaceItem struct {
 	Class    string `json:"class"`
@@ -149,6 +232,7 @@ func (e *Engine) RunPreRecon(ctx context.Context, taskID int64, targets []PreRec
 		defer cancel()
 	}
 
+	scopeEval := e.resolveScopeEvaluator(ctx)
 	deduped := make([]PreReconTarget, 0, min(len(targets), preReconMaxTargets))
 	seenURL := make(map[string]bool, len(targets))
 	for _, tgt := range targets {
@@ -157,15 +241,27 @@ func (e *Engine) RunPreRecon(ctx context.Context, taskID int64, targets []PreRec
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			continue
 		}
+		if scopeEval != nil && scopeEval(taskID, u.String()).OutOfScope {
+			continue
+		}
 		key := strings.ToLower(u.Scheme+"://"+u.Host) + u.EscapedPath()
 		if seenURL[key] {
 			continue
 		}
 		seenURL[key] = true
 		deduped = append(deduped, PreReconTarget{AssetID: tgt.AssetID, URL: u.String()})
-		if len(deduped) >= preReconMaxTargets {
-			break
-		}
+	}
+	if scopeEval != nil && len(deduped) > 1 {
+		sort.SliceStable(deduped, func(i, j int) bool {
+			di, dj := scopeEval(taskID, deduped[i].URL), scopeEval(taskID, deduped[j].URL)
+			if di.EligibleForBounty != dj.EligibleForBounty {
+				return di.EligibleForBounty
+			}
+			return di.Priority > dj.Priority
+		})
+	}
+	if len(deduped) > preReconMaxTargets {
+		deduped = deduped[:preReconMaxTargets]
 	}
 	if len(deduped) == 0 {
 		return PreReconReport{}
@@ -873,6 +969,7 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 		defer cancel()
 	}
 
+	scopeEval := e.resolveScopeEvaluator(ctx)
 	parsed := parseBootstrapSeeds(seeds)
 	if len(parsed.rootDomains) == 0 && len(parsed.domainHosts) == 0 && len(parsed.ips) == 0 && len(parsed.seedURLs) == 0 {
 		return nil
@@ -901,6 +998,9 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 				if len(parsed.rootDomains) > 0 && !matchesAnyRootDomain(host, parsed.rootDomains) {
 					continue
 				}
+				if scopeEval != nil && scopeEval(taskID, host).OutOfScope {
+					continue
+				}
 				if parsed.addDomain(host) {
 					added++
 					if e != nil && e.as != nil && taskID > 0 {
@@ -926,6 +1026,7 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 			resolvedDomains = filterResolvableDomains(ctx, e.resolv, parsed.domainHosts)
 		}
 	}
+	resolvedDomains = filterAndPrioritizeCandidates(taskID, resolvedDomains, scopeEval)
 
 	// Stage 1b: tlsx on resolved domains to harvest SAN/CN hostnames within rootDomains.
 	if len(resolvedDomains) > 0 && len(parsed.rootDomains) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
@@ -945,6 +1046,9 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 					}
 					host := normalizeBootstrapHost(strings.TrimPrefix(strings.ToLower(rawTok), "*."))
 					if host == "" || !matchesAnyRootDomain(host, parsed.rootDomains) {
+						continue
+					}
+					if scopeEval != nil && scopeEval(taskID, host).OutOfScope {
 						continue
 					}
 					if parsed.addDomain(host) {
@@ -1004,6 +1108,7 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 
 	// Stage 3: httpx on resolved domains + IP/CIDR candidates (with e.client fallback).
 	probeHosts := mergeUniqueLimited(resolvedDomains, mergeUniqueLimited(parsed.ips, naabuHostPorts, preReconBootstrapMaxProbeHosts), preReconBootstrapMaxProbeHosts)
+	probeHosts = filterAndPrioritizeCandidates(taskID, probeHosts, scopeEval)
 	var liveRoots []string
 	if len(probeHosts) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
 		hCtx, hCancel := subBudgetContext(ctx, preReconBootstrapHTTPXCap)
@@ -1017,6 +1122,7 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 		}
 	}
 	liveRoots = mergeUniqueURLs(parsed.seedURLs, liveRoots, preReconBootstrapMaxProbeHosts)
+	liveRoots = filterAndPrioritizeCandidates(taskID, liveRoots, scopeEval)
 
 	// Stage 4: katana bounded crawl (depth 2, cap 40 URLs) over discovered live roots.
 	var katanaURLs []string
@@ -1035,6 +1141,9 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 				}
 				norm, ok := normalizeHTTPTargetURL(line)
 				if !ok || !parsed.inScope(norm, liveRoots) {
+					continue
+				}
+				if scopeEval != nil && scopeEval(taskID, norm).OutOfScope {
 					continue
 				}
 				katanaURLs = append(katanaURLs, norm)
@@ -1059,6 +1168,9 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 				}
 				norm, ok := normalizeHTTPTargetURL(line)
 				if !ok || !parsed.inScope(norm, liveRoots) {
+					continue
+				}
+				if scopeEval != nil && scopeEval(taskID, norm).OutOfScope {
 					continue
 				}
 				gauURLs = append(gauURLs, norm)

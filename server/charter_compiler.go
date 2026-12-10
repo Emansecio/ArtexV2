@@ -138,16 +138,22 @@ func (m *Manager) CompileCharterPolicies(taskID int64, t *Task, charter db.Engag
 		}
 		desired := map[string]desiredRule{}
 		var desiredOrder []string
-		for _, oos := range norm.OutOfScope {
+		addBlockRule := func(oos string) {
 			kind, pattern := classifyCharterBlockRule(oos)
 			if kind == "" || pattern == "" {
-				continue
+				return
 			}
 			key := strings.ToLower(kind) + "\x00" + strings.ToLower(pattern)
 			if _, ok := desired[key]; !ok {
 				desired[key] = desiredRule{kind: kind, pattern: pattern}
 				desiredOrder = append(desiredOrder, key)
 			}
+		}
+		for _, oos := range norm.OutOfScope {
+			addBlockRule(oos)
+		}
+		for _, oos := range m.extraBountyOutOfScope(t, norm) {
+			addBlockRule(oos)
 		}
 		existingRules := map[string]bool{}
 		if blockRules, _, err := m.assets.TaskInterceptRulesSplit(taskID); err == nil {
@@ -204,6 +210,15 @@ func classifyCharterBlockRule(raw string) (kind, pattern string) {
 	}
 	if strings.HasPrefix(s, "*.") {
 		dom := strings.ToLower(strings.TrimPrefix(s, "*."))
+		if slash := strings.IndexByte(dom, '/'); slash >= 0 {
+			pathPart := dom[slash:]
+			if pathPart != "/" && pathPart != "/*" {
+				// Non-root path-scoped wildcard (e.g. *.acme.com/blog) must not
+				// compile into a whole-domain fuzzy_domain block rule.
+				return "", ""
+			}
+			dom = dom[:slash]
+		}
 		if dom != "" && strings.Contains(dom, ".") {
 			return "fuzzy_domain", dom
 		}

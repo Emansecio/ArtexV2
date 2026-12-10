@@ -79,3 +79,14 @@ func TestTrafficSuiteTargetGateClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestBountyProgramLookupDeclaresNoTarget(t *testing.T) {
+	input := []byte(`{"host":"https://payments.acme.com/api","program":"acme"}`)
+	if got := ExtractTargets("bounty_program_lookup", input); len(got) != 0 {
+		t.Fatalf("expected bounty_program_lookup to extract no targets, got %+v", got)
+	}
+	wrapped := []byte(`{"tool_name":"bounty_program_lookup","params":` + string(input) + `}`)
+	if got := ExtractTargets(executeExtraTool, wrapped); len(got) != 0 {
+		t.Fatalf("expected deferred bounty_program_lookup to extract no targets, got %+v", got)
+	}
+}

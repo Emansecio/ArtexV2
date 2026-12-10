@@ -471,6 +471,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	if ctx.Err() != nil || (s.engine != nil && s.engine.IsDeleting(t.ID)) {
 		return nil
 	}
+	charter = s.hydrateCharterFromBountyScope(taskID, t, charter)
 	if !charter.IsEmpty() {
 		if err := s.m.SetTaskEngagementCharter(t.ID, charter); err != nil {
 			log.Printf("[goals] task %s: persist engagement charter failed: %v", t.ID, err)

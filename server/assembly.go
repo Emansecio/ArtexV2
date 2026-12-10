@@ -290,6 +290,7 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 		}
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
+			ht, deferredBinds = appendBountyScopeTools(boundMgr, ht, deferredBinds)
 			extra = append(extra, ht...)
 			htNames := make(map[string]bool, len(ht))
 			for _, t := range ht {

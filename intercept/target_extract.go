@@ -50,6 +50,8 @@ var noTargetTools = toolSet(
 	// local offline cybersecurity knowledge base (secrag MCP, zero network I/O)
 	"mcp__secrag__kb_search", "mcp__secrag__kb_read_section",
 	"mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_check_package", "mcp__secrag__kb_stats",
+	// local offline bug bounty scope index (zero network I/O)
+	"bounty_program_lookup",
 )
 
 func toolSet(names ...string) map[string]bool {
