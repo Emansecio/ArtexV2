@@ -1245,6 +1245,29 @@ func compactWorkerTrafficOverview(out map[string]any, relHosts map[string]bool) 
 			}
 		}
 	}
+	if raw, ok := out["company_surface_memory"]; ok && raw != nil {
+		const maxWorkerSurfaceMemoryEntries = 8
+		if sm, ok := raw.(*SurfaceMemoryAdvisory); ok && sm != nil && len(sm.Entries) > 0 {
+			cp := *sm
+			entries := append([]SurfaceMemoryAdvisoryItem(nil), sm.Entries...)
+			if len(relHosts) > 0 {
+				var prio, rest []SurfaceMemoryAdvisoryItem
+				for _, item := range entries {
+					if hostPriority(item.Host) {
+						prio = append(prio, item)
+					} else {
+						rest = append(rest, item)
+					}
+				}
+				entries = append(prio, rest...)
+			}
+			if len(entries) > maxWorkerSurfaceMemoryEntries {
+				entries = entries[:maxWorkerSurfaceMemoryEntries]
+			}
+			cp.Entries = entries
+			out["company_surface_memory"] = &cp
+		}
+	}
 }
 
 func writeIntentAutoScope(as *db.AssetStore, taskID int64, assets []*db.Asset, coverageEnabled bool) {

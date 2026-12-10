@@ -909,6 +909,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetCharterResolver(t.EngagementCharter)
 	pl.SetLessonsNonce(lessonsNonce)
 	pl.SetTrafficOverviewProvider(s.trafficOverviewForTask)
+	pl.SetBountyEligibleHost(func(host string) bool {
+		return s.m.IsBountyEligibleHostForTask(t, host)
+	})
 	if hasSummary {
 		pl.SetCompactor(agent.NewCompactor(summaryProv, summaryModel))
 	} else {
@@ -1078,6 +1081,30 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 				chains = chains[:6]
 			}
 			out.ChainCandidates = chains
+		}
+	}
+	if adv, err := s.AdvisoryCompanySurfaceMemoryForTask(ctx, taskID, 16); err == nil && adv != nil && len(adv.Entries) > 0 {
+		items := make([]agent.SurfaceMemoryAdvisoryItem, 0, len(adv.Entries))
+		for _, it := range adv.Entries {
+			items = append(items, agent.SurfaceMemoryAdvisoryItem{
+				Host:       it.Host,
+				Endpoint:   it.Endpoint,
+				Method:     it.Method,
+				AuthRole:   it.AuthRole,
+				Summary:    it.Summary,
+				LastSeenAt: it.LastSeenAt,
+			})
+		}
+		out.CompanySurfaceMemory = &agent.SurfaceMemoryAdvisory{
+			CompanyID:     adv.CompanyID,
+			ReadOnly:      true,
+			AdvisoryOnly:  true,
+			SuppressTests: false,
+			MarksClean:    false,
+			Policy:        adv.Policy,
+			Notice:        adv.Notice,
+			TTLDays:       adv.TTLDays,
+			Entries:       items,
 		}
 	}
 	return out

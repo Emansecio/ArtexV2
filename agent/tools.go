@@ -309,15 +309,41 @@ type TrafficEgressHealth struct {
 	QuarantineReason string  `json:"quarantine_reason,omitempty"`
 }
 
+// SurfaceMemoryAdvisoryItem is one historical surface observation for a single company.
+type SurfaceMemoryAdvisoryItem struct {
+	Host       string `json:"host"`
+	Endpoint   string `json:"endpoint"`
+	Method     string `json:"method"`
+	AuthRole   string `json:"auth_role"`
+	Summary    string `json:"summary,omitempty"`
+	LastSeenAt string `json:"last_seen_at"`
+}
+
+// SurfaceMemoryAdvisory carries read-only cross-task company surface memory into graph_overview.
+// SuppressTests and MarksClean are always false: advisory memory never marks endpoints clean
+// or suppresses security tests.
+type SurfaceMemoryAdvisory struct {
+	CompanyID     int64                       `json:"company_id"`
+	ReadOnly      bool                        `json:"read_only"`
+	AdvisoryOnly  bool                        `json:"advisory_only"`
+	SuppressTests bool                        `json:"suppress_tests"`
+	MarksClean    bool                        `json:"marks_clean"`
+	Policy        string                      `json:"policy"`
+	Notice        string                      `json:"notice"`
+	TTLDays       int                         `json:"ttl_days"`
+	Entries       []SurfaceMemoryAdvisoryItem `json:"entries"`
+}
+
 // TrafficOverviewData carries optional runtime traffic suite summaries injected by server/.
 // Empty/zero fields are omitted from graph_overview.
 type TrafficOverviewData struct {
-	SurfaceSummary  *TrafficSurfaceSummary   `json:"traffic_surface_summary,omitempty"`
-	Sessions        []TrafficSessionSummary  `json:"traffic_sessions,omitempty"`
-	OOB             *TrafficOOBOverview      `json:"oob_interactions,omitempty"`
-	ActiveRewrites  *TrafficRewritesOverview `json:"active_task_rewrites,omitempty"`
-	ChainCandidates []ExploitChainCandidate  `json:"chain_candidates,omitempty"`
-	EgressHealth    []TrafficEgressHealth    `json:"egress_health,omitempty"`
+	SurfaceSummary       *TrafficSurfaceSummary   `json:"traffic_surface_summary,omitempty"`
+	Sessions             []TrafficSessionSummary  `json:"traffic_sessions,omitempty"`
+	OOB                  *TrafficOOBOverview      `json:"oob_interactions,omitempty"`
+	ActiveRewrites       *TrafficRewritesOverview `json:"active_task_rewrites,omitempty"`
+	ChainCandidates      []ExploitChainCandidate  `json:"chain_candidates,omitempty"`
+	EgressHealth         []TrafficEgressHealth    `json:"egress_health,omitempty"`
+	CompanySurfaceMemory *SurfaceMemoryAdvisory   `json:"company_surface_memory,omitempty"`
 }
 
 // TrafficOverviewProvider supplies live traffic suite summaries for a task without coupling agent/ to traffic/ or server/.
@@ -1013,6 +1039,9 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 	}
 	if len(trafficData.EgressHealth) > 0 {
 		out["egress_health"] = trafficData.EgressHealth
+	}
+	if m := trafficData.CompanySurfaceMemory; m != nil && len(m.Entries) > 0 {
+		out["company_surface_memory"] = m
 	}
 	if cacheKey != "" && len(related) == 0 {
 		now := time.Now()

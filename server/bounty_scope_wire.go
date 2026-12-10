@@ -104,37 +104,55 @@ func (m *Manager) SetBountyScope(idx *bountyscope.Index) {
 	}
 }
 
+func (m *Manager) evaluateBountyScopeWithCharter(charter db.EngagementCharter, hostOrURL string) enrich.ScopeDecision {
+	idx := m.BountyScope()
+	if idx == nil || idx.ProgramCount() == 0 {
+		return enrich.ScopeDecision{}
+	}
+	if !charter.IsEmpty() && hasConflictingOperatorCharter(charter) {
+		return enrich.ScopeDecision{}
+	}
+	match := idx.EvaluateHost(hostOrURL)
+	if !match.Matched {
+		return enrich.ScopeDecision{}
+	}
+	if !charter.IsEmpty() && strings.TrimSpace(charter.Program) != "" && match.Program != nil && !programNameMatches(charter.Program, match.Program) {
+		return enrich.ScopeDecision{}
+	}
+	oos := match.Status == bountyscope.StatusOutOfScope
+	if oos && !charter.IsEmpty() && (operatorInScopeConflicts(charter.InScope, hostOrURL) || (match.MatchedPattern != "" && operatorInScopeConflicts(charter.InScope, match.MatchedPattern))) {
+		oos = false
+	}
+	return enrich.ScopeDecision{
+		OutOfScope:        oos,
+		EligibleForBounty: match.EligibleForBounty,
+		Priority:          match.PriorityScore,
+	}
+}
+
+// IsBountyEligibleHostForTask reports whether hostOrURL matches an in-scope
+// bounty-paying asset for t while respecting operator charter precedence.
+func (m *Manager) IsBountyEligibleHostForTask(t *Task, hostOrURL string) bool {
+	if m == nil {
+		return false
+	}
+	var charter db.EngagementCharter
+	if t != nil {
+		charter = t.EngagementCharter()
+	}
+	dec := m.evaluateBountyScopeWithCharter(charter, hostOrURL)
+	return dec.EligibleForBounty && !dec.OutOfScope
+}
+
 func (m *Manager) bountyScopeEvaluator() enrich.ScopeEvaluator {
 	return func(taskID int64, hostOrURL string) enrich.ScopeDecision {
-		idx := m.BountyScope()
-		if idx == nil || idx.ProgramCount() == 0 {
-			return enrich.ScopeDecision{}
-		}
 		var charter db.EngagementCharter
 		if taskID > 0 {
 			if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
 				charter = t.EngagementCharter()
 			}
 		}
-		if !charter.IsEmpty() && hasConflictingOperatorCharter(charter) {
-			return enrich.ScopeDecision{}
-		}
-		match := idx.EvaluateHost(hostOrURL)
-		if !match.Matched {
-			return enrich.ScopeDecision{}
-		}
-		if !charter.IsEmpty() && strings.TrimSpace(charter.Program) != "" && match.Program != nil && !programNameMatches(charter.Program, match.Program) {
-			return enrich.ScopeDecision{}
-		}
-		oos := match.Status == bountyscope.StatusOutOfScope
-		if oos && !charter.IsEmpty() && (operatorInScopeConflicts(charter.InScope, hostOrURL) || (match.MatchedPattern != "" && operatorInScopeConflicts(charter.InScope, match.MatchedPattern))) {
-			oos = false
-		}
-		return enrich.ScopeDecision{
-			OutOfScope:        oos,
-			EligibleForBounty: match.EligibleForBounty,
-			Priority:          match.PriorityScore,
-		}
+		return m.evaluateBountyScopeWithCharter(charter, hostOrURL)
 	}
 }
 

@@ -463,6 +463,23 @@ func slimPlannerOverview(data map[string]any) map[string]any {
 			}
 		}
 	}
+	if raw, ok := out["company_surface_memory"]; ok && raw != nil {
+		const maxPlannerSurfaceMemoryEntries = 16
+		switch sm := raw.(type) {
+		case *SurfaceMemoryAdvisory:
+			if sm != nil && len(sm.Entries) > maxPlannerSurfaceMemoryEntries {
+				cp := *sm
+				cp.Entries = append([]SurfaceMemoryAdvisoryItem(nil), sm.Entries[:maxPlannerSurfaceMemoryEntries]...)
+				out["company_surface_memory"] = &cp
+			}
+		case SurfaceMemoryAdvisory:
+			if len(sm.Entries) > maxPlannerSurfaceMemoryEntries {
+				cp := sm
+				cp.Entries = append([]SurfaceMemoryAdvisoryItem(nil), sm.Entries[:maxPlannerSurfaceMemoryEntries]...)
+				out["company_surface_memory"] = cp
+			}
+		}
+	}
 	return out
 }
 

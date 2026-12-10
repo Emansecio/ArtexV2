@@ -60,7 +60,7 @@ var (
 		"passive_signals", "tech_kb_hints", "stagnation_warning", "task_credentials",
 		"traffic_surface_summary", "traffic_sessions", "oob_interactions", "active_task_rewrites",
 		"chain_candidates", "active_planted_artifacts",
-		"hypothesis_queue", "coverage_frontier",
+		"hypothesis_queue", "coverage_frontier", "company_surface_memory",
 	}
 	intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents"}
 )
@@ -199,6 +199,10 @@ func isEmptyOverviewValue(v any) bool {
 		return s == nil || (s.TotalEntries == 0 && s.TotalGaps == 0 && len(s.Unexamined) == 0 && len(s.FollowUpSurfaces) == 0)
 	case CoverageFrontier:
 		return s.TotalEntries == 0 && s.TotalGaps == 0 && len(s.Unexamined) == 0 && len(s.FollowUpSurfaces) == 0
+	case *SurfaceMemoryAdvisory:
+		return s == nil || len(s.Entries) == 0
+	case SurfaceMemoryAdvisory:
+		return len(s.Entries) == 0
 	}
 	return false
 }
