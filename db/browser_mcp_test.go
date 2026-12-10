@@ -315,9 +315,17 @@ func TestMigrateBrowserMCPCapsAndVisibility(t *testing.T) {
 
 	// Simulate an existing DB with patchright-mcp lacking --caps and worker opted out.
 	origCmd, origArgs, _ := readBrowserMCP(t, d)
+	origCapsSetting, origHadCaps, err := d.GetSetting(browserMCPCapsSetting)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		putBrowserMCP(t, d, origCmd, origArgs)
-		_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)
+		if origHadCaps {
+			cleanupErr(t, "restore caps setting", d.SetSetting(browserMCPCapsSetting, origCapsSetting))
+		} else {
+			cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)
+		}
 	})
 	putBrowserMCP(t, d, browserMCPCommand, []string{"--headless", "--browser", "chromium"})
 	_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)

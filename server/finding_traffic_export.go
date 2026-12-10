@@ -2,106 +2,16 @@ package server
 
 import (
 	"archive/zip"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/report"
 )
 
 func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
-	zw := zip.NewWriter(out)
-	if err := writeFindingsZipEntries(zw, findings, stage, now); err != nil {
-		zw.Close()
-		return err
-	}
-	return zw.Close()
-}
-
-func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
-	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
-	used := map[string]bool{}
-	for _, f := range findings {
-		base := report.FindingFilename(f)
-		name := base
-		for n := 2; used[name]; n++ {
-			name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n)
-		}
-		used[name] = true
-		w, err := zw.Create(name)
-		if err != nil {
-			return err
-		}
-		if _, err = io.WriteString(w, report.SingleFindingMarkdown(f, now)); err != nil {
-			return err
-		}
-		for _, b := range f.TrafficBindings {
-			prefix := fmt.Sprintf("evidence/%d/%d/", f.ID, b.ID)
-			w, err := zw.Create(prefix + "manifest.json")
-			if err != nil {
-				return err
-			}
-			if err = json.NewEncoder(w).Encode(b); err != nil {
-				return err
-			}
-			repro := RenderDeterministicReproducer(store, b)
-			if repro.Curl != "" {
-				rw, err := zw.Create(prefix + "reproducer.sh")
-				if err != nil {
-					return err
-				}
-				if _, err = io.WriteString(rw, "#!/bin/sh\n"+repro.Curl+"\n"); err != nil {
-					return err
-				}
-			}
-			for _, side := range []string{"request", "response"} {
-				if err := func() error {
-					body, _, err := store.OpenBody(b.Snapshot, side)
-					if err != nil {
-						return err
-					}
-					defer body.Close()
-					w, err := zw.Create(prefix + side + ".http")
-					if err != nil {
-						return err
-					}
-					rawHTTP := repro.RawHTTPRequest
-					if side == "response" {
-						rawHTTP = repro.RawHTTPResponse
-					}
-					if rawHTTP == "" {
-						head := b.Snapshot.ReqHead
-						if side == "response" {
-							head = b.Snapshot.RespHead
-						}
-						redHead, _ := redactFindingReport(strings.TrimRight(head, "\r\n"))
-						rawHTTP = redHead + "\n\n"
-					}
-					if _, err = io.WriteString(w, rawHTTP); err != nil {
-						return err
-					}
-					if _, err = body.Seek(0, io.SeekStart); err != nil {
-						return err
-					}
-					w, err = zw.Create(prefix + side + ".bin")
-					if err != nil {
-						return err
-					}
-					_, err = io.Copy(w, body)
-					return err
-				}(); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+	return writeFindingsEvidenceZipWithStagedScreenshots(out, findings, nil, stage, now)
 }
 
 func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {
