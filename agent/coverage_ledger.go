@@ -38,20 +38,20 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 		}))
 }
 
-func (t *ToolSet) coverageLedgerBlock(wrapup bool, env dataEnvelope) string {
+func (t *ToolSet) coverageLedgerForRound(wrapup bool, env dataEnvelope) (string, *db.CoverageLedger) {
 	if t.coverageDisabled || t.as == nil || t.taskID <= 0 {
-		return ""
-	}
-	if !wrapup {
-		if n, err := t.as.CoverageEntryCount(t.taskID); err != nil || n == 0 {
-			return ""
-		}
+		return "", nil
 	}
 	l, err := t.as.CoverageLedger(t.taskID)
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	return renderCoverageLedger(l, wrapup, env)
+	return renderCoverageLedger(l, wrapup, env), l
+}
+
+func (t *ToolSet) coverageLedgerBlock(wrapup bool, env dataEnvelope) string {
+	block, _ := t.coverageLedgerForRound(wrapup, env)
+	return block
 }
 
 const (
@@ -86,20 +86,25 @@ func renderCoverageLedger(l *db.CoverageLedger, wrapup bool, env dataEnvelope) s
 		}
 		return b.String()
 	}
-	if len(l.Entries) == 0 {
+	if len(l.Entries) == 0 && len(l.Gaps) == 0 {
 		return ""
 	}
-	counts := map[string]int{}
-	for _, e := range l.Entries {
-		counts[e.Outcome]++
-	}
-	var parts []string
-	for _, o := range []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp} {
-		if counts[o] > 0 {
-			parts = append(parts, fmt.Sprintf("%s %d", o, counts[o]))
+	var s string
+	if len(l.Entries) == 0 {
+		s = fmt.Sprintf("\n\n[Coverage ledger] entries 0 (unexamined %d); gaps %d", len(l.Unexamined), len(l.Gaps))
+	} else {
+		counts := map[string]int{}
+		for _, e := range l.Entries {
+			counts[e.Outcome]++
 		}
+		var parts []string
+		for _, o := range []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp} {
+			if counts[o] > 0 {
+				parts = append(parts, fmt.Sprintf("%s %d", o, counts[o]))
+			}
+		}
+		s = fmt.Sprintf("\n\n[Coverage ledger] entries %d (%s); gaps %d", len(l.Entries), strings.Join(parts, ", "), len(l.Gaps))
 	}
-	s := fmt.Sprintf("\n\n[Coverage ledger] entries %d (%s); gaps %d", len(l.Entries), strings.Join(parts, ", "), len(l.Gaps))
 	if len(l.Gaps) == 0 {
 		return s
 	}

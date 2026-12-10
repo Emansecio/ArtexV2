@@ -368,11 +368,19 @@ func TestKBBudgetRefundPlannerKBRefsCapAndTechHintGate(t *testing.T) {
 		t.Fatal("expected ForgetExploration to evict entry")
 	}
 
-	// 3. ToolSet.SetKBEnabled(false) suppresses tech KB hints.
+	// 3. ToolSet.SetKBEnabled(false) marks kbDisabled=true and KB-free hints emit zero mcp__secrag__* refs.
 	ts := NewToolSet(nil, "planner")
 	ts.SetKBEnabled(false)
 	if !ts.kbDisabled || ts.collectTaskTechKBHints() != nil {
-		t.Fatal("expected collectTaskTechKBHints to return nil when KB disabled")
+		t.Fatal("expected collectTaskTechKBHints to return nil without task/assets when KB disabled")
+	}
+	kbFree := buildTechKBHintsWithMode([]string{"Next.js 14.2.0", "jQuery 3.5.1", "Cloudflare"}, true)
+	if len(kbFree) != 3 {
+		t.Fatalf("expected 3 KB-free hints, got %+v", kbFree)
+	}
+	rawKBFree, _ := json.Marshal(kbFree)
+	if strings.Contains(string(rawKBFree), "mcp__secrag__") || strings.Contains(string(rawKBFree), `"kb_tool"`) || strings.Contains(string(rawKBFree), `"query"`) || strings.Contains(string(rawKBFree), `"focus"`) {
+		t.Fatalf("KB-free hints leaked secrag tool fields: %s", rawKBFree)
 	}
 }
 

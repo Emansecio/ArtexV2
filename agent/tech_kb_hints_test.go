@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -254,10 +255,119 @@ func TestTechKBHintsVersionedPackageExtraSignalsAndWorkerScope(t *testing.T) {
 
 	ovOn := tsEnabled.graphOverviewData()
 	ovOff := tsDisabled.graphOverviewData()
-	if _, ok := ovOn["tech_kb_hints"]; !ok {
-		t.Fatal("expected tech_kb_hints when KB enabled")
+	onHints, okOn := ovOn["tech_kb_hints"].([]TechKBHint)
+	if !okOn || len(onHints) == 0 || onHints[0].KBTool == "" || onHints[0].Query == "" {
+		t.Fatalf("expected full tech_kb_hints when KB enabled, got %#v", ovOn["tech_kb_hints"])
 	}
-	if _, ok := ovOff["tech_kb_hints"]; ok {
-		t.Fatal("expected tech_kb_hints suppressed when KB disabled (cacheKey must separate kbDisabled)")
+	offHints, okOff := ovOff["tech_kb_hints"].([]TechKBHint)
+	if !okOff || len(offHints) == 0 {
+		t.Fatalf("expected KB-free tech_kb_hints checklist when KB disabled, got %#v", ovOff["tech_kb_hints"])
+	}
+	for _, h := range offHints {
+		if h.KBTool != "" || h.Query != "" || h.Focus != "" {
+			t.Fatalf("cacheKey failed to separate kbDisabled=true from false; leaked KB fields: %+v", h)
+		}
+		if strings.Contains(h.Rationale, "mcp__secrag__") || strings.TrimSpace(h.Rationale) == "" {
+			t.Fatalf("invalid KB-free rationale: %+v", h)
+		}
+	}
+	rawOff, _ := json.Marshal(offHints)
+	if strings.Contains(string(rawOff), "mcp__secrag__") || strings.Contains(string(rawOff), `"kb_tool"`) || strings.Contains(string(rawOff), `"query"`) || strings.Contains(string(rawOff), `"focus"`) {
+		t.Fatalf("KB-free JSON leaked tool fields: %s", rawOff)
+	}
+}
+
+func TestTechKBHintsExpandedRulesPassiveTechHintsAndKBFreeMode(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    string
+		wantPkg string
+		wantVer string
+	}{
+		{"Apache Solr 8.11.1", "Apache Solr", "solr", "8.11.1"},
+		{"Oracle WebLogic 12.2.1.4", "Oracle WebLogic", "weblogic", "12.2.1.4"},
+		{"Adobe ColdFusion 2021", "Adobe ColdFusion", "", ""},
+		{"ColdFusion 2023.0.1", "Adobe ColdFusion", "coldfusion", "2023.0.1"},
+		{"Jenkins 2.441", "Jenkins/Plugins", "jenkins", "2.441"},
+		{"Stapler jenkins-plugin", "Jenkins/Plugins", "", ""},
+		{"Cloudflare", "WAF", "", ""},
+		{"AkamaiGHost", "WAF", "", ""},
+		{"wafflehouse", "", "", ""}, // boundary check: "waf" must not match inside "wafflehouse"
+		{"Akamai", "WAF", "", ""},
+		{"Imperva Incapsula", "WAF", "", ""},
+		{"AWS WAF", "WAF", "", ""},
+		{"ModSecurity", "WAF", "", ""},
+	}
+	for _, tc := range cases {
+		got := buildTechKBHints([]string{tc.raw})
+		if tc.want == "" {
+			if len(got) != 0 {
+				t.Fatalf("buildTechKBHints(%q) = %+v, want none", tc.raw, got)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].Technology != tc.want {
+			t.Fatalf("buildTechKBHints(%q) = %+v, want technology=%q", tc.raw, got, tc.want)
+		}
+		if got[0].Package != tc.wantPkg || got[0].Version != tc.wantVer {
+			t.Fatalf("buildTechKBHints(%q) pkg=%q ver=%q, want pkg=%q ver=%q", tc.raw, got[0].Package, got[0].Version, tc.wantPkg, tc.wantVer)
+		}
+	}
+
+	// Passive-intel TechHints persisted in asset Extra / passive_signals metadata are picked up.
+	assets := []*db.Asset{
+		{
+			Type:  "service",
+			URL:   "https://edge.invalid/",
+			Extra: map[string]any{"tech_hints": []string{"Apache Solr 9.1.0"}, "waf_vendor": "Cloudflare"},
+		},
+	}
+	kbFreeHints := buildTechKBHintsForAssetsWithMode(assets, true)
+	if len(kbFreeHints) != 2 {
+		t.Fatalf("expected Solr + WAF KB-free hints, got %+v", kbFreeHints)
+	}
+	kbFreeHints = mergeTechKBHintsFromPassiveSignalsWithMode(kbFreeHints, []db.PassiveSignal{
+		{Category: "waf", Title: "Blocked by ModSecurity", Metadata: map[string]any{"tech_hint": "Oracle WebLogic 14.1.1"}},
+	}, true)
+	foundWebLogic := false
+	for _, h := range kbFreeHints {
+		if h.Technology == "Oracle WebLogic" {
+			foundWebLogic = true
+		}
+		if h.KBTool != "" || h.Query != "" || h.Focus != "" || strings.Contains(h.Rationale, "mcp__secrag__") {
+			t.Fatalf("KB-free hint leaked secrag data: %+v", h)
+		}
+	}
+	if !foundWebLogic {
+		t.Fatalf("expected Oracle WebLogic from passive signal metadata, got %+v", kbFreeHints)
+	}
+
+	// stripKBFromTechHints cleanly strips KB fields & mcp__secrag__* sentences from full hints without mangling semver dots.
+	full := buildTechKBHints([]string{"Next.js 14.2.0", "jQuery 3.5.1"})
+	stripped := stripKBFromTechHints(full)
+	rawStripped, _ := json.Marshal(stripped)
+	if strings.Contains(string(rawStripped), "mcp__secrag__") || strings.Contains(string(rawStripped), `"kb_tool"`) || strings.Contains(string(rawStripped), `"query"`) || strings.Contains(string(rawStripped), `"focus"`) {
+		t.Fatalf("stripKBFromTechHints leaked KB fields: %s", rawStripped)
+	}
+	if len(stripped) != 2 {
+		t.Fatalf("stripKBFromTechHints len=%d, want 2: %+v", len(stripped), stripped)
+	}
+	wantNext := "Check Next.js middleware auth bypass, /_next/image SSRF, and __NEXT_DATA__/RSC leakage playbooks. Version 14.2.0 detected: check known CVEs and version-specific attack surface for Next.js."
+	if stripped[0].Rationale != wantNext {
+		t.Fatalf("Next.js stripped rationale mismatch:\n got: %q\nwant: %q", stripped[0].Rationale, wantNext)
+	}
+	wantJQ := "Version 3.5.1 detected: check known CVEs and version-specific attack surface for jQuery 3.5.1."
+	if stripped[1].Rationale != wantJQ {
+		t.Fatalf("jQuery stripped rationale mismatch:\n got: %q\nwant: %q", stripped[1].Rationale, wantJQ)
+	}
+	for _, h := range stripped {
+		for _, bad := range []string{"ecosystem=", `")`, "14.2.2", "3.5.5"} {
+			if strings.Contains(h.Rationale, bad) {
+				t.Fatalf("mangled fragment %q in stripped rationale: %q", bad, h.Rationale)
+			}
+		}
+		if strings.Count(h.Rationale, `"`)%2 != 0 {
+			t.Fatalf("unmatched quote in stripped rationale: %q", h.Rationale)
+		}
 	}
 }

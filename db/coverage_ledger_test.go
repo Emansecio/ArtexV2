@@ -404,3 +404,106 @@ SELECT $1, '/fill-' || g, 'xss', 'needs_follow_up' FROM generate_series(1, $2::i
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestDeriveMandatoryRiskClassesFromSurface(t *testing.T) {
+	if got := DeriveMandatoryRiskClassesFromSurface(nil, nil, false); got != nil {
+		t.Fatalf("empty surface: got %v, want nil", got)
+	}
+	assets := []SurfaceRiskInput{
+		{Type: "endpoint", URL: "https://app.example.test/api/users/42", Method: "GET", HasAuth: true},
+		{Type: "endpoint", URL: "https://app.example.test/upload", Method: "POST", ParamNames: []string{"file"}, ParamTypes: []string{"multipart"}},
+		{Type: "endpoint", URL: "https://app.example.test/login?next=/home", Method: "GET"},
+		{Type: "service", URL: "https://app.example.test/graphql", Technologies: []string{"GraphQL"}},
+	}
+	signals := []PassiveSignal{
+		{RuleID: "cors_credentialed_origin_reflection", Category: "cors", Severity: "high", Title: "Credentialed CORS reflection"},
+	}
+	got := DeriveMandatoryRiskClassesFromSurface(assets, signals, false)
+	want := []string{"bfla", "cors", "graphql_authz", "idor", "lfi", "open_redirect", "rce"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("derived=%v, want %v", got, want)
+	}
+}
+
+func TestCoverageLedgerUnionsDerivedMandatoryRiskClassesPG(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	task, err := d.CreateTaskWithOptions("derived mandatory coverage", "generic security audit", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupErr(t, "task", d.DeleteTask(task.ID))
+		_, _ = d.Exec(`DELETE FROM assets WHERE domain='derived-cov.invalid' OR root_domain='derived-cov.invalid'`)
+	})
+
+	as := d.Assets()
+	store := d.Exploration(task.ExplorationID)
+	// Explicit goal vulnclass: sqli.
+	if _, err := store.AddGoal(map[string]any{"text": "audit app", "vulnclass": "sqli"}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	// Discovered target surface: GraphQL service, auth ID endpoint, upload endpoint, redirect param, and CORS passive signal.
+	if _, err := as.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:          "https://derived-cov.invalid/graphql",
+		Technologies: []string{"GraphQL"},
+		TaskID:       task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://derived-cov.invalid/api/v1/orders/1234",
+		Method: "GET",
+		TaskID: task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://derived-cov.invalid/files/upload",
+		Method: "POST",
+		Params: []map[string]any{{"location": "form", "name": "attachment", "type": "file"}},
+		TaskID: task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertEndpoint(UpsertEndpointReq{
+		URL:    "https://derived-cov.invalid/auth/callback?redirect_uri=https://derived-cov.invalid/",
+		Method: "GET",
+		TaskID: task.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.UpsertPassiveSignalsBatch([]PassiveSignal{{
+		TaskID: task.ID, RuleID: "cors_credentialed_origin_reflection", Category: "cors",
+		Severity: "high", Host: "derived-cov.invalid", Method: "GET", URLTemplate: "/api/profile",
+		Title: "Credentialed CORS reflects untrusted origin",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	derived, err := as.DeriveMandatoryRiskClasses(task.ID)
+	if err != nil {
+		t.Fatalf("DeriveMandatoryRiskClasses: %v", err)
+	}
+	wantDerived := []string{"bfla", "cors", "graphql_authz", "idor", "lfi", "open_redirect", "rce"}
+	if !reflect.DeepEqual(derived, wantDerived) {
+		t.Fatalf("derived=%v, want %v", derived, wantDerived)
+	}
+
+	// CoverageLedger must union goal.vulnclass ("sqli") with derived classes.
+	l, err := as.CoverageLedger(task.ID)
+	if err != nil {
+		t.Fatalf("CoverageLedger: %v", err)
+	}
+	wantUnexamined := []string{"bfla", "cors", "graphql_authz", "idor", "lfi", "open_redirect", "rce", "sqli"}
+	if !reflect.DeepEqual(l.Unexamined, wantUnexamined) {
+		t.Fatalf("unexamined=%v, want %v", l.Unexamined, wantUnexamined)
+	}
+	if len(l.Gaps) != len(wantUnexamined) {
+		t.Fatalf("gaps=%v, want %d unrecorded gaps", l.Gaps, len(wantUnexamined))
+	}
+}

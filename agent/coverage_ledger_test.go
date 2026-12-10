@@ -38,6 +38,7 @@ func TestRecordCoverageDisabledPassthrough(t *testing.T) {
 }
 
 func TestRenderCoverageLedger(t *testing.T) {
+	emptyLedger := db.BuildCoverageLedger(nil, nil, db.CoverageCompleteness{})
 	gapsOnly := db.BuildCoverageLedger(nil, []string{"sqli"}, db.CoverageCompleteness{})
 	mixed := db.BuildCoverageLedger([]db.CoverageEntry{
 		{Surface: "/a", RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp},
@@ -52,7 +53,9 @@ func TestRenderCoverageLedger(t *testing.T) {
 		want    []string
 		notWant []string
 	}{
-		{"no entries: no planner line", gapsOnly, false, nil, []string{"Coverage ledger"}},
+		{"no entries and no gaps: no planner line", emptyLedger, false, nil, []string{"Coverage ledger"}},
+		{"no entries with unexamined gaps: renders planner line", gapsOnly, false,
+			[]string{"[Coverage ledger] entries 0 (unexamined 1); gaps 1", "- unrecorded_risk_class sqli"}, nil},
 		{"no ledger", nil, true, nil, []string{"Coverage ledger"}},
 		{"counters and top gaps", mixed, false,
 			[]string{"entries 4", "no_issue_found 2", "gaps 4", "unrecorded_risk_class sqli", "…"}, []string{"rce"}},
@@ -196,5 +199,33 @@ func TestRecordCoverageToolWritesEntry(t *testing.T) {
 	}
 	if s := ts.coverageLedgerBlock(false, newDataEnvelope()); !strings.Contains(s, "missing_evidence /q sqli") {
 		t.Fatalf("planner line=%q", s)
+	}
+}
+
+// PG: unexamined mandatory classes surface in coverageLedgerBlock even before any
+// record_coverage entry exists, unless coverage is disabled.
+func TestCoverageLedgerBlockShowsUnexaminedWithZeroEntries(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("coverage_unexamined_zero_entries", "g", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	store := d.Exploration(task.ExplorationID)
+	if _, err := store.AddGoal(map[string]any{"text": "check sqli", "vulnclass": "sqli"}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+
+	got := ts.coverageLedgerBlock(false, newDataEnvelope())
+	if !strings.Contains(got, "entries 0 (unexamined 1); gaps 1") || !strings.Contains(got, "- unrecorded_risk_class sqli") {
+		t.Fatalf("expected unexamined gap with 0 entries, got %q", got)
+	}
+	ts.SetCoverageEnabled(false)
+	if off := ts.coverageLedgerBlock(false, newDataEnvelope()); off != "" {
+		t.Fatalf("expected empty block with coverage disabled, got %q", off)
 	}
 }
