@@ -8,8 +8,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -272,13 +274,47 @@ func (s *Server) assessFixedSnapshots(snaps []db.TrafficEvidenceSnapshot, quotes
 	return true, ""
 }
 
-func quoteInBodies(nq string, bodies []boundBody) bool {
-	for _, bb := range bodies {
-		if !bb.nonText && strings.Contains(bb.text, nq) {
-			return true
+var evidenceHeaderNameRE = regexp.MustCompile(`(?i)\b([A-Za-z][A-Za-z0-9-]*)\s*:`)
+
+func normalizeHeaderNamesLower(s string) string {
+	return evidenceHeaderNameRE.ReplaceAllStringFunc(s, func(m string) string {
+		name, _, ok := strings.Cut(m, ":")
+		if !ok {
+			return m
 		}
-		if bb.headText != "" && strings.Contains(nq, ":") && strings.Contains(bb.headText, nq) {
-			return true
+		return strings.ToLower(strings.TrimSpace(name)) + ":"
+	})
+}
+
+func quoteInBodies(nq string, bodies []boundBody) bool {
+	unescQuote := normalizeEvidenceText(html.UnescapeString(nq))
+	hasColon := strings.Contains(nq, ":")
+	var lowerHdrQuote string
+	if hasColon {
+		lowerHdrQuote = normalizeHeaderNamesLower(nq)
+	}
+	for _, bb := range bodies {
+		if !bb.nonText {
+			if strings.Contains(bb.text, nq) {
+				return true
+			}
+			if unescQuote != "" && unescQuote != nq && strings.Contains(bb.text, unescQuote) {
+				return true
+			}
+			if strings.Contains(bb.text, "&") {
+				unescBody := normalizeEvidenceText(html.UnescapeString(bb.text))
+				if strings.Contains(unescBody, nq) || (unescQuote != "" && strings.Contains(unescBody, unescQuote)) {
+					return true
+				}
+			}
+		}
+		if bb.headText != "" && hasColon {
+			if strings.Contains(bb.headText, nq) {
+				return true
+			}
+			if lowerHdrQuote != "" && strings.Contains(normalizeHeaderNamesLower(bb.headText), lowerHdrQuote) {
+				return true
+			}
 		}
 	}
 	return false

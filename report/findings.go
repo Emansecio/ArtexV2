@@ -253,9 +253,84 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(b.Note, "\n", "\n   "))
 		}
 		if attachments {
-			fmt.Fprintf(&out, "   [Request message](evidence/%d/%d/request.http) · [Response message](evidence/%d/%d/response.http)\n", f.ID, b.ID, f.ID, b.ID)
+			fmt.Fprintf(&out, "   [Request message](evidence/%d/%d/request.http) · [Response message](evidence/%d/%d/response.http) · [cURL reproducer](evidence/%d/%d/reproducer.sh)\n", f.ID, b.ID, f.ID, b.ID, f.ID, b.ID)
+		}
+		if curlCmd := renderSanitizedCurlFromSnapshot(b.Snapshot); curlCmd != "" {
+			out.WriteString("\n   ```sh\n   ")
+			out.WriteString(strings.ReplaceAll(curlCmd, "\n", "\n   "))
+			out.WriteString("\n   ```\n")
 		}
 	}
 	out.WriteString("\n")
 	return out.String()
+}
+
+var reportJWTRedactRE = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+
+func posixQuoteReport(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func redactReportHeaderValue(name, val string) string {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch low {
+	case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-session-token":
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
+			return "Bearer <redacted>"
+		}
+		return "<redacted>"
+	case "cookie", "set-cookie":
+		parts := strings.Split(val, ";")
+		for idx, part := range parts {
+			k, _, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok {
+				continue
+			}
+			lead := ""
+			if strings.HasPrefix(part, " ") {
+				lead = " "
+			}
+			parts[idx] = lead + strings.TrimSpace(k) + "=<redacted>"
+			if low == "set-cookie" && idx == 0 {
+				break
+			}
+		}
+		return strings.Join(parts, ";")
+	default:
+		return reportJWTRedactRE.ReplaceAllString(val, "<redacted-jwt>")
+	}
+}
+
+func renderSanitizedCurlFromSnapshot(snap db.TrafficEvidenceSnapshot) string {
+	rawURL := strings.TrimSpace(snap.URL)
+	if rawURL == "" {
+		return ""
+	}
+	rawURL = reportJWTRedactRE.ReplaceAllString(rawURL, "<redacted-jwt>")
+	method := strings.ToUpper(strings.TrimSpace(snap.Method))
+	if method == "" {
+		method = "GET"
+	}
+	parts := []string{"curl", "-i", "-sS", "-k"}
+	if method != "GET" {
+		parts = append(parts, "-X", posixQuoteReport(method))
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(snap.ReqHead, "\r\n", "\n"), "\n") {
+		name, val, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok || strings.HasPrefix(line, "HTTP/") || strings.HasPrefix(line, method+" ") {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		low := strings.ToLower(name)
+		switch low {
+		case "", "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection":
+			continue
+		}
+		parts = append(parts, "-H", posixQuoteReport(name+": "+redactReportHeaderValue(name, strings.TrimSpace(val))))
+	}
+	if snap.ReqLen > 0 {
+		parts = append(parts, "--data-binary", "'@request.bin'")
+	}
+	parts = append(parts, posixQuoteReport(rawURL))
+	return strings.Join(parts, " ")
 }

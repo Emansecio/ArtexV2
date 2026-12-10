@@ -17,12 +17,23 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
+type xssOracleCookie struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	URL   string `json:"url,omitempty"`
+}
+
 type xssOracleInput struct {
-	URL           string                 `json:"url"`
-	Headers       []traffic.ReplayHeader `json:"headers,omitempty"`
-	Proxy         string                 `json:"proxy,omitempty"`
-	TimeoutMS     int                    `json:"timeout_ms,omitempty"`
-	AllowLoopback bool                   `json:"allow_loopback,omitempty"`
+	URL             string                 `json:"url"`
+	Headers         []traffic.ReplayHeader `json:"headers,omitempty"`
+	Cookies         []xssOracleCookie      `json:"cookies,omitempty"`
+	LocalStorage    map[string]string      `json:"local_storage,omitempty"`
+	SessionStorage  map[string]string      `json:"session_storage,omitempty"`
+	WaitNetworkIdle bool                   `json:"wait_network_idle"`
+	PayloadTokens   []string               `json:"payload_tokens,omitempty"`
+	Proxy           string                 `json:"proxy,omitempty"`
+	TimeoutMS       int                    `json:"timeout_ms,omitempty"`
+	AllowLoopback   bool                   `json:"allow_loopback,omitempty"`
 }
 
 type xssOracleOutput struct {
@@ -108,12 +119,20 @@ func (s *Server) runXSSOracle(ctx context.Context, f *db.DBFinding, bindings []d
 		nodeBin = s.oracleNodeBinOverride
 	}
 
+	sessionCookies, localStore, sessionStore, enrichedHeaders := s.collectXSSSessionState(f, req)
+	payloadTokens := extractXSSPayloadTokens(req.URL)
+
 	runOnce := func(targetURL string) (xssOracleOutput, string, error) {
 		inPayload := xssOracleInput{
-			URL:           targetURL,
-			Headers:       req.Headers,
-			TimeoutMS:     12000,
-			AllowLoopback: s != nil && s.oracleAllowLoopback,
+			URL:             targetURL,
+			Headers:         enrichedHeaders,
+			Cookies:         sessionCookies,
+			LocalStorage:    localStore,
+			SessionStorage:  sessionStore,
+			WaitNetworkIdle: true,
+			PayloadTokens:   payloadTokens,
+			TimeoutMS:       12000,
+			AllowLoopback:   s != nil && s.oracleAllowLoopback,
 		}
 		if s != nil && s.m != nil && s.m.TrafficEnabled() && s.m.Traffic() != nil && !s.oracleAllowLoopback {
 			taskID := ""
@@ -150,8 +169,16 @@ func (s *Server) runXSSOracle(ctx context.Context, f *db.DBFinding, bindings []d
 		if releaseEgress != nil {
 			defer releaseEgress()
 		}
-		if err := cmd.Run(); err != nil && stdout.Len() == 0 {
-			return xssOracleOutput{}, stderr.String(), err
+		var runErr error
+		if !s.withXSSDomSlot(ctx, func() {
+			if err := cmd.Run(); err != nil && stdout.Len() == 0 {
+				runErr = err
+			}
+		}) {
+			return xssOracleOutput{}, stderr.String(), ctx.Err()
+		}
+		if runErr != nil {
+			return xssOracleOutput{}, stderr.String(), runErr
 		}
 		var out xssOracleOutput
 		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
@@ -309,4 +336,112 @@ func hasNonDialogOrExternalXSSPayload(lowURL string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Server) collectXSSSessionState(f *db.DBFinding, req traffic.ReplayRequest) ([]xssOracleCookie, map[string]string, map[string]string, []traffic.ReplayHeader) {
+	headers := append([]traffic.ReplayHeader(nil), req.Headers...)
+	cookieMap := map[string]string{}
+	for _, h := range headers {
+		if !strings.EqualFold(strings.TrimSpace(h.Name), "Cookie") {
+			continue
+		}
+		for _, pair := range strings.Split(h.Value, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+			if ok && strings.TrimSpace(k) != "" {
+				cookieMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+	}
+	var localStore, sessionStore map[string]string
+	if s != nil && s.m != nil && s.m.pg != nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
+		var prof db.TaskAuthProfile
+		var matched bool
+		if s.m.Sessions() != nil {
+			prof, matched = s.m.Sessions().MatchProfileForRequest(*f.TaskID, req, true)
+		}
+		if !matched {
+			if profiles, err := s.m.pg.ListTaskAuthProfiles(*f.TaskID); err == nil {
+				targetHost := ""
+				if u, uerr := url.Parse(req.URL); uerr == nil {
+					targetHost = strings.ToLower(u.Hostname())
+				}
+				for _, p := range profiles {
+					if strings.EqualFold(p.Role, "unauth") || strings.EqualFold(p.Status, "failed") {
+						continue
+					}
+					if p.Domain != "" && targetHost != "" && !strings.EqualFold(p.Domain, targetHost) && !strings.HasSuffix(targetHost, "."+strings.ToLower(p.Domain)) {
+						continue
+					}
+					prof, matched = p, true
+					if strings.EqualFold(p.Status, "valid") {
+						break
+					}
+				}
+			}
+		}
+		if matched {
+			for k, v := range prof.Cookies {
+				if strings.TrimSpace(k) != "" && cookieMap[k] == "" {
+					cookieMap[k] = v
+				}
+			}
+			for k, v := range prof.Headers {
+				if strings.TrimSpace(k) != "" && headerValue(headers, k) == "" {
+					headers = append(headers, traffic.ReplayHeader{Name: k, Value: v})
+				}
+			}
+			if len(prof.RefreshRecipe) > 0 {
+				var recipe struct {
+					LocalStorage   map[string]string `json:"local_storage"`
+					SessionStorage map[string]string `json:"session_storage"`
+				}
+				if json.Unmarshal(prof.RefreshRecipe, &recipe) == nil {
+					if len(recipe.LocalStorage) > 0 {
+						localStore = recipe.LocalStorage
+					}
+					if len(recipe.SessionStorage) > 0 {
+						sessionStore = recipe.SessionStorage
+					}
+				}
+			}
+		}
+	}
+	var originURL string
+	if u, err := url.Parse(req.URL); err == nil && u.Host != "" {
+		originURL = u.Scheme + "://" + u.Host
+	}
+	var cookies []xssOracleCookie
+	for _, k := range oracleSortedKeys(cookieMap) {
+		cookies = append(cookies, xssOracleCookie{Name: k, Value: cookieMap[k], URL: originURL})
+	}
+	return cookies, localStore, sessionStore, headers
+}
+
+func extractXSSPayloadTokens(rawURL string) []string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	var tokens []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if len(v) < 4 || seen[v] {
+			return
+		}
+		lv := strings.ToLower(v)
+		if strings.ContainsAny(lv, "<>\"'`()") || strings.Contains(lv, "javascript:") || strings.Contains(lv, "alert") || strings.Contains(lv, "onerror") || strings.Contains(lv, "onload") {
+			seen[v] = true
+			tokens = append(tokens, v)
+		}
+	}
+	for _, k := range oracleSortedKeys(u.Query()) {
+		for _, v := range u.Query()[k] {
+			add(v)
+		}
+	}
+	if u.Fragment != "" {
+		add(u.Fragment)
+	}
+	return tokens
 }

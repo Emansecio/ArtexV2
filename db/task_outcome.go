@@ -40,18 +40,41 @@ type TaskOutcomeTokens struct {
 	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
+// TaskOutcomeOracleStat summarizes verdicts per (oracle, vuln_class).
+type TaskOutcomeOracleStat struct {
+	Oracle       string `json:"oracle"`
+	VulnClass    string `json:"vuln_class"`
+	Proven       int    `json:"proven"`
+	Disproved    int    `json:"disproved"`
+	Inconclusive int    `json:"inconclusive"`
+	Blocked      int    `json:"blocked"`
+	Total        int    `json:"total"`
+}
+
+// TaskOutcomeVerification aggregates verification pipeline efficacy and cost.
+type TaskOutcomeVerification struct {
+	OracleVerdicts         []TaskOutcomeOracleStat `json:"oracle_verdicts"`
+	S1Downgrades           int                     `json:"s1_downgrades"`
+	ConsensusRounds        int                     `json:"consensus_rounds"`
+	AutoVerifyRuns         int                     `json:"auto_verify_runs"`
+	AutoVerifyDurationMS   int64                   `json:"auto_verify_duration_ms"`
+	AutoVerifyInputTokens  int                     `json:"auto_verify_input_tokens"`
+	AutoVerifyOutputTokens int                     `json:"auto_verify_output_tokens"`
+}
+
 // TaskOutcome is one task's production and cost baseline.
 type TaskOutcome struct {
-	TaskID      int64               `json:"task_id"`
-	Status      string              `json:"status"`
-	CategoryID  int64               `json:"category_id"`
-	CompanyID   int64               `json:"company_id"`
-	Findings    TaskOutcomeFindings `json:"findings"`
-	Retests     TaskOutcomeRetests  `json:"retests"`
-	Tokens      TaskOutcomeTokens   `json:"tokens"`
-	ToolCalls   int                 `json:"tool_calls"`
-	SkillMisses int                 `json:"skill_misses"`
-	WallSeconds int64               `json:"wall_seconds"`
+	TaskID       int64                   `json:"task_id"`
+	Status       string                  `json:"status"`
+	CategoryID   int64                   `json:"category_id"`
+	CompanyID    int64                   `json:"company_id"`
+	Findings     TaskOutcomeFindings     `json:"findings"`
+	Retests      TaskOutcomeRetests      `json:"retests"`
+	Tokens       TaskOutcomeTokens       `json:"tokens"`
+	ToolCalls    int                     `json:"tool_calls"`
+	SkillMisses  int                     `json:"skill_misses"`
+	WallSeconds  int64                   `json:"wall_seconds"`
+	Verification TaskOutcomeVerification `json:"verification"`
 }
 
 // TaskOutcome returns the outcome card for one live task. sql.ErrNoRows means
@@ -130,5 +153,44 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		&o.Tokens.CacheReadTokens, &o.Tokens.CacheWriteTokens,
 		&o.ToolCalls, &o.SkillMisses, &o.WallSeconds,
 	)
-	return o, err
+	if err != nil {
+		return o, err
+	}
+	o.Verification.OracleVerdicts = []TaskOutcomeOracleStat{}
+	_ = d.QueryRowContext(ctx, `
+		SELECT COALESCE(COUNT(*) FILTER (WHERE stage='s1_downgrade'), 0),
+		       COALESCE(COUNT(*) FILTER (WHERE stage='consensus'), 0),
+		       COALESCE(COUNT(*) FILTER (WHERE stage='auto_verify'), 0),
+		       COALESCE(SUM(duration_ms) FILTER (WHERE stage='auto_verify'), 0),
+		       COALESCE(SUM(input_tokens) FILTER (WHERE stage='auto_verify'), 0),
+		       COALESCE(SUM(output_tokens) FILTER (WHERE stage='auto_verify'), 0)
+		  FROM verification_pipeline_events
+		 WHERE task_id=$1`, taskID).Scan(
+		&o.Verification.S1Downgrades,
+		&o.Verification.ConsensusRounds,
+		&o.Verification.AutoVerifyRuns,
+		&o.Verification.AutoVerifyDurationMS,
+		&o.Verification.AutoVerifyInputTokens,
+		&o.Verification.AutoVerifyOutputTokens,
+	)
+	if rows, qErr := d.QueryContext(ctx, `
+		SELECT oracle_name, vuln_class,
+		       COUNT(*) FILTER (WHERE verdict='proven')       AS proven,
+		       COUNT(*) FILTER (WHERE verdict='disproved')    AS disproved,
+		       COUNT(*) FILTER (WHERE verdict='inconclusive') AS inconclusive,
+		       COUNT(*) FILTER (WHERE verdict='blocked')      AS blocked,
+		       COUNT(*)                                       AS total
+		  FROM verification_pipeline_events
+		 WHERE task_id=$1 AND stage='oracle'
+		 GROUP BY oracle_name, vuln_class
+		 ORDER BY total DESC, oracle_name, vuln_class`, taskID); qErr == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var st TaskOutcomeOracleStat
+			if rows.Scan(&st.Oracle, &st.VulnClass, &st.Proven, &st.Disproved, &st.Inconclusive, &st.Blocked, &st.Total) == nil {
+				o.Verification.OracleVerdicts = append(o.Verification.OracleVerdicts, st)
+			}
+		}
+	}
+	return o, nil
 }

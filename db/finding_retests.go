@@ -53,6 +53,36 @@ type RetestFinishOutcome struct {
 	Verdict            string
 	PromotedToVerified bool
 	NeedsConsensus     bool
+	ConsensusReason    string
+}
+
+// RetestFinishOptions controls selective second-opinion consensus rules.
+type RetestFinishOptions struct {
+	// RequireCriticalReproducedConsensus enables a 2nd-round consensus run on
+	// Round-1 "reproduced" for critical findings when oracle != proven,
+	// !requireDiffCtrl, and >=2 distinct model families exist in the pool.
+	RequireCriticalReproducedConsensus bool
+}
+
+func isRetestBlockedText(parts ...string) bool {
+	for _, raw := range parts {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "target_gate") ||
+			strings.Contains(low, "target approval") ||
+			strings.Contains(low, "target_approval_pending") ||
+			strings.Contains(low, "target_rule_blocked") ||
+			strings.Contains(low, "target_gate_unavailable") ||
+			strings.Contains(low, "out of scope") ||
+			strings.Contains(low, "out_of_scope") ||
+			strings.Contains(low, "blocked by scope") ||
+			strings.Contains(low, "[artex platform control, not target defense]") {
+			return true
+		}
+	}
+	return false
 }
 
 const retestCols = `id, finding_id, conversation_id, status, verdict, COALESCE(mode,'manual'), COALESCE(oracle_result,'{}'::jsonb), notes, summary, evidence, error, created_at, started_at, finished_at`
@@ -396,6 +426,12 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 
 // FinishFindingRetestDetailed seals the retest/verification run and applies finding transitions.
 func (d *DB) FinishFindingRetestDetailed(id int64, status, reason string) (RetestFinishOutcome, error) {
+	return d.FinishFindingRetestWithOptions(id, status, reason, RetestFinishOptions{})
+}
+
+// FinishFindingRetestWithOptions seals the retest/verification run and applies
+// finding transitions using the generalized consensus counter.
+func (d *DB) FinishFindingRetestWithOptions(id int64, status, reason string, opts RetestFinishOptions) (RetestFinishOutcome, error) {
 	var out RetestFinishOutcome
 	if status != "completed" && status != "failed" && status != "stopped" {
 		return out, errors.New("invalid terminal retest status")
@@ -433,18 +469,39 @@ func (d *DB) FinishFindingRetestDetailed(id int64, status, reason string) (Retes
 		out = RetestFinishOutcome{FindingID: findingID, Mode: mode, FinalStatus: finalStatus, Verdict: verdict}
 		const nonTerminalWhere = ` AND verification_status IN ('candidate','unverified','not_assessed','blocked','needs_review')`
 		sum := truncateRunes(rtSummary, retestNoteSummaryRunes)
-		var priorFPCount int
+		priorVerdicts := map[string]int{}
 		if mode == "auto_verify" {
-			_ = tx.QueryRow(`SELECT count(*) FROM finding_retests WHERE finding_id=$1 AND status='completed' AND mode='auto_verify' AND verdict='false_positive' AND id<>$2`, findingID, id).Scan(&priorFPCount)
+			if rows, qErr := tx.Query(`SELECT verdict, count(*) FROM finding_retests WHERE finding_id=$1 AND status='completed' AND mode='auto_verify' AND id<>$2 GROUP BY verdict`, findingID, id); qErr == nil {
+				for rows.Next() {
+					var v string
+					var cnt int
+					if rows.Scan(&v, &cnt) == nil && v != "" {
+						priorVerdicts[v] = cnt
+					}
+				}
+				_ = rows.Close()
+			}
 		}
+		priorFPCount := priorVerdicts["false_positive"]
+		priorReproCount := priorVerdicts["reproduced"]
 		if finalStatus == "completed" {
 			switch verdict {
 			case "reproduced":
+				isCrit := strings.EqualFold(severity, SeverityCritical)
+				if mode == "auto_verify" && isCrit && curVf == VerificationCandidate && opts.RequireCriticalReproducedConsensus && priorReproCount == 0 && priorFPCount == 0 {
+					out.NeedsConsensus = true
+					out.ConsensusReason = "critical_reproduced"
+					return nil
+				}
 				set := `verification_status='verified', verification_note=$2`
 				if mode == "auto_verify" {
 					set = `verification_status='verified', poe_level=GREATEST(poe_level, 3), verification_note=$2`
 				}
-				n, err := execAffected(tx, `UPDATE findings SET `+set+` WHERE id=$1`+nonTerminalWhere, findingID, fmt.Sprintf("retest #%d: %s - %s", id, verdict, sum))
+				noteText := fmt.Sprintf("retest #%d: %s - %s", id, verdict, sum)
+				if mode == "auto_verify" && priorReproCount >= 1 {
+					noteText = fmt.Sprintf("verify consensus (2/2 reproduced): %s", sum)
+				}
+				n, err := execAffected(tx, `UPDATE findings SET `+set+` WHERE id=$1`+nonTerminalWhere, findingID, noteText)
 				if err != nil {
 					return err
 				}
@@ -471,9 +528,17 @@ func (d *DB) FinishFindingRetestDetailed(id int64, status, reason string) (Retes
 					bumpGraph = true
 				}
 			case "false_positive", "duplicate":
+				if verdict == "false_positive" && mode == "auto_verify" && priorReproCount >= 1 {
+					noteText := fmt.Sprintf("verify consensus diverged (round 1 reproduced vs round 2 false_positive): %s", sum)
+					if err := execIgnore(tx, `UPDATE findings SET verification_status='needs_review', verification_note=$2 WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, noteText); err != nil {
+						return err
+					}
+					return nil
+				}
 				isHighCrit := strings.EqualFold(severity, SeverityHigh) || strings.EqualFold(severity, SeverityCritical)
 				if verdict == "false_positive" && mode == "auto_verify" && isHighCrit && curVf == VerificationCandidate && priorFPCount == 0 {
 					out.NeedsConsensus = true
+					out.ConsensusReason = "high_crit_false_positive"
 					return nil
 				}
 				extra, targetStatus := "", FindingFalsePositive
@@ -501,25 +566,35 @@ func (d *DB) FinishFindingRetestDetailed(id int64, status, reason string) (Retes
 				}
 			case "needs_review", "inconclusive":
 				if verdict == "needs_review" || mode == "auto_verify" || curVf == VerificationCandidate {
+					targetVerif := VerificationNeedsReview
 					noteText := fmt.Sprintf("verify #%d: needs_review - %s", id, sum)
-					if mode == "auto_verify" && priorFPCount >= 1 {
+					if mode == "auto_verify" && isRetestBlockedText(rtSummary, reason) {
+						targetVerif = VerificationBlocked
+						noteText = fmt.Sprintf("verify #%d: blocked - %s", id, sum)
+					} else if mode == "auto_verify" && priorFPCount >= 1 {
 						noteText = fmt.Sprintf("verify consensus diverged (round 1 false_positive vs round 2 %s): %s", verdict, sum)
+					} else if mode == "auto_verify" && priorReproCount >= 1 {
+						noteText = fmt.Sprintf("verify consensus diverged (round 1 reproduced vs round 2 %s): %s", verdict, sum)
 					}
-					if err := execIgnore(tx, `UPDATE findings SET verification_status='needs_review', verification_note=$2 WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, noteText); err != nil {
+					if err := execIgnore(tx, `UPDATE findings SET verification_status=$2, verification_note=$3 WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, targetVerif, noteText); err != nil {
 						return err
 					}
 				}
 			}
 		} else if mode == "auto_verify" || curVf == VerificationCandidate {
+			targetVerif := VerificationNeedsReview
 			note := "automated verification did not complete; manual review required"
 			if reason != "" {
 				note = truncateRunes(reason, retestNoteSummaryRunes)
 			}
-			if priorFPCount >= 1 {
+			if isRetestBlockedText(reason) {
+				targetVerif = VerificationBlocked
+			} else if priorFPCount >= 1 || priorReproCount >= 1 {
 				note = "verify consensus round did not complete; manual review required"
 			}
-			_, _ = tx.Exec(`UPDATE findings SET verification_status='needs_review', verification_note=$2 WHERE id=$1 AND verification_status='candidate'`, findingID, note)
+			_, _ = tx.Exec(`UPDATE findings SET verification_status=$2, verification_note=$3 WHERE id=$1 AND verification_status='candidate'`, findingID, targetVerif, note)
 		}
+		_, _ = tx.Exec(`UPDATE kb_outcomes ko SET verification_status = f.verification_status FROM findings f WHERE ko.finding_id = f.id AND f.id = $1`, findingID)
 		return nil
 	})
 	if err != nil {

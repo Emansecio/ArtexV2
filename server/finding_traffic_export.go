@@ -50,6 +50,16 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			if err = json.NewEncoder(w).Encode(b); err != nil {
 				return err
 			}
+			repro := RenderDeterministicReproducer(store, b)
+			if repro.Curl != "" {
+				rw, err := zw.Create(prefix + "reproducer.sh")
+				if err != nil {
+					return err
+				}
+				if _, err = io.WriteString(rw, "#!/bin/sh\n"+repro.Curl+"\n"); err != nil {
+					return err
+				}
+			}
 			for _, side := range []string{"request", "response"} {
 				if err := func() error {
 					body, _, err := store.OpenBody(b.Snapshot, side)
@@ -61,14 +71,19 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 					if err != nil {
 						return err
 					}
-					head := b.Snapshot.ReqHead
+					rawHTTP := repro.RawHTTPRequest
 					if side == "response" {
-						head = b.Snapshot.RespHead
+						rawHTTP = repro.RawHTTPResponse
 					}
-					if _, err = io.WriteString(w, strings.TrimRight(head, "\r\n")+"\n\n"); err != nil {
-						return err
+					if rawHTTP == "" {
+						head := b.Snapshot.ReqHead
+						if side == "response" {
+							head = b.Snapshot.RespHead
+						}
+						redHead, _ := redactFindingReport(strings.TrimRight(head, "\r\n"))
+						rawHTTP = redHead + "\n\n"
 					}
-					if _, err = io.Copy(w, body); err != nil {
+					if _, err = io.WriteString(w, rawHTTP); err != nil {
 						return err
 					}
 					if _, err = body.Seek(0, io.SeekStart); err != nil {
@@ -90,11 +105,15 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 }
 
 func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {
+	return buildFindingsEvidenceZipWithScreenshots(path, findings, nil, stage, now)
+}
+
+func buildFindingsEvidenceZipWithScreenshots(path string, findings []*db.DBFinding, screenshotsByFinding map[int64][]db.FindingScreenshotBinding, stage string, now time.Time) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	writeErr := writeFindingsEvidenceZip(f, findings, stage, now)
+	writeErr := writeFindingsEvidenceZipWithStagedScreenshots(f, findings, screenshotsByFinding, stage, now)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {

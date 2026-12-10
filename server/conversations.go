@@ -14,13 +14,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -582,6 +585,14 @@ func (s *Server) persistPendingConversationTurn(ctx context.Context, c *db.Conve
 }
 
 func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, persistedMsg, msg, busyKey string, alreadyPersisted bool) {
+	releaseAutoVerify := takeAutoVerifySlotRelease(ctx)
+	var releaseAutoVerifyOnce sync.Once
+	releaseSlot := func() {
+		if releaseAutoVerify != nil {
+			releaseAutoVerifyOnce.Do(releaseAutoVerify)
+		}
+	}
+	defer releaseSlot()
 	convChan := convChanName(c.ID)
 	trackPending := s.m != nil && s.m.pg != nil && c.AgentKey != db.FindingRetestAgentKey
 	if trackPending && !alreadyPersisted {
@@ -606,6 +617,7 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 	}()
 	finishStatus, finishReason := "failed", "retest failed to start"
 	var findingTaskID int64
+	var activeRetest *db.FindingRetest
 	if c.AgentKey == db.FindingRetestAgentKey {
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
 		if err != nil {
@@ -615,6 +627,7 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 			}
 			return
 		}
+		activeRetest = r
 		if r != nil {
 			if f, ferr := s.m.pg.GetFinding(r.FindingID); ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
 				findingTaskID = *f.TaskID
@@ -622,6 +635,9 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 		}
 		if r != nil && r.Status == "pending" {
 			defer func() {
+				// Release the Round 1 auto_verify slot before finishRetest potentially launches
+				// a Round 2 consensus run so concurrent consensus rounds can never deadlock.
+				releaseSlot()
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "retest stopped or service shut down"
 				}
@@ -661,24 +677,74 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 		ConversationID: c.ID, Enabled: func() bool { return gate },
 		WaitBound: convWait, Interceptor: s.m.interceptor,
 	})
+	var autoVerifyInTok, autoVerifyOutTok atomic.Int64
+	autoVerifyStart := time.Now()
+	isAutoVerify := c.AgentKey == db.FindingRetestAgentKey && activeRetest != nil && activeRetest.Mode == "auto_verify"
+	if isAutoVerify {
+		var findingVulnClass string
+		if activeRetest != nil && s.m != nil && s.m.pg != nil {
+			if f, ferr := s.m.pg.GetFinding(activeRetest.FindingID); ferr == nil && f != nil {
+				findingVulnClass = firstNonEmpty(normalizeOracleClass(f.VulnClass, f.Name), strings.ToLower(strings.TrimSpace(f.VulnClass)))
+			}
+		}
+		defer func() {
+			if s.m != nil && s.m.pg != nil && activeRetest != nil {
+				_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
+					TaskID:       findingTaskID,
+					FindingID:    activeRetest.FindingID,
+					Stage:        "auto_verify",
+					VulnClass:    findingVulnClass,
+					Verdict:      finishStatus,
+					Reason:       finishReason,
+					DurationMS:   time.Since(autoVerifyStart).Milliseconds(),
+					InputTokens:  int(autoVerifyInTok.Load()),
+					OutputTokens: int(autoVerifyOutTok.Load()),
+				})
+			}
+		}()
+	}
 	if findingTaskID > 0 {
 		ri := agent.RunInfoFrom(gctx)
 		ri.TaskID = findingTaskID
 		gctx = agent.WithRunInfo(gctx, ri)
+		var extraSink func(llm.Usage)
+		if isAutoVerify {
+			extraSink = func(u llm.Usage) {
+				autoVerifyInTok.Add(int64(u.InputTokens))
+				autoVerifyOutTok.Add(int64(u.OutputTokens))
+			}
+		}
 		if task, ok := s.m.Task(strconv.FormatInt(findingTaskID, 10)); ok && task != nil {
 			gctx = agent.WithChatReferenceDirs(gctx, task.ReferenceDirsCopy())
 			if block := agent.CharterPromptBlock(task.EngagementCharter()); block != "" {
 				gctx = agent.WithChatExtraSystem(gctx, block)
 			}
-			gctx = s.engine.attachUsageSink(gctx, task, nil)
+			gctx = s.engine.attachUsageSink(gctx, task, extraSink)
+		} else if extraSink != nil {
+			gctx = llmrec.WithUsageSink(gctx, extraSink)
 		}
+	} else if isAutoVerify {
+		gctx = llmrec.WithUsageSink(gctx, func(u llm.Usage) {
+			autoVerifyInTok.Add(int64(u.InputTokens))
+			autoVerifyOutTok.Add(int64(u.OutputTokens))
+		})
 	}
 	if s.deltaHub != nil {
 		gctx = agent.WithDeltaSink(gctx, func(ev agent.DeltaEvent) {
 			s.deltaHub.Publish(convChan, DeltaMsg{Event: "delta", Data: DeltaFrame{Worker: c.AgentKey, Kind: ev.Kind, Text: ev.Text}})
 		})
 	}
-	maxDur := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
+	runSecs := s.agentRunSeconds(c.AgentKey)
+	maxTurns := s.agentMaxTurns(c.AgentKey)
+	if c.AgentKey == db.FindingRetestAgentKey && activeRetest != nil && activeRetest.Mode == "auto_verify" {
+		if maxTurns <= 0 {
+			maxTurns = defaultAutoVerifyMaxTurns
+		}
+		if runSecs <= 0 {
+			runSecs = defaultAutoVerifyRunSecs
+		}
+	}
+	maxDur := time.Duration(runSecs) * time.Second
 	emitFn := em.emit
 	if c.AgentKey == db.FindingRetestAgentKey {
 		defer s.clearRetestActiveProbes(c.ID)
@@ -720,7 +786,7 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 			em.emit(rec)
 		}
 	}
-	if _, err := ca.Chat(gctx, c.AgentKey, s.convBusyKey(c.ID), msg, s.agentMaxTurns(c.AgentKey), maxDur, webSearch, emitFn); err != nil {
+	if _, err := ca.Chat(gctx, c.AgentKey, s.convBusyKey(c.ID), msg, maxTurns, maxDur, webSearch, emitFn); err != nil {
 		em.flush()
 		finishReason = err.Error()
 		if ctx.Err() == nil {

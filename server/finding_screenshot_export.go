@@ -221,22 +221,7 @@ func WriteFindingScreenshotsToZip(zw *zip.Writer, findingID int64, bindings []db
 	return nil
 }
 
-// WriteFindingsEvidenceZipWithScreenshots stages both traffic and screenshot
-// evidence into stageDir and writes a complete finding export ZIP containing
-// Markdown reports (with untrusted screenshot appendix), raw traffic evidence,
-// and verified screenshot blobs + manifests.
-func WriteFindingsEvidenceZipWithScreenshots(ctx context.Context, store *evidence.Store, out io.Writer, findings []*db.DBFinding, stageDir string, now time.Time) error {
-	ids := make([]int64, 0, len(findings))
-	for _, f := range findings {
-		ids = append(ids, f.ID)
-	}
-	if err := store.StageFindingsExport(ctx, findings, stageDir, true); err != nil {
-		return err
-	}
-	screenshotsByFinding, err := store.StageScreenshotsExport(ctx, ids, stageDir, true)
-	if err != nil {
-		return err
-	}
+func writeFindingsEvidenceZipWithStagedScreenshots(out io.Writer, findings []*db.DBFinding, screenshotsByFinding map[int64][]db.FindingScreenshotBinding, stageDir string, now time.Time) error {
 	zw := zip.NewWriter(out)
 	stageStore := evidence.New(nil, nil, stageDir)
 	used := map[string]bool{}
@@ -274,6 +259,18 @@ func WriteFindingsEvidenceZipWithScreenshots(ctx context.Context, store *evidenc
 			if err := json.NewEncoder(mw).Encode(redactedBinding); err != nil {
 				zw.Close()
 				return err
+			}
+			repro := RenderDeterministicReproducer(stageStore, b)
+			if repro.Curl != "" {
+				rw, err := zw.Create(prefix + "reproducer.sh")
+				if err != nil {
+					zw.Close()
+					return err
+				}
+				if _, err = io.WriteString(rw, "#!/bin/sh\n"+repro.Curl+"\n"); err != nil {
+					zw.Close()
+					return err
+				}
 			}
 			for _, side := range []string{"request", "response"} {
 				if err := func() error {
@@ -335,4 +332,23 @@ func WriteFindingsEvidenceZipWithScreenshots(ctx context.Context, store *evidenc
 		}
 	}
 	return zw.Close()
+}
+
+// WriteFindingsEvidenceZipWithScreenshots stages both traffic and screenshot
+// evidence into stageDir and writes a complete finding export ZIP containing
+// Markdown reports (with untrusted screenshot appendix), raw traffic evidence,
+// deterministic sanitized reproducers, and verified screenshot blobs + manifests.
+func WriteFindingsEvidenceZipWithScreenshots(ctx context.Context, store *evidence.Store, out io.Writer, findings []*db.DBFinding, stageDir string, now time.Time) error {
+	ids := make([]int64, 0, len(findings))
+	for _, f := range findings {
+		ids = append(ids, f.ID)
+	}
+	if err := store.StageFindingsExport(ctx, findings, stageDir, true); err != nil {
+		return err
+	}
+	screenshotsByFinding, err := store.StageScreenshotsExport(ctx, ids, stageDir, true)
+	if err != nil {
+		return err
+	}
+	return writeFindingsEvidenceZipWithStagedScreenshots(out, findings, screenshotsByFinding, stageDir, now)
 }

@@ -184,6 +184,7 @@ func (s *Server) runOOBOracle(ctx context.Context, f *db.DBFinding, bindings []d
 				return oInc("oob_callback", 0, fmt.Sprintf("%s: %s", traffic.ErrReplayUnsafe, safety.Reason))
 			}
 			oobMgr := s.m.OOB()
+			s.ensureOOBReconciler()
 			wasActive := oobMgr.Status(*f.TaskID).Active
 			taskStoppedOrMissing := true
 			if t, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); ok && t != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
@@ -222,7 +223,9 @@ func (s *Server) runOOBOracle(ctx context.Context, f *db.DBFinding, bindings []d
 					case <-time.After(500 * time.Millisecond):
 					}
 				}
-				return oInc("oob_callback", 1, fmt.Sprintf("no OOB Interactsh callback received within %s timeout", oobInteractshWaitTimeout))
+				resInc := oInc("oob_callback", 1, fmt.Sprintf("no OOB Interactsh callback received within %s timeout (corr_id=%s saved for late reconciliation)", oobInteractshWaitTimeout, corrID))
+				resInc.OOBCorrID = corrID
+				return resInc
 			} else if !wasActive {
 				oobMgr.StopTask(*f.TaskID)
 			}
@@ -646,4 +649,79 @@ func mutateOOBJSON(v any, callbackURL string) bool {
 func looksLikeHTTPURL(s string) bool {
 	ls := strings.ToLower(strings.TrimSpace(s))
 	return strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://")
+}
+
+// ensureOOBReconciler registers an idempotent late-OOB reconciliation hook on
+// the server's OOBManager so delayed callbacks automatically promote
+// needs_review findings to verified (poe_level=3), trigger reporter, and wake planner.
+func (s *Server) ensureOOBReconciler() {
+	if s == nil || s.m == nil || s.m.OOB() == nil {
+		return
+	}
+	s.m.OOB().RegisterInteractionHook("late_oob_reconcile", func(taskID int64, hits []db.OOBInteraction) {
+		s.reconcileLateOOBHits(context.Background(), taskID, hits)
+	})
+}
+
+// reconcileLateOOBHits promotes needs_review/candidate findings whose
+// oracle_result.oob_corr_id matches a newly received OOB callback.
+func (s *Server) reconcileLateOOBHits(ctx context.Context, taskID int64, hits []db.OOBInteraction) int {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 || len(hits) == 0 {
+		return 0
+	}
+	seenCorr := map[string]db.OOBInteraction{}
+	for _, h := range hits {
+		cid := strings.TrimSpace(h.CorrID)
+		if cid == "" {
+			continue
+		}
+		if _, exists := seenCorr[cid]; !exists {
+			seenCorr[cid] = h
+		}
+	}
+	promotedCount := 0
+	allowedFrom := []string{db.VerificationNeedsReview, db.VerificationCandidate}
+	for corrID, hit := range seenCorr {
+		findings, err := s.m.pg.FindFindingsPendingOOBReconcile(ctx, taskID, corrID)
+		if err != nil || len(findings) == 0 {
+			continue
+		}
+		for _, f := range findings {
+			var cur OracleResult
+			if len(f.OracleResult) > 0 {
+				_ = json.Unmarshal(f.OracleResult, &cur)
+			}
+			cur.Class = firstNonEmpty(cur.Class, "oob")
+			cur.Oracle = "oob_callback"
+			cur.Verdict = OracleProven
+			cur.PoE = 3
+			cur.OOBCorrID = corrID
+			cur.Summary = fmt.Sprintf("late OOB %s callback reconciled for corr_id=%s from %s (%s)", hit.Protocol, corrID, hit.RemoteAddr, hit.Summary)
+			oracleRaw := cur.RawJSON()
+			promoted, aErr := s.m.pg.ApplyFindingVerificationDecisionFrom(ctx, f.ID, allowedFrom, db.VerificationVerified, 3, cur.Summary, oracleRaw, "")
+			if aErr != nil || !promoted {
+				continue
+			}
+			promotedCount++
+			_ = s.m.pg.RecordVerificationPipelineEvent(ctx, db.VerificationPipelineEvent{
+				TaskID:     taskID,
+				FindingID:  f.ID,
+				Stage:      "oracle",
+				OracleName: "oob_late_reconcile",
+				VulnClass:  cur.Class,
+				Verdict:    string(OracleProven),
+				Reason:     cur.Summary,
+			})
+			var bindings []db.FindingTrafficBinding
+			if ft, ftErr := s.m.pg.GetFindingTraffic(ctx, f.ID); ftErr == nil && ft != nil {
+				bindings = ft.Bindings
+			}
+			s.recordFindingCoverageAuto(f, bindings, db.OutcomeReported, fmt.Sprintf("finding #%d late oob %s", f.ID, corrID), cur.Summary, "oracle")
+			s.triggerReporterForVerifiedFinding(f.ID)
+			s.notifyTaskFindingVerified(f)
+			s.extractTaskLessonsAsync(taskID)
+			s.m.wakeNotifier()
+		}
+	}
+	return promotedCount
 }

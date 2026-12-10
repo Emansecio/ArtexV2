@@ -273,7 +273,8 @@ func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
-		writeEvidenceOrErr(w, map[string]any{"binding": b, "request": req, "response": resp}, err)
+		repro := RenderDeterministicReproducer(store, *b)
+		writeEvidenceOrErr(w, map[string]any{"binding": b, "request": req, "response": resp, "reproducer": repro}, err)
 	}
 }
 func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
@@ -335,7 +336,15 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				return jsonResult(trafficSummary(list))
+				repros := RenderFindingReproducers(s.evidenceStore(), list.Bindings, 3)
+				summary := trafficSummary(list)
+				return jsonResult(map[string]any{
+					"finding_id":     strconv.FormatInt(summary.FindingID, 10),
+					"version":        summary.Version,
+					"report_version": summary.ReportVersion,
+					"bindings":       summary.Bindings,
+					"reproducers":    repros,
+				})
 			}
 			side, store := firstNonEmpty(a.Side, "response"), s.evidenceStore()
 			b, err := store.Binding(ctx, id, bid)
@@ -350,6 +359,7 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 			if side == "response" {
 				head = b.Snapshot.RespHead
 			}
-			return jsonResult(map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview})
+			repro := RenderDeterministicReproducer(store, b)
+			return jsonResult(map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview, "reproducer": repro})
 		})
 }

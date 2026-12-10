@@ -142,7 +142,11 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 						}
 					}
 				}
-				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints, "sibling_findings": siblings, "prior_retests": priorRetests})
+				var repros []DeterministicReproducer
+				if ft, ftErr := s.m.pg.GetFindingTraffic(ctx, r.FindingID); ftErr == nil && ft != nil && len(ft.Bindings) > 0 {
+					repros = RenderFindingReproducers(s.evidenceStore(), ft.Bindings, 3)
+				}
+				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints, "sibling_findings": siblings, "prior_retests": priorRetests, "reproducers": repros})
 			}),
 		wrTool("record_finding_retest_result", "Save the single conclusion for the current retest session; the original vulnerability evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the vulnerability status to Fixed; other verdicts keep the original status. Evidence from this actual check is required; when it cannot be confirmed, state the blocking reason.",
 			objSchema(map[string]any{
@@ -185,6 +189,24 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				effectiveVerdict, downgradedFrom, s1Note := s.enforceAutoVerifyProofGate(ctx, convID, a.Verdict, a.ProofTrafficIDs, a.ControlTrafficID, a.EvidenceQuotes, a.PoELevel, a.BlockSource, a.BlockPoint, a.BlockWhy)
 				if downgradedFrom != "" {
+					if r, rErr := s.m.pg.FindingRetestForConversation(ctx, convID); rErr == nil && r != nil {
+						var tid int64
+						var vcls string
+						if f, fErr := s.m.pg.GetFinding(r.FindingID); fErr == nil && f != nil {
+							if f.TaskID != nil {
+								tid = *f.TaskID
+							}
+							vcls = firstNonEmpty(normalizeOracleClass(f.VulnClass, f.Name), strings.ToLower(strings.TrimSpace(f.VulnClass)))
+						}
+						_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
+							TaskID:    tid,
+							FindingID: r.FindingID,
+							Stage:     "s1_downgrade",
+							VulnClass: vcls,
+							Verdict:   downgradedFrom,
+							Reason:    s1Note,
+						})
+					}
 					if summary != "" {
 						summary = fmt.Sprintf("[%s] %s", s1Note, summary)
 					} else {
@@ -723,11 +745,13 @@ func (s *Server) seedFindingRetester() error {
 	}
 	if done == "true" {
 		_ = tx.Rollback()
+		s.ensureOOBReconciler()
+		s.seedFindingRetestLimits()
 		s.seedFindingRetestSchema()
 		return s.m.pg.SeedRetesterDefaultVisibility()
 	}
 	var id int64
-	if err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled) VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true) ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey).Scan(&id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled,max_turns,run_seconds) VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true,$2,$3) ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, defaultAutoVerifyMaxTurns, defaultAutoVerifyRunSecs).Scan(&id); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if id > 0 {
@@ -746,18 +770,74 @@ func (s *Server) seedFindingRetester() error {
 		return err
 	}
 	s.m.pg.InvalidateSettingCache(flag)
+	s.ensureOOBReconciler()
+	s.seedFindingRetestLimits()
 	s.seedFindingRetestSchema()
 	return s.m.pg.SeedRetesterDefaultVisibility()
 }
 
+// seedFindingRetestLimits applies the default auto_verify retester budget
+// (max_turns=16, run_seconds=300) once to existing databases that still have
+// the legacy uncapped defaults (0 / 1200), preserving operator overrides.
+func (s *Server) seedFindingRetestLimits() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "finding_retester_limits_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	res, err := s.m.pg.Exec(`UPDATE agents
+SET max_turns   = CASE WHEN max_turns = 0 THEN $2 ELSE max_turns END,
+    run_seconds = CASE WHEN run_seconds = 1200 THEN $3 ELSE run_seconds END
+WHERE key = $1`, db.FindingRetestAgentKey, defaultAutoVerifyMaxTurns, defaultAutoVerifyRunSecs)
+	if err != nil {
+		log.Printf("[retest] upgrade retester limits: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.invalidateAgentCache(db.FindingRetestAgentKey)
+	}
+}
+
+func (s *Server) retestFinishOptions(retestID int64) db.RetestFinishOptions {
+	if s == nil || s.m == nil || s.m.pg == nil || retestID <= 0 {
+		return db.RetestFinishOptions{}
+	}
+	var findingID int64
+	var mode string
+	if err := s.m.pg.QueryRow(`SELECT finding_id, COALESCE(mode,'manual') FROM finding_retests WHERE id=$1`, retestID).Scan(&findingID, &mode); err != nil || mode != "auto_verify" || findingID <= 0 {
+		return db.RetestFinishOptions{}
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil || !strings.EqualFold(f.Severity, db.SeverityCritical) {
+		return db.RetestFinishOptions{}
+	}
+	var oracle OracleResult
+	if len(f.OracleResult) > 0 && json.Unmarshal(f.OracleResult, &oracle) == nil && oracle.Verdict == OracleProven {
+		return db.RetestFinishOptions{}
+	}
+	ft, _ := s.m.pg.GetFindingTraffic(context.Background(), f.ID)
+	requireDiffCtrl := isHTTPDifferentialOracleClass(normalizeOracleClass(f.VulnClass, f.Name)) && findingHasHTTPBinding(ft)
+	if requireDiffCtrl {
+		return db.RetestFinishOptions{}
+	}
+	if s.distinctVerifierModelFamilies(f) < 2 {
+		return db.RetestFinishOptions{}
+	}
+	return db.RetestFinishOptions{RequireCriticalReproducedConsensus: true}
+}
+
 func (s *Server) finishRetest(id int64, status, reason string) {
-	out, err := s.m.pg.FinishFindingRetestDetailed(id, status, reason)
+	opts := s.retestFinishOptions(id)
+	out, err := s.m.pg.FinishFindingRetestWithOptions(id, status, reason, opts)
 	if err != nil {
 		log.Printf("[retest %d] finish: %v", id, err)
 		return
 	}
 	if out.NeedsConsensus && out.FindingID > 0 {
-		s.launchConsensusVerificationRound(out.FindingID)
+		s.launchConsensusVerificationRound(out.FindingID, out.ConsensusReason)
 		return
 	}
 	var promotedFinding *db.DBFinding
@@ -800,7 +880,7 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 	}
 }
 
-func (s *Server) launchConsensusVerificationRound(findingID int64) {
+func (s *Server) launchConsensusVerificationRound(findingID int64, consensusReason string) {
 	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
 		return
 	}
@@ -817,6 +897,18 @@ func (s *Server) launchConsensusVerificationRound(findingID int64) {
 		s.fallbackFindingNeedsReview(findingID, nil, "failed to load finding for consensus round")
 		return
 	}
+	var tid int64
+	if f.TaskID != nil {
+		tid = *f.TaskID
+	}
+	_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
+		TaskID:    tid,
+		FindingID: f.ID,
+		Stage:     "consensus",
+		VulnClass: firstNonEmpty(normalizeOracleClass(f.VulnClass, f.Name), strings.ToLower(strings.TrimSpace(f.VulnClass))),
+		Verdict:   "round_2",
+		Reason:    consensusReason,
+	})
 	var excludeIDs []int64
 	if prior, perr := s.m.pg.ListFindingRetests(findingID); perr == nil {
 		for _, rt := range prior {

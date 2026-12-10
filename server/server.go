@@ -151,7 +151,9 @@ type Server struct {
 	httpProxyTrCount atomic.Int64
 
 	verifySemOnce           sync.Once
-	verifySem               chan struct{}
+	oracleSem               chan struct{}
+	xssDomSem               chan struct{}
+	autoVerifySem           chan struct{}
 	verifyMu                sync.Mutex
 	verifyInFlight          map[int64]bool
 	verifyRerun             map[int64][]string
@@ -3122,8 +3124,17 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
 		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
 	case "md-zip":
+		findingIDs := make([]int64, 0, len(fs))
+		for _, item := range fs {
+			findingIDs = append(findingIDs, item.ID)
+		}
+		screenshotsByFinding, ssErr := s.evidenceStore().StageScreenshotsExport(r.Context(), findingIDs, stage, true)
+		if ssErr != nil {
+			evidenceError(w, ssErr)
+			return
+		}
 		p := filepath.Join(stage, "findings.zip")
-		if checkErr(w, buildFindingsEvidenceZip(p, fs, stage, now)) {
+		if checkErr(w, buildFindingsEvidenceZipWithScreenshots(p, fs, screenshotsByFinding, stage, now)) {
 			return
 		}
 		file, err := os.Open(p)

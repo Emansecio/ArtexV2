@@ -105,6 +105,26 @@ async function main() {
       await context.setExtraHTTPHeaders(extraHeaders);
     }
 
+    if (Array.isArray(input.cookies) && input.cookies.length > 0) {
+      const targetOrigin = `${parsed.protocol}//${parsed.host}`;
+      const cookiesToAdd = [];
+      for (const c of input.cookies) {
+        const name = String(c?.name || '').trim();
+        if (!name) continue;
+        const entry = {
+          name,
+          value: String(c?.value ?? ''),
+          url: String(c?.url || targetOrigin),
+        };
+        if (c?.httpOnly !== undefined) entry.httpOnly = Boolean(c.httpOnly);
+        if (c?.secure !== undefined) entry.secure = Boolean(c.secure);
+        cookiesToAdd.push(entry);
+      }
+      if (cookiesToAdd.length > 0) {
+        await context.addCookies(cookiesToAdd).catch(() => {});
+      }
+    }
+
     const targetHost = parsed.hostname.toLowerCase();
     await context.route('**/*', (route) => {
       try {
@@ -134,7 +154,28 @@ async function main() {
       await dialog.dismiss().catch(() => {});
     });
 
-    await page.addInitScript(() => {
+    const localStorageSeed = input.local_storage && typeof input.local_storage === 'object' ? input.local_storage : null;
+    const sessionStorageSeed = input.session_storage && typeof input.session_storage === 'object' ? input.session_storage : null;
+    const payloadTokens = Array.isArray(input.payload_tokens)
+      ? input.payload_tokens.map((t) => String(t || '').trim()).filter((t) => t.length >= 4)
+      : [];
+
+    await page.addInitScript(({ lsSeed, ssSeed, tokens, originHost }) => {
+      try {
+        if (window.location && window.location.hostname && window.location.hostname.toLowerCase() === originHost) {
+          if (lsSeed && window.localStorage) {
+            for (const [k, v] of Object.entries(lsSeed)) {
+              try { window.localStorage.setItem(String(k), String(v)); } catch {}
+            }
+          }
+          if (ssSeed && window.sessionStorage) {
+            for (const [k, v] of Object.entries(ssSeed)) {
+              try { window.sessionStorage.setItem(String(k), String(v)); } catch {}
+            }
+          }
+        }
+      } catch {}
+
       window.__artexXssTriggered = null;
       const mark = (trigger, msg) => {
         if (!window.__artexXssTriggered) {
@@ -151,10 +192,80 @@ async function main() {
         return null;
       };
       window.__artexXssHit = (tag) => mark('callback', tag || 'marker');
-    });
+
+      const execMarkupRE = /(<script\b|<svg\b[^>]*\bon[a-z]+\s*=|<img\b[^>]*\bon[a-z]+\s*=|\bon(?:error|load|focus|click|mouseover)\s*=|javascript\s*:)/i;
+      const matchesSinkPayload = (val, requireMarkup) => {
+        const s = String(val ?? '');
+        if (!s) return false;
+        if (requireMarkup && !execMarkupRE.test(s)) return false;
+        if (tokens.length === 0) return false;
+        const low = s.toLowerCase();
+        return tokens.some((tok) => low.includes(tok.toLowerCase()));
+      };
+
+      try {
+        const origEval = window.eval;
+        window.eval = function artexEval(code) {
+          if (matchesSinkPayload(code, false)) {
+            mark('sink:eval', String(code).slice(0, 160));
+          }
+          return origEval.call(this, code);
+        };
+      } catch {}
+
+      try {
+        const origWrite = Document.prototype.write;
+        Document.prototype.write = function artexWrite(...args) {
+          const joined = args.join('');
+          if (matchesSinkPayload(joined, true)) {
+            mark('sink:document.write', joined.slice(0, 160));
+          }
+          return origWrite.apply(this, args);
+        };
+        const origWriteln = Document.prototype.writeln;
+        Document.prototype.writeln = function artexWriteln(...args) {
+          const joined = args.join('');
+          if (matchesSinkPayload(joined, true)) {
+            mark('sink:document.writeln', joined.slice(0, 160));
+          }
+          return origWriteln.apply(this, args);
+        };
+      } catch {}
+
+      try {
+        for (const prop of ['innerHTML', 'outerHTML']) {
+          const desc = Object.getOwnPropertyDescriptor(Element.prototype, prop);
+          if (desc && typeof desc.set === 'function') {
+            Object.defineProperty(Element.prototype, prop, {
+              configurable: true,
+              enumerable: desc.enumerable,
+              get: desc.get,
+              set(val) {
+                if (matchesSinkPayload(val, true)) {
+                  mark('sink:' + prop, String(val).slice(0, 160));
+                }
+                return desc.set.call(this, val);
+              },
+            });
+          }
+        }
+        const origInsert = Element.prototype.insertAdjacentHTML;
+        if (typeof origInsert === 'function') {
+          Element.prototype.insertAdjacentHTML = function artexInsert(pos, html) {
+            if (matchesSinkPayload(html, true)) {
+              mark('sink:insertAdjacentHTML', String(html).slice(0, 160));
+            }
+            return origInsert.call(this, pos, html);
+          };
+        }
+      } catch {}
+    }, { lsSeed: localStorageSeed, ssSeed: sessionStorageSeed, tokens: payloadTokens, originHost: targetHost });
 
     const resp = await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-    await page.waitForTimeout(450);
+    if (input.wait_network_idle !== false) {
+      await page.waitForLoadState('networkidle', { timeout: Math.min(3500, Math.floor(timeoutMs / 2)) }).catch(() => {});
+    }
+    await page.waitForTimeout(300);
 
     const status = resp ? resp.status() : 0;
     const headers = resp ? resp.headers() : {};

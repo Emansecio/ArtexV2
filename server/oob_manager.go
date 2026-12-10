@@ -89,11 +89,46 @@ type OOBManager struct {
 	newBackend func(ctx context.Context) (traffic.OOBBackend, string, error)
 	backoffs   []time.Duration
 
-	closedFlag atomic.Bool
-	mu         sync.Mutex
-	runners    map[int64]*taskOOBRunner
-	closed     bool
-	onHit      func(taskID int64, saved int)
+	closedFlag     atomic.Bool
+	mu             sync.Mutex
+	runners        map[int64]*taskOOBRunner
+	closed         bool
+	onHit          func(taskID int64, saved int)
+	onInteractions map[string]func(taskID int64, hits []db.OOBInteraction)
+}
+
+// RegisterInteractionHook registers a named callback invoked (outside locks)
+// whenever the poller persists new OOB interactions for a task. Re-registering
+// the same name replaces the previous hook cleanly.
+func (m *OOBManager) RegisterInteractionHook(name string, fn func(taskID int64, hits []db.OOBInteraction)) {
+	if m == nil || strings.TrimSpace(name) == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.onInteractions == nil {
+		m.onInteractions = map[string]func(taskID int64, hits []db.OOBInteraction){}
+	}
+	if fn == nil {
+		delete(m.onInteractions, name)
+	} else {
+		m.onInteractions[name] = fn
+	}
+	m.mu.Unlock()
+}
+
+func (m *OOBManager) snapshotInteractionHooks() []func(taskID int64, hits []db.OOBInteraction) {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	out := make([]func(taskID int64, hits []db.OOBInteraction), 0, len(m.onInteractions))
+	for _, fn := range m.onInteractions {
+		if fn != nil {
+			out = append(out, fn)
+		}
+	}
+	m.mu.Unlock()
+	return out
 }
 
 // SetOnHit registers an optional callback invoked (outside locks) whenever the
@@ -269,36 +304,42 @@ func (m *OOBManager) pollLoop(ctx context.Context, r *taskOOBRunner) {
 }
 
 func (m *OOBManager) pollRunnerOnce(ctx context.Context, r *taskOOBRunner) (int, error) {
-	saved, err := m.pollRunnerOnceLocked(ctx, r)
+	saved, savedHits, err := m.pollRunnerOnceLocked(ctx, r)
 	if saved > 0 {
 		if fn := m.getOnHit(); fn != nil {
 			fn(r.taskID, saved)
+		}
+		if len(savedHits) > 0 {
+			for _, hook := range m.snapshotInteractionHooks() {
+				hook(r.taskID, savedHits)
+			}
 		}
 	}
 	return saved, err
 }
 
-func (m *OOBManager) pollRunnerOnceLocked(ctx context.Context, r *taskOOBRunner) (int, error) {
+func (m *OOBManager) pollRunnerOnceLocked(ctx context.Context, r *taskOOBRunner) (int, []db.OOBInteraction, error) {
 	backend, _, stopped := r.getBackend()
 	if stopped || backend == nil {
-		return 0, nil
+		return 0, nil, nil
 	}
 	r.pollMu.Lock()
 	defer r.pollMu.Unlock()
 	backend, _, stopped = r.getBackend()
 	if stopped || backend == nil {
-		return 0, nil
+		return 0, nil, nil
 	}
 	hits, err := backend.Poll(ctx)
 	if err != nil || len(hits) == 0 {
-		return 0, err
+		return 0, nil, err
 	}
 	saved := 0
+	var savedHits []db.OOBInteraction
 	for _, h := range hits {
 		if m.pg == nil {
 			continue
 		}
-		if _, rerr := m.pg.RecordOOBInteraction(db.OOBInteraction{
+		rec := db.OOBInteraction{
 			TaskID:     r.taskID,
 			CorrID:     h.CorrID,
 			Protocol:   h.Protocol,
@@ -306,13 +347,15 @@ func (m *OOBManager) pollRunnerOnceLocked(ctx context.Context, r *taskOOBRunner)
 			RawRequest: h.RawRequest,
 			Summary:    h.Summary,
 			ReceivedAt: h.ReceivedAt,
-		}); rerr != nil {
+		}
+		if savedRec, rerr := m.pg.RecordOOBInteraction(rec); rerr != nil {
 			log.Printf("[oob] task %d record interaction %s failed: %v", r.taskID, h.CorrID, rerr)
 		} else {
 			saved++
+			savedHits = append(savedHits, savedRec)
 		}
 	}
-	return saved, nil
+	return saved, savedHits, nil
 }
 
 // Mint generates a correlated OOB payload for taskID, falling back to a local

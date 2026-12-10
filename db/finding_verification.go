@@ -217,6 +217,9 @@ UPDATE findings
  WHERE id = $1`, findingID, verifStatus, nextPoE, note, string(oracleJSON)); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE kb_outcomes SET verification_status=$1 WHERE finding_id=$2`, verifStatus, findingID); err != nil {
+			return err
+		}
 		if findingStatusOverride != "" && (curStatus == FindingPending || curStatus == FindingInProgress || !guarded) && ValidFindingStatus(findingStatusOverride) {
 			if _, _, changed, _, err := SetFindingStatusTx(ctx, tx, findingID, findingStatusOverride); err != nil {
 				return err
@@ -249,4 +252,87 @@ UPDATE findings
 		d.BumpGraphVersion()
 	}
 	return promotedToVerified, nil
+}
+
+// VerificationPipelineEvent records one telemetry event from the finding
+// verification pipeline (oracle verdict, S1 downgrade, consensus round, or
+// auto_verify turn completion).
+type VerificationPipelineEvent struct {
+	TaskID       int64
+	FindingID    int64
+	Stage        string // oracle | s1_downgrade | consensus | auto_verify
+	OracleName   string
+	VulnClass    string
+	Verdict      string
+	Reason       string
+	DurationMS   int64
+	InputTokens  int
+	OutputTokens int
+}
+
+// RecordVerificationPipelineEvent persists one verification pipeline metric row.
+func (d *DB) RecordVerificationPipelineEvent(ctx context.Context, ev VerificationPipelineEvent) error {
+	if d == nil || strings.TrimSpace(ev.Stage) == "" {
+		return nil
+	}
+	var taskID, findingID any
+	if ev.TaskID > 0 {
+		taskID = ev.TaskID
+	}
+	if ev.FindingID > 0 {
+		findingID = ev.FindingID
+	}
+	_, err := d.ExecContext(ctx, `
+INSERT INTO verification_pipeline_events
+    (task_id, finding_id, stage, oracle_name, vuln_class, verdict, reason, duration_ms, input_tokens, output_tokens)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		taskID, findingID,
+		strings.TrimSpace(ev.Stage),
+		strings.TrimSpace(ev.OracleName),
+		strings.TrimSpace(ev.VulnClass),
+		strings.TrimSpace(ev.Verdict),
+		truncateRunes(ev.Reason, 400),
+		max(int64(0), ev.DurationMS),
+		max(0, ev.InputTokens),
+		max(0, ev.OutputTokens),
+	)
+	return err
+}
+
+// FindFindingsPendingOOBReconcile returns findings in taskID awaiting late OOB
+// reconciliation for corrID (verification_status IN ('needs_review','candidate')).
+func (d *DB) FindFindingsPendingOOBReconcile(ctx context.Context, taskID int64, corrID string) ([]*DBFinding, error) {
+	corrID = strings.TrimSpace(corrID)
+	if d == nil || taskID <= 0 || corrID == "" {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id FROM findings
+ WHERE task_id = $1
+   AND COALESCE(verification_status, 'unverified') IN ('needs_review', 'candidate')
+   AND COALESCE(status, 'pending') IN ('pending', 'in_progress')
+   AND oracle_result->>'oob_corr_id' = $2
+ ORDER BY id`, taskID, corrID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]*DBFinding, 0, len(ids))
+	for _, id := range ids {
+		if f, err := d.GetFinding(id); err == nil && f != nil {
+			out = append(out, f)
+		}
+	}
+	return out, nil
 }

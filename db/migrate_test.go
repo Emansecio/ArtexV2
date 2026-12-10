@@ -123,7 +123,7 @@ func readApplied(t *testing.T, d *DB) []appliedMigration {
 // embedded migration is recorded with the SHA-256 of its file.
 func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 	t.Helper()
-	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions", "passive_signals", "task_auth_profiles", "oob_correlations", "oob_interactions", "finding_screenshot_bindings", "company_surface_memory", "kb_outcomes"} {
+	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions", "passive_signals", "task_auth_profiles", "oob_correlations", "oob_interactions", "verification_pipeline_events", "finding_screenshot_bindings", "company_surface_memory", "kb_outcomes"} {
 		var exists bool
 		if err := d.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
 			t.Fatal(err)
@@ -148,6 +148,7 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{29, "0029_traffic_sessions.sql"}, {30, "0030_oob_correlations.sql"}, {31, "0031_task_scoped_rewrites.sql"},
 		{32, "0032_oob_interactions_task_idx.sql"}, {33, "0033_harden_rm_intercept_rule.sql"},
 		{34, "0034_opendesign_qoder_cli.sql"},
+		{35, "0035_verification_pipeline_metrics.sql"},
 		{36, "0036_finding_screenshots.sql"}, {37, "0037_surface_memory_and_kb_outcomes.sql"}}
 	if len(applied) != len(want) {
 		t.Fatalf("schema_migrations = %+v, want %d migrations", applied, len(want))

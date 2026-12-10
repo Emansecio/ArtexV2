@@ -1763,6 +1763,17 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 // --- worker write tools ---
 
+// FastOracleFeedback carries post-commit synchronous fast-path oracle output
+// returned alongside report_finding JSON.
+type FastOracleFeedback struct {
+	Verdict string `json:"oracle_verdict,omitempty"`
+	Note    string `json:"oracle_note,omitempty"`
+}
+
+type fastOracleFindingRecorder interface {
+	RecordWithFastOracle(ctx context.Context, input db.RecordFindingInput, refs []db.TrafficRef) (*db.RecordedFinding, *FastOracleFeedback, error)
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
 	type in struct {
 		VulnClass, Name, Severity, Summary, Evidence string
@@ -1801,8 +1812,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale, InitialVerificationStatus: db.VerificationCandidate}
 		var recorded *db.RecordedFinding
+		var fastFB *FastOracleFeedback
 		if t.findingRecorder != nil {
-			recorded, err = t.findingRecorder.Record(ctx, input, refs)
+			if fastRec, ok := t.findingRecorder.(fastOracleFindingRecorder); ok {
+				recorded, fastFB, err = fastRec.RecordWithFastOracle(ctx, input, refs)
+			} else {
+				recorded, err = t.findingRecorder.Record(ctx, input, refs)
+			}
 		} else if len(refs) > 0 {
 			return actool.Errorf("traffic evidence store unavailable; the finding was NOT registered"), nil
 		} else {
@@ -1831,7 +1847,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
+			OracleVerdict  string `json:"oracle_verdict,omitempty"`
+			OracleNote     string `json:"oracle_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+		if fastFB != nil {
+			result.OracleVerdict = fastFB.Verdict
+			result.OracleNote = fastFB.Note
+		}
 		if recorded.MergedIntoFindingID > 0 {
 			result.EvidenceStatus = "merged"
 			result.EvidenceNote = fmt.Sprintf("Duplicate finding merged into existing finding #%d (new evidence and traffic_refs attached). Do not report this vulnerability again.", recorded.MergedIntoFindingID)

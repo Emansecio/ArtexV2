@@ -36,16 +36,21 @@ const (
 )
 
 type OracleResult struct {
-	Class        string        `json:"class"`
-	Oracle       string        `json:"oracle"`
-	Verdict      OracleVerdict `json:"verdict"`
-	PoE          int           `json:"poe_level"`
-	Summary      string        `json:"summary"`
-	Details      string        `json:"details,omitempty"`
-	ControlsUsed int           `json:"controls_used"`
-	AuthStale    bool          `json:"auth_stale,omitempty"`
-	DurationMS   int64         `json:"duration_ms"`
+	Class             string        `json:"class"`
+	Oracle            string        `json:"oracle"`
+	Verdict           OracleVerdict `json:"verdict"`
+	PoE               int           `json:"poe_level"`
+	Summary           string        `json:"summary"`
+	Details           string        `json:"details,omitempty"`
+	ControlsUsed      int           `json:"controls_used"`
+	AuthStale         bool          `json:"auth_stale,omitempty"`
+	DurationMS        int64         `json:"duration_ms"`
+	OOBCorrID         string        `json:"oob_corr_id,omitempty"`
+	FastPathCompleted bool          `json:"fast_path_completed,omitempty"`
+	EvidenceVersion   int64         `json:"evidence_version,omitempty"`
 }
+
+const fastOracleTimeout = 3500 * time.Millisecond
 
 func (o OracleResult) RawJSON() json.RawMessage { b, _ := json.Marshal(o); return b }
 func oRes(oracle string, v OracleVerdict, poe, ctrl int, summary string) OracleResult {
@@ -99,6 +104,19 @@ func normalizeOracleClass(vulnClass, name string) string {
 	switch {
 	case oracleContainsAny(s, "open redirect", "open_redirect", "unvalidated redirect"):
 		return "open_redirect"
+	case oracleContainsAny(s, "race condition", "race_condition", "race_toctou", "toctou", "double spend", "double-spend", "limit overrun"):
+		return "race_toctou"
+	case oracleContainsAny(s, "csrf", "cross-site request forgery", "cross site request forgery", "xsrf"):
+		return "csrf"
+	case oracleContainsAny(s, "graphql_authz", "graphql authz", "graphql authorization") ||
+		(strings.Contains(s, "graphql") && oracleContainsAny(s, "idor", "bola", "bfla", "auth", "access", "bypass", "broken", "privilege")):
+		return "graphql_authz"
+	case oracleContainsAny(s, "mass assignment", "mass_assignment", "over-posting", "overposting"):
+		return "mass_assignment"
+	case oracleContainsAny(s, "host header", "host_header", "host injection", "x-forwarded-host", "password reset poisoning"):
+		return "host_header"
+	case oracleContainsAny(s, ".git", "git exposure", "git config", ".env", "env exposure", "dotenv", "directory listing", "dir listing", "index of /", "open directory", "sensitive_exposure"):
+		return "sensitive_exposure"
 	case oracleContainsAny(s, "xss", "cross-site scripting", "cross site scripting"):
 		return "xss"
 	case oracleContainsAny(s, "sqli", "sql injection", "sql-injection"):
@@ -109,6 +127,8 @@ func normalizeOracleClass(vulnClass, name string) string {
 		return "oob"
 	case oracleContainsAny(s, "cors", "cross-origin resource sharing", "access-control-allow-origin"):
 		return "cors"
+	case oracleContainsAny(s, "jwt", "alg:none", "alg none"):
+		return "auth_bypass"
 	case oracleContainsAny(s, "lfi", "local file inclusion", "path traversal", "directory traversal", "arbitrary file read"):
 		return "lfi"
 	case oracleContainsAny(s, "ssti", "server-side template injection", "server side template injection", "template injection"):
@@ -146,6 +166,101 @@ func (s *Server) newOracleContextWithTimeout(ctx context.Context, f *db.DBFindin
 		}
 	}
 	return oCtx, cancel
+}
+
+func (s *Server) newFastOracleContext(ctx context.Context, f *db.DBFinding) (context.Context, context.CancelFunc) {
+	oCtx, cancel := context.WithTimeout(ctx, fastOracleTimeout)
+	if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+		tid := strconv.FormatInt(*f.TaskID, 10)
+		oCtx = context.WithValue(oCtx, oracleTaskIDCtxKey{}, tid)
+		if s != nil && s.m != nil {
+			if tk, ok := s.m.Task(tid); ok && tk != nil {
+				scope := tk.targetScope(0)
+				scope.WaitBound = 0 // fail-fast: never block report_finding waiting for human approval
+				oCtx = intercept.WithTargetScope(oCtx, scope)
+			}
+		}
+	}
+	return oCtx, cancel
+}
+
+// runFastReadOnlyOracle executes the post-commit allowlisted fast read-only
+// oracle subset (cors, lfi, crlf, ssti, sqli error/boolean, and xss
+// Content-Type fast-reject) with a strict 3.5s timeout and fail-fast target_gate.
+// Returns (res, true) only when an allowlisted fast check actually ran.
+func (s *Server) runFastReadOnlyOracle(ctx context.Context, f *db.DBFinding, bindings []db.FindingTrafficBinding) (OracleResult, bool) {
+	if s == nil || f == nil {
+		return OracleResult{}, false
+	}
+	start := time.Now()
+	cls := normalizeOracleClass(f.VulnClass, f.Name)
+	switch cls {
+	case "xss":
+		// Instant Content-Type / Content-Disposition fast-reject only; never launch Chromium synchronously.
+		if b := s.findBindingByRole(bindings, "proof", "verification"); b != nil {
+			if isNonExecutableXSSResponse(b.Snapshot.ContentType, b.Snapshot.RespHead) {
+				return OracleResult{
+					Class:             "xss",
+					Oracle:            "xss_dom",
+					Verdict:           OracleDisproved,
+					ControlsUsed:      0,
+					Summary:           fmt.Sprintf("non-executable response Content-Type (%s) blocks DOM XSS", b.Snapshot.ContentType),
+					DurationMS:        time.Since(start).Milliseconds(),
+					FastPathCompleted: true,
+					EvidenceVersion:   f.EvidenceVersion,
+				}, true
+			}
+		}
+		return OracleResult{}, false
+	case "cors", "lfi", "crlf", "ssti", "sqli":
+	default:
+		return OracleResult{}, false
+	}
+
+	proofReq, ok := s.buildProofRequest(f, bindings)
+	if !ok || !isReadOnlyOracleMethod(proofReq.Method) {
+		return OracleResult{}, false
+	}
+	if cls == "sqli" {
+		// Timing SQLi requires multi-second sleeps; defer directly to async pipeline.
+		if _, _, isTiming := replaceDelayTemplateInRequest(proofReq, 0); isTiming {
+			return OracleResult{}, false
+		}
+	}
+
+	fastCtx, cancel := s.newFastOracleContext(ctx, f)
+	defer cancel()
+
+	var res OracleResult
+	ran := s.withOracleSlot(fastCtx, func() {
+		switch cls {
+		case "cors":
+			res = s.runCORSOracle(fastCtx, f, bindings)
+		case "lfi":
+			res = s.runLFIOracle(fastCtx, f, bindings)
+		case "crlf":
+			res = s.runCRLFOracle(fastCtx, f, bindings)
+		case "ssti":
+			res = s.runSSTIOracle(fastCtx, f, bindings)
+		case "sqli":
+			res = s.runSQLiOracle(fastCtx, f, bindings)
+		}
+	})
+	if !ran {
+		return OracleResult{}, false
+	}
+	if res.Verdict == OracleInconclusive && (res.Oracle == "target_gate" || isTargetGateOracleSummary(fastCtx, res.Summary)) {
+		res.Oracle = "target_gate"
+	}
+	res.Class = cls
+	res.DurationMS = time.Since(start).Milliseconds()
+	res.EvidenceVersion = f.EvidenceVersion
+	// If the 3.5s fast-path timed out inconclusively, allow async verification to retry with the full budget.
+	if fastCtx.Err() != nil && res.Verdict == OracleInconclusive && !isOracleBlockedResult(res) {
+		return OracleResult{}, false
+	}
+	res.FastPathCompleted = true
+	return res, true
 }
 
 func isTargetGateOracleSummary(ctx context.Context, summary string) bool {
@@ -209,6 +324,18 @@ func (s *Server) runDeterministicOracle(ctx context.Context, f *db.DBFinding, bi
 		res = s.runCRLFOracle(oCtx, f, bindings)
 	case "auth_bypass":
 		res = s.runAuthBypassOracle(oCtx, f, bindings)
+	case "race_toctou":
+		res = s.runRaceTOCTOUOracle(oCtx, f, bindings)
+	case "csrf":
+		res = s.runCSRFOracle(oCtx, f, bindings)
+	case "graphql_authz":
+		res = s.runGraphQLAuthzOracle(oCtx, f, bindings)
+	case "mass_assignment":
+		res = s.runMassAssignmentOracle(oCtx, f, bindings)
+	case "sensitive_exposure":
+		res = s.runSensitiveExposureOracle(oCtx, f, bindings)
+	case "host_header":
+		res = s.runHostHeaderOracle(oCtx, f, bindings)
 	}
 	if res.Verdict == OracleInconclusive && (res.Oracle == "target_gate" || isTargetGateOracleSummary(oCtx, res.Summary)) {
 		res.Oracle = "target_gate"
