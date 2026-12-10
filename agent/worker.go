@@ -60,6 +60,7 @@ type runnerBase struct {
 	refDirsFn       func() []db.ReferenceDir
 	secretDenyFiles []string
 	trafficOverview TrafficOverviewProvider
+	stagnationKB    func(context.Context, string) []string
 }
 
 func (b *runnerBase) SetNonStreaming(fn func() bool)                        { b.nonStreamingFn = fn }
@@ -73,6 +74,9 @@ func (b *runnerBase) SetCompactionWindowResolver(fn func() int)             { b.
 func (b *runnerBase) SetRunTimeout(run time.Duration)                       { b.runTimeout = run }
 func (b *runnerBase) SetReferenceDirsResolver(fn func() []db.ReferenceDir)  { b.refDirsFn = fn }
 func (b *runnerBase) SetTrafficOverviewProvider(fn TrafficOverviewProvider) { b.trafficOverview = fn }
+func (b *runnerBase) SetStagnationKBProvider(fn func(context.Context, string) []string) {
+	b.stagnationKB = fn
+}
 func (b *runnerBase) SetSecretDenyFiles(files []string) {
 	b.secretDenyFiles = append([]string(nil), files...)
 }
@@ -119,6 +123,7 @@ type runnerOptSpec struct {
 	DetectSoftRefusal       bool
 	UntrustedOutputBoundary bool
 	DenyNetwork             bool
+	ProxyOnlyPort           uint16
 }
 
 func (b *runnerBase) baseOptions(s runnerOptSpec) agentcore.Options {
@@ -165,10 +170,12 @@ func (b *runnerBase) baseOptions(s runnerOptSpec) agentcore.Options {
 			ReferenceDirs: referenceRealPaths(b.referenceDirs()),
 			DenyFiles:     b.secretDenyFiles,
 			DenyNetwork:   s.DenyNetwork,
+			ProxyOnlyPort: s.ProxyOnlyPort,
 		}),
 		WorkingDir:              s.WorkDir,
 		ToolOutputDir:           s.ToolOutDir,
 		MaxToolOutputChars:      maxToolOutputChars(),
+		ToolOutputCaps:          toolOutputCaps(),
 		MaxTurns:                s.MaxTurns,
 		MaxDuration:             s.MaxDur,
 		Compaction:              s.CompCfg,
@@ -1375,6 +1382,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			writeIntentAutoScope(as, taskID, list, coverageEnabled)
 		}(intentAssets)
 	}
+	if sharedNote := ensureAndListSharedScripts(w.workDir, taskDirFromWorkDir(w.workDir, runDir)); sharedNote != "" {
+		dynamicTail += "\n\n" + sharedNote
+	}
 	dynamicTail += workerModeGuidance(intentMode) + "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
 	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 
@@ -1398,6 +1408,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		fetchedTools = wrapCachedWebFetch(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert), w.probeCache)
 	}
 	workerTools := wrapReadDedup(wrapKBTools(fetchedTools, kbDedup, kbBudget, nil), readDedup, runDir)
+	if intentMode == IntentModeActiveVerification || intentMode == IntentModeStaticAnalysis {
+		inspectProv := w.summaryProv
+		if inspectProv == nil {
+			inspectProv = w.prov
+		}
+		if subTool := buildInspectSubagentTool(inspectProv, workerTools, toolOutDir); subTool != nil {
+			workerTools = append(workerTools, subTool)
+		}
+	}
 	workerEffort := ""
 	if intentMode == IntentModePassiveDiscovery || intentMode == IntentModeReporting {
 		workerEffort = "low"
@@ -1406,6 +1425,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if staticZeroEgress {
 		ws.Enabled = false
 	}
+	var proxyOnlyPort uint16
+	if !staticZeroEgress && !ws.Enabled {
+		var charter db.EngagementCharter
+		if w.charterFn != nil {
+			charter = w.charterFn()
+		}
+		proxyOnlyPort = resolveBashProxyOnlyPort(w.proxyAddr, charter)
+	}
 	opts := w.baseOptions(runnerOptSpec{
 		WS: ws, System: system, Boundary: boundary, Tools: workerTools, Def: def,
 		WorkDir: runDir, ToolOutDir: toolOutDir, CompCfg: compCfg, Todos: actool.NewTodoStore(),
@@ -1413,8 +1440,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		PromptCacheKey: workerCacheKey(taskID, intentMode), PromptCacheTTL: "1h", DetectSoftRefusal: true,
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 		DenyNetwork:             staticZeroEgress,
+		ProxyOnlyPort:           proxyOnlyPort,
 	})
 	sessionID = WorkerSessionID(ts.ID(), intent.ID)
+	hooks = newWorkerStopHook(hooks, tsx)
 	ctx = w.finalizeSessionOptions(ctx, &opts, hooks, sessionID, sessionID)
 
 	intentID := intent.ID
@@ -1439,6 +1468,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
 			syncNote = w.buildResumeTrafficSyncNote(ctx, taskID, s.Messages())
 		}
+	}
+	if len(s.Messages()) == 0 && len(def.AutoSkills) > 0 {
+		s.SeedMessages(def.AutoSkills...)
 	}
 	if len(s.Messages()) == 0 && hasExistingTranscript {
 		overviewRaw = tsx.graphOverviewDataCtx(ctx)

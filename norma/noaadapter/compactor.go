@@ -80,6 +80,14 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 	return msgs, true
 }
 
+// Reset resets the underlying session state and overflow valve for clean-slate recovery.
+func (c *Compactor) Reset() {
+	c.overflow.disarm()
+	if c.sess != nil {
+		c.sess.Reset()
+	}
+}
+
 // estimateMessages sizes a rebuilt request.
 func estimateMessages(msgs []llm.Message) int {
 	total := 0

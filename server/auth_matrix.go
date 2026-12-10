@@ -443,14 +443,17 @@ func (s *Server) RunAuthMatrix(ctx context.Context, taskID int64, spec AuthMatri
 	// Persist full report to TaskToolOutputDir when a data dir is configured.
 	if s.m.dir != "" && len(allResults) > 0 {
 		outDir := agent.TaskToolOutputDir(s.m.dir, taskID, "")
-		if err := os.MkdirAll(outDir, 0o755); err == nil {
-			artPath := filepath.Join(outDir, fmt.Sprintf("auth-matrix-%d.json", time.Now().UnixMilli()))
-			if raw, err := json.MarshalIndent(map[string]any{
-				"tested_pairs":   rep.TestedPairs,
-				"enforced_count": rep.EnforcedCount,
-				"candidates":     allResults,
-			}, "", "  "); err == nil && os.WriteFile(artPath, raw, 0o600) == nil {
-				rep.ArtifactPath = artPath
+		if outDir != "" {
+			if err := os.MkdirAll(outDir, 0o755); err == nil {
+				artPath := filepath.Join(outDir, fmt.Sprintf("auth-matrix-%d.json", time.Now().UnixMilli()))
+				if raw, err := json.MarshalIndent(map[string]any{
+					"tested_pairs":   rep.TestedPairs,
+					"enforced_count": rep.EnforcedCount,
+					"candidates":     allResults,
+				}, "", "  "); err == nil && os.WriteFile(artPath, raw, 0o600) == nil {
+					agent.ShareSpillDir(outDir)
+					rep.ArtifactPath = artPath
+				}
 			}
 		}
 	}

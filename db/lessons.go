@@ -20,6 +20,8 @@ type Lesson struct {
 	CompanyID  int64    `json:"company_id"`
 	Status     string   `json:"status"`
 	Support    int      `json:"support"`
+	TechTags   []string `json:"tech_tags,omitempty"`
+	VulnClass  string   `json:"vuln_class,omitempty"`
 	Evidence   []string `json:"evidence"`
 }
 
@@ -69,22 +71,85 @@ func lessonExtractCompanyID(companyIDs []int64) int64 {
 	return 0
 }
 
-// ExtractLessonsForTask derives candidate lessons from one task's findings and retests.
+func (d *DB) findingAssetCompanyID(ctx context.Context, assetIDs []int64) (int64, bool) {
+	if len(assetIDs) == 0 {
+		return 0, false
+	}
+	ids, err := querySliceCtx(ctx, d, func(r rowScanner) (int64, error) {
+		var cid int64
+		return cid, r.Scan(&cid)
+	}, `SELECT DISTINCT company_id FROM assets WHERE id = ANY($1::bigint[]) AND company_id IS NOT NULL`, assetIDs)
+	if err != nil || len(ids) != 1 {
+		return 0, false
+	}
+	return ids[0], true
+}
+
+func (d *DB) collectAssetTechTags(ctx context.Context, taskID int64, assetIDs []int64) []string {
+	var rawRows []string
+	var err error
+	if len(assetIDs) > 0 {
+		rawRows, err = querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
+			var s string
+			return s, r.Scan(&s)
+		}, `SELECT COALESCE(array_to_json(technologies)::text, '[]') FROM assets WHERE id = ANY($1::bigint[]) AND technologies IS NOT NULL`, assetIDs)
+	} else if taskID > 0 {
+		rawRows, err = querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
+			var s string
+			return s, r.Scan(&s)
+		}, `SELECT COALESCE(array_to_json(a.technologies)::text, '[]') FROM assets a JOIN task_assets ta ON ta.asset_id=a.id WHERE ta.task_id=$1 AND a.technologies IS NOT NULL LIMIT 50`, taskID)
+	}
+	if err != nil || len(rawRows) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var tags []string
+	for _, raw := range rawRows {
+		var list []string
+		if json.Unmarshal([]byte(raw), &list) != nil {
+			continue
+		}
+		for _, item := range list {
+			// Strip version suffixes (e.g. "nginx/1.24.0" -> "nginx") for stack matching.
+			low := strings.ToLower(strings.TrimSpace(item))
+			if idx := strings.IndexAny(low, "/:@ "); idx > 0 {
+				low = low[:idx]
+			}
+			if len(low) < 2 || len(low) > 40 || seen[low] {
+				continue
+			}
+			seen[low] = true
+			tags = append(tags, low)
+			if len(tags) >= 12 {
+				return tags
+			}
+		}
+	}
+	return tags
+}
+
+// ExtractLessonsForTask derives candidate lessons from one task's findings and
+// retests — including machine-verified (poe_level >= 3) and false_positive
+// verification outcomes, with per-finding asset company attribution for
+// multi-company tasks.
 func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, error) {
 	categoryID, companyIDs, err := taskLessonScope(ctx, d, taskID)
-	if err != nil || len(companyIDs) > 1 {
+	if err != nil {
 		return 0, err
 	}
-	companyID := lessonExtractCompanyID(companyIDs)
 	type findingRow struct {
-		findingID, retestID                              int64
-		vulnclass, name, summary, severity, status, verd string
+		findingID, retestID, poeLevel                                 int64
+		vulnclass, name, summary, severity, status, verifStatus, verd string
+		assetIDsRaw                                                   string
 	}
 	findings, err := querySliceCtx(ctx, d, func(r rowScanner) (findingRow, error) {
 		var f findingRow
-		return f, r.Scan(&f.findingID, &f.vulnclass, &f.name, &f.summary, &f.severity, &f.status, &f.retestID, &f.verd)
+		return f, r.Scan(&f.findingID, &f.vulnclass, &f.name, &f.summary, &f.severity, &f.status,
+			&f.verifStatus, &f.poeLevel, &f.assetIDsRaw, &f.retestID, &f.verd)
 	}, `
 		SELECT f.id, f.vulnclass, f.name, f.summary, f.severity, f.status,
+		       COALESCE(f.verification_status,'unverified'), COALESCE(f.poe_level,0),
+		       COALESCE(f.asset_ids::text,'[]'),
 		       COALESCE(r.id,0), COALESCE(r.verdict,'')
 		FROM findings f
 		LEFT JOIN LATERAL (
@@ -95,18 +160,44 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 		return 0, err
 	}
 
+	taskTechTags := d.collectAssetTechTags(ctx, taskID, nil)
 	touched := map[int64]bool{}
 	for _, f := range findings {
+		var assetIDs []int64
+		_ = json.Unmarshal([]byte(f.assetIDsRaw), &assetIDs)
+
+		// Resolve company scope: for multi-company tasks, only attribute when
+		// the finding's assets unambiguously belong to one company (preventing
+		// cross-company leakage into generic lessons).
+		var companyID int64
+		if len(companyIDs) > 1 {
+			cid, ok := d.findingAssetCompanyID(ctx, assetIDs)
+			if !ok {
+				continue
+			}
+			companyID = cid
+		} else {
+			companyID = lessonExtractCompanyID(companyIDs)
+		}
+
+		techTags := taskTechTags
+		if len(assetIDs) > 0 {
+			if specific := d.collectAssetTechTags(ctx, 0, assetIDs); len(specific) > 0 {
+				techTags = specific
+			}
+		}
+		canonVC := CanonicalVulnClass(f.vulnclass)
+
 		cue := firstNonEmpty(lessonText(f.vulnclass, lessonCueMax), lessonText(f.name, lessonCueMax), "finding")
 		label := firstNonEmpty(lessonText(f.summary, lessonActionMax), lessonText(f.name, lessonActionMax), "a confirmed issue")
-		sourceDetail := fmt.Sprintf("finding #%d status=%s severity=%s", f.findingID, f.status, f.severity)
+		sourceDetail := fmt.Sprintf("finding #%d status=%s verif=%s poe=%d severity=%s", f.findingID, f.status, f.verifStatus, f.poeLevel, f.severity)
 
 		add := func(kind, action, sourceKind string, sourceID int64, detail string) error {
 			action = lessonText(action, lessonActionMax)
 			if cue == "" || action == "" || sourceID == 0 {
 				return nil
 			}
-			id, err := d.upsertLesson(ctx, lessonDedupeKey(kind, categoryID, companyID, cue, action), kind, cue, action, categoryID, companyID)
+			id, err := d.upsertLesson(ctx, lessonDedupeKey(kind, categoryID, companyID, cue, action), kind, cue, action, categoryID, companyID, techTags, canonVC)
 			if err != nil {
 				return err
 			}
@@ -120,9 +211,18 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 			return nil
 		}
 
-		switch f.status {
-		case "confirmed", "resolved", "fixed":
-			if err := add("positive", "Confirmed "+cue+": "+label, "finding", f.findingID, sourceDetail); err != nil {
+		isPositive := f.status == "confirmed" || f.status == "resolved" || f.status == "fixed" ||
+			(f.status == "pending" && f.verifStatus == VerificationVerified && f.poeLevel >= 3)
+		isNegative := f.status == "false_positive" || f.status == "duplicate" || f.status == "ignored" || f.status == "risk_accepted" ||
+			(f.status == "pending" && f.verifStatus == VerificationFalsePositive)
+
+		switch {
+		case isPositive:
+			prefix := "Confirmed "
+			if f.status == "pending" {
+				prefix = "Verified "
+			}
+			if err := add("positive", prefix+cue+": "+label, "finding", f.findingID, sourceDetail); err != nil {
 				return 0, err
 			}
 			if f.retestID > 0 && f.verd == "reproduced" {
@@ -133,8 +233,12 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 			if err := d.retractLessonEvidence(ctx, "finding", f.findingID, "negative"); err != nil {
 				return 0, err
 			}
-		case "false_positive", "duplicate", "ignored", "risk_accepted":
-			if err := add("negative", "Do not re-report without new mechanics: "+label+" (prior "+f.status+")", "finding", f.findingID, sourceDetail); err != nil {
+		case isNegative:
+			reason := f.status
+			if f.status == "pending" {
+				reason = "verified_false_positive"
+			}
+			if err := add("negative", "Do not re-report without new mechanics: "+label+" (prior "+reason+")", "finding", f.findingID, sourceDetail); err != nil {
 				return 0, err
 			}
 			if err := d.retractLessonEvidence(ctx, "finding", f.findingID, "positive"); err != nil {
@@ -162,18 +266,23 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func (d *DB) upsertLesson(ctx context.Context, key, kind, cue, action string, categoryID, companyID int64) (int64, error) {
+func (d *DB) upsertLesson(ctx context.Context, key, kind, cue, action string, categoryID, companyID int64, techTags []string, vulnClass string) (int64, error) {
+	if techTags == nil {
+		techTags = []string{}
+	}
 	var id int64
 	err := d.QueryRowContext(ctx, `
-		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,category_id,company_id)
-		VALUES($1,$2,$3,$4,NULLIF($5,0),NULLIF($6,0))
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,category_id,company_id,tech_tags,vuln_class)
+		VALUES($1,$2,$3,$4,NULLIF($5,0),NULLIF($6,0),$7::text[],$8)
 		ON CONFLICT (dedupe_key) DO UPDATE SET
 			updated_at=now(),
+			tech_tags=CASE WHEN cardinality(EXCLUDED.tech_tags) > 0 THEN EXCLUDED.tech_tags ELSE rsi_lessons.tech_tags END,
+			vuln_class=CASE WHEN EXCLUDED.vuln_class <> '' THEN EXCLUDED.vuln_class ELSE rsi_lessons.vuln_class END,
 			status=CASE
 				WHEN rsi_lessons.status='retired'
 				 AND NOT EXISTS (SELECT 1 FROM rsi_lesson_evidence e WHERE e.lesson_id=rsi_lessons.id)
 				THEN 'candidate' ELSE rsi_lessons.status END
-		RETURNING id`, key, kind, cue, action, categoryID, companyID).Scan(&id)
+		RETURNING id`, key, kind, cue, action, categoryID, companyID, techTags, vulnClass).Scan(&id)
 	return id, err
 }
 
@@ -214,7 +323,8 @@ func (d *DB) retractFindingRetestEvidence(ctx context.Context, findingID int64, 
 		RETURNING e.lesson_id`, fromKind, findingID)
 }
 
-// TaskLessons selects lessons visible to one task, ranked by scope, kind, and support.
+// TaskLessons selects lessons visible to one task, ranked by scope, stack/vuln
+// relevance (tech_tags / vuln_class), kind, and support.
 func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
 	categoryID, companyIDs, err := taskLessonScope(ctx, d, taskID)
 	if err != nil {
@@ -223,16 +333,31 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 	if limit <= 0 {
 		limit = 8
 	}
+	techTags := nonNil(d.collectAssetTechTags(ctx, taskID, nil))
+	rawVCs, _ := querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
+		var vc string
+		return vc, r.Scan(&vc)
+	}, `SELECT DISTINCT COALESCE(vulnclass,'') FROM findings WHERE task_id=$1 AND COALESCE(vulnclass,'') <> '' LIMIT 20`, taskID)
+	vulnClasses := make([]string, 0, len(rawVCs))
+	for _, raw := range rawVCs {
+		if c := CanonicalVulnClass(raw); c != "" {
+			vulnClasses = append(vulnClasses, c)
+		}
+	}
+
 	out, err := querySliceCtx(ctx, d, func(r rowScanner) (Lesson, error) {
 		var l Lesson
+		var techRaw string
 		var evidence []byte
-		if err := r.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence); err != nil {
+		if err := r.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID, &l.Status, &techRaw, &l.VulnClass, &l.Support, &evidence); err != nil {
 			return l, err
 		}
+		_ = json.Unmarshal([]byte(techRaw), &l.TechTags)
 		return l, json.Unmarshal(evidence, &l.Evidence)
 	}, `
 		SELECT l.id, l.kind, l.cue, l.action,
 		       COALESCE(l.category_id,0), COALESCE(l.company_id,0), l.status,
+		       COALESCE(array_to_json(l.tech_tags)::text, '[]'), COALESCE(l.vuln_class, ''),
 		       (SELECT COUNT(*) FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id) AS support,
 		       COALESCE((
 		           SELECT jsonb_agg(e.source_kind || ':' || e.source_id::text ||
@@ -246,9 +371,11 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		  AND (l.category_id IS NULL OR l.category_id=$2)
 		ORDER BY (l.company_id IS NOT NULL AND l.company_id = ANY($1::bigint[])) DESC,
 		         (l.category_id IS NOT NULL AND l.category_id=$2) DESC,
+		         ((cardinality($3::text[]) > 0 AND l.tech_tags && $3::text[]) OR
+		          (cardinality($4::text[]) > 0 AND l.vuln_class <> '' AND l.vuln_class = ANY($4::text[]))) DESC,
 		         CASE l.kind WHEN 'positive' THEN 0 WHEN 'negative' THEN 1 ELSE 2 END,
 		         support DESC, l.id DESC
-		LIMIT $3`, companyIDs, categoryID, limit)
+		LIMIT $5`, companyIDs, categoryID, techTags, vulnClasses, limit)
 	return nonNil(out), err
 }
 

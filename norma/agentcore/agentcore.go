@@ -199,6 +199,8 @@ type Options struct {
 	// size fed to the model (0 = default 30000).
 	ToolOutputDir      string
 	MaxToolOutputChars int
+	// ToolOutputCaps optionally overrides MaxToolOutputChars for specific tool names.
+	ToolOutputCaps map[string]int
 
 	// UntrustedOutputBoundary, when true, frames every text tool result as
 	// untrusted data between nonce-tagged markers before it enters the context,
@@ -477,6 +479,14 @@ func (s *Session) Close() error {
 // Messages returns the conversation history.
 func (s *Session) Messages() []llm.Message { return s.messages }
 
+// SeedMessages appends pre-built context messages (such as auto-injected
+// SkillInvocationMessage blocks) before the first turn of a fresh session.
+func (s *Session) SeedMessages(msgs ...llm.Message) {
+	if len(msgs) > 0 {
+		s.messages = append(s.messages, msgs...)
+	}
+}
+
 // Usage returns cumulative token usage.
 func (s *Session) Usage() llm.Usage { return s.usage }
 
@@ -489,7 +499,11 @@ func (s *Session) Reset() { s.cancelSpeculative(); s.messages = nil; s.usage = l
 // session uses a custom ContextView compactor (e.g. NOA) that owns its own view.
 func (s *Session) ResetWithBoundary(trigger string) bool {
 	if _, ok := s.compactor.(harness.ContextView); ok {
-		return false
+		if r, canReset := s.compactor.(interface{ Reset() }); canReset {
+			r.Reset()
+		} else {
+			return false
+		}
 	}
 	s.cancelSpeculative()
 	active := llm.MessagesForAPI(s.messages)
@@ -668,6 +682,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Todos:                   s.opts.Todos,
 		ToolOutputDir:           s.opts.ToolOutputDir,
 		MaxToolOutputChars:      s.opts.MaxToolOutputChars,
+		ToolOutputCaps:          s.opts.ToolOutputCaps,
 		UntrustedOutputBoundary: s.opts.UntrustedOutputBoundary,
 		Tasks:                   s.tasks,
 		BashEnv:                 s.opts.BashEnv,

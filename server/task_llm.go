@@ -727,16 +727,20 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 			return defWindow
 		}
 		if len(pt.LLMProfileIDs) > 0 {
-			minimum := 0
-			for _, pid := range pt.LLMProfileIDs {
-				if cfg, ok := r.s.loadProfileConfig(pid); ok {
-					if w := cfg.CompactionWindow(); minimum == 0 || w < minimum {
-						minimum = w
-					}
+			if pt.ActiveLLMProfileID != nil {
+				if cfg, ok := r.s.loadProfileConfig(*pt.ActiveLLMProfileID); ok {
+					return cfg.CompactionWindow()
 				}
 			}
-			if minimum > 0 {
-				return minimum
+			for _, pid := range pt.ReadyLLMProfileIDs {
+				if cfg, ok := r.s.loadProfileConfig(pid); ok {
+					return cfg.CompactionWindow()
+				}
+			}
+			for _, pid := range pt.LLMProfileIDs {
+				if cfg, ok := r.s.loadProfileConfig(pid); ok {
+					return cfg.CompactionWindow()
+				}
 			}
 			return defWindow
 		}
@@ -867,7 +871,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	mkRT := func(key string) *taskLLMRuntime { return &taskLLMRuntime{s: s, taskID: t.ID, agentKey: key} }
 	goalRT, plannerRT, workerRT, mainRT := mkRT("goals"), mkRT("planner"), mkRT("worker"), mkRT("mainagent")
 	tx, lessonsNonce, probeCache := s.sharedTranscriptStore(), agent.NewTaskNonce(), agent.NewTaskProbeCache()
-	summaryProv, summaryModel, hasSummary := agent.SummaryProviderFromEnvWithOAuth(s.ensureOAuth())
+	summaryProv, summaryModel, hasSummary := s.resolveEffectiveSummaryProvider()
 	proxyAddr, proxyCA := s.m.ProxyAddrForTask(t.ID), s.m.ProxyCACert()
 	configure := func(a commonTaskAgent, rt *taskLLMRuntime, key string) {
 		a.SetFindingRecorder(s.findingRecorder())
@@ -896,6 +900,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 
 	pl := agent.NewPlanner(plannerRT, "task-router", s.m.dir, tx, plannerRT.CompactionWindow(), s.agentMaxTurns("planner"))
 	configure(pl, plannerRT, "planner")
+	pl.SetStagnationKBProvider(s.lookupStagnationKBRefs)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetOnIntentCreated(t.WakeWorkers)

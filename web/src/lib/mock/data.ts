@@ -557,7 +557,7 @@ export const tools: Tool[] = [
 export const settings: Settings = {
   traffic_capture: true, agent_traffic_binding: false, llm_record: false, web_search_enabled: true, web_search_backend: "ddgs",
   brave_key_set: false, tavily_key_set: true, keenable_key_set: false, web_search_proxy: "", global_proxy: "",
-  python_interpreter: "/usr/bin/python3", workers: 3, llm_pool_enabled: true, llm_pool_bind_fallback: true, noa_compaction: false,
+  python_interpreter: "/usr/bin/python3", workers: 3, llm_pool_enabled: true, llm_pool_bind_fallback: true, noa_compaction: false, unattended_mode: false,
 };
 
 export const llmPool: LLMPoolStatus = {

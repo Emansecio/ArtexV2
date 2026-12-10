@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -20,9 +23,9 @@ const (
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
-// Platform-internal subtrees (CA private key, traffic SQLite index) denied to the workspace manager.
+// Platform-internal subtrees (CA private key, traffic SQLite index, task archives) denied to the workspace manager.
 var (
-	workspaceDeniedPrefixes = []string{"traffic/_ca", "traffic/_index"}
+	workspaceDeniedPrefixes = []string{"traffic/_ca", "traffic/_index", "archives"}
 	filenameSanitizer       = strings.NewReplacer("\"", "", "\\", "", "\n", "", "\r", "")
 )
 
@@ -83,8 +86,70 @@ func (s *Server) wsResolveTarget(w http.ResponseWriter, rel string) (confinedPat
 	return cp, ok
 }
 
+func wsRootRel(realRoot, target string) (string, error) {
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return "", err
+	}
+	slash := filepath.ToSlash(rel)
+	if slash == ".." || strings.HasPrefix(slash, "../") || strings.HasPrefix(slash, "/") {
+		return "", errPathEscape
+	}
+	return slash, nil
+}
+
+func isRootEscapeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errPathEscape) ||
+		errors.Is(err, syscall.ELOOP) ||
+		strings.Contains(err.Error(), "path escapes from parent")
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string, perm os.FileMode) error {
+	clean := path.Clean(filepath.ToSlash(relDir))
+	if clean == "." || clean == "" {
+		return nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return errPathEscape
+	}
+	var cur string
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		if err := root.Mkdir(cur, perm); err != nil {
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			fi, statErr := root.Lstat(cur)
+			if statErr != nil {
+				return statErr
+			}
+			if !fi.IsDir() {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return errPathEscape
+				}
+				return syscall.ENOTDIR
+			}
+		}
+	}
+	return nil
+}
+
 func checkFSErr(w http.ResponseWriter, err error) bool {
 	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid path")
+			return true
+		}
 		writeErr(w, 500, safeFSErr(err))
 		return true
 	}
@@ -104,15 +169,36 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	abs := cp.realPath
-	fi, err := os.Stat(abs)
-	if checkCond(w, 404, err != nil, "path does not exist") || checkCond(w, 400, !fi.IsDir(), "not a directory") {
-		return
-	}
-	ents, err := os.ReadDir(abs)
+	root, err := os.OpenRoot(cp.realRoot)
 	if checkFSErr(w, err) {
 		return
 	}
+	defer root.Close()
+	relKey, err := wsRootRel(cp.realRoot, cp.realPath)
+	if checkCond(w, 400, err != nil, "invalid path") {
+		return
+	}
+	f, err := root.Open(relKey)
+	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid path")
+		} else if errors.Is(err, os.ErrNotExist) || isNotDirErr(err) {
+			writeErr(w, 404, "path does not exist")
+		} else {
+			checkFSErr(w, err)
+		}
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if checkFSErr(w, err) || checkCond(w, 400, !fi.IsDir(), "not a directory") {
+		return
+	}
+	ents, err := f.ReadDir(-1)
+	if checkFSErr(w, err) {
+		return
+	}
+	abs := cp.realPath
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
 		entryAbs := filepath.Join(abs, e.Name())
@@ -140,18 +226,42 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	abs := cp.realPath
-	fi, err := os.Stat(abs)
-	if checkCond(w, 404, err != nil, "file does not exist") || checkCond(w, 400, fi.IsDir(), "is a directory, cannot be read as a file") {
+	root, err := os.OpenRoot(cp.realRoot)
+	if checkFSErr(w, err) {
 		return
 	}
-	rel := s.wsRel(abs)
+	defer root.Close()
+	relKey, err := wsRootRel(cp.realRoot, cp.realPath)
+	if checkCond(w, 400, err != nil, "invalid path") {
+		return
+	}
+	f, err := root.Open(relKey)
+	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid path")
+		} else if errors.Is(err, os.ErrNotExist) || isNotDirErr(err) {
+			writeErr(w, 404, "file does not exist")
+		} else {
+			checkFSErr(w, err)
+		}
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if checkFSErr(w, err) || checkCond(w, 400, fi.IsDir(), "is a directory, cannot be read as a file") {
+		return
+	}
+	rel := s.wsRel(cp.realPath)
 	if fi.Size() > maxWorkspaceRead {
 		writeJSON(w, 200, map[string]any{"path": rel, "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	data, err := os.ReadFile(abs)
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceRead+1))
 	if checkFSErr(w, err) {
+		return
+	}
+	if int64(len(data)) > maxWorkspaceRead {
+		writeJSON(w, 200, map[string]any{"path": rel, "size": int64(len(data)), "too_large": true, "binary": true})
 		return
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
@@ -169,43 +279,114 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if cp, ok := s.wsResolveTarget(w, req.Path); ok {
-		abs := cp.realPath
-		fi, err := os.Stat(abs)
-		if !checkCond(w, 400, err == nil && fi.IsDir(), "target is a directory") && !checkFSErr(w, os.MkdirAll(filepath.Dir(abs), 0o755)) && !checkFSErr(w, os.WriteFile(abs, []byte(req.Content), 0o644)) {
-			writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
-		}
+	cp, ok := s.wsResolveTarget(w, req.Path)
+	if !ok {
+		return
 	}
+	root, err := os.OpenRoot(cp.realRoot)
+	if checkFSErr(w, err) {
+		return
+	}
+	defer root.Close()
+	relKey, err := wsRootRel(cp.realRoot, cp.realPath)
+	if checkCond(w, 400, err != nil || relKey == "." || relKey == "", "invalid path") {
+		return
+	}
+	if fi, err := root.Stat(relKey); checkCond(w, 400, err == nil && fi.IsDir(), "target is a directory") {
+		return
+	}
+	if checkFSErr(w, mkdirAllInRoot(root, path.Dir(relKey), 0o755)) {
+		return
+	}
+	f, err := root.OpenFile(relKey, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if checkFSErr(w, err) {
+		return
+	}
+	_, writeErr := io.WriteString(f, req.Content)
+	if checkFSErr(w, firstErr(writeErr, f.Close())) {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(cp.realPath)})
 }
 
 func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
-	if req, ok := decodeJSON[struct {
+	req, ok := decodeJSON[struct {
 		Path string `json:"path"`
-	}](w, r, 0); ok {
-		if cp, ok := s.wsResolveTarget(w, req.Path); ok && !checkFSErr(w, os.MkdirAll(cp.realPath, 0o755)) {
-			writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(cp.realPath)})
-		}
+	}](w, r, 0)
+	if !ok {
+		return
+	}
+	cp, ok := s.wsResolveTarget(w, req.Path)
+	if !ok {
+		return
+	}
+	root, err := os.OpenRoot(cp.realRoot)
+	if checkFSErr(w, err) {
+		return
+	}
+	defer root.Close()
+	relKey, err := wsRootRel(cp.realRoot, cp.realPath)
+	if checkCond(w, 400, err != nil || relKey == "." || relKey == "", "invalid path") {
+		return
+	}
+	if !checkFSErr(w, mkdirAllInRoot(root, relKey, 0o755)) {
+		writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(cp.realPath)})
 	}
 }
 
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
-	if cp, ok := s.wsResolveQuery(w, r); ok &&
-		!checkCond(w, 400, cp.realPath == cp.realRoot, "cannot delete the workspace root directory") &&
-		!checkCond(w, 400, workspacePathContainsDenied(cp.realRoot, cp.realPath), "cannot delete directory containing protected internal paths") &&
-		!checkCond(w, 404, !cp.exists, "path does not exist") &&
-		!checkFSErr(w, os.RemoveAll(cp.entryPath)) {
+	cp, ok := s.wsResolveQuery(w, r)
+	if !ok ||
+		checkCond(w, 400, cp.realPath == cp.realRoot, "cannot delete the workspace root directory") ||
+		checkCond(w, 400, workspacePathContainsDenied(cp.realRoot, cp.realPath), "cannot delete directory containing protected internal paths") ||
+		checkCond(w, 404, !cp.exists, "path does not exist") {
+		return
+	}
+	root, err := os.OpenRoot(cp.realRoot)
+	if checkFSErr(w, err) {
+		return
+	}
+	defer root.Close()
+	entryRel, err := wsRootRel(cp.realRoot, cp.entryPath)
+	if checkCond(w, 400, err != nil || entryRel == "." || entryRel == "", "invalid path") {
+		return
+	}
+	if !checkFSErr(w, root.RemoveAll(entryRel)) {
 		writeOK(w)
 	}
 }
 
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
-	if cp, ok := s.wsResolveQuery(w, r); ok {
-		if fi, err := os.Stat(cp.realPath); !checkCond(w, 404, err != nil || fi.IsDir(), "file does not exist") {
-			name := filepath.Base(cp.entryPath)
-			w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
-			http.ServeFile(w, r, cp.realPath)
-		}
+	cp, ok := s.wsResolveQuery(w, r)
+	if !ok {
+		return
 	}
+	root, err := os.OpenRoot(cp.realRoot)
+	if checkFSErr(w, err) {
+		return
+	}
+	defer root.Close()
+	relKey, err := wsRootRel(cp.realRoot, cp.realPath)
+	if checkCond(w, 400, err != nil, "invalid path") {
+		return
+	}
+	f, err := root.Open(relKey)
+	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid path")
+		} else {
+			writeErr(w, 404, "file does not exist")
+		}
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if checkCond(w, 404, err != nil || fi.IsDir(), "file does not exist") {
+		return
+	}
+	name := filepath.Base(cp.entryPath)
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
+	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
@@ -213,7 +394,16 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if fi, err := os.Stat(dir.realPath); checkCond(w, 400, err != nil || !fi.IsDir(), "target directory does not exist") {
+	root, err := os.OpenRoot(dir.realRoot)
+	if checkFSErr(w, err) {
+		return
+	}
+	defer root.Close()
+	dirRelKey, err := wsRootRel(dir.realRoot, dir.realPath)
+	if checkCond(w, 400, err != nil, "invalid path") {
+		return
+	}
+	if fi, err := root.Stat(dirRelKey); checkCond(w, 400, err != nil || !fi.IsDir(), "target directory does not exist") {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkspaceUpload)
@@ -232,12 +422,19 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
+		if checkCond(w, 400, strings.ContainsAny(name, `/\`), "invalid path") {
+			return
+		}
 		destRel := name
 		if dirRel != "" {
 			destRel = dirRel + "/" + name
 		}
 		dest, okd := s.wsResolveTarget(w, destRel)
-		if !okd || checkFSErr(w, saveUpload(hdr, dest.realPath)) {
+		if !okd {
+			return
+		}
+		destRelKey, err := wsRootRel(dest.realRoot, dest.realPath)
+		if checkCond(w, 400, err != nil || destRelKey == "." || destRelKey == "", "invalid path") || checkFSErr(w, saveUploadInRoot(root, destRelKey, hdr)) {
 			return
 		}
 		saved++
@@ -245,19 +442,18 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
 }
 
-func saveUpload(hdr *multipart.FileHeader, dest string) error {
+func saveUploadInRoot(root *os.Root, rel string, hdr *multipart.FileHeader) error {
 	src, err := hdr.Open()
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	out, err := os.Create(dest)
+	out, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, src)
-	return err
+	_, copyErr := io.Copy(out, src)
+	return firstErr(copyErr, out.Close())
 }
 
 func sanitizeFilename(name string) string { return filenameSanitizer.Replace(name) }

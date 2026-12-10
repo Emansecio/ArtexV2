@@ -1,6 +1,9 @@
 package server
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -119,5 +122,68 @@ func TestWithoutSecretEnvDropsOnlySecrets(t *testing.T) {
 		if isSecretName(strings.SplitN(kv, "=", 2)[0]) {
 			t.Fatalf("secret left in %q", kv)
 		}
+	}
+}
+
+func TestApplyExecCredentialScopesHomePerWorkDir(t *testing.T) {
+	if !execPrivilegeSupported() {
+		t.Skip("unix only")
+	}
+	t.Setenv("ARTEX_EXEC_HOME", "/data/exec-home")
+	priv := ExecPrivilege{Enabled: true, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+
+	workA := filepath.Join(t.TempDir(), "tasks", "1", "main")
+	workB := filepath.Join(t.TempDir(), "tasks", "2", "main")
+	for _, dir := range []string{workA, workB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmdA := exec.Command("true")
+	cmdA.Dir = workA
+	cmdA.Env = []string{"HOME=/root"}
+	applyExecCredential(cmdA, priv)
+
+	cmdB := exec.Command("true")
+	cmdB.Dir = workB
+	cmdB.Env = []string{"HOME=/root"}
+	applyExecCredential(cmdB, priv)
+
+	lastEnv := func(env []string, key string) string {
+		val := ""
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+				val = v
+			}
+		}
+		return val
+	}
+	wantA := filepath.Join(workA, ".home")
+	wantB := filepath.Join(workB, ".home")
+	if got := lastEnv(cmdA.Env, "HOME"); got != wantA {
+		t.Fatalf("cmdA HOME = %q, want %q", got, wantA)
+	}
+	if got := lastEnv(cmdB.Env, "HOME"); got != wantB {
+		t.Fatalf("cmdB HOME = %q, want %q", got, wantB)
+	}
+	if fi, err := os.Lstat(wantA); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("%s mode = %v, err=%v; want 0700", wantA, fi, err)
+	}
+
+	// Symlink planted at <workDir>/.home must not be followed.
+	outside := t.TempDir()
+	workTrap := filepath.Join(t.TempDir(), "tasks", "3", "main")
+	if err := os.MkdirAll(workTrap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(workTrap, ".home")); err != nil {
+		t.Fatal(err)
+	}
+	cmdTrap := exec.Command("true")
+	cmdTrap.Dir = workTrap
+	applyExecCredential(cmdTrap, priv)
+	if got := lastEnv(cmdTrap.Env, "HOME"); got != "/data/exec-home" {
+		t.Fatalf("expected symlinked .home to be rejected and fall back, got HOME=%q", got)
 	}
 }

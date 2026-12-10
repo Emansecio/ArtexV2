@@ -20,11 +20,12 @@ import (
 const (
 	kbToolPrefix           = "mcp__secrag__"
 	kbReadSectionToolName  = "mcp__secrag__kb_read_section"
-	kbReadDefaultMaxChars  = 5500
+	kbReadDefaultMaxChars  = 4000
 	kbReadMinMaxChars      = 500
 	kbReadMaxMaxChars      = 6800
 	defaultWorkerKBBudget  = 24
 	defaultPlannerKBBudget = 15
+	defaultChatKBBudget    = 24
 )
 
 type kbReadKey struct {
@@ -342,6 +343,106 @@ func isKBQuerySoftMiss(text string) bool {
 	return strings.Contains(t, "No indexed package advisories found")
 }
 
+// Mirrors CATEGORY_ALIASES and FOCUS_ALIASES in tools/secrag-mcp/secrag/server.py
+// so semantically identical kb_search calls deduplicate consistently.
+var kbCategoryAliases = map[string]string{
+	"bounty":           "writeups",
+	"bugbounty":        "writeups",
+	"bug-bounty":       "writeups",
+	"hackerone":        "writeups",
+	"reports":          "writeups",
+	"whitebox":         "detection",
+	"code":             "detection",
+	"sast":             "detection",
+	"semgrep":          "detection",
+	"sigma":            "detection",
+	"k8s":              "cloud",
+	"kubernetes":       "cloud",
+	"aws":              "cloud",
+	"gcp":              "cloud",
+	"azure":            "cloud",
+	"container":        "cloud",
+	"active-directory": "ad",
+	"kerberos":         "ad",
+	"adcs":             "ad",
+	"poc":              "exploits",
+	"pocs":             "exploits",
+	"exploit":          "exploits",
+	"metasploit":       "exploits",
+	"vulhub":           "exploits",
+	"cves":             "cve",
+	"advisory":         "cve",
+	"advisories":       "cve",
+	"ghsa":             "cve",
+	"osv":              "cve",
+	"package":          "cve",
+	"oauth":            "api",
+	"oidc":             "api",
+	"graphql":          "api",
+	"grpc":             "api",
+	"waf":              "web",
+	"bypass":           "web",
+	"http":             "web",
+	"llm":              "web",
+	"ai":               "web",
+	"ios":              "mobile",
+	"android":          "mobile",
+	"apk":              "mobile",
+	"ipa":              "mobile",
+	"deeplink":         "mobile",
+}
+
+var kbFocusAliases = map[string]string{
+	"bugbounty":        "bounty",
+	"bug-bounty":       "bounty",
+	"bb":               "bounty",
+	"writeup":          "bounty",
+	"writeups":         "bounty",
+	"code":             "whitebox",
+	"sast":             "whitebox",
+	"audit":            "whitebox",
+	"source":           "whitebox",
+	"semgrep":          "whitebox",
+	"pentest":          "exploit",
+	"redteam":          "exploit",
+	"poc":              "exploit",
+	"pocs":             "exploit",
+	"rce":              "exploit",
+	"k8s":              "cloud",
+	"kubernetes":       "cloud",
+	"aws":              "cloud",
+	"gcp":              "cloud",
+	"azure":            "cloud",
+	"active-directory": "ad",
+	"kerberos":         "ad",
+	"android":          "mobile",
+	"ios":              "mobile",
+	"waf":              "bypass",
+	"filter":           "bypass",
+	"cves":             "cve",
+	"advisory":         "cve",
+	"advisories":       "cve",
+	"all":              "",
+	"any":              "",
+	"general":          "",
+}
+
+func normalizeKBCategory(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if canon, ok := kbCategoryAliases[s]; ok {
+		return canon
+	}
+	return s
+}
+
+func normalizeKBFocus(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if canon, ok := kbFocusAliases[s]; ok {
+		return canon
+	}
+	return s
+}
+
 func canonicalKBQueryKey(toolName string, input json.RawMessage) string {
 	switch toolName {
 	case "mcp__secrag__kb_search":
@@ -359,8 +460,8 @@ func canonicalKBQueryKey(toolName string, input json.RawMessage) string {
 		if in.TopK <= 0 {
 			in.TopK = 5
 		}
-		return fmt.Sprintf("search|%s|%s|%s|%s|%d", q, strings.ToLower(strings.TrimSpace(in.Category)),
-			strings.ToLower(strings.TrimSpace(in.Source)), strings.ToLower(strings.TrimSpace(in.Focus)), in.TopK)
+		return fmt.Sprintf("search|%s|%s|%s|%s|%d", q, normalizeKBCategory(in.Category),
+			strings.ToLower(strings.TrimSpace(in.Source)), normalizeKBFocus(in.Focus), in.TopK)
 	case "mcp__secrag__kb_lookup_cve":
 		var in struct {
 			CVEID string `json:"cve_id"`

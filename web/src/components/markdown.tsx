@@ -1,10 +1,20 @@
 "use client";
 
 import * as React from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+
+import ReactMarkdown, { type Components, defaultUrlTransform, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { safeMarkdownImageSrc } from "@/lib/markdown-utils";
+
 const REMARK_PLUGINS = [remarkGfm];
+
+const markdownUrlTransform: UrlTransform = (url, key, node) => {
+  if (node.tagName === "img" || key === "src") {
+    return safeMarkdownImageSrc(url) ?? "";
+  }
+  return defaultUrlTransform(url);
+};
 
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
@@ -39,21 +49,39 @@ const components: Components = {
       </code>
     );
   },
+  img: ({ src, alt, title }) => {
+    const safeSrc = typeof src === "string" ? safeMarkdownImageSrc(src) : undefined;
+    if (!safeSrc) {
+      const label = (alt || title || "").trim();
+      return (
+        <span className="inline-block rounded border border-border bg-muted/40 px-1.5 py-0.5 text-muted-foreground text-xs">
+          {label ? `[${label}]` : "[image]"}
+        </span>
+      );
+    }
+    return (
+      <img
+        src={safeSrc}
+        alt={alt ?? ""}
+        title={title}
+        loading="lazy"
+        className="my-1.5 max-h-96 max-w-full rounded border border-border object-contain"
+      />
+    );
+  },
   table: ({ node, ...p }) => (
     <div className="my-1.5 overflow-x-auto">
       <table className="w-full border-collapse text-xs" {...p} />
     </div>
   ),
-  th: ({ node, ...p }) => (
-    <th className="border border-border bg-muted/60 px-2 py-1 text-left font-medium" {...p} />
-  ),
+  th: ({ node, ...p }) => <th className="border border-border bg-muted/60 px-2 py-1 text-left font-medium" {...p} />,
   td: ({ node, ...p }) => <td className="border border-border px-2 py-1 align-top" {...p} />,
 };
 
 export const Markdown = React.memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} urlTransform={markdownUrlTransform} components={components}>
         {text}
       </ReactMarkdown>
     </div>

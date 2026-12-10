@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"sync"
 
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -21,6 +22,7 @@ type DeferredInfo struct {
 	ServerInstructions    map[string]string
 	DegradedMCPs          map[string]string
 	SkillHints            map[string]string
+	AutoSkills            []llm.Message
 	Unlock                *actool.UnlockSet
 	UnlockSkill           func(skillName string)
 }

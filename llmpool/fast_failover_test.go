@@ -862,3 +862,54 @@ func TestHedgedStreamContextCancelNeverYieldsErrExhausted(t *testing.T) {
 		}
 	})
 }
+
+type silentEmptyProv struct{}
+
+func (silentEmptyProv) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant}, "end_turn", llm.Usage{}, nil
+}
+
+func (silentEmptyProv) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil)
+	}
+}
+
+type okTextProv struct{ text string }
+
+func (o okTextProv) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: o.text}}}, "end_turn", llm.Usage{}, nil
+}
+
+func (o okTextProv) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: o.text}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func TestPoolFailoverOnSilentEmptyResponse(t *testing.T) {
+	p := New([]*Member{
+		member(1, "empty-primary", 10, silentEmptyProv{}),
+		member(2, "healthy-backup", 5, okTextProv{text: "recovered-ok"}),
+	}, NewRegistry(nil, nil))
+	p.SetHedgeDelay(0)
+
+	var got strings.Builder
+	for ev, err := range p.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("unexpected stream error after empty primary: %v", err)
+		}
+		if ev.Type == llm.SETextDelta {
+			got.WriteString(ev.Text)
+		}
+	}
+	if got.String() != "recovered-ok" {
+		t.Fatalf("stream text = %q, want %q", got.String(), "recovered-ok")
+	}
+}

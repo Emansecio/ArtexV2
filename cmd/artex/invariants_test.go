@@ -21,6 +21,7 @@ func TestMainWiresPoolShutdowns(t *testing.T) {
 	want := map[string]bool{
 		"ShutdownAntigravityPool": false,
 		"ShutdownClaudeCLIPool":   false,
+		"ShutdownQoderCLIPool":    false,
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)

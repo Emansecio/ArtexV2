@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/toolbox"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -123,18 +125,19 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 		}
 		runInfo := agent.RunInfoFrom(ctx)
 		var extra []actool.CoreTool
-		var reg *skill.Registry
-		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
-			if allReg, err := loadSkillsCached(skillDir); err == nil && allReg != nil {
-				reg = skill.NewRegistry()
-				for _, s := range allReg.List() {
-					if s.Dir != "" && slices.Contains(names, filepath.Base(s.Dir)) {
-						reg.Add(s)
-					}
+		var reg, allReg *skill.Registry
+		if ar, err := loadSkillsCached(skillDir); err == nil && ar != nil {
+			allReg = ar
+		}
+		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 && allReg != nil {
+			reg = skill.NewRegistry()
+			for _, s := range allReg.List() {
+				if s.Dir != "" && slices.Contains(names, filepath.Base(s.Dir)) {
+					reg.Add(s)
 				}
-				if len(reg.List()) == 0 {
-					reg = nil
-				}
+			}
+			if len(reg.List()) == 0 {
+				reg = nil
 			}
 		}
 		gated, serverSkill := map[string]bool{}, map[string]string{}
@@ -230,9 +233,7 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 					closers = append(closers, res.closer)
 				}
 				updateMCPHealthThrottled(pg, m.ID, true, "")
-				if res.instructions != "" {
-					serverInstructions[m.Name] = res.instructions
-				}
+				hasEagerTool := false
 				note := mcpUntrustedNote
 				if m.Name == "secrag" {
 					note = mcpReferenceUntrustedNote
@@ -241,6 +242,7 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 					extra = append(extra, agent.DecorateTool(t, t.Description()+note, nil))
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
 					if isEagerMCPTool(a.Key, m.Name, t.Name()) && res.target.directVisible {
+						hasEagerTool = true
 						continue
 					}
 					allNames = append(allNames, t.Name())
@@ -249,6 +251,9 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 					} else if sk := serverSkill[m.Name]; sk != "" {
 						skillHints[t.Name()] = sk
 					}
+				}
+				if res.instructions != "" && !hasEagerTool {
+					serverInstructions[m.Name] = res.instructions
 				}
 			}
 		}
@@ -275,7 +280,13 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 				}
 				return actool.RenderDeferredToolsBlockWithMeta(reveal, serverInstructions)
 			}
-			extra = append(extra, meterSkillTool(reg.Tool(), usageRecorderFor(pg), reg, a.Key, agent.RunInfoFrom(ctx)))
+			extra = append(extra, meterSkillTool(reg.Tool(), usageRecorderFor(pg), reg, allReg, a.Key, agent.RunInfoFrom(ctx)))
+		}
+		var autoSkillMsgs []llm.Message
+		if a.Key == "worker" && reg != nil {
+			if picks := resolveAutoSkills(runInfo.IntentMode, agent.ToolQueryFrom(ctx)); len(picks) > 0 {
+				autoSkillMsgs = buildAutoSkillMessages(reg, picks)
+			}
 		}
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
@@ -312,7 +323,7 @@ func wireAgentAugmentWithPool(pool *mcpPool, pg *db.DB, skillDir string, hostToo
 		}
 		return extra, agent.DeferredInfo{
 			Deferred: allNames, GlobalNames: globalNames, ServerInstructions: serverInstructions,
-			DegradedMCPs: degradedMCPs, SkillHints: skillHints, Unlock: unlock, UnlockSkill: unlockSkill,
+			DegradedMCPs: degradedMCPs, SkillHints: skillHints, AutoSkills: autoSkillMsgs, Unlock: unlock, UnlockSkill: unlockSkill,
 		}, func() {
 			for _, c := range closers {
 				_ = c.Close()
@@ -434,12 +445,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, agentByKey func(
 			byKey[ct.row.Key] = ct
 		}
 		runInfo := agent.RunInfoFrom(ctx)
+		unattended := isUnattendedActive(pg)
 		resolve := func(t actool.CoreTool, ct cachedToolRow) actool.CoreTool {
 			return meterTool(agent.DecorateTool(t, ct.row.Description, ct.schema), usageRecorderFor(pg), ct.row.Key, agentKey, runInfo)
 		}
 		out, inList := tools[:0:0], make(map[string]bool, len(tools))
 		for _, t := range tools {
 			inList[t.Name()] = true
+			if agentKey == "worker" && unattended && t.Name() == "ask_operator" {
+				continue
+			}
 			if agentKey == "worker" && isPassiveOrNonActiveIntentMode(runInfo.IntentMode) && isActiveTrafficSuiteTool(t.Name()) {
 				continue
 			}
@@ -457,6 +472,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, agentByKey func(
 		for _, ct := range cachedRows {
 			row := ct.row
 			if !row.Enabled || !contains(row.Agents, agentKey) {
+				continue
+			}
+			if agentKey == "worker" && unattended && row.Key == "ask_operator" {
 				continue
 			}
 			if row.Kind == "shell" {
@@ -485,6 +503,15 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, agentByKey func(
 		}
 		return out
 	})
+}
+
+func isUnattendedActive(pg *db.DB) bool {
+	if pg != nil {
+		if v, ok, err := pg.GetSetting(settingUnattendedMode); err == nil && ok && strings.TrimSpace(v) != "" {
+			return parseEnvBoolFlag(v)
+		}
+	}
+	return parseEnvBoolFlag(os.Getenv("ARTEX_UNATTENDED_MODE"))
 }
 
 func contains(ss []string, v string) bool { return slices.Contains(ss, v) }

@@ -486,3 +486,24 @@ func (s *Session) sentTokens() int {
 	defer s.mu.Unlock()
 	return s.lastSentTokens
 }
+
+// Reset clears in-memory compression view state so clean-slate boundary resets
+// start fresh without stale message-range references.
+func (s *Session) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state = noa.CompressionState{}
+	s.lastView = nil
+	s.lastTokenCount = 0
+	s.lastSentTokens = 0
+	s.attempts = 0
+	s.suppressedAtTokens = 0
+	s.nudgedLastTurn = false
+	s.lastTruncatedCount = 0
+	s.providerTokens = 0
+	s.emergencyFloor = 0
+	s.lastCompressAt = 0
+	s.providerTokensAt = 0
+	s.viewCompressAt = 0
+	s.notedMsgLen = 0
+}

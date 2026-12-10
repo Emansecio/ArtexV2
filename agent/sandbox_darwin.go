@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -52,8 +53,14 @@ func newPlatformSandboxWrapper(cfg SandboxConfig, strict bool) actool.ShellComma
 			log.Printf("[sandbox] seatbelt profile error (%v); failing open in auto mode", err)
 			return shell, args, nil
 		}
-		wrappedArgs := make([]string, 0, 3+len(args))
-		wrappedArgs = append(wrappedArgs, "-p", profile, shell)
+		var wrappedArgs []string
+		if home := ensureScopedHomeDir(cfg, workDir); home != "" {
+			wrappedArgs = make([]string, 0, 7+len(args))
+			wrappedArgs = append(wrappedArgs, "-p", profile, "/usr/bin/env", "HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, ".cache"), shell)
+		} else {
+			wrappedArgs = make([]string, 0, 3+len(args))
+			wrappedArgs = append(wrappedArgs, "-p", profile, shell)
+		}
 		wrappedArgs = append(wrappedArgs, args...)
 		return darwinSandboxExecPath, wrappedArgs, nil
 	}

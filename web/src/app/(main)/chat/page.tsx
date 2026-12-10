@@ -1,10 +1,11 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
-  ArrowUpIcon, Bot, ChevronDownIcon, ChevronRightIcon, ListChecksIcon, Loader2Icon,
+  AlertTriangleIcon, ArrowUpIcon, Bot, ChevronDownIcon, ChevronRightIcon, ListChecksIcon, Loader2Icon,
   MoreHorizontalIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PaperclipIcon, PencilIcon,
-  PinIcon, PinOffIcon, PlusIcon, Square, Trash2Icon, XIcon, ZapIcon,
+  PinIcon, PinOffIcon, PlusIcon, SparklesIcon, Square, Trash2Icon, XIcon, ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -38,6 +39,7 @@ import { setVisibleInterval } from "@/lib/polling";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { hasConfiguredLLM } from "@/lib/ux-helpers";
 import { subscribeWS } from "@/lib/ws";
 
 const HISTORY_PAGE = 200;
@@ -208,9 +210,9 @@ function LLMProfileRow({
 }
 
 function DraftChat({
-  agents, profiles, onStarted,
+  agents, profiles, profilesLoaded, onStarted,
 }: {
-  agents: Agent[]; profiles: LLMProfile[];
+  agents: Agent[]; profiles: LLMProfile[]; profilesLoaded: boolean;
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
@@ -252,16 +254,60 @@ function DraftChat({
     }
   }
 
+  const starterPrompts = React.useMemo(
+    () => [
+      {
+        id: "explore-target",
+        title: t("Explore a web target"),
+        subtitle: t("Map attack surface and prioritize safe checks"),
+        prompt: t("Analyze the attack surface and likely high-impact risks of https://example.com and suggest a safe testing plan."),
+      },
+      {
+        id: "lookup-cve",
+        title: t("Look up a CVE or exploit"),
+        subtitle: t("Query the local security knowledge base"),
+        prompt: t("Look up CVE-2024-3094 in the security knowledge base: summarize impact, affected versions, and safe verification steps."),
+      },
+      {
+        id: "plan-scope",
+        title: t("Plan a pentest scope"),
+        subtitle: t("Define scope, exclusions, and goals"),
+        prompt: t("Help me define scope, out-of-scope rules, and verification criteria for an authorized test on my application."),
+      },
+      {
+        id: "review-findings",
+        title: t("Review recent findings"),
+        subtitle: t("Prioritize fixes and retest steps"),
+        prompt: t("Summarize the most critical recent findings and recommend remediation priorities and retest checks."),
+      },
+    ],
+    [],
+  );
+
   const agentPicker = (
     <Select value={agentKey} onValueChange={setAgentKey}>
-      <SelectTrigger className="w-full sm:w-40"><SelectValue placeholder={t("Select an agent…")} /></SelectTrigger>
-      <SelectContent>
+      <SelectTrigger className="w-full sm:w-44" title={agent?.description || agent?.name}>
+        <SelectValue placeholder={t("Select an agent…")}>
+          {agent && (
+            <span className="flex min-w-0 items-center gap-2">
+              <Bot className="size-3.5 shrink-0" />
+              <span className="truncate">{agent.name}</span>
+            </span>
+          )}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent className="max-w-xs">
         <SelectGroup>
           {agents.map((a) => (
             <SelectItem key={a.key} value={a.key}>
-              <span className="flex items-center gap-2">
-                <Bot className="size-3.5" />{a.name}
-                {!a.builtin && <Badge variant="outline" className="px-1 py-0 text-[9px]">{t("Custom")}</Badge>}
+              <span className="flex min-w-0 flex-col items-start gap-0.5 text-left">
+                <span className="flex items-center gap-2 font-medium">
+                  <Bot className="size-3.5 shrink-0" />{a.name}
+                  {!a.builtin && <Badge variant="outline" className="px-1 py-0 text-[9px]">{t("Custom")}</Badge>}
+                </span>
+                {a.description && (
+                  <span className="line-clamp-1 pl-5.5 text-[11px] font-normal text-muted-foreground">{a.description}</span>
+                )}
               </span>
             </SelectItem>
           ))}
@@ -272,13 +318,42 @@ function DraftChat({
 
   return (
     <>
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto px-4 py-6 text-center">
         <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
           {sending ? <Loader2Icon className="text-primary size-6 animate-spin" /> : <Bot className="text-primary size-6" />}
         </div>
         <div className="text-sm font-medium">{sending ? t("Sending") : t('Start a conversation with "{name}"', { name: agent?.name ?? t("Agent") })}</div>
         {!sending && agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
+        {!sending && (
+          <div className="mt-3 grid w-full max-w-xl grid-cols-1 gap-2 text-left sm:grid-cols-2">
+            {starterPrompts.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setInput(item.prompt)}
+                className="group flex flex-col gap-1 rounded-lg border bg-card/50 p-3 text-left transition-colors hover:border-primary/40 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <SparklesIcon className="size-3.5 shrink-0 text-primary/80" />
+                  {item.title}
+                </span>
+                <span className="text-[11px] text-muted-foreground">{item.subtitle}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
+      {profilesLoaded && !hasConfiguredLLM(profiles) && (
+        <div className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+          <span className="flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
+            <AlertTriangleIcon className="size-4 shrink-0" />
+            {t("No LLM model is configured yet. Connect a provider to start chatting.")}
+          </span>
+          <Button asChild size="xs" variant="outline">
+            <Link href="/models">{t("Configure models")}</Link>
+          </Button>
+        </div>
+      )}
       <Composer
         value={input} onChange={setInput} onSend={send} disabled={sending || uploading || !agentKey} sending={sending}
         placeholder={t("Type a message, @ to reference records, Enter to send")}
@@ -779,6 +854,7 @@ function AgentGroupHeader({
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -818,8 +894,16 @@ export default function ChatPage() {
   }, []);
 
   React.useEffect(() => {
-    api.agents().then(setAgents).catch(() => {});
-    api.llmProfiles().then(setProfiles).catch(() => {});
+    let alive = true;
+    api.agents().then((list) => { if (alive) setAgents(list); }).catch(() => {});
+    api.llmProfiles()
+      .then((list) => {
+        if (!alive) return;
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
   }, []);
 
   React.useEffect(() => {
@@ -1095,7 +1179,7 @@ export default function ChatPage() {
             </div>
           ) : (
             <DraftChat
-              agents={chatAgents} profiles={profiles}
+              agents={chatAgents} profiles={profiles} profilesLoaded={profilesLoaded}
               onStarted={(c, pending) => {
                 if (agentFilter !== null && agentFilter !== c.agent_key) changeAgentFilter(null);
                 if (pending) setPendingByConv((p) => ({ ...p, [c.id]: pending }));

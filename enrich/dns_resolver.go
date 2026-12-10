@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,7 @@ type dnsResult struct {
 
 type dnsResolver struct {
 	resolvers  []string
+	explicit   bool
 	maxRetries int
 	timeout    time.Duration
 	clientUDP  *dns.Client
@@ -38,10 +40,23 @@ type dnsResolver struct {
 	nextIdx    atomic.Uint64
 }
 
+func envTruthy(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
 // newDNSResolver builds a lean DNS resolver over github.com/miekg/dns.
-// When no explicit resolvers are given, it reads /etc/resolv.conf and appends
-// public fallback resolvers, normalizing and deduplicating all addresses.
+// Precedence:
+//  1. Explicit arguments or ARTEX_DNS_RESOLVERS ("off"/"none"/"disabled" returns nil;
+//     non-empty comma-separated list uses ONLY those resolvers with no public fallback).
+//  2. /etc/resolv.conf deployment resolvers when at least 1 is present (no public fallback).
+//  3. defaultFallbackResolvers only when /etc/resolv.conf yields 0 servers and
+//     ARTEX_DNS_NO_PUBLIC_FALLBACK is not truthy (otherwise returns nil).
 func newDNSResolver(resolvers ...string) *dnsResolver {
+	return newDNSResolverWithResolvConf("/etc/resolv.conf", resolvers...)
+}
+
+func newDNSResolverWithResolvConf(resolvConfPath string, resolvers ...string) *dnsResolver {
 	var list []string
 	seen := make(map[string]struct{})
 	add := func(raw, defaultPort string) {
@@ -56,27 +71,52 @@ func newDNSResolver(resolvers ...string) *dnsResolver {
 		list = append(list, addr)
 	}
 
+	explicit := false
 	if len(resolvers) > 0 {
+		explicit = true
 		for _, s := range resolvers {
 			add(s, "53")
 		}
+		if len(list) == 0 {
+			return nil
+		}
+	} else if rawEnv := strings.TrimSpace(os.Getenv("ARTEX_DNS_RESOLVERS")); rawEnv != "" {
+		switch strings.ToLower(rawEnv) {
+		case "off", "none", "disabled":
+			return nil
+		}
+		explicit = true
+		for _, s := range strings.Split(rawEnv, ",") {
+			add(s, "53")
+		}
+		if len(list) == 0 {
+			return nil
+		}
 	} else {
-		if cfg, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil && cfg != nil {
-			port := strings.TrimSpace(cfg.Port)
-			if port == "" {
-				port = "53"
-			}
-			for _, s := range cfg.Servers {
-				add(s, port)
+		if resolvConfPath != "" {
+			if cfg, err := dns.ClientConfigFromFile(resolvConfPath); err == nil && cfg != nil {
+				port := strings.TrimSpace(cfg.Port)
+				if port == "" {
+					port = "53"
+				}
+				for _, s := range cfg.Servers {
+					add(s, port)
+				}
 			}
 		}
-		for _, fb := range defaultFallbackResolvers {
-			add(fb, "53")
+		if len(list) == 0 {
+			if envTruthy("ARTEX_DNS_NO_PUBLIC_FALLBACK") {
+				return nil
+			}
+			for _, fb := range defaultFallbackResolvers {
+				add(fb, "53")
+			}
 		}
 	}
 
 	return &dnsResolver{
 		resolvers:  list,
+		explicit:   explicit,
 		maxRetries: defaultDNSMaxRetries,
 		timeout:    defaultDNSTimeout,
 		clientUDP:  &dns.Client{Net: "udp", Timeout: defaultDNSTimeout},

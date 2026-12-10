@@ -111,6 +111,26 @@ func (d *DB) CountQualifyingFindingsForStopLoss(ctx context.Context, taskID int6
 	return countQualifyingFindingsTx(ctx, d.DB, taskID, sev, requireVerified)
 }
 
+// HasInflightCandidateVerification reports whether taskID has any finding
+// awaiting verification ('candidate') or an active auto_verify run.
+func (d *DB) HasInflightCandidateVerification(ctx context.Context, taskID int64) (bool, error) {
+	var exists bool
+	err := d.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM findings
+     WHERE task_id = $1
+       AND COALESCE(verification_status, 'unverified') = 'candidate'
+       AND COALESCE(status, 'pending') NOT IN ('false_positive', 'duplicate', 'ignored')
+    UNION ALL
+    SELECT 1 FROM finding_retests r
+      JOIN findings f ON f.id = r.finding_id
+     WHERE f.task_id = $1
+       AND r.mode = 'auto_verify'
+       AND r.status IN ('pending', 'running')
+)`, taskID).Scan(&exists)
+	return exists, err
+}
+
 // EvaluateTaskStopLossTx locks the task row FOR UPDATE (tasks -> findings lock order) and counts qualifying findings.
 func (d *DB) EvaluateTaskStopLossTx(ctx context.Context, taskID int64, cfg StopLossConfig, commitPass bool) (StopLossCheckResult, error) {
 	cfg, err := NormalizeStopLossConfig(cfg)

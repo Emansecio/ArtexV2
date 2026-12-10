@@ -105,16 +105,19 @@ var knownModelRules = []knownModelRule{
 	rPref(1_000_000, 8_192, nil, "", "", false, "gemini-1.5"),
 	// DeepSeek / Grok / Qwen / Kimi / GLM / MiniMax / SWE / Llama / Mistral / Gemma
 	rPref(2_000_000, 64_000, rl3, "", "", false, "grok-4-fast"),
-	rPref(256_000, 64_000, rl3, "", "", false, "deepseek-v4", "grok-4"),
+	rPref(256_000, 64_000, rl3, "", "", false, "deepseek-v4", "deepseek-flash", "grok-4"),
 	rPref(128_000, 64_000, rlMH, "", "", false, "deepseek-r1", "deepseek-reasoner"),
 	rPref(128_000, 64_000, rl3, "", "", false, "deepseek-v3.2"),
 	rPref(128_000, 8_192, nil, "", "", false, "deepseek-v3", "deepseek-chat", "qwen2.5", "llama-3.3", "llama3.3", "llama-3.2", "llama3.2", "llama-3.1", "llama3.1", "gemma3", "gemma-3"),
 	rPref(131_000, 16_384, rlLH, "", "", false, "grok-3"),
+	rPref(256_000, 64_000, rl3, "", "", false, "qwen4", "qwen-4", "qwen3.8", "qwen-3.8"),
 	rPref(262_000, 65_536, nil, "", "", false, "qwen3-coder"),
 	rPref(131_000, 32_768, rl3, "", "", false, "qwen3"),
 	rPref(131_000, 32_768, nil, "", "", false, "qwq"),
+	rPref(256_000, 64_000, rl3, "", "", false, "kimi-k3"),
 	rPref(256_000, 32_768, rl3, "", "", false, "kimi-k2"),
-	rPref(200_000, 32_768, rl3, "", "", false, "glm-5", "glm-4.7", "glm-4.6"),
+	rPref(200_000, 64_000, rl3, "", "", false, "glm-5", "minimax-m4", "minimax-m3", "step-5", "mimo-v2"),
+	rPref(200_000, 32_768, rl3, "", "", false, "glm-4.7", "glm-4.6"),
 	rPref(128_000, 16_384, nil, "", "", false, "glm-4.5", "devstral", "mistral-large"),
 	rPref(200_000, 32_768, nil, "", "", false, "minimax-m2"),
 	rPref(1_000_000, 32_768, nil, "", "", false, "minimax-m1"),
@@ -628,7 +631,7 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 	}
 	var result modelDetail
 	found := false
-	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" {
+	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" || provider == "qoder-cli" {
 		if _, details, ok := s.getCachedModelCatalog(provider); ok {
 			result, found = findModelDetail(details, modelID)
 		}
@@ -641,13 +644,13 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 			result, found = lookupFallbackProviderDetail(provider, modelID)
 		}
 	}
-	claudeCLIAuthoritative := provider == "claude-cli" && found
+	reasoningAuthoritative := (provider == "claude-cli" || provider == "qoder-cli") && found
 	lookupID, has1MSuffix := stripModel1MSuffix(modelID)
 	apply := func(src modelDetail) {
 		src.ID = modelID
 		if !found {
 			result, found = src, true
-		} else if claudeCLIAuthoritative {
+		} else if reasoningAuthoritative {
 			mergeModelDetailMetadataOnly(&result, src)
 		} else {
 			mergeModelDetailFallback(&result, src)
@@ -656,10 +659,18 @@ func (s *Server) lookupBestModelDetail(provider, modelID string) (modelDetail, b
 	if reg != nil {
 		if md, ok := reg.Lookup(provider, lookupID); ok {
 			apply(md)
+		} else if found && strings.TrimSpace(result.Label) != "" && !strings.EqualFold(result.Label, lookupID) {
+			if md, ok := reg.Lookup(provider, result.Label); ok {
+				apply(md)
+			}
 		}
 	}
 	if known, ok := lookupKnownModelSpec(provider, lookupID); ok {
 		apply(known)
+	} else if found && strings.TrimSpace(result.Label) != "" && !strings.EqualFold(result.Label, lookupID) {
+		if known, ok := lookupKnownModelSpec(provider, result.Label); ok {
+			apply(known)
+		}
 	}
 	if has1MSuffix && found && result.ContextWindow < 1_000_000 {
 		result.ContextWindow, result.ContextWindowK = 1_000_000, tokensToK(1_000_000)
@@ -695,6 +706,17 @@ func lookupFallbackProviderDetail(provider, modelID string) (modelDetail, bool) 
 					tt = "adaptive"
 				}
 				return mk(e.ID, e.DisplayName, e.ContextWindow, e.MaxOutputTokens, e.ReasoningLevels, tt), true
+			}
+		}
+	case "qoder-cli":
+		for _, e := range llm.QoderCLIFallbackCatalog() {
+			if strings.EqualFold(e.ID, modelID) {
+				d := mk(e.ID, e.DisplayName, e.ContextWindow, e.MaxOutputTokens, e.ReasoningLevels, "")
+				if e.SupportsVision {
+					v := true
+					d.SupportsVision = &v
+				}
+				return d, true
 			}
 		}
 	}

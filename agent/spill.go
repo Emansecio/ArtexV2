@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -29,6 +30,12 @@ func SessionSpillDir(base, sessionID string) string {
 
 func toolOutputDir(base, runDir, spillDir string) string {
 	if spillDirMaker == nil {
+		if strings.TrimSpace(runDir) == "" {
+			if strings.TrimSpace(base) == "" {
+				return ""
+			}
+			return filepath.Join(base, "cmd-output")
+		}
 		return filepath.Join(runDir, "cmd-output")
 	}
 	if err := spillDirMaker(base, spillDir); err != nil {
@@ -39,6 +46,9 @@ func toolOutputDir(base, runDir, spillDir string) string {
 }
 
 func TaskToolOutputDir(base string, taskID int64, runDir string) string {
+	if strings.TrimSpace(runDir) == "" && strings.TrimSpace(base) != "" && taskID > 0 {
+		runDir = filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+	}
 	return toolOutputDir(base, runDir, TaskSpillDir(base, strconv.FormatInt(taskID, 10)))
 }
 
@@ -91,4 +101,12 @@ func (h spillHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 		return h.inner.Stop(ctx, messages)
 	}
 	return false, nil, ""
+}
+
+func (h spillHooks) FireSessionStart(ctx context.Context) {
+	delegateSessionStart(ctx, h.inner)
+}
+
+func (h spillHooks) FireUserPromptSubmit(ctx context.Context, prompt string) string {
+	return delegateUserPromptSubmit(ctx, h.inner, prompt)
 }

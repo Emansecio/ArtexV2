@@ -2,21 +2,25 @@
 import * as React from "react";
 import Link from "next/link";
 import {
-  ActivityIcon, ArrowUpRightIcon, BugIcon, ClockIcon, MessageSquareIcon, NetworkIcon,
-  PlusIcon, ShieldAlertIcon, ShieldCheckIcon, TargetIcon, ZapIcon,
+  ActivityIcon, ArrowUpRightIcon, BugIcon, CheckCircle2Icon, CircleIcon, ClockIcon, MessageSquareIcon, NetworkIcon,
+  PlusIcon, ShieldAlertIcon, ShieldCheckIcon, TargetIcon, XIcon, ZapIcon,
 } from "lucide-react";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { fmtRelTime, fmtTokens } from "@/lib/format";
+import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { setVisibleInterval } from "@/lib/polling";
 import type { Activity, ConvTokenSummary, Finding, InterceptPending, LLMProfile, Settings, Stats, Task, TrafficExchange, UsageStats } from "@/lib/types";
+import { setCachedUnattendedMode } from "@/lib/unattended-mode";
 import { cn } from "@/lib/utils";
+import { evaluateReadiness } from "@/lib/ux-helpers";
 import { DailyTrendChart } from "./_components/daily-trend-chart";
 
 const ASSET_COLORS: Record<string, string> = {
@@ -63,6 +67,7 @@ function StatCard({ href, icon: Icon, title, ready, skeletonW = "w-16", value, f
 }
 
 type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
+const ONBOARDING_DISMISSED_KEY = "artex.onboarding.dismissed";
 
 export default function DashboardPage() {
   const [tasks, setTasks] = React.useState<Task[]>([]);
@@ -78,6 +83,8 @@ export default function DashboardPage() {
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
   const [trafficTotal, setTrafficTotal] = React.useState<number | null>(null);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  const [setupLoaded, setSetupLoaded] = React.useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [tasksLoaded, setTasksLoaded] = React.useState(false);
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
@@ -134,12 +141,20 @@ export default function DashboardPage() {
   }, []);
 
   React.useEffect(() => {
+    setOnboardingDismissed(getLocalStorageValue(ONBOARDING_DISMISSED_KEY) === "1");
     let alive = true;
-    void Promise.allSettled([api.settings(), api.llmProfiles()]).then(([s, p]) => {
-      if (!alive) return;
-      if (s.status === "fulfilled") setSettings(s.value);
-      if (p.status === "fulfilled") setLLMProfiles(p.value);
-    });
+    void Promise.allSettled([api.settings(), api.llmProfiles()])
+      .then(([s, p]) => {
+        if (!alive) return;
+        if (s.status === "fulfilled") {
+          setSettings(s.value);
+          setCachedUnattendedMode(Boolean(s.value.unattended_mode));
+        }
+        if (p.status === "fulfilled") {
+          setLLMProfiles(p.value);
+          setSetupLoaded(true);
+        }
+      });
     return () => { alive = false; };
   }, []);
 
@@ -215,6 +230,15 @@ export default function DashboardPage() {
   const tokenSum = displayedTokens.input + displayedTokens.output;
   const hitPct = displayedTokens.input > 0 ? Math.round((displayedTokens.cacheRead / displayedTokens.input) * 100) : 0;
   const kindLabel = (a: Activity) => (a.kind === "tool_use" ? a.tool ?? t("tool_use") : a.kind === "tool_result" ? t("tool_result") : t(a.kind));
+  const readiness = React.useMemo(
+    () => evaluateReadiness({ profiles: llmProfiles, tasksCount: tasks.length, unattendedMode: settings?.unattended_mode }),
+    [llmProfiles, tasks.length, settings?.unattended_mode],
+  );
+  const showOnboarding = setupLoaded && tasksLoaded && readiness.needsOnboarding && (!onboardingDismissed || !readiness.hasLLM);
+  const dismissOnboarding = () => {
+    setOnboardingDismissed(true);
+    setLocalStorageValue(ONBOARDING_DISMISSED_KEY, "1");
+  };
 
   return (
     <div className="flex flex-1 flex-col gap-4 pb-6">
@@ -236,6 +260,81 @@ export default function DashboardPage() {
           </span>
           <ArrowUpRightIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
         </Link>
+      )}
+
+      {showOnboarding && (
+        <Card className="border-primary/25 bg-primary/[0.03] p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">{t("Get started with ARTEX")}</h2>
+              <p className="text-xs text-muted-foreground">
+                {t("{done} of {total} completed", { done: readiness.completedSteps, total: readiness.totalSteps })}
+              </p>
+            </div>
+            {readiness.hasLLM && (
+              <Button type="button" variant="ghost" size="icon-xs" aria-label={t("Dismiss setup checklist")} onClick={dismissOnboarding}>
+                <XIcon />
+              </Button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {[
+              {
+                key: "llm",
+                done: readiness.hasLLM,
+                title: t("1. Connect an LLM model"),
+                desc: readiness.defaultProfileName
+                  ? t("Active model: {name}", { name: readiness.defaultProfileName })
+                  : t("Add an API key, OAuth provider, or local model."),
+                href: "/models",
+                cta: readiness.hasLLM ? t("Manage models") : t("Configure models"),
+              },
+              {
+                key: "autonomy",
+                done: readiness.unattendedMode,
+                title: t("2. Check autonomous mode & KB"),
+                desc: readiness.unattendedMode
+                  ? t("Autonomous mode is on for unattended runs.")
+                  : t("Enable zero-intervention mode or the local knowledge base."),
+                href: readiness.unattendedMode ? "/system/mcp" : "/system/settings#autonomous-mode",
+                cta: t("Open settings"),
+              },
+              {
+                key: "task",
+                done: readiness.hasTasks,
+                title: t("3. Launch your first task"),
+                desc: t("Pick a preset or paste a URL, IP, or local folder to begin."),
+                href: "/function/tasks?new=1",
+                cta: t("New task"),
+              },
+            ].map((step) => (
+              <Link
+                key={step.key}
+                href={step.href}
+                className={cn(
+                  "group flex flex-col justify-between gap-2 rounded-lg border bg-background/80 p-3 text-xs transition-colors hover:border-primary/40",
+                  step.done && "border-emerald-500/30 bg-emerald-500/[0.04]",
+                )}
+              >
+                <div className="flex items-start gap-2">
+                  {step.done ? (
+                    <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+                  ) : (
+                    <CircleIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-medium text-foreground">{step.title}</div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{step.desc}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 pl-6 font-medium text-primary">
+                  <span>{step.cta}</span>
+                  <ArrowUpRightIcon className="size-3 transition-transform group-hover:translate-x-0.5" />
+                </div>
+              </Link>
+            ))}
+          </div>
+        </Card>
       )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -295,7 +394,22 @@ export default function DashboardPage() {
             </thead>
             <tbody>
               {sortedTasks.length === 0 ? (
-                <tr><td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">{t("No tasks")}</td></tr>
+                <tr>
+                  <td colSpan={6} className="p-0">
+                    <Empty className="border-0 py-8">
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon"><TargetIcon /></EmptyMedia>
+                        <EmptyTitle>{t("No tasks yet")}</EmptyTitle>
+                        <EmptyDescription>{t("Create your first security test to see live progress and findings here.")}</EmptyDescription>
+                      </EmptyHeader>
+                      <EmptyContent>
+                        <Button asChild size="sm">
+                          <Link href="/function/tasks?new=1"><PlusIcon />{t("New task")}</Link>
+                        </Button>
+                      </EmptyContent>
+                    </Empty>
+                  </td>
+                </tr>
               ) : sortedTasks.map((tk) => {
                 const goalsPct = tk.goals_total ? Math.round(((tk.goals_met ?? 0) / tk.goals_total) * 100) : null;
                 return (
@@ -324,8 +438,7 @@ export default function DashboardPage() {
       <Card className="p-4">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold">
-            <ZapIcon className="size-3.5 text-muted-foreground" />{t("LLM token usage")}
-            <span className="text-[10px] font-normal text-muted-foreground">llm_usage</span>
+            <ZapIcon className="size-3.5 text-muted-foreground" />{t("Token usage")}
           </div>
           <div className="flex flex-wrap items-center gap-1">
             <button type="button" onClick={() => setTokenTab("all")} className={cn("rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors", tokenTab === "all" ? "bg-foreground text-background" : "bg-muted/30 text-muted-foreground hover:text-foreground")}>{t("All")}</button>

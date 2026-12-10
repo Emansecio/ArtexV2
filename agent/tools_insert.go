@@ -490,6 +490,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.listFindings(), t.addFinding(), t.recordFact(), t.recordCoverage(),
 		t.insertAssets(), t.listAssets(), t.ingestBbot(), t.ingestScanOutput(),
 		t.saveTaskCredential(), t.listTaskCredentials(),
+		t.recordPlantedArtifact(), t.listPlantedArtifacts(), t.markArtifactCleaned(),
 		t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(),
 		t.cloneReferenceDir(),
 	}

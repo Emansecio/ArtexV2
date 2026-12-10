@@ -146,9 +146,10 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{23, "0023_finding_playbook_state.sql"}, {24, "0024_task_stop_loss.sql"}, {25, "0025_finding_verification_pipeline.sql"},
 		{26, "0026_passive_signals.sql"}, {27, "0027_mcp_tool_metadata.sql"}, {28, "0028_task_reference_dirs.sql"},
 		{29, "0029_traffic_sessions.sql"}, {30, "0030_oob_correlations.sql"}, {31, "0031_task_scoped_rewrites.sql"},
-		{32, "0032_oob_interactions_task_idx.sql"}}
+		{32, "0032_oob_interactions_task_idx.sql"}, {33, "0033_harden_rm_intercept_rule.sql"},
+		{34, "0034_opendesign_qoder_cli.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want versions 1 to 32", applied)
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 34", applied)
 	}
 	var hasOOBIdx bool
 	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='oob_interactions' AND indexname='idx_oob_interactions_task_received')`).Scan(&hasOOBIdx); err != nil {
@@ -578,5 +579,57 @@ WHERE a.key='worker' AND sv.skill_name='cybersec-kb' AND sv.enabled`).Scan(&work
 	}
 	if workerMCP != 1 || workerSkill != 1 {
 		t.Fatalf("worker must retain secrag/cybersec-kb after 0021: mcp=%d skill=%d", workerMCP, workerSkill)
+	}
+}
+
+func TestMigration0033HardensRmInterceptRule(t *testing.T) {
+	dsn := scratchDSN(t, "mig0033")
+	pre := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || e.Name() >= "0033_" {
+			continue
+		}
+		data, rerr := fs.ReadFile(migrationsFS(), e.Name())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		pre[e.Name()] = &fstest.MapFile{Data: data}
+	}
+	d, err := openWithMigrations(dsn, pre)
+	if err != nil {
+		t.Fatalf("open pre-0033: %v", err)
+	}
+	const legacyRmPattern = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+	if _, err := d.Exec(`UPDATE intercept_rules SET pattern = $1 WHERE name = '[built-in] Recursive force delete rm -rf'`, legacyRmPattern); err != nil {
+		t.Fatalf("reset legacy rm pattern: %v", err)
+	}
+	if _, err := d.Exec(`DELETE FROM intercept_rules WHERE name IN ('[built-in] Recursive delete via find -delete', '[built-in] Recursive delete via Python/Perl rmtree')`); err != nil {
+		t.Fatalf("delete new rules: %v", err)
+	}
+	d.Close()
+
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("Open with 0033: %v", err)
+	}
+	defer d.Close()
+
+	var rmPattern string
+	if err := d.QueryRow(`SELECT pattern FROM intercept_rules WHERE name = '[built-in] Recursive force delete rm -rf'`).Scan(&rmPattern); err != nil {
+		t.Fatal(err)
+	}
+	if rmPattern == legacyRmPattern {
+		t.Fatal("0033 did not upgrade legacy rm -rf pattern")
+	}
+	var newCount int
+	if err := d.QueryRow(`SELECT count(*) FROM intercept_rules WHERE name IN ('[built-in] Recursive delete via find -delete', '[built-in] Recursive delete via Python/Perl rmtree') AND enabled = true AND action = 'deny'`).Scan(&newCount); err != nil {
+		t.Fatal(err)
+	}
+	if newCount != 2 {
+		t.Fatalf("expected 2 new built-in deny rules after 0033, got %d", newCount)
 	}
 }

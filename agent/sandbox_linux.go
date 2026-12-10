@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -73,14 +74,14 @@ func newPlatformSandboxWrapper(cfg SandboxConfig, strict bool) actool.ShellComma
 		return nil
 	}
 
-	if cfg.DenyNetwork && abi < 4 {
+	if (cfg.DenyNetwork || cfg.ProxyOnlyPort > 0) && abi < 4 {
 		if strict {
 			return func(_ string, _ []string, _ string) (string, []string, error) {
 				return "", nil, fmt.Errorf("linux landlock network confinement requires ABI>=4 (got abi=%d) while %s=strict", abi, EnvBashSandbox)
 			}
 		}
 		landlockNetWarnOnce.Do(func() {
-			log.Printf("[sandbox] linux landlock ABI=%d < 4; running with DenyNetwork unenforced (upgrade kernel >=6.7 or run with %s=strict to fail closed)", abi, EnvBashSandbox)
+			log.Printf("[sandbox] linux landlock ABI=%d < 4; running with network confinement unenforced (upgrade kernel >=6.7 or run with %s=strict to fail closed)", abi, EnvBashSandbox)
 		})
 	}
 
@@ -129,6 +130,12 @@ func RunSandboxShimIfRequested(argv []string) {
 		fmt.Fprintf(os.Stderr, "artex-sandbox-exec: apply landlock: %v\n", err)
 		os.Exit(126)
 	}
+	if pol.HomeDir != "" {
+		if err := ensureScopedHomePath(pol.HomeDir); err == nil {
+			_ = os.Setenv("HOME", pol.HomeDir)
+			_ = os.Setenv("XDG_CACHE_HOME", filepath.Join(pol.HomeDir, ".cache"))
+		}
+	}
 	shell := argv[4]
 	shellPath, err := exec.LookPath(shell)
 	if err != nil {
@@ -139,6 +146,15 @@ func RunSandboxShimIfRequested(argv []string) {
 		fmt.Fprintf(os.Stderr, "artex-sandbox-exec: exec %q: %v\n", shellPath, err)
 		os.Exit(126)
 	}
+}
+
+// Linux UAPI <linux/landlock.h> ABI v4 net-port rule constants/layout
+// (kept inline so we do not require bumping golang.org/x/sys).
+const landlockRuleNetPort = 2
+
+type landlockNetPortAttr struct {
+	AllowedAccess uint64
+	Port          uint64
 }
 
 func applyLandlockPolicy(pol landlockPolicy) error {
@@ -180,9 +196,15 @@ func applyLandlockPolicy(pol landlockPolicy) error {
 
 	attr := unix.LandlockRulesetAttr{Handled_access_fs: handledFS}
 	attrSize := unsafe.Sizeof(attr.Handled_access_fs)
-	if pol.DenyNetwork && abi >= 4 {
-		attr.Handled_access_net = unix.LANDLOCK_ACCESS_NET_BIND_TCP | unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
-		attrSize = unsafe.Sizeof(attr)
+	if abi >= 4 {
+		switch {
+		case pol.DenyNetwork:
+			attr.Handled_access_net = unix.LANDLOCK_ACCESS_NET_BIND_TCP | unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
+			attrSize = unsafe.Sizeof(attr)
+		case pol.ProxyOnlyPort > 0:
+			attr.Handled_access_net = unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
+			attrSize = unsafe.Sizeof(attr)
+		}
 	}
 	// Pass only Handled_access_fs (8 bytes) on ABI v1-v3 so older kernels accept it;
 	// pass the full struct when ABI>=4 network confinement is requested.
@@ -197,6 +219,25 @@ func applyLandlockPolicy(pol landlockPolicy) error {
 	}
 	rulesetFd := int(r1)
 	defer unix.Close(rulesetFd)
+
+	// Landlock ABI v4 LANDLOCK_RULE_NET_PORT filters outbound TCP by remote port
+	// only (not destination IP); unlike macOS Seatbelt's localhost:<port> rule,
+	// this confines TCP egress to the proxy port number rather than loopback-only.
+	if abi >= 4 && !pol.DenyNetwork && pol.ProxyOnlyPort > 0 {
+		netRule := landlockNetPortAttr{
+			AllowedAccess: unix.LANDLOCK_ACCESS_NET_CONNECT_TCP,
+			Port:          uint64(pol.ProxyOnlyPort),
+		}
+		if _, _, errno := unix.Syscall6(
+			unix.SYS_LANDLOCK_ADD_RULE,
+			uintptr(rulesetFd),
+			uintptr(landlockRuleNetPort),
+			uintptr(unsafe.Pointer(&netRule)),
+			0, 0, 0,
+		); errno != 0 {
+			return fmt.Errorf("landlock_add_rule net port %d: %w", pol.ProxyOnlyPort, errno)
+		}
+	}
 
 	for _, p := range pol.ReadOnlyDirs {
 		if err := addLandlockPathRule(rulesetFd, p, roDirAccess, roFileAccess); err != nil {

@@ -90,6 +90,7 @@ func main() {
 	agent.RunSandboxShimIfRequested(os.Args)
 	// Before any listener or child exists: keep the secrets out of /proc/<pid>/environ.
 	server.SealProcessEnv()
+	server.HardenProcessDumpable()
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(1536 << 20) // 1.5 GiB soft cap for native desktop footprint
 	}
@@ -281,6 +282,7 @@ func run() int {
 	}
 	llm.ShutdownAntigravityPool()
 	llm.ShutdownClaudeCLIPool()
+	llm.ShutdownQoderCLIPool()
 	// The health writer flushes on ctx.Done(). Wait for it before the deferred
 	// store close, so the last cooling window is not written at a closed database.
 	srv.FlushLLMHealth()

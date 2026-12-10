@@ -213,30 +213,157 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// libpqPassword matches a libpq keyword DSN password field, including quoted
+var sensitiveQueryKeys = map[string]struct{}{
+	"password":     {},
+	"token":        {},
+	"api_key":      {},
+	"apikey":       {},
+	"secret":       {},
+	"access_token": {},
+}
+
+// libpqSensitive matches libpq keyword DSN sensitive fields, including quoted
 // values. pgx accepts this form as well as the URL form.
-var libpqPassword = regexp.MustCompile(`(?i)\b(password)\s*=\s*(?:'[^']*'|"[^"]*"|\S*)`)
+var libpqSensitive = regexp.MustCompile(`(?i)\b(password|token|api_key|apikey|secret|access_token)\s*=\s*(?:'(?:\\.|[^'])*'|"(?:\\.|[^"])*"|\S*)`)
+
+// rawQuerySensitive masks sensitive query parameters even when the URL fails parsing.
+var rawQuerySensitive = regexp.MustCompile(`(?i)([?&;]\s*(?:password|token|api_key|apikey|secret|access_token)\s*=)[^&#;\s]*`)
+
+// bareUserinfoSecret matches unparsed user:secret@ credentials outside clean URL authorities.
+var bareUserinfoSecret = regexp.MustCompile(`([^:\s/@?#]+):([^\s/?#]+)@`)
 
 // Redact is a log-safe view of a PostgreSQL DSN. It masks URL userinfo
-// passwords, `?password=` query values, and libpq `password=` keywords.
-// Unrecognised input still runs the keyword mask so a parse failure cannot
-// print the secret.
+// passwords, sensitive query parameters (case-insensitively), and libpq
+// keyword secrets. Malformed URLs, split/extra `@` outside userinfo, and
+// unparseable DSN strings fail closed so secrets are never leaked.
 func Redact(dsn string) string {
 	if dsn == "" {
 		return dsn
 	}
-	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+	if u, err := url.Parse(dsn); err == nil && isCleanParsedURL(dsn, u) {
 		if u.User != nil {
 			if _, hasPw := u.User.Password(); hasPw {
 				u.User = url.UserPassword(u.User.Username(), "****")
+			} else if colon := strings.IndexByte(u.User.Username(), ':'); colon >= 0 {
+				u.User = url.UserPassword(u.User.Username()[:colon], "****")
 			}
 		}
-		q := u.Query()
-		if q.Has("password") {
-			q.Set("password", "****")
-			u.RawQuery = q.Encode()
+		if u.RawQuery != "" {
+			u.RawQuery = redactRawQuery(u.RawQuery)
 		}
 		return u.String()
 	}
-	return libpqPassword.ReplaceAllString(dsn, `${1}=****`)
+	return redactFallback(dsn)
+}
+
+func isCleanParsedURL(dsn string, u *url.URL) bool {
+	if u == nil || u.Scheme == "" || u.Opaque != "" {
+		return false
+	}
+	prefix := u.Scheme + "://"
+	if !strings.HasPrefix(dsn, prefix) {
+		return false
+	}
+	rest := dsn[len(prefix):]
+	endAuth := strings.IndexAny(rest, "/?#")
+	auth := rest
+	if endAuth >= 0 {
+		auth = rest[:endAuth]
+	}
+	atCount := strings.Count(auth, "@")
+	if atCount > 1 {
+		return false
+	}
+	if atCount == 1 && u.User == nil {
+		return false
+	}
+	if atCount == 0 && u.User != nil {
+		return false
+	}
+	if strings.Contains(u.Host, "@") || strings.Contains(u.Path, "@") || strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@") {
+		return false
+	}
+	return true
+}
+
+func redactRawQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return rawQuery
+	}
+	ampParts := strings.Split(rawQuery, "&")
+	for i, ap := range ampParts {
+		semiParts := strings.Split(ap, ";")
+		for j, sp := range semiParts {
+			if eq := strings.IndexByte(sp, '='); eq >= 0 {
+				rawKey := sp[:eq]
+				key := rawKey
+				if dec, err := url.QueryUnescape(rawKey); err == nil {
+					key = dec
+				}
+				if _, ok := sensitiveQueryKeys[strings.ToLower(strings.TrimSpace(key))]; ok {
+					semiParts[j] = rawKey + "=****"
+				}
+			}
+		}
+		ampParts[i] = strings.Join(semiParts, ";")
+	}
+	return strings.Join(ampParts, "&")
+}
+
+func redactFallback(dsn string) string {
+	if idx := strings.Index(dsn, "://"); idx > 0 {
+		rest := dsn[idx+3:]
+		endAuth := strings.IndexAny(rest, "/?# \t\r\n")
+		if endAuth < 0 {
+			endAuth = len(rest)
+		}
+		auth := rest[:endAuth]
+		tail := rest[endAuth:]
+		if lastAt := strings.LastIndexByte(auth, '@'); lastAt >= 0 {
+			userinfo := auth[:lastAt]
+			hostpart := auth[lastAt+1:]
+			if strings.ContainsRune(userinfo, '@') {
+				if colon := strings.IndexByte(userinfo, ':'); colon >= 0 && colon < strings.IndexByte(userinfo, '@') {
+					userinfo = userinfo[:colon+1] + "****"
+				} else {
+					userinfo = "****"
+				}
+			} else if colon := strings.IndexByte(userinfo, ':'); colon >= 0 {
+				userinfo = userinfo[:colon+1] + "****"
+			}
+			auth = userinfo + "@" + hostpart
+		} else if colon := strings.IndexByte(auth, ':'); colon >= 0 && !strings.HasPrefix(auth, "[") {
+			afterColon := auth[colon+1:]
+			if afterColon != "" && !isASCIIAllDigits(afterColon) {
+				auth = auth[:colon+1] + "****"
+			}
+		}
+		dsn = dsn[:idx+3] + auth + tail
+	}
+
+	if qIdx := strings.IndexByte(dsn, '?'); qIdx >= 0 {
+		qRest := dsn[qIdx+1:]
+		qEnd := strings.IndexAny(qRest, "# \t\r\n")
+		if qEnd < 0 {
+			qEnd = len(qRest)
+		}
+		dsn = dsn[:qIdx+1] + redactRawQuery(qRest[:qEnd]) + qRest[qEnd:]
+	}
+
+	dsn = rawQuerySensitive.ReplaceAllString(dsn, `${1}****`)
+	dsn = bareUserinfoSecret.ReplaceAllString(dsn, `${1}:****@`)
+	dsn = libpqSensitive.ReplaceAllString(dsn, `${1}=****`)
+	return dsn
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

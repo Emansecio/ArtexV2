@@ -30,6 +30,18 @@ func TamperHooksEnabledFromEnv() bool {
 	return ok && val
 }
 
+// TaskTamperHooksEnabledFromEnv reports whether task-scoped HookVM tamper hooks
+// execute in the live proxy. Unlike global tamper hooks (opt-in), task-scoped
+// hooks default to true because HookVM is stateless, deterministic, and bounded;
+// setting ARTEX_TAMPER_HOOKS_ENABLED=0/false explicitly disables them.
+func TaskTamperHooksEnabledFromEnv() bool {
+	val, set, ok := parseEnvBool(TamperHooksEnabledEnv)
+	if !set || !ok {
+		return true
+	}
+	return val
+}
+
 type HookDef struct {
 	ID                         int64
 	Name, Source, SourceSHA256 string

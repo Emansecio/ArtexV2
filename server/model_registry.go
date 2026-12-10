@@ -36,7 +36,9 @@ var (
 		"openai": {"openai"}, "openai-responses": {"openai"}, "chatgpt": {"openai"},
 		"opencode-zen":    {"opencode", "anthropic", "openai", "google", "deepseek", "xai"},
 		"opencode-go":     {"opencode-go", "opencode", "deepseek", "moonshotai", "zai", "minimax"},
+		"opendesign":      {"openai", "anthropic", "google", "deepseek", "alibaba", "qwen", "moonshotai", "zai", "minimax", "xai"},
 		"antigravity-cli": {"google", "anthropic", "openai"}, "devin": {"anthropic", "openai", "google"},
+		"qoder-cli": {"qwen", "alibaba", "deepseek", "moonshotai", "zai", "minimax", "anthropic", "openai", "google"},
 	}
 	modelsDevDefaultOrder       = []string{"openai", "anthropic", "google", "deepseek", "xai"}
 	canonicalModelsDevProviders = map[string]int{

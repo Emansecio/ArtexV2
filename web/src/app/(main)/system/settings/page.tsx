@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  BotIcon,
   CpuIcon,
   FlaskConicalIcon,
   GlobeIcon,
@@ -25,6 +26,7 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
+import { setCachedUnattendedMode } from "@/lib/unattended-mode";
 
 import { NoiseProfileCard } from "./noise-profile-card";
 import { StopLossSettingsCard } from "./stop-loss-card";
@@ -69,6 +71,9 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental: noa context compaction (off by default).
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // Zero-intervention autonomous execution mode.
+  const [unattendedMode, setUnattendedMode] = React.useState(false);
+  const [savingUnattended, setSavingUnattended] = React.useState(false);
   // Pure frontend preference: bypasses /api/settings, reads and writes localStorage directly.
   const sendMode = useChatSendMode();
 
@@ -87,6 +92,9 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    const um = !!s.unattended_mode;
+    setUnattendedMode(um);
+    setCachedUnattendedMode(um);
   }, []);
 
   const saveWorkers = () => {
@@ -200,6 +208,31 @@ export default function SystemSettingsPage() {
         setNoaCompaction(!v); // revert on failure
         toast.error(t("Save failed: {error}", { error: (e as Error).message }));
       });
+  };
+
+  const toggleUnattendedMode = (v: boolean) => {
+    if (savingUnattended) return;
+    setSavingUnattended(true);
+    setUnattendedMode(v); // optimistic
+    setCachedUnattendedMode(v);
+    api
+      .setSettings({ unattended_mode: v })
+      .then((s) => {
+        const next = !!s.unattended_mode;
+        setUnattendedMode(next);
+        setCachedUnattendedMode(next);
+        toast.success(
+          next
+            ? t("Autonomous mode enabled (tasks run without manual approval prompts)")
+            : t("Supervised mode enabled (tasks pause when manual approval is needed)"),
+        );
+      })
+      .catch((e) => {
+        setUnattendedMode(!v); // revert on failure
+        setCachedUnattendedMode(!v);
+        toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+      })
+      .finally(() => setSavingUnattended(false));
   };
 
   const applyWebSearchPatch = React.useCallback((s: Settings, patch: Partial<Settings>) => {
@@ -483,6 +516,40 @@ export default function SystemSettingsPage() {
 
           <section id="execution" className="scroll-mt-16 flex flex-col gap-4">
             <h2 className="text-sm font-semibold text-muted-foreground">{t("Execution")}</h2>
+        <Card id="autonomous-mode" className="scroll-mt-16">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <BotIcon className="size-4" />
+              {t("Autonomous mode (zero intervention)")}
+            </CardTitle>
+            <CardDescription>
+              {t(
+                "When enabled, tasks run end-to-end without pausing for manual approval prompts, using each task's charter and safety guardrails.",
+              )}
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+                  {t("Details")}
+                </summary>
+                <p className="mt-1">
+                  {t("Changes take effect immediately for approval gates and apply to subsequent agent runs.")}
+                </p>
+              </details>
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex items-center justify-between gap-4">
+            <Label htmlFor="unattended-mode" className="text-sm font-normal text-muted-foreground">
+              {unattendedMode
+                ? t("Autonomous · runs without manual prompts")
+                : t("Supervised · pauses when approval is needed")}
+            </Label>
+            <Switch
+              id="unattended-mode"
+              checked={unattendedMode}
+              disabled={!loaded || savingUnattended}
+              onCheckedChange={toggleUnattendedMode}
+            />
+          </CardContent>
+        </Card>
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">

@@ -93,6 +93,7 @@ var (
 	current      atomic.Pointer[Governor]
 	initCurrent  sync.Once
 	reporterOnce sync.Once
+	profileMu    sync.Mutex
 )
 
 // Current returns the governor of the process: the one SetProfile published
@@ -116,13 +117,94 @@ func Current() *Governor {
 func CurrentProfile() Profile { return Current().p }
 
 // SetProfile builds a governor for p and publishes it: new requests use it,
-// requests in flight finish on the previous one. The counters start afresh.
+// requests in flight finish on the previous one. Noise counters start afresh,
+// while registered quarantine listeners, per-task auth caps, active host
+// quarantines/backoffs, and active anti-lockout auth attempt windows are
+// carried over so profile step-downs never drop WAF quarantines or reset
+// lockout budgets.
 func SetProfile(p Profile) *Governor {
+	profileMu.Lock()
+	defer profileMu.Unlock()
+	return setProfileLocked(p)
+}
+
+func setProfileLocked(p Profile) *Governor {
 	g := New(p)
+	if prev := current.Load(); prev != nil {
+		prev.mu.Lock()
+		now := prev.now()
+		g.onQuarantine = prev.onQuarantine
+		if len(prev.taskAuthMax) > 0 {
+			g.taskAuthMax = make(map[int64]int, len(prev.taskAuthMax))
+			for k, v := range prev.taskAuthMax {
+				g.taskAuthMax[k] = v
+			}
+		}
+		cutoff := now.Add(-authAttemptWindow)
+		for k, times := range prev.authAttempts {
+			var active []time.Time
+			for _, ts := range times {
+				if ts.After(cutoff) {
+					active = append(active, ts)
+				}
+			}
+			if len(active) > 0 {
+				g.authAttempts[k] = active
+			}
+		}
+		if !g.off() {
+			ceil := g.hostCeiling()
+			for k, ph := range prev.hosts {
+				quarantined := ph.quarantineUntil.After(now)
+				backedOff := ph.notBefore.After(now)
+				if !quarantined && !backedOff {
+					continue
+				}
+				nh := &hostState{
+					touched:  now,
+					curLimit: ceil,
+					maxLimit: ceil,
+				}
+				if quarantined {
+					nh.quarantineUntil = ph.quarantineUntil
+					nh.quarantineReason = ph.quarantineReason
+				}
+				if backedOff {
+					nh.notBefore = ph.notBefore
+				}
+				g.hosts[k] = nh
+			}
+		}
+		prev.mu.Unlock()
+	}
 	current.Store(g)
 	log.Printf("[egress] noise profile: %s", g.p.Name)
 	startReporter()
 	return g
+}
+
+// StepDownProfile lowers the active noise profile by one tier for adaptive
+// stealth: aggressive -> balanced -> quiet. Profiles "quiet" and "off" stay unchanged.
+func StepDownProfile() (oldName, newName string, changed bool) {
+	profileMu.Lock()
+	defer profileMu.Unlock()
+	cur := CurrentProfile()
+	oldName = cur.Name
+	switch strings.ToLower(strings.TrimSpace(oldName)) {
+	case "aggressive":
+		next, ok := ProfileByName("balanced")
+		if ok {
+			setProfileLocked(next)
+			return oldName, next.Name, true
+		}
+	case "balanced":
+		next, ok := ProfileByName("quiet")
+		if ok {
+			setProfileLocked(next)
+			return oldName, next.Name, true
+		}
+	}
+	return oldName, oldName, false
 }
 
 // startReporter starts the one package-level ticker that logs, once a minute,
@@ -158,6 +240,8 @@ type Governor struct {
 	waiters          []*laneWaiter
 	waitSeq          uint64
 	authAttempts     map[authAttemptKey][]time.Time
+	taskAuthMax      map[int64]int
+	onQuarantine     func(host, reason string)
 	cachedEntries    int
 	cachedBytes      int
 	maxCachedEntries int

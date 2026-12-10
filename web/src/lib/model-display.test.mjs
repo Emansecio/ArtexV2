@@ -18,8 +18,10 @@ test("modelDisplayName returns only the model name without provider prefix", () 
 test("providerShortLabel maps known provider formats cleanly", () => {
   assert.equal(providerShortLabel("opencode-go"), "OpenCode Go");
   assert.equal(providerShortLabel("opencode-zen"), "OpenCode Zen");
+  assert.equal(providerShortLabel("opendesign"), "OpenDesign");
   assert.equal(providerShortLabel("antigravity-cli"), "Antigravity CLI");
   assert.equal(providerShortLabel("claude-cli"), "Claude Code");
+  assert.equal(providerShortLabel("qoder-cli"), "Qoder CLI");
   assert.equal(providerShortLabel("openai"), "OpenAI");
   assert.equal(providerShortLabel("ollama"), "Ollama");
 });

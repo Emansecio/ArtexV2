@@ -69,6 +69,15 @@ func RunTaskPreflightDoctor(ctx context.Context, m *Manager, t *Task) {
 		}
 	}
 
+	var secragStatus db.SecragPreflightStatus
+	if m.pg != nil {
+		healSecrag := unattended || parseEnvBoolFlag(os.Getenv("ARTEX_SECRAG_AUTOHEAL"))
+		secragStatus = m.pg.CheckSecragPreflight(healSecrag)
+		if len(secragStatus.HealedRoles) > 0 {
+			log.Printf("[preflight] task %s healed secrag visibility for roles: %s", t.ID, strings.Join(secragStatus.HealedRoles, ","))
+		}
+	}
+
 	var issues []string
 	if m.TrafficEnabled() && (!proxyOn || !caReadable) {
 		issues = append(issues, fmt.Sprintf("proxy_on=%v ca_readable=%v", proxyOn, caReadable))
@@ -76,27 +85,37 @@ func RunTaskPreflightDoctor(ctx context.Context, m *Manager, t *Task) {
 	if !wordlistsReadable {
 		issues = append(issues, "wordlists_unavailable")
 	}
+	if secragStatus.Present && !secragStatus.Enabled {
+		issues = append(issues, "secrag_disabled")
+	} else if secragStatus.Present && len(secragStatus.MissingRoles) > 0 {
+		issues = append(issues, "secrag_missing_roles="+strings.Join(secragStatus.MissingRoles, ","))
+	}
 
 	summary := fmt.Sprintf(
-		"Preflight: tools=%d wordlists=%d proxy=%v ca_ok=%v target_gate=%v unattended=%v oob=%v sessions=%d",
-		len(tools), len(wordlists), proxyOn, caReadable, targetGate, unattended, oobReady, len(sessionNames),
+		"Preflight: tools=%d wordlists=%d proxy=%v ca_ok=%v target_gate=%v unattended=%v oob=%v secrag=%v sessions=%d",
+		len(tools), len(wordlists), proxyOn, caReadable, targetGate, unattended, oobReady, secragStatus.Enabled, len(sessionNames),
 	)
 	if len(issues) > 0 {
 		summary += " warnings=[" + strings.Join(issues, "; ") + "]"
 	}
 
 	payload := map[string]any{
-		"summary":            summary,
-		"source":             "preflight_doctor_v1",
-		"tools_count":        len(tools),
-		"wordlists":          wordlists,
-		"wordlists_readable": wordlistsReadable,
-		"proxy_on":           proxyOn,
-		"ca_readable":        caReadable,
-		"target_gate":        targetGate,
-		"unattended":         unattended,
-		"oob_ready":          oobReady,
-		"sessions":           sessionNames,
+		"summary":              summary,
+		"source":               "preflight_doctor_v1",
+		"tools_count":          len(tools),
+		"wordlists":            wordlists,
+		"wordlists_readable":   wordlistsReadable,
+		"proxy_on":             proxyOn,
+		"ca_readable":          caReadable,
+		"target_gate":          targetGate,
+		"unattended":           unattended,
+		"oob_ready":            oobReady,
+		"secrag_present":       secragStatus.Present,
+		"secrag_enabled":       secragStatus.Enabled,
+		"secrag_roles":         secragStatus.VisibleRoles,
+		"secrag_missing_roles": secragStatus.MissingRoles,
+		"secrag_healed_roles":  secragStatus.HealedRoles,
+		"sessions":             sessionNames,
 	}
 	if docCtx.Err() != nil {
 		return

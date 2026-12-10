@@ -8,11 +8,11 @@ import {
   KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors,
 } from "@dnd-kit/core";
 import {
-  ArchiveIcon, ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon, CheckIcon, ChevronRightIcon,
+  AlertTriangleIcon, ArchiveIcon, ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon, CheckIcon, ChevronRightIcon,
   ExternalLinkIcon, FolderIcon, FolderInputIcon, FolderPlusIcon, GlobeIcon, GripVerticalIcon,
   Link2Icon, ListIcon, Loader2Icon, MoreHorizontalIcon, NetworkIcon, PaperclipIcon, PauseIcon,
   PencilIcon, PinIcon, PinOffIcon, PlayIcon, PlusIcon, SaveIcon, SearchIcon,
-  SlidersHorizontalIcon, StarIcon, TagsIcon, Trash2Icon, TrashIcon, Undo2Icon, XIcon,
+  SlidersHorizontalIcon, SparklesIcon, StarIcon, TagsIcon, TargetIcon, Trash2Icon, TrashIcon, Undo2Icon, XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -42,7 +42,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
   DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldLegend, FieldSet,
 } from "@/components/ui/field";
@@ -63,6 +63,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { applyTaskPreset, hasConfiguredLLM } from "@/lib/ux-helpers";
 import {
   appendUploadsToBrief,
   type BriefTargetKind,
@@ -241,6 +242,7 @@ export default function TasksPage() {
   const [batchControlling, setBatchControlling] = React.useState<"pause" | "resume" | null>(null);
   const [movingCategory, setMovingCategory] = React.useState(false);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [createOpen, setCreateOpen] = React.useState(false);
 
   React.useEffect(() => {
     const raw = getLocalStorageValue(TASK_FILTER_PREFERENCE_KEY);
@@ -684,12 +686,12 @@ export default function TasksPage() {
     />
   );
 
-  const emptyMessage =
-    tasks.length === 0 && (viewMode !== "grouped" || categories.length === 0)
-      ? t('No tasks yet. Click "New task" at the top right to start.')
-      : (viewMode === "list" && filtered.length === 0) || (viewMode === "grouped" && taskGroups.length === 0)
-        ? t("No matching tasks.")
-        : null;
+  const isZeroTasks = tasks.length === 0 && (viewMode !== "grouped" || categories.length === 0);
+  const hasActiveFilters = query.trim() !== "" || categoryFilter !== "all" || statusFilter !== "all";
+  const showEmptyState =
+    isZeroTasks ||
+    (viewMode === "list" && filtered.length === 0) ||
+    (viewMode === "grouped" && taskGroups.length === 0);
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
@@ -743,7 +745,7 @@ export default function TasksPage() {
               <NewGroupButton onCreate={createGroupInline} />
               <ConcurrencySettingsDialog />
               <CategoryManagementSheet categories={categories} tasks={tasks} onChanged={refreshCategoriesAndTasks} onTaskMoved={applyTaskCategoryMove} />
-              <CreateTaskSheet tasks={tasks} categories={categories} onCreated={refreshCategoriesAndTasks} onCategoriesChanged={refreshCategoriesAndTasks} />
+              <CreateTaskSheet open={createOpen} onOpenChange={setCreateOpen} tasks={tasks} categories={categories} onCreated={refreshCategoriesAndTasks} onCategoriesChanged={refreshCategoriesAndTasks} />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 lg:px-6">
@@ -803,8 +805,39 @@ export default function TasksPage() {
               </div>
             )}
 
-            {emptyMessage ? (
-              <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">{emptyMessage}</div>
+            {showEmptyState ? (
+              <Empty className="mx-4 border py-14 lg:mx-6">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    {isZeroTasks ? <TargetIcon /> : <SearchIcon />}
+                  </EmptyMedia>
+                  <EmptyTitle>{isZeroTasks ? t("No tasks yet") : t("No matching tasks.")}</EmptyTitle>
+                  <EmptyDescription>
+                    {isZeroTasks
+                      ? t("Start a task with a URL, IP, or local folder. ARTEX maps the target and verifies findings automatically.")
+                      : t("Try adjusting your search or status filters.")}
+                  </EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  {isZeroTasks ? (
+                    <Button size="sm" onClick={() => setCreateOpen(true)}>
+                      <PlusIcon /> {t("New task")}
+                    </Button>
+                  ) : hasActiveFilters ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setQuery("");
+                        setCategoryFilter("all");
+                        setStatusFilter("all");
+                      }}
+                    >
+                      {t("Clear filters")}
+                    </Button>
+                  ) : null}
+                </EmptyContent>
+              </Empty>
             ) : (
               <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
                 <TableHeader className="[&_tr]:border-t">
@@ -2203,11 +2236,16 @@ function AccordionSection({ title, badgeCount = 0, subtitle, children }: { title
 }
 
 function CreateTaskSheet({
-  tasks, categories, onCreated, onCategoriesChanged,
+  open: controlledOpen, onOpenChange, tasks, categories, onCreated, onCategoriesChanged,
 }: {
-  tasks: Task[]; categories: TaskCategory[]; onCreated: () => void; onCategoriesChanged: () => void;
+  open?: boolean; onOpenChange?: (open: boolean) => void; tasks: Task[]; categories: TaskCategory[]; onCreated: () => void; onCategoriesChanged: () => void;
 }) {
-  const [open, setOpen] = React.useState(false);
+  const [internalOpen, setInternalOpen] = React.useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = React.useCallback((next: boolean) => {
+    if (onOpenChange) onOpenChange(next);
+    else setInternalOpen(next);
+  }, [onOpenChange]);
   const [name, setName] = React.useState("");
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [brief, setBrief] = React.useState("");
@@ -2219,6 +2257,9 @@ function CreateTaskSheet({
   const [isDragOver, setIsDragOver] = React.useState(false);
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
+  const [activePresetId, setActivePresetId] = React.useState<string | null>(null);
+  const lastAppliedPresetBriefRef = React.useRef<string | null>(null);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
@@ -2257,12 +2298,20 @@ function CreateTaskSheet({
     setOpen(true);
     url.searchParams.delete("new");
     window.history.replaceState(null, "", url);
-  }, []);
+  }, [setOpen]);
 
   React.useEffect(() => {
-    api.llmProfiles().then(setProfiles).catch(() => setProfiles([]));
-    api.companies().then(setCompanies).catch(() => setCompanies([]));
+    let alive = true;
+    api.llmProfiles()
+      .then((list) => {
+        if (!alive) return;
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
+      .catch(() => {});
+    api.companies().then((list) => { if (alive) setCompanies(list); }).catch(() => { if (alive) setCompanies([]); });
     api.settings().then((s) => {
+      if (!alive) return;
       if (s.workers && s.workers > 0) setGlobalDefaultWorkers(s.workers);
       const def = {
         seconds: s.stop_loss_seconds ?? 0,
@@ -2282,6 +2331,7 @@ function CreateTaskSheet({
         setSlAction(def.action);
       }
     }).catch(() => {});
+    return () => { alive = false; };
   }, []);
 
   const handleRoleOverrideChange = (role: TaskAgentRole, profileId: number | null) => {
@@ -2402,6 +2452,7 @@ function CreateTaskSheet({
       toast.success(t("Task created"));
       setName(""); setCategoryID(undefined); setBrief(""); setGoal(""); setGoalExpanded(false);
       setReferenceDirs([]); setAttachments([]); setSelectedTemplateID(null);
+      setActivePresetId(null); lastAppliedPresetBriefRef.current = null;
       setSourceTaskIDs([]); setCompanyIDs([]); setLLMProfileIDs([]); setLLMRotate(false); setRoleLLMProfiles({});
       setMaxWorkersInput(""); setTimeoutMin(""); setHeartbeatMin("10"); setSeedFirstIntent(false);
       setCoverageEnabled(true); setSlMode("inherit"); setInterceptRules([]); setCredentials([]);
@@ -2427,6 +2478,59 @@ function CreateTaskSheet({
     return <GlobeIcon className="size-3 shrink-0 text-violet-500" />;
   };
 
+  const quickPresets = React.useMemo(
+    () => [
+      {
+        id: "web-api",
+        label: t("Web app / API"),
+        brief: t(
+          "Target: https://example.com\nScope: web application and API endpoints under this host.\nFocus: authentication, authorization (IDOR/BOLA), injection, and business logic flaws.\nRules: avoid destructive actions or denial of service.",
+        ),
+      },
+      {
+        id: "domain-recon",
+        label: t("Domain & recon"),
+        brief: t(
+          "Target: example.com\nScope: subdomains, exposed services, and web entry points.\nFocus: attack surface mapping, misconfigurations, and high-impact CVEs.\nRules: stay strictly within the listed domain.",
+        ),
+      },
+      {
+        id: "local-audit",
+        label: t("Local code audit"),
+        brief: t(
+          "Attach a local folder using Reference folder or @folder.\nFocus: trace user input to dangerous sinks, review auth/session handling, secrets, and injection risks.\nDeliverable: confirmed vulnerabilities with exact file paths and reproduction steps.",
+        ),
+      },
+      {
+        id: "internal-ad",
+        label: t("Internal network / AD"),
+        brief: t(
+          "Target: 10.0.0.0/24 (adjust to your authorized subnet)\nFocus: service enumeration, Active Directory / ADCS misconfigurations, credential reuse, and controlled privilege escalation.\nRules: record any temporary artifacts and clean up on finish.",
+        ),
+      },
+    ],
+    [],
+  );
+
+  const handleApplyPreset = (preset: { id: string; brief: string }) => {
+    const res = applyTaskPreset(brief, lastAppliedPresetBriefRef.current, preset.brief);
+    setBrief(res.nextBrief);
+    lastAppliedPresetBriefRef.current = res.nextBrief;
+    setActivePresetId(preset.id);
+    if (res.replacedManual) {
+      toast.info(t("Preset applied to brief"), {
+        action: {
+          label: t("Undo"),
+          onClick: () => {
+            setBrief(res.previousBrief);
+            lastAppliedPresetBriefRef.current = null;
+            setActivePresetId(null);
+          },
+        },
+      });
+    }
+  };
+
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild><Button size="sm"><PlusIcon /> {t("New task")}</Button></SheetTrigger>
@@ -2437,6 +2541,17 @@ function CreateTaskSheet({
         </SheetHeader>
         <div className="flex-1 overflow-y-auto p-6">
           <div className="grid gap-5">
+            {profilesLoaded && !hasConfiguredLLM(profiles) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs">
+                <span className="flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
+                  <AlertTriangleIcon className="size-4 shrink-0" />
+                  {t("No LLM model is configured yet. Connect a provider before running tasks.")}
+                </span>
+                <Button asChild size="xs" variant="outline">
+                  <Link href="/models">{t("Configure models")}</Link>
+                </Button>
+              </div>
+            )}
             <TaskTemplateControls
               description={brief}
               goal={goal}
@@ -2448,6 +2563,8 @@ function CreateTaskSheet({
                 const tplDesc = tpl.description ?? "";
                 const tplGoal = tpl.goal ?? "";
                 setBrief(tplDesc || tplGoal);
+                setActivePresetId(null);
+                lastAppliedPresetBriefRef.current = null;
                 if (tplGoal.trim() && tplGoal.trim() !== tplDesc.trim()) {
                   setGoal(tplGoal);
                   setGoalExpanded(true);
@@ -2495,6 +2612,23 @@ function CreateTaskSheet({
                 <Label htmlFor="description">{t("Scope & goal")}</Label>
                 <span className="text-muted-foreground text-xs">{t("Type @ to mention records or @folder to link a local directory")}</span>
               </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="flex items-center gap-1 text-muted-foreground text-xs">
+                  <SparklesIcon className="size-3" />
+                  {t("Quick presets")}
+                </span>
+                {quickPresets.map((preset) => (
+                  <Button
+                    key={preset.id}
+                    type="button"
+                    size="xs"
+                    variant={activePresetId === preset.id ? "secondary" : "outline"}
+                    onClick={() => handleApplyPreset(preset)}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
               <MentionTextarea
                 id="description"
                 className="min-h-32"
@@ -2503,7 +2637,12 @@ function CreateTaskSheet({
                 onSelectFolder={(dirPath) => setReferenceDirs((prev) => mergeReferenceDirs(prev, [dirPath]))}
                 placeholder={t("Describe the target, scope, or goal — paste URLs, IPs, @mentions, or type @folder to attach a local directory")}
                 value={brief}
-                onValueChange={setBrief}
+                onValueChange={(next) => {
+                  setBrief(next);
+                  if (lastAppliedPresetBriefRef.current !== null && next !== lastAppliedPresetBriefRef.current) {
+                    setActivePresetId(null);
+                  }
+                }}
               />
               <div className="flex flex-wrap items-center gap-2">
                 <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => void pickFiles(e.target.files)} />
@@ -2667,14 +2806,14 @@ function CreateTaskSheet({
               </Field>
             </AccordionSection>
 
-            <AccordionSection title={t("Advanced settings")} subtitle={t("Timeout · Heartbeat · First intent")}>
+            <AccordionSection title={t("Advanced settings")} subtitle={t("Timeout · Check-in · Auto-stop")}>
               <div className="grid gap-2">
                 <Label htmlFor="timeout-min">{t("Task timeout (minutes, optional)")}</Label>
                 <Input id="timeout-min" type="number" min={0} className="w-40" placeholder={t("Empty = no limit")} value={timeoutMin} onChange={(e) => setTimeoutMin(e.target.value)} />
                 <p className="text-muted-foreground text-xs">{t("When the time is up, a graceful wind-down is triggered (each agent writes back + the planner makes the final verdict) and the task enters the timeout terminal state.")}</p>
               </div>
               <div className="grid gap-2">
-                <Label htmlFor="heartbeat-min">{t("planner heartbeat (minutes)")}</Label>
+                <Label htmlFor="heartbeat-min">{t("Planner check-in interval (minutes)")}</Label>
                 <Input id="heartbeat-min" type="number" min={10} className="w-40" placeholder={t("Default 10")} value={heartbeatMin} onChange={(e) => setHeartbeatMin(e.target.value)} />
                 <p className="text-muted-foreground text-xs">{t("When this much time has passed since the last planning round ended or the task started, with no triggers in between, a planning round fires automatically (deadlock backstop + wakes supervision of running workers). Minimum 10 minutes.")}</p>
               </div>
@@ -2694,7 +2833,7 @@ function CreateTaskSheet({
               </div>
               <div className="grid gap-3 border-t pt-4">
                 <div className="flex items-center justify-between gap-3">
-                  <Label htmlFor="sl-mode" className="text-sm font-medium">{t("Result-based stop-loss")}</Label>
+                  <Label htmlFor="sl-mode" className="text-sm font-medium">{t("Auto-stop without findings (stop-loss)")}</Label>
                   <Select value={slMode} onValueChange={(v) => setSlMode(v as "inherit" | "custom" | "disabled")}>
                     <SelectTrigger id="sl-mode" className="w-44"><SelectValue /></SelectTrigger>
                     <SelectContent>

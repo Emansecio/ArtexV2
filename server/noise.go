@@ -3,6 +3,8 @@ package server
 import (
 	"log"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
@@ -22,6 +24,27 @@ func startupNoiseProfile(pg *db.DB) egress.Profile {
 		log.Printf("[egress] stored %s=%q is not off, quiet, balanced or aggressive; using ARTEX_NOISE_PROFILE", settingNoiseProfile, v)
 	}
 	return egress.ProfileFromEnv()
+}
+
+// ensureAutonomousNoiseProfile promotes the active egress profile from "off" to
+// "balanced" when unattended mode starts a task, unless the operator explicitly
+// pinned noise_profile=off in DB settings or ARTEX_NOISE_PROFILE=off.
+func ensureAutonomousNoiseProfile(pg *db.DB) {
+	if egress.CurrentProfile().Name != "off" {
+		return
+	}
+	if pg != nil {
+		if v, ok, err := pg.GetSetting(settingNoiseProfile); err == nil && ok && strings.EqualFold(strings.TrimSpace(v), "off") {
+			return
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE")), "off") {
+		return
+	}
+	if p, ok := egress.ProfileByName("balanced"); ok {
+		egress.SetProfile(p)
+		log.Printf("[egress] unattended mode active with default off profile: promoted noise profile to %s", p.Name)
+	}
 }
 
 func egressSnapshotPayload(g *egress.Governor) map[string]any {

@@ -48,6 +48,10 @@ const RankActive = int(^uint(0)>>1) - 1
 // ErrExhausted is returned when every member of the chain failed.
 var ErrExhausted = errors.New("LLM failover: all profiles unavailable")
 
+// ErrEmptyModelResponse is returned when a provider completes a stream without
+// emitting any visible text or tool calls (silent empty completion).
+var ErrEmptyModelResponse = errors.New("LLM failover: provider returned empty response")
+
 // Pool is an llm.Provider that fails over across an ordered chain of members.
 // It is safe for concurrent use: members are immutable after construction and
 // all mutable state lives in the shared Registry.
@@ -538,7 +542,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				defer func() { p.health.releaseProbeToken(m.ID, probeToken) }()
 				attemptCtx := memberAttemptContext(ctx, i, len(eligibleRest) > 0, req.PromptCacheKey)
 				startAt := time.Now()
-				firstTTFT, emitted, sawVisible, sawToolUse, refusedFailover := false, false, false, false, false
+				firstTTFT, emitted, sawVisible, sawToolUse, refusedFailover, sawRefusalStop := false, false, false, false, false, false
 				var buffered []llm.StreamEvent
 				var failed error
 				for ev, err := range m.Prov.Stream(attemptCtx, req) {
@@ -551,6 +555,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 						continue
 					}
 					if err == nil && !sawVisible && ev.Type == llm.SEMessageDelta && isRefusalStopReason(ev.StopReason) {
+						sawRefusalStop = true
 						if !emitted && hasDistinctModelCandidate(m, eligibleRest) {
 							refusedFailover = true
 							break
@@ -592,19 +597,29 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 					return false
 				}
 				if failed == nil && !emitted && len(buffered) > 0 {
-					for _, bev := range buffered {
-						if !yield(bev, nil) {
-							return true
+					// A stream that only sent SEMessageStart (zero visible text, zero tool
+					// calls) is a silent empty completion: fail over immediately when an
+					// alternate member exists instead of surfacing an empty turn.
+					if ctx.Err() == nil && len(eligibleRest) > 0 {
+						buffered = nil
+						failed = ErrEmptyModelResponse
+					} else {
+						for _, bev := range buffered {
+							if !yield(bev, nil) {
+								return true
+							}
 						}
+						emitted = true
 					}
-					emitted = true
 				}
 				if failed == nil && !emitted {
 					if ctx.Err() != nil {
 						yield(llm.StreamEvent{}, ctx.Err())
 						return true
 					}
-					if shouldFailover(ctx, ErrExhausted) {
+					if len(eligibleRest) > 0 && shouldFailover(ctx, ErrEmptyModelResponse) {
+						failed = ErrEmptyModelResponse
+					} else if shouldFailover(ctx, ErrExhausted) {
 						failed = ErrExhausted
 					} else {
 						yield(llm.StreamEvent{}, ErrExhausted)
@@ -614,6 +629,15 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				if failed == nil {
 					if !sawToolUse {
 						p.bindSoftRefusalHandler(ctx, m, ft.sessionKey, est)
+					}
+					if !sawVisible && !sawToolUse && !sawRefusalStop && ctx.Err() == nil && p.hasUntriedAlternate(ctx, m.ID, est) {
+						// Stream emitted only non-visible metadata/thinking with zero body or
+						// tools; record an empty-response failure and mark failover so the next
+						// turn (e.g. idle-turn nudge) routes to a healthy alternate member.
+						p.health.recordCallWithToken(ctx, m.ID, true, false, ErrEmptyModelResponse, probeToken)
+						llm.MarkProviderFailover(ctx, m.ID, true)
+						probeToken = 0
+						return true
 					}
 					p.health.recordCallWithToken(ctx, m.ID, true, false, nil, probeToken)
 					probeToken = 0
@@ -1236,7 +1260,7 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if llm.IsQuotaExhausted(err) {
+	if llm.IsQuotaExhausted(err) || errors.Is(err, ErrEmptyModelResponse) {
 		return true
 	}
 	switch code := statusOf(err); {

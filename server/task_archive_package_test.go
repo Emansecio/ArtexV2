@@ -329,3 +329,287 @@ func TestTaskArchiveExcludesReferenceDirsAndWarnsOnMissingRestore(t *testing.T) 
 		t.Fatalf("expected 1 warning for missing ref dir, got %v", warnings)
 	}
 }
+
+func TestTaskArchiveStageJournalConfinementRejectsTampering(t *testing.T) {
+	dataDir := t.TempDir()
+	realDataDir, err := resolveRealRoot(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "host-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("HOST_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherTaskFile := filepath.Join(realDataDir, "tasks", "99", "main", "notes.txt")
+	if err := os.MkdirAll(filepath.Dir(otherTaskFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherTaskFile, []byte("OTHER_TASK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTamperedJournal := func(t *testing.T, archiveID int64, journal archiveStageJournal) (string, string) {
+		t.Helper()
+		stageRoot := filepath.Join(taskArchiveRoot(realDataDir), ".staging", "100")
+		if archiveID != 100 {
+			stageRoot = filepath.Join(taskArchiveRoot(realDataDir), ".staging", "101")
+		}
+		payload := filepath.Join(stageRoot, "payload")
+		if err := os.MkdirAll(filepath.Join(payload, "files"), archiveDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeArchiveJournal(filepath.Join(stageRoot, "journal.json"), journal); err != nil {
+			t.Fatal(err)
+		}
+		return stageRoot, payload
+	}
+
+	t.Run("rejects mismatched archive_id and task_id in journal.json", func(t *testing.T) {
+		writeTamperedJournal(t, 100, archiveStageJournal{
+			ArchiveID: 999,
+			TaskID:    "42",
+			Moves:     []archiveFileMove{{Source: filepath.Join(realDataDir, "tasks", "42"), Relative: filepath.Join("files", "tasks", "42")}},
+		})
+		if _, err := stageTaskArchiveFiles(dataDir, 100, "42", 73); err == nil {
+			t.Fatal("expected mismatched archive_id journal to be rejected")
+		}
+		writeTamperedJournal(t, 100, archiveStageJournal{
+			ArchiveID: 100,
+			TaskID:    "99",
+			Moves:     []archiveFileMove{{Source: filepath.Join(realDataDir, "tasks", "99"), Relative: filepath.Join("files", "tasks", "99")}},
+		})
+		if _, err := stageTaskArchiveFiles(dataDir, 100, "42", 73); err == nil {
+			t.Fatal("expected mismatched task_id journal to be rejected")
+		}
+		if _, err := os.Stat(otherTaskFile); err != nil {
+			t.Fatalf("other task file was moved or deleted: %v", err)
+		}
+	})
+
+	t.Run("rejects arbitrary host source in applyMoves and rollbackFiles", func(t *testing.T) {
+		stageRoot, payload := writeTamperedJournal(t, 101, archiveStageJournal{
+			ArchiveID: 101,
+			TaskID:    "42",
+			Moves:     []archiveFileMove{{Source: outsideFile, Relative: filepath.Join("files", "tasks", "42")}},
+		})
+		if _, err := stageTaskArchiveFiles(dataDir, 101, "42", 73); err == nil {
+			t.Fatal("expected arbitrary host source in journal.json to be rejected")
+		}
+		if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "HOST_SECRET" {
+			t.Fatalf("outside host file touched: %q err=%v", got, err)
+		}
+		stagedDummy := filepath.Join(payload, "files", "tasks", "42")
+		if err := os.MkdirAll(filepath.Dir(stagedDummy), archiveDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stagedDummy, []byte("POISON"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stage := &taskArchiveFileStage{
+			dataDir:   realDataDir,
+			archiveID: 101,
+			taskID:    "42",
+			root:      stageRoot,
+			payload:   payload,
+			journal: archiveStageJournal{
+				ArchiveID: 101,
+				TaskID:    "42",
+				Moves:     []archiveFileMove{{Source: filepath.Join(outsideDir, "dropped.txt"), Relative: filepath.Join("files", "tasks", "42")}},
+			},
+		}
+		if err := stage.rollbackFiles(); err == nil {
+			t.Fatal("expected rollbackFiles to reject outside host source")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "dropped.txt")); !os.IsNotExist(err) {
+			t.Fatalf("rollbackFiles wrote outside dataDir: %v", err)
+		}
+	})
+
+	t.Run("rejects traversal and non-files relative paths", func(t *testing.T) {
+		for _, rel := range []string{
+			"../escape",
+			"files/../../escape",
+			"other/tasks/42",
+			"/abs/path",
+		} {
+			stage := &taskArchiveFileStage{
+				dataDir:   realDataDir,
+				archiveID: 102,
+				taskID:    "42",
+				root:      filepath.Join(taskArchiveRoot(realDataDir), ".staging", "102"),
+				payload:   filepath.Join(taskArchiveRoot(realDataDir), ".staging", "102", "payload"),
+				journal: archiveStageJournal{
+					ArchiveID: 102,
+					TaskID:    "42",
+					Moves:     []archiveFileMove{{Source: filepath.Join(realDataDir, "tasks", "42"), Relative: rel}},
+				},
+			}
+			if err := stage.applyMoves(); err == nil {
+				t.Fatalf("applyMoves accepted unsafe relative path %q", rel)
+			}
+			if err := stage.rollbackFiles(); err == nil {
+				t.Fatalf("rollbackFiles accepted unsafe relative path %q", rel)
+			}
+		}
+	})
+
+	t.Run("rejects unexpected transcript prefix or symlink source", func(t *testing.T) {
+		otherTranscript := filepath.Join(realDataDir, "transcripts", "exp999-worker.jsonl")
+		if err := os.MkdirAll(filepath.Dir(otherTranscript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(otherTranscript, []byte("unrelated"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stage := &taskArchiveFileStage{
+			dataDir:       realDataDir,
+			archiveID:     103,
+			taskID:        "42",
+			explorationID: 73,
+			root:          filepath.Join(taskArchiveRoot(realDataDir), ".staging", "103"),
+			payload:       filepath.Join(taskArchiveRoot(realDataDir), ".staging", "103", "payload"),
+			journal: archiveStageJournal{
+				ArchiveID: 103,
+				TaskID:    "42",
+				Moves:     []archiveFileMove{{Source: otherTranscript, Relative: filepath.Join("files", "transcripts", "exp999-worker.jsonl")}},
+			},
+		}
+		if err := stage.applyMoves(); err == nil {
+			t.Fatal("applyMoves accepted transcript from another exploration")
+		}
+
+		symTask := filepath.Join(realDataDir, "tasks", "42")
+		if err := os.Symlink(outsideDir, symTask); err == nil {
+			if _, err := stageTaskArchiveFiles(dataDir, 104, "42", 73); err == nil {
+				t.Fatal("stageTaskArchiveFiles accepted symlinked task directory")
+			}
+		}
+	})
+}
+
+func TestTaskArchiveRestoreJournalConfinementRejectsTampering(t *testing.T) {
+	dataDir := t.TempDir()
+	realDataDir, err := resolveRealRoot(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	outsideSrc := filepath.Join(outsideDir, "host-src.txt")
+	if err := os.WriteFile(outsideSrc, []byte("HOST_DATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	extracted := filepath.Join(taskArchiveRoot(realDataDir), ".restore", "200-test")
+	if err := os.MkdirAll(filepath.Join(extracted, "files", "tasks"), archiveDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("rollback rejects arbitrary source and destination outside confined roots", func(t *testing.T) {
+		outsideTarget := filepath.Join(outsideDir, "moved.txt")
+		stage := &taskArchiveRestoreFiles{
+			dataDir:   realDataDir,
+			archiveID: 200,
+			taskID:    42,
+			extracted: extracted,
+			moves: []restoredArchivePath{
+				{Source: outsideTarget, Destination: outsideSrc},
+			},
+		}
+		if err := stage.rollback(); err == nil {
+			t.Fatal("expected restore rollback to reject outside paths")
+		}
+		if _, err := os.Stat(outsideTarget); !os.IsNotExist(err) {
+			t.Fatalf("restore rollback created outside target: %v", err)
+		}
+		if got, err := os.ReadFile(outsideSrc); err != nil || string(got) != "HOST_DATA" {
+			t.Fatalf("outside source was modified: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("rollback rejects mismatched task destination and symlinked parent", func(t *testing.T) {
+		otherTaskDir := filepath.Join(realDataDir, "tasks", "99")
+		if err := os.MkdirAll(otherTaskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stage := &taskArchiveRestoreFiles{
+			dataDir:   realDataDir,
+			archiveID: 200,
+			taskID:    42,
+			extracted: extracted,
+			moves: []restoredArchivePath{
+				{Source: filepath.Join(extracted, "files", "tasks", "42"), Destination: otherTaskDir},
+			},
+		}
+		if err := stage.rollback(); err == nil {
+			t.Fatal("expected restore rollback to reject cross-task move")
+		}
+		if _, err := os.Stat(otherTaskDir); err != nil {
+			t.Fatalf("other task dir was removed: %v", err)
+		}
+
+		symParent := filepath.Join(realDataDir, "tasks", "42")
+		if err := os.Symlink(outsideDir, symParent); err == nil {
+			symStage := &taskArchiveRestoreFiles{
+				dataDir:   realDataDir,
+				archiveID: 200,
+				taskID:    42,
+				extracted: extracted,
+				moves: []restoredArchivePath{
+					{Source: filepath.Join(extracted, "files", "tasks", "42"), Destination: symParent},
+				},
+			}
+			if err := symStage.rollback(); err == nil {
+				t.Fatal("expected restore rollback to reject symlink destination")
+			}
+		}
+	})
+
+	t.Run("recoverTaskArchiveRestoreStages rejects invalid identity symlink journal and tampered moves without PG", func(t *testing.T) {
+		badIDDir := filepath.Join(taskArchiveRoot(realDataDir), ".restore", "201-bad-id")
+		if err := os.MkdirAll(badIDDir, archiveDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeArchiveJournal(filepath.Join(badIDDir, "restore-journal.json"), archiveRestoreJournal{
+			ArchiveID: 0,
+			TaskID:    42,
+			Moves:     []restoredArchivePath{{Source: filepath.Join(outsideDir, "drop"), Destination: outsideSrc}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, nil); err == nil {
+			t.Fatal("expected recoverTaskArchiveRestoreStages to reject non-positive archive_id")
+		}
+		if err := os.RemoveAll(badIDDir); err != nil {
+			t.Fatal(err)
+		}
+
+		badMoveDir := filepath.Join(taskArchiveRoot(realDataDir), ".restore", "202-bad-move")
+		if err := os.MkdirAll(badMoveDir, archiveDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeArchiveJournal(filepath.Join(badMoveDir, "restore-journal.json"), archiveRestoreJournal{
+			ArchiveID: 202,
+			TaskID:    42,
+			Moves:     []restoredArchivePath{{Source: filepath.Join(outsideDir, "drop"), Destination: outsideSrc}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := recoverTaskArchiveRestoreStages(dataDir, nil); err == nil {
+			t.Fatal("expected recoverTaskArchiveRestoreStages to reject tampered move before PG")
+		}
+		if err := os.RemoveAll(badMoveDir); err != nil {
+			t.Fatal(err)
+		}
+
+		symJournalDir := filepath.Join(taskArchiveRoot(realDataDir), ".restore", "203-sym-journal")
+		if err := os.MkdirAll(symJournalDir, archiveDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSrc, filepath.Join(symJournalDir, "restore-journal.json")); err == nil {
+			if err := recoverTaskArchiveRestoreStages(dataDir, nil); err == nil {
+				t.Fatal("expected recoverTaskArchiveRestoreStages to reject symlinked restore-journal.json")
+			}
+		}
+	})
+}

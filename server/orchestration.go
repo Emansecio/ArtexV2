@@ -443,6 +443,18 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+				f, err := s.m.pg.GetFinding(findingID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if f == nil {
+					return notFound, nil
+				}
+				if f.TaskID == nil || *f.TaskID != ri.TaskID {
+					return actool.Errorf(fmt.Sprintf("finding %d does not belong to the current task", nodeID)), nil
+				}
+			}
 			cleanReport, redStats := redactFindingReport(a.Report)
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, cleanReport, a.EvidenceVersion)
 			if err != nil {
@@ -460,6 +472,9 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(cleanReport), status)
 			if status == db.VerificationVerified {
 				msg += fmt.Sprintf(" (POE L%d)", poe)
+				if fid, ferr := s.m.PG().FindingIDByNodeID(nodeID); ferr == nil && fid > 0 {
+					s.goBG(func() { s.autoExportVerifiedFindingPlaybook(fid) })
+				}
 			} else {
 				msg += " - " + note + "\nwarning: the report is saved but the finding is not verified. To reach verified, declare poe_level 3 or 4 and pass exact quotes copied from a bound proof/verification response body."
 			}

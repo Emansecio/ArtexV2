@@ -108,6 +108,29 @@ test("applySimpleReasoningLevel maps cleanly to Claude adaptive, Claude fixed bu
   assert.equal(claudeCLINoEffort.has("low"), false);
   assert.equal(claudeCLINoEffort.has("high"), false);
   assert.equal(claudeCLINoEffort.has("max"), false);
+
+  // Qoder CLI (ACP) reasoning model vs non-reasoning auto model
+  const qoderReasoning = supportedSimpleReasoningLevels("qoder-cli", {
+    reasoning_levels: ["low", "medium", "high", "xhigh"],
+    source: "api",
+  });
+  assert.equal(qoderReasoning.has("low"), true);
+  assert.equal(qoderReasoning.has("high"), true);
+  assert.equal(qoderReasoning.has("max"), true);
+  assert.deepEqual(
+    applySimpleReasoningLevel("max", "qoder-cli", {
+      reasoning_levels: ["low", "medium", "high", "xhigh"],
+      source: "api",
+    }),
+    { thinkingType: "none", effort: "xhigh", thinkingBudget: "" },
+  );
+  const qoderNoReasoning = supportedSimpleReasoningLevels("qoder-cli", {
+    source: "api",
+  });
+  assert.equal(qoderNoReasoning.has("auto"), true);
+  assert.equal(qoderNoReasoning.has("off"), true);
+  assert.equal(qoderNoReasoning.has("low"), false);
+  assert.equal(qoderNoReasoning.has("high"), false);
 });
 
 test("computeReorderedPriorities swaps cleanly for 4+ equal-priority fallback profiles", () => {
@@ -365,6 +388,13 @@ test("sameApiKeyScope and findReusableSiblingProfile share canonical OpenCode ke
   assert.equal(sameApiKeyScope("opencode-zen", "", "opencode-go", "https://opencode.ai/zen/go/v1/"), true);
   assert.equal(sameApiKeyScope("opencode-go", "https://custom.example/v1", "opencode-zen", ""), false);
   assert.equal(sameApiKeyScope("openai", "https://gw.example/v1/", "openai", "https://gw.example/v1"), true);
+  assert.equal(normalizeBaseUrlForScope("opendesign", ""), "https://amr-link.open-design.ai/v1");
+  assert.equal(
+    normalizeBaseUrlForScope("opendesign", "https://amr-link.open-design.ai/v1/chat/completions/"),
+    "https://amr-link.open-design.ai/v1",
+  );
+  assert.equal(sameApiKeyScope("opendesign", "", "opendesign", "https://amr-link.open-design.ai/v1/"), true);
+  assert.equal(sameApiKeyScope("opendesign", "https://custom.example/v1", "opendesign", ""), false);
 
   const profiles = [
     { id: "12", name: "OC Old", format: "opencode-go", api_key_hint: "…iBgk", is_default: false },

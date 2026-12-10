@@ -270,6 +270,18 @@ func OnRequest(req *Request) error {
 	if TamperHooksEnabledFromEnv() {
 		t.Fatal("ARTEX_TAMPER_HOOKS_ENABLED must default to false")
 	}
+	if !TaskTamperHooksEnabledFromEnv() {
+		t.Fatal("TaskTamperHooksEnabledFromEnv must default to true when env is unset")
+	}
+	t.Setenv(TamperHooksEnabledEnv, "0")
+	if TaskTamperHooksEnabledFromEnv() {
+		t.Fatal("TaskTamperHooksEnabledFromEnv must honor explicit opt-out (0)")
+	}
+	t.Setenv(TamperHooksEnabledEnv, "false")
+	if TaskTamperHooksEnabledFromEnv() {
+		t.Fatal("TaskTamperHooksEnabledFromEnv must honor explicit opt-out (false)")
+	}
+	t.Setenv(TamperHooksEnabledEnv, "")
 	var nilHooks *HookSet
 	base := nilHooks.Apply(rewrite.PhaseRequest, in, nil)
 	if base.Changed || len(base.Lines) != 0 {

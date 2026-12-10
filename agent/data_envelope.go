@@ -59,7 +59,7 @@ var (
 		"recent_facts", "finding_list", "cold_digests", "related_tasks",
 		"passive_signals", "tech_kb_hints", "stagnation_warning", "task_credentials",
 		"traffic_surface_summary", "traffic_sessions", "oob_interactions", "active_task_rewrites",
-		"chain_candidates",
+		"chain_candidates", "active_planted_artifacts",
 	}
 	intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents"}
 )

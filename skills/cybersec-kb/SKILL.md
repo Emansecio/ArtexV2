@@ -22,7 +22,7 @@ Canonical values (common aliases auto-normalize): `npm` (`node`/`js`/`ts`), `pyp
 
 ## High-Signal Chaining Patterns
 1. **Fingerprinted library + version**: `kb_check_package(package, version, ecosystem?)` -> if vulnerable, call `kb_lookup_cve(advisory_id)` for KEV/linked CVEs or `kb_read_section(doc_id, section_id)` for affected-path details -> validate live or in source code before reporting.
-2. **Stalled probe on defense/parser/auth**: run 1 targeted `kb_search` with English technical keywords and matching `focus` (`bounty`, `whitebox`, `cloud`, `ad`, `mobile`, `cve`) -> inspect only the 1-2 highest-signal sections via `kb_read_section(doc_id, section_id, offset=0, max_chars=5500)`; pass `section_id=0` only when you need the document outline, and paginate via `offset` when truncated.
+2. **Stalled probe on defense/parser/auth**: run 1 targeted `kb_search` with English technical keywords and matching `focus` (`bounty`, `whitebox`, `cloud`, `ad`, `mobile`, `cve`) -> inspect only the 1-2 highest-signal sections via `kb_read_section(doc_id, section_id, offset=0, max_chars=4000)`; pass `section_id=0` only when you need the document outline, and paginate via `offset` when truncated.
 3. **Planner handoff (`kb_refs`)**: attach up to 3 observed `"doc_id:section_id"` refs on `add_intent` and summarize the topic in `summary` so workers read directly before searching.
 4. **Index diagnostics / deferred access**: `kb_stats` is deferred (and on the `auto` role all `secrag` tools are deferred); discover schemas via `SearchExtraTools` and invoke via `ExecuteExtraTool`.
 

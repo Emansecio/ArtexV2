@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -105,6 +106,20 @@ func TestSandboxPolicyGenerationAndEnvMode(t *testing.T) {
 			t.Fatalf("home or ~/.ssh must never be in Landlock ReadOnlyDirs: %+v", pol.ReadOnlyDirs)
 		}
 	}
+	if hasPath(pol.ReadOnlyDirs, "/proc") {
+		t.Fatalf("blanket /proc must never be in Landlock ReadOnlyDirs: %+v", pol.ReadOnlyDirs)
+	}
+	if hasPath(pol.ReadOnlyDirs, fmt.Sprintf("/proc/%d", os.Getpid())) {
+		t.Fatalf("server /proc/<pid> must never be in Landlock ReadOnlyDirs: %+v", pol.ReadOnlyDirs)
+	}
+	for _, wantProc := range []string{"/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/uptime", "/proc/version", "/proc/loadavg", "/proc/self"} {
+		if !hasPath(pol.ReadOnlyDirs, wantProc) {
+			t.Fatalf("expected %s in Landlock ReadOnlyDirs: %+v", wantProc, pol.ReadOnlyDirs)
+		}
+	}
+	if pol.HomeDir != filepath.Join("/var/lib/artex/tasks/12/i1", ".home") {
+		t.Fatalf("expected task-scoped HomeDir, got %q", pol.HomeDir)
+	}
 }
 
 func TestDarwinSeatbeltExecution(t *testing.T) {
@@ -137,6 +152,34 @@ func TestDarwinSeatbeltExecution(t *testing.T) {
 	caKey := filepath.Join(caDir, "ca.key")
 	if err := os.WriteFile(caKey, []byte("SECRET_CA\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	ownFile := filepath.Join(runDir, "own.txt")
+	if err := os.WriteFile(ownFile, []byte("OWN_OK\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	taskNote := filepath.Join(dataDir, "tasks", "10", "task_note.txt")
+	if err := os.WriteFile(taskNote, []byte("TASK10_OK\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	siblingDir := filepath.Join(dataDir, "tasks", "11", "i1")
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(siblingDir, "sibling.txt")
+	if err := os.WriteFile(siblingFile, []byte("SECRET_SIBLING\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{
+		{filepath.Join(dataDir, "transcripts", "sess.jsonl"), "SECRET_TRANSCRIPT\n"},
+		{filepath.Join(dataDir, "noa", "state.json"), "SECRET_NOA\n"},
+		{filepath.Join(dataDir, "archives", "task-11.tar.gz"), "SECRET_ARCHIVE\n"},
+	} {
+		if err := os.MkdirAll(filepath.Dir(pair[0]), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pair[0], []byte(pair[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	t.Setenv(EnvBashSandbox, "strict")
@@ -191,6 +234,74 @@ func TestDarwinSeatbeltExecution(t *testing.T) {
 	}
 	if res := runCmd(`cat "` + caKey + `"`); !res.IsError || strings.Contains(res.Flatten(), "SECRET_CA") {
 		t.Fatalf("expected EPERM reading traffic/_ca, got err=%v out=%q", res.IsError, res.Flatten())
+	}
+
+	// 5. Can read own task and run dir, CANNOT read sibling task or data/{transcripts,noa,archives}.
+	if res := runCmd(`cat "` + ownFile + `" && cat "` + taskNote + `"`); res.IsError || !strings.Contains(res.Flatten(), "OWN_OK") || !strings.Contains(res.Flatten(), "TASK10_OK") {
+		t.Fatalf("expected Task A to read own task/run files, got err=%v out=%q", res.IsError, res.Flatten())
+	}
+	if res := runCmd(`cat "` + siblingFile + `"`); !res.IsError || strings.Contains(res.Flatten(), "SECRET_SIBLING") {
+		t.Fatalf("expected EPERM reading sibling task file, got err=%v out=%q", res.IsError, res.Flatten())
+	}
+	if res := runCmd(`ls "` + filepath.Join(dataDir, "tasks") + `"`); !res.IsError {
+		t.Fatalf("expected EPERM listing data/tasks, got err=%v out=%q", res.IsError, res.Flatten())
+	}
+	for _, p := range []struct {
+		path   string
+		secret string
+	}{
+		{filepath.Join(dataDir, "transcripts", "sess.jsonl"), "SECRET_TRANSCRIPT"},
+		{filepath.Join(dataDir, "noa", "state.json"), "SECRET_NOA"},
+		{filepath.Join(dataDir, "archives", "task-11.tar.gz"), "SECRET_ARCHIVE"},
+	} {
+		if res := runCmd(`cat "` + p.path + `"`); !res.IsError || strings.Contains(res.Flatten(), p.secret) {
+			t.Fatalf("expected EPERM reading %s, got err=%v out=%q", p.path, res.IsError, res.Flatten())
+		}
+	}
+
+	// 6. Task-scoped HOME is set to <runDir>/.home (0700) and writable.
+	wantHome := filepath.Join(runDir, ".home")
+	if res := runCmd(`printf '%s' "$HOME" && touch "$HOME/probe"`); res.IsError || strings.TrimSpace(res.Flatten()) != wantHome {
+		t.Fatalf("expected scoped HOME=%q, got err=%v out=%q", wantHome, res.IsError, res.Flatten())
+	}
+	if fi, err := os.Lstat(wantHome); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected %s mode 0700, got %v err=%v", wantHome, fi, err)
+	}
+
+	// 7. When RunDir == DataDir (e.g. custom tool fallback) and TaskDir == "",
+	// sensitive DataDir subdirectories and tasks/ remain denied.
+	dataRootWrapper := NewBashSandboxWrapper(SandboxConfig{
+		DataDir:   dataDir,
+		RunDir:    dataDir,
+		DenyFiles: []string{denySecret},
+	})
+	if dataRootWrapper == nil {
+		t.Fatal("expected non-nil Seatbelt wrapper for RunDir==DataDir")
+	}
+	dataRootTC := &actool.ToolContext{
+		WorkingDir:     dataDir,
+		ConfineWorkdir: true,
+		ShellWrapper:   dataRootWrapper,
+	}
+	for _, p := range []struct {
+		path   string
+		secret string
+	}{
+		{denySecret, "SECRET_JWT"},
+		{caKey, "SECRET_CA"},
+		{siblingFile, "SECRET_SIBLING"},
+		{filepath.Join(dataDir, "transcripts", "sess.jsonl"), "SECRET_TRANSCRIPT"},
+		{filepath.Join(dataDir, "noa", "state.json"), "SECRET_NOA"},
+		{filepath.Join(dataDir, "archives", "task-11.tar.gz"), "SECRET_ARCHIVE"},
+	} {
+		raw, _ := json.Marshal(map[string]any{"command": `cat "` + p.path + `"`})
+		res, err := bash.Call(context.Background(), raw, dataRootTC)
+		if err != nil {
+			t.Fatalf("Bash(%q): %v", p.path, err)
+		}
+		if !res.IsError || strings.Contains(res.Flatten(), p.secret) {
+			t.Fatalf("expected EPERM reading %s with RunDir==DataDir, got err=%v out=%q", p.path, res.IsError, res.Flatten())
+		}
 	}
 }
 

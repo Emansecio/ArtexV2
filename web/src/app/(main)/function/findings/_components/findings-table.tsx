@@ -670,7 +670,7 @@ export function FindingsTable({
         {items.length === 0 && (
           <TableRow>
             <TableCell colSpan={COLUMN_COUNT} className="py-12 text-center text-sm text-muted-foreground">
-              {t("No matching findings.")}
+              {t("No findings match the current filters, or none have been confirmed yet.")}
             </TableCell>
           </TableRow>
         )}

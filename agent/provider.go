@@ -44,6 +44,7 @@ type Config struct {
 	MaxTokensField   string
 	SessionHeaderKey string
 	UserAgent        string
+	HTTPClient       *http.Client
 	Retry            RetryConfig
 	OAuthSource      interface {
 		AccessToken(ctx context.Context, provider string, forceRefresh bool) (string, error)
@@ -70,12 +71,15 @@ const (
 	FormatAnthropicOAuth llm.Format = "anthropic-oauth"
 	FormatOpenCodeZen    llm.Format = "opencode-zen"
 	FormatOpenCodeGo     llm.Format = "opencode-go"
+	FormatOpenDesign     llm.Format = "opendesign"
 	FormatDevin          llm.Format = llm.FormatDevin
 	FormatAntigravity    llm.Format = llm.FormatAntigravity
 	FormatClaudeCLI      llm.Format = llm.FormatClaudeCLI
+	FormatQoderCLI       llm.Format = llm.FormatQoderCLI
 
 	DefaultOpenCodeZenBaseURL    = "https://opencode.ai/zen/v1"
 	DefaultOpenCodeGoBaseURL     = "https://opencode.ai/zen/go/v1"
+	DefaultOpenDesignBaseURL     = "https://amr-link.open-design.ai/v1"
 	DefaultOpenCodeSessionHeader = "x-opencode-session"
 	DefaultOllamaBaseURL         = "http://127.0.0.1:11434/v1"
 	ollamaPlaceholderKey         = "ollama"
@@ -104,9 +108,11 @@ var providerSpecs = []providerSpec{
 	{name: "anthropic-oauth", format: FormatAnthropicOAuth, wireFormat: llm.FormatAnthropic, defaultBaseURL: "https://api.anthropic.com", defaultModel: "claude-opus-4-8", stripSuffix: "/v1/messages", oauthProvider: "anthropic", keyless: true, useBearerAuth: true, extraHeaders: map[string]string{"anthropic-beta": "oauth-2025-04-20"}},
 	{name: "opencode-zen", format: FormatOpenCodeZen, wireFormat: llm.FormatOpenAI, defaultBaseURL: DefaultOpenCodeZenBaseURL, defaultModel: "claude-sonnet-4-6", stripSuffix: "/chat/completions"},
 	{name: "opencode-go", format: FormatOpenCodeGo, wireFormat: llm.FormatOpenAI, defaultBaseURL: DefaultOpenCodeGoBaseURL, defaultModel: "deepseek-v3.2", stripSuffix: "/chat/completions"},
+	{name: "opendesign", format: FormatOpenDesign, wireFormat: llm.FormatOpenAI, defaultBaseURL: DefaultOpenDesignBaseURL, defaultModel: "claude-sonnet-4-6", stripSuffix: "/chat/completions"},
 	{name: "devin", format: FormatDevin, wireFormat: llm.FormatDevin, defaultBaseURL: llm.DevinDefaultBaseURL, defaultModel: llm.DevinDefaultModel, oauthProvider: oauth.ProviderDevin, keyless: true},
 	{name: "antigravity-cli", format: FormatAntigravity, wireFormat: llm.FormatAntigravity, defaultBaseURL: llm.AgyDefaultBaseURL, defaultModel: llm.AgyDefaultModel, oauthProvider: oauth.ProviderAntigravity, keyless: true},
 	{name: "claude-cli", format: FormatClaudeCLI, wireFormat: llm.FormatClaudeCLI, defaultBaseURL: llm.ClaudeCLIDefaultBaseURL, defaultModel: llm.ClaudeCLIDefaultModel, oauthProvider: oauth.ProviderClaudeCLI, keyless: true},
+	{name: "qoder-cli", format: FormatQoderCLI, wireFormat: llm.FormatQoderCLI, defaultBaseURL: llm.QoderCLIDefaultBaseURL, defaultModel: llm.QoderCLIDefaultModel, oauthProvider: oauth.ProviderQoderCLI, keyless: true},
 }
 
 func specByName(name string) providerSpec {
@@ -170,7 +176,23 @@ const (
 	defaultMicroKeepRecent    = 2
 	defaultSummaryMaxTokens   = 4096
 	defaultCompactWindowCapK  = 96
+	maxDynamicCompactWindowK  = 180
 )
+
+var defaultToolOutputCaps = map[string]int{
+	"Read":                         12000,
+	"traffic_get":                  12000,
+	"mcp__secrag__kb_read_section": 12000,
+	"node_detail":                  10000,
+	"get_worker_output":            10000,
+}
+
+func toolOutputCaps() map[string]int {
+	if _, ok := parseEnvInt("ARTEX_MAX_TOOL_OUTPUT_CHARS", defaultMaxToolOutputChars); ok {
+		return nil
+	}
+	return defaultToolOutputCaps
+}
 
 func promptCacheEnabled() bool           { return !isFalsy(os.Getenv("ARTEX_PROMPT_CACHE")) }
 func openAICacheControlEnabled() bool    { return isTruthy(os.Getenv("ARTEX_OPENAI_CACHE_CONTROL")) }
@@ -215,17 +237,6 @@ func maxToolOutputChars() int {
 		return 0
 	}
 	return n
-}
-
-func compactWindowCapTokens() int {
-	k, ok := parseEnvInt("ARTEX_COMPACT_WINDOW_CAP_K", defaultCompactWindowCapK)
-	if !ok {
-		return defaultCompactWindowCapK * 1000
-	}
-	if k <= 0 {
-		return 0
-	}
-	return min(max(k, minWindowK), maxWindowK) * 1000
 }
 
 func microCompactRatio() float64 {
@@ -295,13 +306,29 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return compactionConfigWithSpill(windowTokens, "")
 }
 
-func compactionConfigWithSpill(windowTokens int, spillDir string) *compaction.Config {
+func effectiveCompactWindow(windowTokens int) int {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	if capTok := compactWindowCapTokens(); capTok > 0 && capTok < windowTokens {
-		windowTokens = capTok
+	if k, ok := parseEnvInt("ARTEX_COMPACT_WINDOW_CAP_K", defaultCompactWindowCapK); ok {
+		if k <= 0 {
+			return windowTokens
+		}
+		capTok := min(max(k, minWindowK), maxWindowK) * 1000
+		if capTok < windowTokens {
+			return capTok
+		}
+		return windowTokens
 	}
+	dynCap := min(max(int(float64(windowTokens)*0.75), defaultCompactWindowCapK*1000), maxDynamicCompactWindowK*1000)
+	if dynCap < windowTokens {
+		return dynCap
+	}
+	return windowTokens
+}
+
+func compactionConfigWithSpill(windowTokens int, spillDir string) *compaction.Config {
+	windowTokens = effectiveCompactWindow(windowTokens)
 	return &compaction.Config{
 		ContextWindow: windowTokens, MicroThresholdRatio: microCompactRatio(),
 		MicroKeepRecent: microKeepRecent(), MicroBatchInterval: microCompactBatch(),
@@ -340,6 +367,17 @@ func FromEnv() (Config, bool) {
 		c.Format, c.APIKey = llm.FormatOpenAIResponses, oaiKey
 	case "ollama":
 		c.Format, c.BaseURL = FormatOllama, normalizeOllamaBaseURL(c.BaseURL)
+	case "opendesign":
+		c.Format = FormatOpenDesign
+		c.APIKey = os.Getenv("OPENDESIGN_API_KEY")
+		if c.APIKey == "" {
+			c.APIKey = oaiKey
+		}
+		if c.BaseURL == "" {
+			c.BaseURL = DefaultOpenDesignBaseURL
+		}
+	case "qoder-cli":
+		c.Format, c.BaseURL = FormatQoderCLI, llm.QoderCLIDefaultBaseURL
 	default:
 		c.Format, c.APIKey = llm.FormatAnthropic, anthKey
 	}
@@ -423,9 +461,27 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		}
 		fallbackSessionID = "artex-" + transcript.NewSessionID()
 	}
-	client, err := quotaAwareHTTPClientMode(c.Proxy, sessionHeaderKey, fallbackSessionID, c.UserAgent, !c.Stream)
-	if err != nil {
-		return nil, err
+	var client *http.Client
+	if c.HTTPClient != nil {
+		base := c.HTTPClient.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		cloned := *c.HTTPClient
+		cloned.Transport = quotaAwareTransport{
+			base:              base,
+			sessionHeaderKey:  strings.TrimSpace(sessionHeaderKey),
+			fallbackSessionID: strings.TrimSpace(fallbackSessionID),
+			userAgent:         strings.TrimSpace(c.UserAgent),
+		}
+		cloned.CheckRedirect = safeProviderCheckRedirect(c.HTTPClient.CheckRedirect)
+		client = &cloned
+	} else {
+		var err error
+		client, err = quotaAwareHTTPClientMode(c.Proxy, sessionHeaderKey, fallbackSessionID, c.UserAgent, !c.Stream)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if wireFormat == llm.FormatAnthropic && strings.Contains(strings.ToLower(baseURL), "opencode.ai") {
 		useBearerAuth = true
@@ -478,7 +534,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		lowURL := strings.ToLower(lc.BaseURL)
 		lc.OpenAICacheControl = openAICacheControlEnabled() ||
 			(!isFalsy(os.Getenv("ARTEX_OPENAI_CACHE_CONTROL")) && lc.Format == llm.FormatOpenAI &&
-				(strings.Contains(lowURL, "openrouter.ai") || strings.Contains(lowURL, "opencode.ai")) &&
+				(strings.Contains(lowURL, "openrouter.ai") || strings.Contains(lowURL, "opencode.ai") || strings.Contains(lowURL, "open-design.ai")) &&
 				strings.Contains(strings.ToLower(lc.Model), "claude"))
 		lc.StripOldReasoning = stripOldReasoningEnabled()
 		lc.PreserveCachedReasoning = on && !stripOldReasoningForced()
@@ -605,10 +661,78 @@ func quotaAwareHTTPClientMode(proxy, sessionHeaderKey, fallbackSessionID, userAg
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: quotaAwareTransport{
-		base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
-		fallbackSessionID: strings.TrimSpace(fallbackSessionID), userAgent: strings.TrimSpace(userAgent),
-	}}, nil
+	return &http.Client{
+		Transport: quotaAwareTransport{
+			base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+			fallbackSessionID: strings.TrimSpace(fallbackSessionID), userAgent: strings.TrimSpace(userAgent),
+		},
+		CheckRedirect: safeProviderCheckRedirect(nil),
+	}, nil
+}
+
+func redirectEffectivePort(u *url.URL) (int, bool) {
+	if u == nil {
+		return 0, false
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		return n, err == nil && n >= 1 && n <= 65535
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80, true
+	case "https":
+		return 443, true
+	default:
+		return 0, false
+	}
+}
+
+func sameRedirectOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	ha := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Hostname())), ".")
+	hb := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(b.Hostname())), ".")
+	if ha == "" || ha != hb {
+		return false
+	}
+	pa, okA := redirectEffectivePort(a)
+	pb, okB := redirectEffectivePort(b)
+	return okA && okB && pa == pb
+}
+
+func safeProviderCheckRedirect(nextCheck func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if nextCheck != nil {
+			if err := nextCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			for _, prev := range via {
+				if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+					return fmt.Errorf("refusing redirect downgrade from https to http")
+				}
+			}
+			orig := via[0].URL
+			crossOrigin := !sameRedirectOrigin(orig, req.URL)
+			for i := 1; !crossOrigin && i < len(via); i++ {
+				crossOrigin = !sameRedirectOrigin(orig, via[i].URL)
+			}
+			if crossOrigin {
+				for _, h := range []string{"Authorization", "x-api-key", "Proxy-Authorization", "Cookie"} {
+					req.Header.Del(h)
+				}
+			}
+		}
+		return nil
+	}
 }
 
 const MaxUserAgentLen = 256

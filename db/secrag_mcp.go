@@ -13,6 +13,7 @@ const (
 	secragMCPDataDirSeedV2   = "secrag_mcp_seed_v2"
 	secragMCPAutoVisSeedV2   = "secrag_mcp_auto_vis_v1"
 	secragMCPRetesterVisSeed = "secrag_mcp_retester_vis_v1"
+	retesterBuiltinVisSeedV2 = "retester_builtin_vis_v2"
 )
 
 // secragDefaultAgents are the built-in agent roles that receive direct visibility
@@ -97,32 +98,51 @@ ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`,
 // both on retester creation and during startup ensures fresh and existing DBs
 // alike receive the defaults while preserving any explicit operator opt-outs.
 func (d *DB) SeedRetesterDefaultVisibility() error {
-	if v, _, _ := d.GetSetting(secragMCPRetesterVisSeed); v == "done" {
-		return nil
-	}
 	var retesterID int64
 	if err := d.QueryRow(`SELECT id FROM agents WHERE key=$1`, FindingRetestAgentKey).Scan(&retesterID); err != nil {
-		// Retester has not been seeded yet; keep the flag unset so we run once it exists.
+		// Retester has not been seeded yet; keep the flags unset so we run once it exists.
 		return nil
 	}
-	var mcpID int64
-	if err := d.QueryRow(`SELECT id FROM mcp_servers WHERE name=$1`, secragMCPName).Scan(&mcpID); err == nil {
-		if _, err := d.Exec(`
+	if v, _, _ := d.GetSetting(secragMCPRetesterVisSeed); v != "done" {
+		var mcpID int64
+		if err := d.QueryRow(`SELECT id FROM mcp_servers WHERE name=$1`, secragMCPName).Scan(&mcpID); err == nil {
+			if _, err := d.Exec(`
 INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
 VALUES ($1, 'mcp', $2, '', true)
 ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`,
-			retesterID, mcpID); err != nil {
-			return fmt.Errorf("secrag visibility agent retester: %w", err)
+				retesterID, mcpID); err != nil {
+				return fmt.Errorf("secrag visibility agent retester: %w", err)
+			}
+			d.InvalidateMCPCache()
 		}
-		d.InvalidateMCPCache()
-	}
-	if _, err := d.Exec(`
+		if _, err := d.Exec(`
 INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
 VALUES ($1, 'cybersec-kb', true)
 ON CONFLICT (agent_id, skill_name) DO NOTHING`, retesterID); err != nil {
-		return fmt.Errorf("cybersec-kb skill visibility agent retester: %w", err)
+			return fmt.Errorf("cybersec-kb skill visibility agent retester: %w", err)
+		}
+		if err := d.SetSetting(secragMCPRetesterVisSeed, "done"); err != nil {
+			return err
+		}
 	}
-	return d.SetSetting(secragMCPRetesterVisSeed, "done")
+	if v, _, _ := d.GetSetting(retesterBuiltinVisSeedV2); v != "done" {
+		var browserID int64
+		if err := d.QueryRow(`SELECT id FROM mcp_servers WHERE name=$1`, browserMCPName).Scan(&browserID); err == nil {
+			if _, err := d.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+VALUES ($1, 'mcp', $2, '', true)
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`,
+				retesterID, browserID); err != nil {
+				return fmt.Errorf("browser visibility agent retester: %w", err)
+			}
+			d.InvalidateMCPCache()
+		}
+		if err := d.seedBuiltinSkillVisibility(); err != nil {
+			return err
+		}
+		return d.SetSetting(retesterBuiltinVisSeedV2, "done")
+	}
+	return nil
 }
 
 // EnsureSecragMCPDataDir populates --data-dir on the built-in secrag MCP row once
@@ -152,4 +172,64 @@ UPDATE mcp_servers
 		d.InvalidateMCPCache()
 	}
 	return d.SetSetting(secragMCPDataDirSeedV2, "done")
+}
+
+// SecragPreflightStatus summarizes local DB configuration and agent visibility
+// for the built-in secrag MCP server.
+type SecragPreflightStatus struct {
+	Present      bool
+	Enabled      bool
+	VisibleRoles []string
+	MissingRoles []string
+	HealedRoles  []string
+}
+
+var secragRequiredRoles = []string{"planner", "worker", "pentest", "retester"}
+
+// CheckSecragPreflight inspects the secrag MCP server row and required agent
+// visibility in PostgreSQL (local-only, no subprocess/network). When
+// healMissingVisibility is true and secrag is already enabled, missing visibility
+// rows for built-in core roles are restored with ON CONFLICT DO NOTHING (never
+// overriding an explicit operator toggle-off row with enabled=false, and never
+// force-enabling a disabled secrag server).
+func (d *DB) CheckSecragPreflight(healMissingVisibility bool) SecragPreflightStatus {
+	var st SecragPreflightStatus
+	if d == nil {
+		return st
+	}
+	var mcpID int64
+	if err := d.QueryRow(`SELECT id, enabled FROM mcp_servers WHERE name=$1`, secragMCPName).Scan(&mcpID, &st.Enabled); err != nil {
+		return st
+	}
+	st.Present = true
+
+	// Map existing agent IDs and visibility state for required roles.
+	for _, role := range secragRequiredRoles {
+		var agentID int64
+		if err := d.QueryRow(`SELECT id FROM agents WHERE key=$1`, role).Scan(&agentID); err != nil {
+			continue
+		}
+		var visEnabled bool
+		err := d.QueryRow(`SELECT enabled FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND mcp_tool_name=''`, agentID, mcpID).Scan(&visEnabled)
+		if err == nil && visEnabled {
+			st.VisibleRoles = append(st.VisibleRoles, role)
+			continue
+		}
+		// Only auto-heal when no explicit row exists (missing row), never when an operator saved enabled=false.
+		if err != nil && healMissingVisibility && st.Enabled {
+			if _, ierr := d.Exec(`
+INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled)
+VALUES ($1, 'mcp', $2, '', true)
+ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO NOTHING`, agentID, mcpID); ierr == nil {
+				st.HealedRoles = append(st.HealedRoles, role)
+				st.VisibleRoles = append(st.VisibleRoles, role)
+				continue
+			}
+		}
+		st.MissingRoles = append(st.MissingRoles, role)
+	}
+	if len(st.HealedRoles) > 0 {
+		d.InvalidateMCPCache()
+	}
+	return st
 }

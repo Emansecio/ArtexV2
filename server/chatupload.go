@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -39,33 +40,72 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	if checkCond(w, 400, sub == "", "scope must be task / session / staging") || checkCond(w, 400, !safeChatID.MatchString(id), "invalid id") {
 		return
 	}
-	base := filepath.Join(s.m.dir, sub, id)
+	baseSlash := path.Join(sub, id)
+	var taskID int64
 	if sub == "tasks" {
 		t := s.m.ResolveTask(id)
 		if checkCond(w, 404, t == nil, "task not found") || checkCond(w, http.StatusConflict, !s.engine.beginTaskOperation(t.ID), "Task is being deleted; cannot upload attachments") {
 			return
 		}
 		defer s.engine.decInflight(t.ID)
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
+		taskID, _ = strconv.ParseInt(t.ID, 10, 64)
+		baseSlash = path.Join("tasks", strconv.FormatInt(taskID, 10), "main")
+	}
+	realWorkDir, err := resolveRealRoot(s.m.dir)
+	if checkCond(w, 400, err != nil, "invalid upload path") {
+		return
+	}
+	workRoot, err := os.OpenRoot(realWorkDir)
+	if err != nil {
+		writeErr(w, 500, "failed to open workspace root: "+safeFSErr(err))
+		return
+	}
+	defer workRoot.Close()
+	if checkCond(w, 400, baseSlash == "." || baseSlash == ".." || strings.HasPrefix(baseSlash, "../") || strings.HasPrefix(baseSlash, "/"), "invalid upload path") {
+		return
+	}
+	if err := mkdirAllInRoot(workRoot, baseSlash, 0o755); err != nil {
+		if errors.Is(err, errPathEscape) || isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid upload path")
+		} else {
+			writeErr(w, 500, "failed to create directory: "+safeFSErr(err))
+		}
+		return
+	}
+	if sub == "tasks" {
+		agent.EnsureRunDir(realWorkDir, taskID, 0)
 	} else if sub == "sessions" {
-		base = agent.EnsureSessionDir(s.m.dir, id)
+		agent.EnsureSessionDir(realWorkDir, id)
 	}
-	dirRel, err := filepath.Rel(s.m.dir, filepath.Join(base, "uploads"))
-	dirCP, ok := s.wsResolveConfined(dirRel)
-	if checkCond(w, 400, err != nil || !ok || dirCP.realPath == dirCP.realRoot, "invalid upload path") {
+	realBase := filepath.Join(realWorkDir, filepath.FromSlash(baseSlash))
+	baseRoot, err := workRoot.OpenRoot(baseSlash)
+	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid upload path")
+		} else {
+			writeErr(w, 500, "failed to open upload base: "+safeFSErr(err))
+		}
 		return
 	}
-	if err := os.MkdirAll(dirCP.realPath, 0o755); err != nil {
-		writeErr(w, 500, "failed to create directory: "+err.Error())
+	defer baseRoot.Close()
+	if err := mkdirAllInRoot(baseRoot, "uploads", 0o755); err != nil {
+		if errors.Is(err, errPathEscape) || isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid upload path")
+		} else {
+			writeErr(w, 500, "failed to create directory: "+safeFSErr(err))
+		}
 		return
 	}
-	dirCP, ok = s.wsResolveConfined(dirRel)
-	dir := dirCP.realPath
-	dirRel = s.wsRel(dir)
-	if checkCond(w, 400, !ok || dir == dirCP.realRoot || dirRel == "", "invalid upload path") {
+	uploadsRoot, err := baseRoot.OpenRoot("uploads")
+	if err != nil {
+		if isRootEscapeErr(err) {
+			writeErr(w, 400, "invalid upload path")
+		} else {
+			writeErr(w, 500, "failed to open uploads directory: "+safeFSErr(err))
+		}
 		return
 	}
+	defer uploadsRoot.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var sizeErr *http.MaxBytesError
@@ -89,73 +129,90 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
+	uploadsDirAbs := filepath.Join(realBase, "uploads")
 	for _, hdr := range files {
 		name := filepath.Base(hdr.Filename)
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := s.saveChatUploadFile(dir, dirRel, name, hdr)
+		baseName, err := saveChatUploadFile(uploadsRoot, name, hdr)
 		if err != nil {
-			if errors.Is(err, errPathEscape) {
+			if errors.Is(err, errPathEscape) || isRootEscapeErr(err) {
 				writeErr(w, 400, "invalid upload path")
 			} else {
-				writeErr(w, 500, "Save failed: "+err.Error())
+				writeErr(w, 500, "Save failed: "+safeFSErr(err))
 			}
 			return
 		}
-		baseName := filepath.Base(dest)
+		dest := filepath.Join(uploadsDirAbs, baseName)
 		out = append(out, chatAttachment{baseName, "uploads/" + baseName, hdr.Size, dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-func (s *Server) saveChatUploadFile(dir, dirRel, name string, hdr *multipart.FileHeader) (string, error) {
+func saveChatUploadFile(uploadsRoot *os.Root, name string, hdr *multipart.FileHeader) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", errPathEscape
+	}
 	for range 64 {
-		cand := uniqueUploadPath(dir, name)
-		destCP, ok := s.wsResolveConfined(dirRel + "/" + filepath.Base(cand))
-		if !ok || destCP.realPath == destCP.realRoot {
-			return "", errPathEscape
-		}
-		if err := saveUploadExclusive(hdr, destCP.realPath); err == nil {
-			return destCP.realPath, nil
-		} else if !errors.Is(err, os.ErrExist) {
+		cand := uniqueUploadNameInRoot(uploadsRoot, name)
+		if err := saveUploadExclusiveInRoot(uploadsRoot, cand, hdr); err == nil {
+			return cand, nil
+		} else if errors.Is(err, os.ErrExist) {
+			// If a symlink appeared at cand between Lstat and OpenFile, reject immediately.
+			if fi, lerr := uploadsRoot.Lstat(cand); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return "", errPathEscape
+			}
+		} else {
 			return "", err
 		}
 	}
 	return "", errors.New("could not allocate unique upload filename")
 }
 
-func saveUploadExclusive(hdr *multipart.FileHeader, dest string) error {
+func saveUploadExclusiveInRoot(uploadsRoot *os.Root, baseName string, hdr *multipart.FileHeader) error {
 	src, err := hdr.Open()
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	out, err := openUploadFileExcl(dest)
+	out, err := uploadsRoot.OpenFile(baseName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	_, copyErr := io.Copy(out, src)
 	if err := firstErr(copyErr, out.Close()); err != nil {
-		_ = os.Remove(dest)
+		_ = uploadsRoot.Remove(baseName)
 		return err
 	}
 	return nil
 }
 
+func uniqueUploadNameInRoot(uploadsRoot *os.Root, name string) string {
+	return uniqueUploadName(name, func(cand string) bool {
+		_, err := uploadsRoot.Lstat(cand)
+		return os.IsNotExist(err)
+	})
+}
+
 // uniqueUploadPath avoids clobbering existing files or dangling symlinks (Lstat).
 func uniqueUploadPath(dir, name string) string {
-	dest := filepath.Join(dir, name)
-	if _, err := os.Lstat(dest); os.IsNotExist(err) {
-		return dest
+	chosen := uniqueUploadName(name, func(cand string) bool {
+		_, err := os.Lstat(filepath.Join(dir, cand))
+		return os.IsNotExist(err)
+	})
+	return filepath.Join(dir, chosen)
+}
+
+func uniqueUploadName(name string, available func(string) bool) string {
+	if available(name) {
+		return name
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
-		if cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext)); true {
-			if _, err := os.Lstat(cand); os.IsNotExist(err) {
-				return cand
-			}
+		if cand := fmt.Sprintf("%s-%d%s", stem, i, ext); available(cand) {
+			return cand
 		}
 	}
 }

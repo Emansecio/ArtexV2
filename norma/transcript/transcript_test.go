@@ -332,3 +332,51 @@ func TestCompactIdleSkipsActiveAndOpenWriters(t *testing.T) {
 		}
 	}
 }
+
+func TestTranscriptOwnerOnlyPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "transcripts")
+	s := NewStore(dir)
+	s.SetCodec(gzipTestCodec{})
+	defer func() { _ = s.Close() }()
+
+	wMain := s.NewWriter("sess-perm", "")
+	wMain.RecordMessage(llm.UserText(strings.Repeat("payload ", 32)), llm.Usage{})
+	if err := wMain.Flush(); err != nil {
+		t.Fatalf("flush main: %v", err)
+	}
+	wSub := s.NewWriter("sess-perm", "agent1")
+	wSub.RecordMessage(llm.UserText("subagent secret"), llm.Usage{})
+	if err := wSub.Flush(); err != nil {
+		t.Fatalf("flush sub: %v", err)
+	}
+
+	assertOwnerOnly := func(path string) {
+		t.Helper()
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("%s has non-owner-only mode %04o", path, perm)
+		}
+	}
+
+	mainPath := s.MainPath("sess-perm")
+	subPath := s.AgentPath("sess-perm", "agent1")
+	assertOwnerOnly(dir)
+	assertOwnerOnly(filepath.Dir(subPath))
+	assertOwnerOnly(filepath.Join(dir, "sess-perm"))
+	assertOwnerOnly(mainPath)
+	assertOwnerOnly(subPath)
+
+	if _, err := s.CompactPath(mainPath); err != nil {
+		t.Fatalf("CompactPath: %v", err)
+	}
+	assertOwnerOnly(mainPath + ".gz")
+
+	rw := s.ResumeWriter("sess-perm", "")
+	if err := rw.Err(); err != nil {
+		t.Fatalf("ResumeWriter: %v", err)
+	}
+	assertOwnerOnly(mainPath)
+}

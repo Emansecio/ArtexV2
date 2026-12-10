@@ -158,7 +158,7 @@ func (d *DB) hydrateTasksContext(tasks []*Task) error {
 			c.sourceIDs = append(c.sourceIDs, p[1])
 		}
 	}
-	compPairs, err := querySlice(d, scanPair, `SELECT task_id, company_id FROM task_scope WHERE task_id=ANY($1::bigint[]) AND kind='company' AND company_id IS NOT NULL ORDER BY task_id, id`, ids)
+	compPairs, err := querySlice(d, scanPair, `SELECT task_id, company_id FROM task_scope WHERE task_id=ANY($1::bigint[]) AND kind='company' AND source='manual' AND company_id IS NOT NULL ORDER BY task_id, id`, ids)
 	if err != nil {
 		return err
 	}
@@ -187,7 +187,7 @@ func (d *DB) TaskCompanyIDsContext(ctx context.Context, taskID int64) ([]int64, 
 	return querySliceCtx(ctx, d, func(r rowScanner) (int64, error) {
 		var id int64
 		return id, r.Scan(&id)
-	}, `SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL ORDER BY id`, taskID)
+	}, `SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND source='manual' AND company_id IS NOT NULL ORDER BY id`, taskID)
 }
 
 func (d *DB) TaskSources(taskID int64) ([]TaskSource, error) {

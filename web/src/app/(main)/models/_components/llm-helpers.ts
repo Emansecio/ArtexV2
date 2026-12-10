@@ -32,8 +32,10 @@ export type ProfileFormat =
   | "claude-cli"
   | "antigravity-cli"
   | "devin"
+  | "qoder-cli"
   | "opencode-zen"
   | "opencode-go"
+  | "opendesign"
   | "anthropic"
   | "openai"
   | "openai-responses"
@@ -46,6 +48,7 @@ export const toStore = (v: string) => (v === NONE ? "" : v);
 export const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 export const OPENCODE_ZEN_BASE_URL = "https://opencode.ai/zen/v1";
 export const OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
+export const OPENDESIGN_DEFAULT_BASE_URL = "https://amr-link.open-design.ai/v1";
 
 export interface ProviderMeta {
   id: ProfileFormat;
@@ -123,6 +126,16 @@ export function getProviders(): ProviderMeta[] {
       oauthProvider: "devin",
     },
     {
+      id: "qoder-cli",
+      group: "subscription",
+      label: t("Qoder CLI (ACP)"),
+      shortLabel: "Qoder CLI",
+      desc: t("Uses your local Qoder CLI & subscription via ACP"),
+      modelPlaceholder: "auto",
+      baseUrlPlaceholder: "acp://qoder-cli",
+      oauthProvider: "qoder-cli",
+    },
+    {
       id: "opencode-zen",
       group: "apikey",
       label: "OpenCode Zen",
@@ -141,6 +154,16 @@ export function getProviders(): ProviderMeta[] {
       modelPlaceholder: "deepseek-v3.2",
       baseUrlPlaceholder: OPENCODE_GO_BASE_URL,
       keyPageUrl: "https://opencode.ai/auth",
+    },
+    {
+      id: "opendesign",
+      group: "apikey",
+      label: "OpenDesign",
+      shortLabel: "OpenDesign",
+      desc: t("OpenDesign unified gateway (OpenAI Chat Completions)"),
+      modelPlaceholder: "claude-sonnet-4-6",
+      baseUrlPlaceholder: OPENDESIGN_DEFAULT_BASE_URL,
+      keyPageUrl: "https://open-design.ai/cloud/api-keys",
     },
     {
       id: "anthropic",

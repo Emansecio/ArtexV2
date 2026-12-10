@@ -170,13 +170,17 @@ func (l *loop) execOneWithCtx(toolCtx context.Context, use llm.ContentBlock, set
 		}
 	}
 
+	maxOut := l.in.MaxToolOutputChars
+	if capOverride, ok := l.in.ToolOutputCaps[use.Name]; ok && capOverride > 0 {
+		maxOut = capOverride
+	}
 	tc := &tool.ToolContext{
 		WorkingDir:     l.in.WorkingDir,
 		AgentID:        l.in.AgentID,
 		ToolUseID:      use.ID,
 		Emit:           emitProgress,
 		OutputDir:      l.in.ToolOutputDir,
-		MaxOutputChars: l.in.MaxToolOutputChars,
+		MaxOutputChars: maxOut,
 		Tasks:          l.in.Tasks,
 		Env:            l.in.BashEnv,
 		ConfineWorkdir: l.in.ConfineWorkdir,

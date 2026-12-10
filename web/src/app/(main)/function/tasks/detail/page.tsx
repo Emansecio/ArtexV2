@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -33,6 +34,7 @@ import { api } from "@/lib/api";
 import { createLatestRequestGate, setVisibleInterval } from "@/lib/polling";
 import { parseTaskMaxWorkersInput } from "@/lib/task-workers";
 import type { LLMProfile, Task } from "@/lib/types";
+import { computeTaskGoalProgress } from "@/lib/ux-helpers";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
 const AssetsTab = dynamic(() => import("./_tabs/assets-tab").then((m) => m.AssetsTab), { ssr: false });
@@ -239,7 +241,10 @@ function TaskWorkersControl({ task, onUpdated }: { task: Task; onUpdated: () => 
     <Popover open={open && !terminal} onOpenChange={(next) => { const allow = next && !terminal; setOpen(allow); if (allow) setDraft(isCustom ? String(task.max_workers) : ""); }}>
       <PopoverTrigger asChild>
         <Button size="sm" variant="outline" aria-label={t("Parallel workers")} title={isCustom ? t("Parallel workers: {count} (custom for this task)", { count: effective }) : t("Parallel workers: {count} (global default)", { count: effective })} disabled={terminal}>
-          <CpuIcon data-icon="inline-start" /><span className="tabular-nums">{effective}w</span>
+          <CpuIcon data-icon="inline-start" />
+          <span className="hidden text-muted-foreground xl:inline">{t("Workers")}</span>
+          <span className="tabular-nums xl:hidden">{effective}w</span>
+          <span className="hidden tabular-nums xl:inline">{effective}</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-72 gap-3 p-4">
@@ -321,13 +326,15 @@ function TaskStopLossControl({ task, onUpdated }: { task: Task; onUpdated: () =>
   return (
     <Popover open={open && !terminal} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
-        <Button size="sm" variant="outline" disabled={terminal} title={t("Configure result-based stop-loss")}>
-          <OctagonPauseIcon data-icon="inline-start" /><span className="tabular-nums">{summary}</span>
+        <Button size="sm" variant="outline" disabled={terminal} title={t("Configure auto-stop without findings (stop-loss)")}>
+          <OctagonPauseIcon data-icon="inline-start" />
+          <span className="hidden text-muted-foreground xl:inline">{t("Auto-stop")}</span>
+          <span className="tabular-nums">{summary}</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-80 gap-3 p-4">
         <PopoverHeader>
-          <PopoverTitle>{t("Result-based stop-loss")}</PopoverTitle>
+          <PopoverTitle>{t("Auto-stop without findings (stop-loss)")}</PopoverTitle>
           <PopoverDescription>{t("Halts or pauses the task if no qualifying findings are recorded before either limit is reached.")}</PopoverDescription>
         </PopoverHeader>
         <div className="grid grid-cols-2 gap-2.5">
@@ -555,9 +562,10 @@ function TaskDetailInner() {
     ? t("The task is directly inherited by unarchived task #{id}; archive the dependent task first", { id: task.archive_blocked_by_task_id })
     : task.queued ? t("Queued tasks must be paused first") : t("Running tasks must be paused first");
   const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
-  const controlVariant: "default" | "secondary" | "outline" = terminal ? "secondary" : paused ? "default" : "outline";
+  const controlVariant: "default" | "secondary" | "outline" = terminal ? "secondary" : "default";
   const controlIcon = terminal ? <CheckIcon data-icon="inline-start" /> : paused ? <PlayIcon data-icon="inline-start" /> : <PauseIcon data-icon="inline-start" />;
   const controlLabel = terminal ? (completed ? t("Completed") : t("Ended")) : paused ? t("Resume") : t("Pause");
+  const goalProgress = computeTaskGoalProgress(task);
   const archiveTrigger = (
     <Button size="icon-sm" variant="ghost" disabled={!canArchive || archiving} aria-label={canArchive ? t("Archive task") : archiveDisabledReason} onClick={() => canArchive && setArchiveOpen(true)}>
       {archiving ? <Spinner /> : <ArchiveIcon />}
@@ -600,16 +608,28 @@ function TaskDetailInner() {
           )}
           <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>{controlIcon}{controlLabel}</Button>
         </div>
-        {task.goal && (
-          <button
-            type="button"
-            onClick={() => setGoalExpanded((v) => !v)}
-            aria-expanded={goalExpanded}
-            className={goalExpanded ? "text-left text-xs whitespace-pre-wrap text-muted-foreground hover:text-foreground" : "truncate text-left text-xs text-muted-foreground hover:text-foreground"}
-            title={goalExpanded ? t("Collapse") : t("Expand")}
-          >
-            {task.goal}
-          </button>
+        {(task.goal || goalProgress) && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            {goalProgress && (
+              <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                <Progress value={goalProgress.percent} className="h-1.5 w-24" />
+                <span className="tabular-nums font-medium text-foreground/80">
+                  {t("Goals {met}/{total} ({pct}%)", { met: goalProgress.met, total: goalProgress.total, pct: goalProgress.percent })}
+                </span>
+              </div>
+            )}
+            {task.goal && (
+              <button
+                type="button"
+                onClick={() => setGoalExpanded((v) => !v)}
+                aria-expanded={goalExpanded}
+                className={goalExpanded ? "min-w-0 flex-1 text-left text-xs whitespace-pre-wrap text-muted-foreground hover:text-foreground" : "min-w-0 flex-1 truncate text-left text-xs text-muted-foreground hover:text-foreground"}
+                title={goalExpanded ? t("Collapse") : t("Expand")}
+              >
+                {task.goal}
+              </button>
+            )}
+          </div>
         )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="scroll-fade-x min-w-0">

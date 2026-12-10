@@ -43,29 +43,36 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 	}
 	dirs := map[string]*dir{}
 	var order []string
+	recordDir := func(fp, summary string, nodeID int64) {
+		if fp == "" {
+			return
+		}
+		d, ok := dirs[fp]
+		if !ok {
+			d = &dir{firstID: nodeID, summary: summary}
+			dirs[fp] = d
+			order = append(order, fp)
+		}
+		if nodeID < d.firstID {
+			d.firstID, d.summary = nodeID, summary
+		}
+		d.repeats++
+	}
 	for _, n := range done {
 		var payload map[string]any
 		_ = json.Unmarshal(n.Payload, &payload)
 		summ, _ := payload["summary"].(string)
-		if strings.TrimSpace(summ) == "" {
-			continue
+		if strings.TrimSpace(summ) != "" {
+			if fp := normalizeDirection(summ); fp != "" {
+				recordDir("text:"+fp, summ, n.ID)
+			}
 		}
-		fp := normalizeDirection(summ)
-		if fp == "" {
-			continue
+		for _, sem := range extractIntentAssetVulnKeys(payload, summ) {
+			recordDir("sem:"+sem.key, sem.label, n.ID)
 		}
-		d, ok := dirs[fp]
-		if !ok {
-			d = &dir{firstID: n.ID, summary: summ}
-			dirs[fp] = d
-			order = append(order, fp)
-		}
-		if n.ID < d.firstID {
-			d.firstID, d.summary = n.ID, summ
-		}
-		d.repeats++
 	}
 	var out []map[string]any
+	seenLabels := map[string]bool{}
 	for _, fp := range order {
 		d := dirs[fp]
 		if d.repeats < stagnationMinRepeats {
@@ -81,10 +88,95 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 		if produced {
 			continue
 		}
+		if seenLabels[d.summary] {
+			continue
+		}
+		seenLabels[d.summary] = true
 		out = append(out, map[string]any{"direction": d.summary, "repeats": d.repeats, "since": d.firstID})
 		if len(out) >= 3 {
 			break
 		}
+	}
+	return out
+}
+
+type semanticStagnationKey struct {
+	key   string
+	label string
+}
+
+var stagnationVulnMarkers = []struct {
+	needle string
+	canon  string
+}{
+	{"sqli", "sqli"}, {"sql injection", "sqli"},
+	{"xss", "xss"}, {"cross-site scripting", "xss"},
+	{"idor", "idor"}, {"bola", "idor"}, {"broken object", "idor"},
+	{"bfla", "bfla"}, {"broken function", "bfla"},
+	{"ssrf", "ssrf"}, {"ssti", "ssti"}, {"template injection", "ssti"},
+	{"xxe", "xxe"}, {"csrf", "csrf"}, {"rce", "rce"}, {"command injection", "rce"},
+	{"lfi", "lfi"}, {"path traversal", "lfi"},
+	{"jwt", "jwt"}, {"graphql", "graphql"}, {"auth bypass", "auth_bypass"},
+	{"race condition", "race"}, {"toctou", "race"},
+}
+
+func extractIntentAssetVulnKeys(payload map[string]any, summary string) []semanticStagnationKey {
+	text, _ := payload["text"].(string)
+	combined := strings.ToLower(summary + " " + text)
+	if strings.TrimSpace(combined) == "" {
+		return nil
+	}
+	vc := ""
+	for _, m := range stagnationVulnMarkers {
+		if strings.Contains(combined, m.needle) {
+			vc = m.canon
+			break
+		}
+	}
+	if vc == "" {
+		return nil
+	}
+	var assetIDs []string
+	collectIDs := func(v any) {
+		switch x := v.(type) {
+		case []any:
+			for _, item := range x {
+				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" && s != "<nil>" {
+					assetIDs = append(assetIDs, s)
+				}
+			}
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				assetIDs = append(assetIDs, s)
+			}
+		case float64:
+			if x > 0 {
+				assetIDs = append(assetIDs, fmt.Sprintf("%.0f", x))
+			}
+		}
+	}
+	if tg, ok := payload["asset_ids"]; ok && tg != nil {
+		collectIDs(tg)
+	} else if tg, ok := payload["target_ids"]; ok && tg != nil {
+		collectIDs(tg)
+	} else if tg, ok := payload["target_id"]; ok && tg != nil {
+		collectIDs(tg)
+	}
+	if len(assetIDs) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []semanticStagnationKey
+	for _, aid := range assetIDs {
+		k := aid + ":" + vc
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, semanticStagnationKey{
+			key:   k,
+			label: fmt.Sprintf("asset #%s (%s)", aid, vc),
+		})
 	}
 	return out
 }
@@ -244,30 +336,34 @@ type ToolSet struct {
 	notifyHint       func(origin string, texts []string)
 	onIntentCreated  func()
 	trafficOverview  TrafficOverviewProvider
+	stagnationKB     func(context.Context, string) []string
 }
 
 func (t *ToolSet) SetOnIntentCreated(fn func())                          { t.onIntentCreated = fn }
 func (t *ToolSet) SetTrafficOverviewProvider(fn TrafficOverviewProvider) { t.trafficOverview = fn }
-func (t *ToolSet) SetNotifyGoal(fn func([]string))                       { t.notifyGoal = fn }
-func (t *ToolSet) SetNotifyHint(fn func(string, []string))               { t.notifyHint = fn }
-func (t *ToolSet) SetResumeTask(fn func())                               { t.resumeTask = fn }
-func (t *ToolSet) SetNotify(fn func())                                   { t.notify = fn }
-func (t *ToolSet) SetNotifyFinding(fn func(int64, string))               { t.notifyFinding = fn }
-func (t *ToolSet) SetTaskID(id int64)                                    { t.taskID = id }
-func (t *ToolSet) SetCoverageEnabled(enabled bool)                       { t.coverageDisabled = !enabled }
-func (t *ToolSet) CoverageDisabled() bool                                { return t.coverageDisabled }
-func (t *ToolSet) SetEnrich(e EnrichTrigger)                             { t.enrich = e }
-func (t *ToolSet) SetOwnerNode(id int64)                                 { t.ownerNode = id }
-func (t *ToolSet) SetWorkBase(base string)                               { t.workBase = base }
-func (t *ToolSet) SetKBRefValidator(fn func(string) bool)                { t.kbRefAllow = fn }
-func (t *ToolSet) SetKBEnabled(enabled bool)                             { t.kbDisabled = !enabled }
-func (t *ToolSet) GraphOverviewTool() actool.CoreTool                    { return t.graphOverview() }
-func (t *ToolSet) ListFindingsTool() actool.CoreTool                     { return t.listFindings() }
-func (t *ToolSet) GetWorkerTraceTool() actool.CoreTool                   { return t.getWorkerTrace() }
-func (t *ToolSet) ListWorkerTracesTool() actool.CoreTool                 { return t.listWorkerTraces() }
-func (t *ToolSet) SearchWorkerTracesTool() actool.CoreTool               { return t.searchAllWorkerTraces() }
-func (t *ToolSet) NodeDetailTool() actool.CoreTool                       { return t.nodeDetail() }
-func (t *ToolSet) AddHintTool() actool.CoreTool                          { return t.addHint() }
+func (t *ToolSet) SetStagnationKBProvider(fn func(context.Context, string) []string) {
+	t.stagnationKB = fn
+}
+func (t *ToolSet) SetNotifyGoal(fn func([]string))         { t.notifyGoal = fn }
+func (t *ToolSet) SetNotifyHint(fn func(string, []string)) { t.notifyHint = fn }
+func (t *ToolSet) SetResumeTask(fn func())                 { t.resumeTask = fn }
+func (t *ToolSet) SetNotify(fn func())                     { t.notify = fn }
+func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
+func (t *ToolSet) SetTaskID(id int64)                      { t.taskID = id }
+func (t *ToolSet) SetCoverageEnabled(enabled bool)         { t.coverageDisabled = !enabled }
+func (t *ToolSet) CoverageDisabled() bool                  { return t.coverageDisabled }
+func (t *ToolSet) SetEnrich(e EnrichTrigger)               { t.enrich = e }
+func (t *ToolSet) SetOwnerNode(id int64)                   { t.ownerNode = id }
+func (t *ToolSet) SetWorkBase(base string)                 { t.workBase = base }
+func (t *ToolSet) SetKBRefValidator(fn func(string) bool)  { t.kbRefAllow = fn }
+func (t *ToolSet) SetKBEnabled(enabled bool)               { t.kbDisabled = !enabled }
+func (t *ToolSet) GraphOverviewTool() actool.CoreTool      { return t.graphOverview() }
+func (t *ToolSet) ListFindingsTool() actool.CoreTool       { return t.listFindings() }
+func (t *ToolSet) GetWorkerTraceTool() actool.CoreTool     { return t.getWorkerTrace() }
+func (t *ToolSet) ListWorkerTracesTool() actool.CoreTool   { return t.listWorkerTraces() }
+func (t *ToolSet) SearchWorkerTracesTool() actool.CoreTool { return t.searchAllWorkerTraces() }
+func (t *ToolSet) NodeDetailTool() actool.CoreTool         { return t.nodeDetail() }
+func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() }
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
 }
@@ -758,10 +854,30 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 	}
 	out["findings_total"], out["facts"] = len(vulnNodes), len(factNodes)
 	if stale := detectStagnation(recentDone, vulnNodes); len(stale) > 0 {
-		out["stagnation_warning"] = map[string]any{
+		warn := map[string]any{
 			"directions":  stale,
 			"instruction": "these directions were dispatched repeatedly with zero findings produced since their first attempt — do NOT re-dispatch the same approach again; open a materially different direction, or judge the goal on the existing evidence instead of grinding",
 		}
+		if t.stagnationKB != nil {
+			var qParts []string
+			for _, d := range stale {
+				if s, _ := d["direction"].(string); s != "" {
+					qParts = append(qParts, s)
+				}
+			}
+			for i, h := range techHints {
+				if i >= 2 {
+					break
+				}
+				if h.Technology != "" {
+					qParts = append(qParts, h.Technology)
+				}
+			}
+			if refs := t.stagnationKB(ctx, strings.Join(qParts, " ")); len(refs) > 0 {
+				warn["suggested_kb_refs"] = refs
+			}
+		}
+		out["stagnation_warning"] = warn
 	}
 	const findingListCap, recentFactsCap, recentDoneCap = 10, 20, 12
 	findingList := make([]map[string]any, 0, findingListCap)
@@ -836,6 +952,10 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 	if len(creds) > 0 {
 		out["task_credentials"] = creds
 		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	}
+	if planted := t.plantedArtifactsOverview(); len(planted) > 0 {
+		out["active_planted_artifacts"] = planted
+		out["active_planted_artifacts_note"] = "Reuse active planted access handles before uploading duplicate web shells or creating duplicate accounts on the same host; record any newly planted artifacts via record_planted_artifact."
 	}
 	if len(passiveSig) > 0 {
 		ps := make([]map[string]any, 0, len(passiveSig))
@@ -1506,7 +1626,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("id of the finding/fact node that proves it"),
 			"reason":      str("why this evidence satisfies the goal"),
 		}, "goal_id", "evidence_id"),
-		jsonTool(func(_ context.Context, a in) (actool.Result, error) {
+		jsonTool(func(ctx context.Context, a in) (actool.Result, error) {
 			goal, ev := pid(a.GoalID), pid(a.EvidenceID)
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
@@ -1528,8 +1648,25 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					}
 					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d has confidence %q, and a fact proves a goal only when its confidence is \"observed\" (seen directly in tool output). Goal %d stays open: prove it with a finding or with an observed fact.", ev, confidence, goal)), nil
 				}
-				if source, _ := fp["source"].(string); strings.ToLower(strings.TrimSpace(source)) == factSourceTargetResponse {
+				source, _ := fp["source"].(string)
+				normSource := strings.ToLower(strings.TrimSpace(source))
+				if normSource == factSourceTargetResponse {
 					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d has source \"target_response\" (its content comes from the target, which could have planted it), and such a fact never proves a goal. Goal %d stays open: prove it with a finding or with an observed fact from another source.", ev, goal)), nil
+				}
+				isOperatorFact := normSource == factSourceOperatorInput
+				if isOperatorFact && !isVerifiedOperatorFact(evidenceNode) {
+					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d claims source %q with origin %q, which is not backed by server operator provenance. Goal %d stays open.", ev, factSourceOperatorInput, evidenceNode.Origin, goal)), nil
+				}
+				if evQuote, _ := fp["evidence"].(string); strings.TrimSpace(evQuote) != "" {
+					evStore, yieldIntents := resolveFactEvidenceContext(t.ts, evidenceNode)
+					if err := validateObservedEvidence(evStore, yieldIntents, evQuote); err != nil {
+						return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d failed evidence provenance check (%v). Goal %d stays open.", ev, err, goal)), nil
+					}
+				}
+				if !isOperatorFact && (t.trafficOverview != nil || t.findingRecorder != nil) {
+					if !hasRecordedEvidenceActivity(t.ts, evidenceNode.Inherited) && !hasTrafficCapture(ctx, t.trafficOverview, t.taskID) {
+						return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d claims observed evidence, but no recorded tool activity or captured traffic exists for this task. Goal %d stays open: run verification tools before proving the goal.", ev, goal)), nil
+					}
 				}
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
@@ -1649,7 +1786,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
-		if len(recorded.Traffic.Bindings) == 0 {
+		if recorded.MergedIntoFindingID > 0 {
+			result.EvidenceStatus = "merged"
+			result.EvidenceNote = fmt.Sprintf("Duplicate finding merged into existing finding #%d (new evidence and traffic_refs attached). Do not report this vulnerability again.", recorded.MergedIntoFindingID)
+		} else if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic. TCP/no-packet cases can proceed normally; if you already have verified HTTP traffic, bind it via the available bind_finding_traffic or the findings page before finishing the evidence handover. Do not create the finding again."
 			if !findingTrafficBindingEnabled() {
@@ -1703,6 +1843,9 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if err != nil {
 		return 0, err
 	}
+	if source == factSourceOperatorInput {
+		return 0, fmt.Errorf("source %q cannot be claimed by an agent tool call; operator_input provenance is reserved for server-recorded operator facts", factSourceOperatorInput)
+	}
 	anchors, err := it.factAssetAnchors()
 	if err != nil {
 		return 0, err
@@ -1726,6 +1869,15 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 			return 0, fmt.Errorf("intent_id must be an intent of this task (related-task intents are read-only)")
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") {
+		var intentIDs []int64
+		if intent > 0 {
+			intentIDs = []int64{intent}
+		}
+		if err := validateObservedEvidence(t.ts, intentIDs, it.Evidence); err != nil {
+			return 0, err
+		}
+	}
 	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
 	if err != nil {
 		return 0, err
@@ -1737,6 +1889,228 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	t.writes.Facts++
 	t.mu.Unlock()
 	return id, nil
+}
+
+func isVerifiedOperatorFact(n *db.Node) bool {
+	if n == nil || n.Inherited {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(n.Origin), "operator")
+}
+
+func normalizeEvidenceQuote(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+func isEvidenceToolResult(a db.Activity) bool {
+	if a.Kind != "tool_result" || a.IsError {
+		return false
+	}
+	switch strings.TrimSpace(a.Tool) {
+	case "record_fact", "add_intent", "set_goals", "set_constraints", "add_hint",
+		"prove_goal", "goal_met", "add_task_scope", "add_company_scope",
+		"graph_overview", "list_goals", "list_facts", "list_findings", "node_detail",
+		"expand_digest", "list_worker_traces", "get_worker_output", "get_worker_trace", "search_all_worker_traces":
+		return false
+	}
+	if strings.TrimSpace(a.Tool) == "" {
+		return strings.TrimSpace(a.Detail) != "" || strings.TrimSpace(a.Summary) != ""
+	}
+	return true
+}
+
+func hasRecordedEvidenceActivity(ts *db.ExplorationStore, includeInherited bool) bool {
+	if ts == nil {
+		return false
+	}
+	var before int64
+	for page := 0; page < 5; page++ {
+		acts, more, err := ts.ActivityPage(db.ActivitySessionFilter{}, before, 200)
+		if err != nil || len(acts) == 0 {
+			break
+		}
+		for _, a := range acts {
+			if isEvidenceToolResult(a) {
+				return true
+			}
+		}
+		if !more {
+			break
+		}
+		before = acts[0].ID
+	}
+	if includeInherited {
+		if srcs, err := ts.DirectSourceStores(); err == nil {
+			for _, src := range srcs {
+				intents, ierr := src.Store.ListByKind(db.KindIntent, 200)
+				if ierr != nil {
+					continue
+				}
+				for _, in := range intents {
+					if !inheritedIntentSummaryState(in.State) {
+						continue
+					}
+					trace, terr := src.Store.ActivityTraceForTerminalIntent(in.ID, 200)
+					if terr != nil {
+						continue
+					}
+					for _, a := range trace {
+						if isEvidenceToolResult(a) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasTrafficCapture(ctx context.Context, provider TrafficOverviewProvider, taskID int64) bool {
+	if provider == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	data := provider(ctx, taskID)
+	if data.SurfaceSummary != nil && (len(data.SurfaceSummary.Routes) > 0 || len(data.SurfaceSummary.Hosts) > 0 || data.SurfaceSummary.UniqueTemplates > 0) {
+		return true
+	}
+	if data.OOB != nil && (data.OOB.UnconsumedCount > 0 || len(data.OOB.Recent) > 0) {
+		return true
+	}
+	return false
+}
+
+func resolveFactEvidenceContext(ts *db.ExplorationStore, fact *db.Node) (*db.ExplorationStore, []int64) {
+	if ts == nil || fact == nil {
+		return ts, nil
+	}
+	targetStore := ts
+	if fact.Inherited && fact.SourceTaskID > 0 {
+		if srcs, err := ts.DirectSourceStores(); err == nil {
+			for _, src := range srcs {
+				if src.Task.TaskID == fact.SourceTaskID {
+					targetStore = src.Store
+					break
+				}
+			}
+		}
+	}
+	var intentIDs []int64
+	if edges, err := targetStore.EdgesTouching([]int64{fact.ID}); err == nil {
+		for _, e := range edges {
+			if e.Rel == db.RelYields && e.To == fact.ID && e.From > 0 {
+				intentIDs = append(intentIDs, e.From)
+			}
+		}
+	}
+	return targetStore, intentIDs
+}
+
+func validateObservedEvidence(ts *db.ExplorationStore, intentIDs []int64, rawEvidence string) error {
+	normEv := normalizeEvidenceQuote(rawEvidence)
+	if normEv == "" || ts == nil {
+		return nil
+	}
+	var toolOutputs, agentTexts []string
+	if intents, err := ts.ListByKind(db.KindIntent, 200); err == nil {
+		for _, n := range intents {
+			var p map[string]any
+			if json.Unmarshal(n.Payload, &p) != nil {
+				continue
+			}
+			for _, k := range []string{"summary", "description", "detail", "text", "reason"} {
+				if v, ok := p[k].(string); ok {
+					if norm := normalizeEvidenceQuote(v); norm != "" {
+						agentTexts = append(agentTexts, norm)
+					}
+				}
+			}
+		}
+	}
+	var actList []db.Activity
+	for _, intentID := range intentIDs {
+		if intentID > 0 {
+			if trace, err := ts.ActivityTrace(intentID, 500); err == nil {
+				actList = append(actList, trace...)
+			}
+		}
+	}
+	if recent, _, err := ts.ActivityPage(db.ActivitySessionFilter{}, 0, 200); err == nil {
+		actList = append(actList, recent...)
+	}
+	if len(actList) > 0 {
+		seenID := make(map[int64]struct{}, len(actList))
+		detailIDs := make([]int64, 0, len(actList))
+		byID := make(map[int64]db.Activity, len(actList))
+		for _, a := range actList {
+			if _, ok := seenID[a.ID]; ok {
+				continue
+			}
+			seenID[a.ID] = struct{}{}
+			byID[a.ID] = a
+			if a.ID > 0 {
+				detailIDs = append(detailIDs, a.ID)
+			}
+		}
+		if len(detailIDs) > 0 {
+			if detailed, err := ts.ActivityByIDs(detailIDs); err == nil {
+				for _, d := range detailed {
+					if a, ok := byID[d.ID]; ok {
+						a.Detail = d.Detail
+						byID[d.ID] = a
+					}
+				}
+			}
+		}
+		for _, a := range byID {
+			combined := normalizeEvidenceQuote(a.Summary + " " + a.Detail)
+			if combined == "" {
+				continue
+			}
+			if isEvidenceToolResult(a) {
+				toolOutputs = append(toolOutputs, combined)
+			} else if a.Kind == "tool_use" || a.Kind == "text" || a.Kind == "result" {
+				agentTexts = append(agentTexts, combined)
+			}
+		}
+	}
+	inToolOutput := func(q string) bool {
+		if q == "" {
+			return false
+		}
+		for _, out := range toolOutputs {
+			if strings.Contains(out, q) {
+				return true
+			}
+		}
+		return false
+	}
+	if inToolOutput(normEv) {
+		return nil
+	}
+	const (
+		minEchoLen      = 8
+		minAgentEchoLen = 12
+	)
+	for _, at := range agentTexts {
+		if at == "" {
+			continue
+		}
+		if normEv == at || (len(normEv) >= minEchoLen && strings.Contains(at, normEv)) {
+			return fmt.Errorf("record_fact rejected: observed fact evidence echoes agent-authored text rather than recorded tool output; quote actual tool output or mark confidence as inferred")
+		}
+		if len(at) >= minAgentEchoLen && strings.Contains(normEv, at) {
+			residual := strings.TrimSpace(strings.ReplaceAll(normEv, at, " "))
+			residual = strings.Trim(residual, " -:;,.'\"()[]{}=>→")
+			if residual == "" || !inToolOutput(residual) {
+				return fmt.Errorf("record_fact rejected: observed fact evidence echoes agent-authored text rather than recorded tool output; quote actual tool output or mark confidence as inferred")
+			}
+		}
+	}
+	return nil
 }
 
 func (t *ToolSet) runningIntent() int64 {
@@ -2283,6 +2657,6 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(), t.addFinding(),
 		t.listCompanies(), t.listAssets(), t.addCompanyScope(), t.addTaskScope(), t.listUntestedAssets(),
-		t.listTaskCredentials(),
+		t.listTaskCredentials(), t.listPlantedArtifacts(),
 	}
 }

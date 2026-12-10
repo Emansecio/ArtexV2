@@ -85,6 +85,8 @@ type Server struct {
 	modelCatalogCache      map[string]cachedModelCatalog
 	kbPlaybookMu           sync.Mutex
 	secragIngestBin        string
+	secragPkgSeen          sync.Map
+	secragPkgSeenCount     atomic.Int64
 	modelCatalogGen        map[string]uint64
 	modelCatalogRefreshing map[string]bool
 	modelReg               *modelRegistry
@@ -260,6 +262,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.SetTaskChainRecovery(func(t *Task) bool {
 		return s.recoverTransientExhaustedTaskChain(t, 2*time.Minute)
 	})
+	s.engine.SetIntentProfileSelector(s.selectIntentTierProfile)
+	if m != nil && m.passiveIntel != nil {
+		m.passiveIntel.onTechDiscovered = s.triggerSecragPackageEnrich
+	}
 	s.llmHealth.SetOnRecover(func(_ int64) {
 		s.goBG(s.onLLMProviderRecovered)
 	})
@@ -1160,7 +1166,7 @@ func (s *Server) newConfiguredChatAgent(chatProv llm.Provider, cfg agent.Config)
 	ca.SetMidStreamRetry(func() (int, time.Duration) { return cfg.Retry.StreamAttempts, cfg.Retry.StreamInterval })
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled)
 	ca.SetSecretDenyFiles(sensitiveArtexSecretFiles(s.keyDir, config.Path()))
-	if sumProv, _, ok := agent.SummaryProviderFromEnvWithOAuth(s.ensureOAuth()); ok {
+	if sumProv, _, ok := s.resolveEffectiveSummaryProvider(); ok {
 		ca.SetSummaryProvider(sumProv)
 	}
 	return ca
@@ -1521,7 +1527,7 @@ func (s *Server) Handler() http.Handler {
 	root.Handle("/api/", corsWithProxies(s.trustedProxies, s.requireAuth(mux)))
 	webui := s.webuiHandler()
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self' data: blob:")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		webui.ServeHTTP(w, r)
@@ -1946,6 +1952,19 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	guard := newModelURLGuard(s)
+	if cfg.Format != agent.FormatAntigravity && cfg.Format != agent.FormatClaudeCLI && cfg.Format != agent.FormatQoderCLI && strings.TrimSpace(req.BaseURL) != "" {
+		if _, _, _, err := guard.validateURLSyntax(cfg.BaseURL, "base_url", false); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(cfg.Proxy) != "" {
+		if _, _, _, err := guard.validateURLSyntax(cfg.Proxy, "proxy", true); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		s.cfgMu.Lock()
 		global := s.llmCfg
@@ -2088,6 +2107,26 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.UserAgent = ua
+	guard := newModelURLGuard(s)
+	var proxyURL *url.URL
+	if strings.TrimSpace(proxy) != "" {
+		var pErr error
+		if proxyURL, pErr = guard.validateURL(r.Context(), proxy, "proxy"); pErr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": pErr.Error()})
+			return
+		}
+	}
+	isCLIProvider := cfg.Format == agent.FormatAntigravity || cfg.Format == agent.FormatClaudeCLI || cfg.Format == agent.FormatQoderCLI
+	if !isCLIProvider {
+		if cfg.Format == agent.FormatOllama && strings.TrimSpace(baseURL) == "" {
+			allowDefaultOllamaDial(guard)
+		} else if targetURL := strings.TrimSpace(cfg.BaseURL); targetURL != "" {
+			if _, uErr := guard.validateURL(r.Context(), targetURL, "endpoint"); uErr != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": uErr.Error()})
+				return
+			}
+		}
+	}
 	if cfg.OAuthProvider() != "" {
 		if baseURL != "" && !sameLLMEndpoint(req.Provider, baseURL, req.Provider, "") {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": "OAuth credentials are only sent to the canonical provider endpoint; custom base_url is not allowed"})
@@ -2130,10 +2169,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	httpClient, cleanup := s.newGuardedModelHTTPClient(guard, proxyURL, 10*time.Second, 30*time.Second, true)
+	defer cleanup()
+	cfg.HTTPClient = httpClient
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		out := map[string]any{"ok": false, "error": err.Error()}
-		if fix := detectTestLLMSuggestedFix(req.Provider, cfg.MaxTokensField, err.Error()); fix != nil {
+		errMsg := err.Error()
+		var refusal *modelURLRefusalError
+		if errors.As(err, &refusal) {
+			errMsg = refusal.Error()
+		}
+		out := map[string]any{"ok": false, "error": errMsg}
+		if fix := detectTestLLMSuggestedFix(req.Provider, cfg.MaxTokensField, errMsg); fix != nil {
 			out["suggested_fix"] = fix
 		}
 		writeJSON(w, 200, out)

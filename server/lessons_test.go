@@ -13,7 +13,7 @@ import (
 )
 
 func TestRSILessonsMode(t *testing.T) {
-	cases := map[string]string{"": "off", "off": "off", "shadow": "shadow", "INJECT": "inject", "nonsense": "off"}
+	cases := map[string]string{"": "inject", "off": "off", "0": "off", "shadow": "shadow", "INJECT": "inject", "nonsense": "off"}
 	for raw, want := range cases {
 		t.Setenv("ARTEX_RSI_LESSONS", raw)
 		if got := rsiLessonsMode(); got != want {

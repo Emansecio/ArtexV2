@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/compaction"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -482,5 +483,164 @@ func TestKBSearchDedupAndSoftMissBudgetRefund(t *testing.T) {
 	_, _ = wrapped.Call(ctx, json.RawMessage(`{"query":"oauth pkce","focus":"bounty"}`), nil)
 	if calls.Load() != 3 || budget.used.Load() != 2 {
 		t.Fatalf("expected fresh call after Reset, got calls=%d used=%d", calls.Load(), budget.used.Load())
+	}
+}
+
+func TestKBReadDefaultMaxCharsMatchesServerAndAllowsLargerReread(t *testing.T) {
+	stub := &stubKBReadTool{fn: func(in json.RawMessage) (actool.Result, error) {
+		var p struct {
+			MaxChars int `json:"max_chars"`
+		}
+		_ = json.Unmarshal(in, &p)
+		if p.MaxChars == 0 {
+			p.MaxChars = 4000
+		}
+		if p.MaxChars <= 4000 {
+			return actool.Text("# Long section\nbody\n[Note: showing chars 0-4000 of 9000; call kb_read_section(doc_id=50, section_id=2, offset=0) to continue.]"), nil
+		}
+		return actool.Text("# Long section\nexpanded body"), nil
+	}}
+	dedup := newKBReadDedup()
+	tool := wrapKBTools([]actool.CoreTool{stub}, dedup, nil, nil)[0]
+	ctx := context.Background()
+
+	// Default call (omitted max_chars) records 4000 (matching server.py default).
+	_, _ = tool.Call(ctx, json.RawMessage(`{"doc_id":50,"section_id":2}`), nil)
+	if stub.calls.Load() != 1 {
+		t.Fatalf("expected 1 call, got %d", stub.calls.Load())
+	}
+
+	// Same size (4000) deduplicates.
+	sameRes, _ := tool.Call(ctx, json.RawMessage(`{"doc_id":50,"section_id":2,"max_chars":4000}`), nil)
+	if stub.calls.Load() != 1 || !strings.Contains(sameRes.Content[0].Text, "Already read") {
+		t.Fatalf("expected max_chars=4000 to dedup; calls=%d text=%q", stub.calls.Load(), sameRes.Content[0].Text)
+	}
+
+	// Larger size (5000) must execute instead of being falsely blocked by stale 5500 default.
+	largerRes, _ := tool.Call(ctx, json.RawMessage(`{"doc_id":50,"section_id":2,"max_chars":5000}`), nil)
+	if stub.calls.Load() != 2 || !strings.Contains(largerRes.Content[0].Text, "expanded body") {
+		t.Fatalf("expected max_chars=5000 reread to execute; calls=%d text=%q", stub.calls.Load(), largerRes.Content[0].Text)
+	}
+}
+
+func TestCanonicalKBQueryKeyNormalizesCategoryAndFocusAliases(t *testing.T) {
+	pairs := [][2]string{
+		{
+			`{"query":"oauth pkce","focus":"bugbounty"}`,
+			`{"query":"oauth pkce","focus":"bounty"}`,
+		},
+		{
+			`{"query":"oauth pkce","focus":"all"}`,
+			`{"query":"oauth pkce"}`,
+		},
+		{
+			`{"query":"rbac escape","category":"k8s"}`,
+			`{"query":"rbac escape","category":"cloud"}`,
+		},
+		{
+			`{"query":"ssrf chain","category":"bug-bounty","focus":"bb"}`,
+			`{"query":"ssrf chain","category":"writeups","focus":"bounty"}`,
+		},
+	}
+	for _, p := range pairs {
+		k1 := canonicalKBQueryKey("mcp__secrag__kb_search", json.RawMessage(p[0]))
+		k2 := canonicalKBQueryKey("mcp__secrag__kb_search", json.RawMessage(p[1]))
+		if k1 == "" || k1 != k2 {
+			t.Fatalf("expected equal canonical keys for %s and %s: got %q vs %q", p[0], p[1], k1, k2)
+		}
+	}
+
+	var calls atomic.Int32
+	stub := actool.Build(actool.Spec{
+		Name:        "mcp__secrag__kb_search",
+		Description: "search",
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Schema:      map[string]any{"type": "object"},
+		Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			calls.Add(1)
+			return actool.Text("Found 1 match(es) [hybrid, 10 ms] for: rbac"), nil
+		},
+	})
+	budget := newKBCallBudget(2)
+	wrapped := wrapKBTools([]actool.CoreTool{stub}, newKBReadDedup(), budget, nil)[0]
+
+	_, _ = wrapped.Call(context.Background(), json.RawMessage(`{"query":"rbac","category":"k8s","focus":"bugbounty"}`), nil)
+	dupRes, _ := wrapped.Call(context.Background(), json.RawMessage(`{"query":"rbac","category":"cloud","focus":"bounty"}`), nil)
+	if calls.Load() != 1 || budget.used.Load() != 1 || !strings.Contains(dupRes.Content[0].Text, "Already executed identical") {
+		t.Fatalf("expected alias-equivalent call to dedup without burning budget; calls=%d used=%d text=%q",
+			calls.Load(), budget.used.Load(), dupRes.Content[0].Text)
+	}
+}
+
+func TestChatAgentEnforcesKBCallBudget(t *testing.T) {
+	t.Setenv("ARTEX_KB_MAX_CALLS_PER_SESSION", "1")
+	var kbCalls atomic.Int32
+	stub := actool.Build(actool.Spec{
+		Name:        "mcp__secrag__kb_search",
+		Description: "search",
+		ReadOnly:    func(json.RawMessage) bool { return true },
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}},
+		Run: func(_ context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			kbCalls.Add(1)
+			return actool.Text("Found 1 match(es) [hybrid, 5 ms] for: q"), nil
+		},
+	})
+	prevAugment := ToolAugment()
+	SetToolAugment(func(context.Context, string) ([]actool.CoreTool, DeferredInfo, func()) {
+		return []actool.CoreTool{stub}, DeferredInfo{}, func() {}
+	})
+	t.Cleanup(func() { SetToolAugment(prevAugment) })
+
+	var turn atomic.Int64
+	var seenToolResults []string
+	prov := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
+		var events []llm.StreamEvent
+		switch turn.Add(1) {
+		case 1:
+			events = []llm.StreamEvent{
+				{Type: llm.SEToolUseStart, ToolID: "kb-1", ToolName: "mcp__secrag__kb_search"},
+				{Type: llm.SEToolInputJSON, Text: `{"query":"first topic"}`},
+				{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+			}
+		case 2:
+			events = []llm.StreamEvent{
+				{Type: llm.SEToolUseStart, ToolID: "kb-2", ToolName: "mcp__secrag__kb_search"},
+				{Type: llm.SEToolInputJSON, Text: `{"query":"second topic"}`},
+				{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+			}
+		default:
+			events = []llm.StreamEvent{
+				{Type: llm.SETextDelta, Text: "finished"},
+				{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+			}
+		}
+		for _, ev := range events {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}}
+
+	ca := NewChatAgent(prov, "test-model", t.TempDir(), nil, 100000)
+	_, err := ca.Chat(context.Background(), "pentest", "conv-kb-budget", "check kb", 5, 0, false, func(act db.Activity) {
+		if act.Kind == "tool_result" {
+			seenToolResults = append(seenToolResults, act.Detail+"\n"+act.Summary)
+		}
+	})
+	if err != nil {
+		t.Fatalf("ChatAgent.Chat failed: %v", err)
+	}
+	if kbCalls.Load() != 1 {
+		t.Fatalf("expected underlying kb_search to run once under budget=1, got %d", kbCalls.Load())
+	}
+	var hitCap bool
+	for _, r := range seenToolResults {
+		if strings.Contains(r, "KB call budget reached (1/1") {
+			hitCap = true
+			break
+		}
+	}
+	if !hitCap {
+		t.Fatalf("expected second kb_search to hit KB call budget cap, tool results: %q", seenToolResults)
 	}
 }

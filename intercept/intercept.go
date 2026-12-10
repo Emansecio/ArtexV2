@@ -99,6 +99,12 @@ type TargetScope struct {
 	Enabled        func() bool
 	WaitBound      time.Duration
 	Interceptor    *Interceptor
+	// CharterAllow reports whether an unpinned target (that has already passed all
+	// BlockRules) is authorized for automatic pinning under unattended mode.
+	CharterAllow func(t Target, resolvedIPs []string) (allowed bool, reason string)
+	// CharterCheck enforces deterministic pre-execution stop-conditions derived
+	// from the task's EngagementCharter (e.g. off-limits/reserved identities).
+	CharterCheck func(toolName string, input []byte) (blocked bool, reason string)
 }
 
 // WithTargetScope returns a child context carrying the target-gate scope of the
@@ -117,13 +123,14 @@ func TargetScopeFromContext(ctx context.Context) (s TargetScope, ok bool) {
 // and the argv tokens pre-parsed (nil for non-argv rules).
 type compiledRule struct {
 	db.InterceptRule
-	re           *regexp.Regexp
-	argv         []string
-	argvProgBase string // path.Base(argv[0]) for O(1) compound lookup
-	argvBloom    uint64 // 3-bit bloom mask of argvProgBase
-	argvHasSep   bool   // true when argv[0] contains '/' or '\\'
-	patternB     []byte // precomputed []byte(Pattern) for literal tool_input rules
-	configDigest string // digest of the rule JSON, computed once at compile
+	re            *regexp.Regexp
+	argv          []string
+	argvProgBase  string // path.Base(argv[0]) for O(1) compound lookup
+	argvBloom     uint64 // 3-bit bloom mask of argvProgBase
+	argvHasSep    bool   // true when argv[0] contains '/' or '\\'
+	patternB      []byte // precomputed []byte(Pattern) for literal tool_input rules
+	configDigest  string // digest of the rule JSON, computed once at compile
+	compileFailed bool   // true when an enabled deny/ask rule failed compileRule
 }
 
 // compileRule prepares a rule for matching. ok is false for a rule whose
@@ -256,6 +263,9 @@ type Interceptor struct {
 	// unattended reports whether unattended mode is active and its capability
 	// ceiling (nil = interactive mode). Injected by the server layer.
 	unattended UnattendedPolicyFunc
+	// charterPolicy resolves an optional task-specific operator policy summary
+	// (EngagementCharter + ceiling) passed to judgeClosed during unattended HandleAsk.
+	charterPolicy func(taskID string) (policy string, ceilingOverride string)
 	// targets is what the target gate reads and writes; resolve resolves the
 	// names it checks. firstUse holds the exemptions and pin versions whose first
 	// use this process has logged.
@@ -326,6 +336,15 @@ func (i *Interceptor) SetUnattendedChecker(fn UnattendedPolicyFunc) {
 	i.mu.Unlock()
 }
 
+// SetCharterPolicyResolver installs a callback returning the task-specific
+// EngagementCharter policy text and optional autonomy ceiling override for
+// unattended closed-judge evaluations. Passing nil clears it.
+func (i *Interceptor) SetCharterPolicyResolver(fn func(taskID string) (policy string, ceilingOverride string)) {
+	i.mu.Lock()
+	i.charterPolicy = fn
+	i.mu.Unlock()
+}
+
 // UnattendedPolicy returns whether unattended mode is active and the
 // normalized capability ceiling (defaulting to DefaultUnattendedCeiling when
 // active with an empty ceiling).
@@ -386,6 +405,11 @@ func (i *Interceptor) loadLocked() error {
 	if err != nil {
 		return err
 	}
+	// Load enabled-tools set from settings, falling back to hard-coded defaults.
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		return err
+	}
 	out := make([]compiledRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
@@ -393,14 +417,17 @@ func (i *Interceptor) loadLocked() error {
 		}
 		cr, ok := compileRule(r)
 		if !ok {
-			continue // skip rules with a bad pattern rather than crashing
+			if r.Action == "deny" || r.Action == "ask" {
+				// Fail closed on corrupted deny/ask rules so a broken pattern never
+				// silently disables protection or falls through to lower-priority allow rules.
+				cr.compileFailed = true
+				out = append(out, cr)
+			}
+			continue
 		}
 		out = append(out, cr)
 	}
 	i.cached = out
-
-	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
 	i.enabledTools = enabledToolsFromSetting(val, ok)
 	return nil
 }
@@ -462,7 +489,10 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Fail closed: enter Match so rule-loading errors escalate to ask.
+			return true
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -584,6 +614,16 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 }
 
 func (i *Interceptor) resolveJudgeConfig() JudgeConfig {
+	if i.db == nil {
+		return JudgeConfig{
+			Mode:              JudgeModeClosed,
+			Prompt:            DefaultJudgePrompt,
+			TimeoutSeconds:    defaultJudgeTimeoutSecs,
+			FailAction:        defaultJudgeFailAction,
+			AskTimeoutSeconds: defaultJudgeAskTimeoutSecs,
+			AskTimeoutAction:  defaultJudgeAskTimeoutAction,
+		}
+	}
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		Mode:              i.getSettingChoice(settingJudgeMode, JudgeModeClosed, JudgeModeClosed, JudgeModeFreeform),
@@ -793,12 +833,28 @@ func judgeActionLabel(action string) string {
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		return Decision{
+			Action:   "ask",
+			RuleName: "[system] intercept-load-error",
+			Message:  "intercept rules could not be loaded: manual confirmation required",
+		}, true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
 	var st matchState
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input, &st) {
+			if r.compileFailed {
+				return Decision{
+					RuleName:     r.Name,
+					ConfigDigest: r.configDigest,
+					Action:       "ask",
+					Message:      fmt.Sprintf("intercept rule %q has an invalid pattern: manual confirmation required", r.Name),
+					RuleID:       r.ID,
+				}, true
+			}
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
@@ -839,7 +895,11 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 	}
 	rules, err := i.rules()
 	if err != nil {
-		return Decision{}, false
+		return Decision{
+			Action:   "deny",
+			RuleName: "[system] intercept-load-error",
+			Message:  "intercept rules could not be loaded: execution blocked",
+		}, true
 	}
 	var st matchState
 	for _, r := range rules {
@@ -894,12 +954,22 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 type matchState struct {
 	done         bool
 	cmd          string
+	decodedDone  bool
+	decoded      []byte
 	prefix       []string
 	prefixErr    bool
 	compoundDone bool
 	compound     compoundIndex
 	cmdsBuf      [16]extractedCmd
 	wordBuf      [48]callWord
+}
+
+func (s *matchState) bashInput(toolName string, input []byte) []byte {
+	if !s.decodedDone {
+		s.decodedDone = true
+		s.decoded = bashDecodedInput(toolName, input)
+	}
+	return s.decoded
 }
 
 func (s *matchState) load(toolName string, input []byte) {
@@ -944,11 +1014,10 @@ func extractCommandJSONFast(input []byte) (string, bool) {
 	for i < n && isJSONSpace(input[i]) {
 		i++
 	}
-	const key = `"command"`
-	if i+len(key) > n || string(input[i:i+len(key)]) != key {
+	if i+9 > n || input[i] != '"' || !isCommandKeyASCII(input[i+1:i+8]) || input[i+8] != '"' {
 		return "", false
 	}
-	i += len(key)
+	i += 9
 	for i < n && isJSONSpace(input[i]) {
 		i++
 	}
@@ -1046,6 +1115,23 @@ func extractCommandJSONFast(input []byte) (string, bool) {
 	return string(buf), true
 }
 
+func isCommandKeyASCII(b []byte) bool {
+	if len(b) != 7 {
+		return false
+	}
+	const want = "command"
+	for i := 0; i < 7; i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func parseHex4(b []byte) (rune, bool) {
 	var v rune
 	for i := 0; i < 4; i++ {
@@ -1116,6 +1202,9 @@ func (s *matchState) compoundMatchesCompiled(tokens []string, base string, hasSe
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte, st *matchState) bool {
+	if r.compileFailed {
+		return true
+	}
 	if r.MatchType == "argv" {
 		// Shell command tools (Bash, shell_open, Monitor) only, on the parsed command;
 		// match_target is always tool_input.
@@ -1148,10 +1237,11 @@ func ruleMatches(r compiledRule, toolName string, input []byte, st *matchState) 
 		}
 		return strings.Contains(toolName, r.Pattern)
 	case "tool_input":
+		effective := st.bashInput(toolName, input)
 		if r.MatchType == "regex" {
-			return r.re != nil && r.re.Match(input)
+			return r.re != nil && r.re.Match(effective)
 		}
-		return bytes.Contains(input, r.patternB)
+		return bytes.Contains(effective, r.patternB)
 	default:
 		return false
 	}
@@ -1232,6 +1322,46 @@ func effectiveAskTimeout(convID int64, dec Decision) (enabled bool, secs int, ac
 // like in a chat session — the user must visit the approvals page to unblock it.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
 	if on, ceiling := i.UnattendedPolicy(); on {
+		taskID, _ := taskInfoFromCtx(ctx)
+		i.mu.RLock()
+		cp := i.completer
+		charterFn := i.charterPolicy
+		i.mu.RUnlock()
+		var charterText string
+		if charterFn != nil && taskID != "" {
+			var ov string
+			charterText, ov = charterFn(taskID)
+			if strings.TrimSpace(ov) != "" {
+				ceiling = strings.TrimSpace(ov)
+			}
+		}
+		if dec.JudgeAnswers == nil && !dec.ModelFallback && cp != nil &&
+			dec.RuleName != "unattended_persistence" && dec.RuleName != "unattended_read_only" &&
+			ceiling != "passive" && ceiling != "read_only" && ceiling != "recon_only" {
+			cfg := i.judgeConfig()
+			policyParts := make([]string, 0, 3)
+			if p := strings.TrimSpace(cfg.Prompt); p != "" && p != strings.TrimSpace(DefaultJudgePrompt) {
+				policyParts = append(policyParts, p)
+			}
+			if strings.TrimSpace(charterText) != "" {
+				policyParts = append(policyParts, strings.TrimSpace(charterText))
+			}
+			policyParts = append(policyParts, "Autonomous unattended ceiling: "+ceiling)
+			jDec, modelInput := judgeClosed(ctx, cp, cfg.ProfileID, strings.Join(policyParts, "\n\n"), toolName, input)
+			jDec.RuleID = dec.RuleID
+			jDec.RuleName = dec.RuleName
+			jDec.ModelInput = modelInput
+			if jDec.Action == "allow" {
+				i.Log(ctx, convID, jDec, toolName, input, "allowed")
+				return true
+			}
+			if strings.TrimSpace(jDec.Message) != "" {
+				dec.Message = jDec.Message
+				dec.JudgeAnswers = jDec.JudgeAnswers
+				dec.ModelInput = modelInput
+				dec.ProfileID = jDec.ProfileID
+			}
+		}
 		reason := UnattendedFastDenyReason(ceiling)
 		logDec := dec
 		if strings.TrimSpace(dec.Message) != "" {

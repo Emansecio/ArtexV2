@@ -147,7 +147,9 @@ func resolveSummaryProvider(oauthSource OAuthSource) (llm.Provider, string, bool
 			apiKey = firstNonEmptyEnv("OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY")
 		case "opencode-go":
 			apiKey = firstNonEmptyEnv("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY")
-		case "ollama", "chatgpt", "devin", "antigravity-cli", "claude-cli":
+		case "opendesign":
+			apiKey = firstNonEmptyEnv("OPENDESIGN_API_KEY", "OPENAI_API_KEY")
+		case "ollama", "chatgpt", "devin", "antigravity-cli", "claude-cli", "qoder-cli":
 		default:
 			apiKey = env("ANTHROPIC_API_KEY")
 		}

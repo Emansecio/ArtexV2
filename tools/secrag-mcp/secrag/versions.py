@@ -124,6 +124,16 @@ def normalize_package(name: str) -> str:
     return (name or "").strip().lower()
 
 
+def extract_package_artifact(package_norm: str) -> str:
+    """Return the trailing segment after the last ':' or '/', or '' for unscoped names."""
+    if not package_norm:
+        return ""
+    idx = max(package_norm.rfind(":"), package_norm.rfind("/"))
+    if idx < 0 or idx + 1 >= len(package_norm):
+        return ""
+    return package_norm[idx + 1 :]
+
+
 def parse_version(raw: str) -> Optional[tuple[int, tuple[int, ...], int, tuple[tuple[int, int | str], ...]]]:
     """Parse a version string into a sortable key: (epoch, numeric_parts, stage_rank, tail_parts).
 

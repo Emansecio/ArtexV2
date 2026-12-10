@@ -44,6 +44,7 @@ type job struct {
 type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsResolver
+	proxy  func() string
 	client *http.Client
 	tr     *http.Transport
 
@@ -77,6 +78,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	e := &Engine{
 		as:     as,
 		resolv: resolv,
+		proxy:  proxy,
 		client: client,
 		tr:     tr,
 		ctx:    ctx,
@@ -242,8 +244,18 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 // ---- DNS ----
 
+func (e *Engine) shouldSkipDNSForProxy() bool {
+	if e == nil || !envTruthy("ARTEX_DNS_FAIL_CLOSED_ON_PROXY") {
+		return false
+	}
+	if e.proxy == nil || strings.TrimSpace(e.proxy()) == "" {
+		return false
+	}
+	return e.resolv == nil || !e.resolv.explicit
+}
+
 func (e *Engine) doDNS(id int64, host string) {
-	if e.as == nil || e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
+	if e.as == nil || e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) || e.shouldSkipDNSForProxy() {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(e.ctx, host)

@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	envExecBash   = "ARTEX_EXEC_BASH"
-	envExecUID    = "ARTEX_EXEC_UID"
-	envExecGID    = "ARTEX_EXEC_GID"
-	envExecHome   = "ARTEX_EXEC_HOME"
-	execHomeDir   = "exec-home"
-	execScriptDir = "exec-scripts"
-	runDirMode    = 0o775 | os.ModeSetgid
-	spillDirMode  = 0o750
+	envExecBash    = "ARTEX_EXEC_BASH"
+	envExecUID     = "ARTEX_EXEC_UID"
+	envExecGID     = "ARTEX_EXEC_GID"
+	envExecHome    = "ARTEX_EXEC_HOME"
+	envExecDataDir = "ARTEX_EXEC_DATA_DIR"
+	execHomeDir    = "exec-home"
+	execScriptDir  = "exec-scripts"
+	runDirMode     = 0o775 | os.ModeSetgid
+	spillDirMode   = 0o750
 )
 
 func execPrivilegeSupported() bool { return true }
@@ -39,7 +40,7 @@ func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 		c.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	c.SysProcAttr.Credential = &syscall.Credential{Uid: p.UID, Gid: p.GID, Groups: []uint32{p.GID}}
-	if home := execHomeEnv(); home != nil {
+	if home := execHomeEnvForDir(c.Dir, int(p.UID), int(p.GID)); home != nil {
 		if c.Env == nil {
 			c.Env = os.Environ()
 		}
@@ -51,6 +52,78 @@ func execHomeEnv() []string {
 		return []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
 	}
 	return nil
+}
+func execHomeEnvForDir(workDir string, uid, gid int) []string {
+	if strings.TrimSpace(workDir) != "" {
+		if home, err := prepareScopedExecHome(workDir, uid, gid); err == nil {
+			return []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
+		}
+	}
+	return execHomeEnv()
+}
+func prepareScopedExecHome(workDir string, uid, gid int) (string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(workDir))
+	if err != nil {
+		return "", err
+	}
+	if abs == string(filepath.Separator) {
+		return "", fmt.Errorf("refusing root directory %q as scoped home parent", abs)
+	}
+	wdInfo, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !wdInfo.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", abs)
+	}
+	home := filepath.Join(abs, ".home")
+	if err := mkdirEnsure(home, 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(home, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if os.Geteuid() == 0 {
+		if err := f.Chown(uid, gid); err != nil {
+			return "", err
+		}
+	}
+	if err := f.Chmod(0o700); err != nil {
+		return "", err
+	}
+	return home, nil
+}
+func shouldScopeWorkDirHome(wd string, requireDataDirScope bool) bool {
+	cleanWD := filepath.Clean(strings.TrimSpace(wd))
+	if cleanWD == "" || cleanWD == string(filepath.Separator) {
+		return false
+	}
+	if !requireDataDirScope {
+		return true
+	}
+	dataDir := strings.TrimSpace(os.Getenv(envExecDataDir))
+	if dataDir == "" {
+		return false
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return false
+	}
+	if realWD, err := filepath.EvalSymlinks(cleanWD); err == nil {
+		cleanWD = realWD
+	}
+	if realData, err := filepath.EvalSymlinks(absData); err == nil {
+		absData = realData
+	}
+	for _, sub := range []string{"tasks", "sessions"} {
+		base := filepath.Join(absData, sub)
+		if rel, err := filepath.Rel(base, cleanWD); err == nil && rel != "." && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
 }
 func mkdirEnsure(dir string, mode os.FileMode) error {
 	if err := os.Mkdir(dir, mode); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -86,7 +159,14 @@ func prepareOwnedDir(dataDir, sub string, uid, gid int, mode os.FileMode, mkdirA
 	return dir, os.Chmod(dir, mode)
 }
 func prepareExecHome(p ExecPrivilege, dataDir string) error {
-	home, err := prepareOwnedDir(dataDir, execHomeDir, int(p.UID), int(p.GID), 0o700, true)
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
+	}
+	if err := os.Setenv(envExecDataDir, absData); err != nil {
+		return err
+	}
+	home, err := prepareOwnedDir(absData, execHomeDir, int(p.UID), int(p.GID), 0o700, true)
 	if err != nil {
 		return err
 	}
@@ -448,14 +528,20 @@ func runBashShim(argv []string) {
 	if err != nil {
 		shimFail(err)
 	}
-	if err := enterExecutor(uid, gid); err != nil {
+	if err := enterExecutor(uid, gid, false); err != nil {
 		shimFail(err)
 	}
 	shimExec(os.Getenv(envExecBash), argv)
 }
-func enterExecutor(uid, gid int) error {
+func enterExecutor(uid, gid int, requireDataDirScope bool) error {
 	if os.Getuid() != uid || os.Getgid() != gid {
-		for _, kv := range execHomeEnv() {
+		var homeEnv []string
+		if wd, err := os.Getwd(); err == nil && shouldScopeWorkDirHome(wd, requireDataDirScope) {
+			homeEnv = execHomeEnvForDir(wd, uid, gid)
+		} else {
+			homeEnv = execHomeEnv()
+		}
+		for _, kv := range homeEnv {
 			k, v, _ := strings.Cut(kv, "=")
 			if err := os.Setenv(k, v); err != nil {
 				return err
@@ -481,7 +567,7 @@ func runDropShim(args []string) {
 		}
 		target = resolved
 	}
-	if err := enterExecutor(uid, gid); err != nil {
+	if err := enterExecutor(uid, gid, true); err != nil {
 		shimFail(err)
 	}
 	shimExec(target, args[3:])

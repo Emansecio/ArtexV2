@@ -29,7 +29,7 @@ eligible_scope AS MATERIALIZED (
   SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id = ts.task_id
-  WHERE ` + declaredScopeFilter + `
+  WHERE (ts.kind <> 'company' OR ts.source = 'manual') AND ` + declaredScopeFilter + `
 ),
 tested AS MATERIALIZED (
   SELECT DISTINCT ea.asset_id
@@ -88,6 +88,7 @@ eligible_scope AS MATERIALIZED (
   SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id = ts.task_id
+  WHERE (ts.kind <> 'company' OR ts.source = 'manual')
 ),
 target AS (
   SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'company' AND a.company_id IS NOT NULL AND a.company_id = s.company_id
@@ -226,6 +227,7 @@ eligible_scope AS MATERIALIZED (
   SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id = ts.task_id
+  WHERE (ts.kind <> 'company' OR ts.source = 'manual')
 ),
 context_assets AS (
   SELECT a.id

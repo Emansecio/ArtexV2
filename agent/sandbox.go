@@ -26,6 +26,7 @@ type SandboxConfig struct {
 	ReferenceDirs []string
 	DenyFiles     []string
 	DenyNetwork   bool
+	ProxyOnlyPort uint16
 }
 
 var strippedProxyEnvKeys = map[string]bool{
@@ -96,7 +97,9 @@ type landlockPolicy struct {
 	ReadOnlyDirs  []string `json:"ro_dirs"`
 	ReadWriteDirs []string `json:"rw_dirs"`
 	ReadWriteDev  []string `json:"rw_dev"`
+	HomeDir       string   `json:"home_dir,omitempty"`
 	DenyNetwork   bool     `json:"deny_network,omitempty"`
+	ProxyOnlyPort uint16   `json:"proxy_only_port,omitempty"`
 }
 
 func buildLandlockPolicy(cfg SandboxConfig, workDir string) landlockPolicy {
@@ -110,9 +113,13 @@ func buildLandlockPolicy(cfg SandboxConfig, workDir string) landlockPolicy {
 	var rwDev []string
 
 	// Standard system & toolchain directories (read-only).
+	// Never mount blanket /proc: expose only non-sensitive procfs entries so
+	// sandboxed commands cannot inspect /proc/<server-pid>/environ or maps.
 	roDirs = append(roDirs,
 		"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
-		"/etc", "/proc", "/sys", "/dev", "/opt", "/run",
+		"/etc", "/sys", "/dev", "/opt", "/run",
+		"/proc/cpuinfo", "/proc/meminfo", "/proc/stat",
+		"/proc/uptime", "/proc/version", "/proc/loadavg", "/proc/self",
 	)
 
 	// Allow safe PATH entries (system bins + user-local toolchains, never ~/.ssh etc.).
@@ -149,8 +156,13 @@ func buildLandlockPolicy(cfg SandboxConfig, workDir string) landlockPolicy {
 		}
 	}
 
+	var homeDir string
 	if rwBase != "" {
 		rwDirs = append(rwDirs, rwBase)
+		homeDir = filepath.Join(filepath.Clean(rwBase), ".home")
+	}
+	if strings.TrimSpace(cfg.TaskDir) != "" {
+		rwDirs = append(rwDirs, filepath.Join(filepath.Clean(cfg.TaskDir), "shared_scripts"))
 	}
 	tmpDir := os.TempDir()
 	if tmpDir != "" {
@@ -163,7 +175,9 @@ func buildLandlockPolicy(cfg SandboxConfig, workDir string) landlockPolicy {
 		ReadOnlyDirs:  dedupCleanSandboxPaths(roDirs),
 		ReadWriteDirs: dedupCleanSandboxPaths(rwDirs),
 		ReadWriteDev:  dedupCleanSandboxPaths(rwDev),
+		HomeDir:       homeDir,
 		DenyNetwork:   cfg.DenyNetwork,
+		ProxyOnlyPort: cfg.ProxyOnlyPort,
 	}
 }
 
@@ -256,12 +270,69 @@ func dedupCleanSandboxPaths(paths []string) []string {
 			seen[clean] = true
 			out = append(out, clean)
 		}
-		if real, err := filepath.EvalSymlinks(clean); err == nil && real != "" && !seen[real] {
+		// Never resolve /proc/self in the server process into /proc/<server-pid>.
+		if clean == "/proc/self" || strings.HasPrefix(clean, "/proc/") {
+			continue
+		}
+		if real := resolveExistingAncestorSymlink(clean); real != "" && !seen[real] {
 			seen[real] = true
 			out = append(out, real)
 		}
 	}
 	return out
+}
+
+func resolveExistingAncestorSymlink(clean string) string {
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		return real
+	}
+	var suffix []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil && real != "" {
+			parts := make([]string, 0, len(suffix)+1)
+			parts = append(parts, real)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func ensureScopedHomePath(home string) error {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(home)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s is not a real directory", home)
+	}
+	return os.Chmod(home, 0o700)
+}
+
+func ensureScopedHomeDir(cfg SandboxConfig, workDir string) string {
+	rwBase := strings.TrimSpace(cfg.RunDir)
+	if rwBase == "" {
+		rwBase = strings.TrimSpace(workDir)
+	}
+	if rwBase == "" {
+		return ""
+	}
+	home := filepath.Join(filepath.Clean(rwBase), ".home")
+	if err := ensureScopedHomePath(home); err != nil {
+		return ""
+	}
+	return home
 }
 
 func buildSeatbeltProfile(cfg SandboxConfig, workDir string) (string, error) {
@@ -276,17 +347,29 @@ func buildSeatbeltProfile(cfg SandboxConfig, workDir string) (string, error) {
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	b.WriteString("(allow default)\n")
-	if cfg.DenyNetwork {
+	switch {
+	case cfg.DenyNetwork:
 		b.WriteString("(deny network-outbound)\n")
+	case cfg.ProxyOnlyPort > 0:
+		b.WriteString("(deny network-outbound)\n")
+		b.WriteString("(allow network-outbound (local unix))\n")
+		// SBPL only accepts "*" or "localhost" in (remote tcp ...); literal IPs like
+		// "127.0.0.1:<port>" fail sandbox-exec compilation with exit 65. "localhost"
+		// covers both 127.0.0.1 and ::1 loopback endpoints.
+		fmt.Fprintf(&b, "(allow network-outbound (remote tcp \"localhost:%d\"))\n", cfg.ProxyOnlyPort)
 	}
 	b.WriteString("(deny file-write*)\n")
 
-	writeSubpaths := dedupCleanSandboxPaths([]string{
+	writeCandidates := []string{
 		rwBase,
 		os.TempDir(),
 		"/tmp/norma",
 		"/private/tmp/norma",
-	})
+	}
+	if strings.TrimSpace(cfg.TaskDir) != "" {
+		writeCandidates = append(writeCandidates, filepath.Join(filepath.Clean(cfg.TaskDir), "shared_scripts"))
+	}
+	writeSubpaths := dedupCleanSandboxPaths(writeCandidates)
 	b.WriteString("(allow file-write*\n")
 	for _, p := range writeSubpaths {
 		quoted, err := sbplQuote(p)
@@ -324,16 +407,53 @@ func buildSeatbeltProfile(cfg SandboxConfig, workDir string) (string, error) {
 			}
 		}
 	}
+	var tasksDenySubpaths []string
+	var allowTaskSubpaths []string
 	if cfg.DataDir != "" {
 		denySubpaths = append(denySubpaths,
 			filepath.Join(cfg.DataDir, "traffic", "_ca"),
 			filepath.Join(cfg.DataDir, "traffic", "_index"),
+			filepath.Join(cfg.DataDir, "transcripts"),
+			filepath.Join(cfg.DataDir, "noa"),
+			filepath.Join(cfg.DataDir, "archives"),
 		)
+		if strings.TrimSpace(cfg.TaskDir) != "" || strings.TrimSpace(cfg.RunDir) != "" {
+			tasksDenySubpaths = dedupCleanSandboxPaths([]string{filepath.Join(cfg.DataDir, "tasks")})
+			for _, p := range dedupCleanSandboxPaths([]string{cfg.TaskDir, cfg.RunDir}) {
+				if isStrictSubpathOfAny(p, tasksDenySubpaths) {
+					allowTaskSubpaths = append(allowTaskSubpaths, p)
+				}
+			}
+		}
 	}
 	denySubpaths = dedupCleanSandboxPaths(denySubpaths)
 	denyLiterals := dedupDenyFileLiterals(cfg.DenyFiles)
 
+	if len(tasksDenySubpaths) > 0 {
+		b.WriteString("(deny file-read*\n")
+		for _, p := range tasksDenySubpaths {
+			quoted, err := sbplQuote(p)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "    (subpath %s)\n", quoted)
+		}
+		b.WriteString(")\n")
+	}
+	if len(allowTaskSubpaths) > 0 {
+		// Seatbelt uses last-rule-wins: re-allow only strict task/run subpaths under data/tasks.
+		b.WriteString("(allow file-read*\n")
+		for _, p := range allowTaskSubpaths {
+			quoted, err := sbplQuote(p)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "    (subpath %s)\n", quoted)
+		}
+		b.WriteString(")\n")
+	}
 	if len(denySubpaths) > 0 || len(denyLiterals) > 0 {
+		// Emit sensitive DataDir/home/DenyFiles rules last so task re-allows can never override them.
 		b.WriteString("(deny file-read*\n")
 		for _, p := range denySubpaths {
 			quoted, err := sbplQuote(p)
@@ -353,6 +473,16 @@ func buildSeatbeltProfile(cfg SandboxConfig, workDir string) (string, error) {
 	}
 
 	return b.String(), nil
+}
+
+func isStrictSubpathOfAny(candidate string, roots []string) bool {
+	clean := filepath.Clean(candidate)
+	for _, root := range roots {
+		if rel, err := filepath.Rel(root, clean); err == nil && rel != "." && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
 }
 
 func dedupDenyFileLiterals(files []string) []string {

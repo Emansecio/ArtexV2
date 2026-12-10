@@ -113,12 +113,12 @@ export function getSidebarItems(): NavGroup[] {
         },
         {
           id: "interception",
-          title: t("Interception"),
+          title: t("Safety & Approvals"),
           icon: ShieldAlert,
           subItems: [
             { id: "approvals", title: t("Approval Records"), url: "/system/intercept/approvals", icon: ClipboardList },
-            { id: "intercept", title: t("Interception Rules"), url: "/system/intercept", icon: ShieldAlert },
-            { id: "asset-intercept", title: t("Asset Interception"), url: "/system/intercept/assets", icon: Ban },
+            { id: "intercept", title: t("Safety Rules"), url: "/system/intercept", icon: ShieldAlert },
+            { id: "asset-intercept", title: t("Scope Rules"), url: "/system/intercept/assets", icon: Ban },
           ],
         },
       ],

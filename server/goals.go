@@ -474,7 +474,14 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	if !charter.IsEmpty() {
 		if err := s.m.SetTaskEngagementCharter(t.ID, charter); err != nil {
 			log.Printf("[goals] task %s: persist engagement charter failed: %v", t.ID, err)
+			t.SetEngagementCharter(charter.Normalize())
+			s.CompileCharterPolicies(taskID, t, charter)
+		} else if _, ok := s.m.Task(t.ID); !ok {
+			t.SetEngagementCharter(charter.Normalize())
+			s.CompileCharterPolicies(taskID, t, charter)
 		}
+	} else {
+		s.CompileCharterPolicies(taskID, t, charter)
 	}
 	var specs []goalSpec
 	for _, g := range decomposed {

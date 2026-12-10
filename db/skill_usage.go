@@ -16,15 +16,16 @@ type SkillUsage struct {
 	SessionID     string `json:"session_id"`
 	ArgsLen       int    `json:"args_len"`
 	Found         bool   `json:"found"`
+	MissReason    string `json:"miss_reason,omitempty"`
 }
 
 // InsertSkillUsage appends one ledger row.
 func (d *DB) InsertSkillUsage(u *SkillUsage) error {
 	return execIgnore(d, `
-INSERT INTO skill_usage(skill, agent_key, task_id, exploration_id, intent_id, session_id, args_len, found)
-VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8)`,
+INSERT INTO skill_usage(skill, agent_key, task_id, exploration_id, intent_id, session_id, args_len, found, miss_reason)
+VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8, $9)`,
 		u.Skill, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
-		nullIfZero(u.IntentID), u.SessionID, u.ArgsLen, u.Found)
+		nullIfZero(u.IntentID), u.SessionID, u.ArgsLen, u.Found, u.MissReason)
 }
 
 func nullIfZero(v int64) any {

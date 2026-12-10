@@ -2,6 +2,7 @@ package db
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -30,5 +31,26 @@ func TestSeedSecragMCP_IdempotentAndRespectsUserEdits(t *testing.T) {
 	v, _, err := d.GetSetting(secragMCPSeedSetting)
 	if err != nil || v != "done" {
 		t.Fatalf("expected %s=done, got %q (err=%v)", secragMCPSeedSetting, v, err)
+	}
+}
+
+func TestBuiltinSkillVisibilityCoversAllEmbeddedSkills(t *testing.T) {
+	entries, err := os.ReadDir(filepath.Join("..", "skills"))
+	if err != nil {
+		t.Fatalf("ReadDir(../skills): %v", err)
+	}
+	dirCount := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dirCount++
+		roles, ok := builtinSkillVisibility[e.Name()]
+		if !ok || len(roles) == 0 {
+			t.Errorf("embedded skill %q missing from builtinSkillVisibility", e.Name())
+		}
+	}
+	if dirCount < 15 {
+		t.Fatalf("expected at least 15 embedded skill dirs, found %d", dirCount)
 	}
 }

@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { BrainIcon, CpuIcon, ServerIcon, SparklesIcon, TerminalIcon } from "lucide-react";
+import { BrainIcon, CpuIcon, LayersIcon, ServerIcon, SparklesIcon, TerminalIcon } from "lucide-react";
 
 import type { ProfileFormat } from "./llm-helpers";
 
@@ -72,7 +72,10 @@ export function ProviderIcon({
       return <ServerIcon className={className} />;
     case "opencode-zen":
     case "opencode-go":
+    case "qoder-cli":
       return <TerminalIcon className={className} />;
+    case "opendesign":
+      return <LayersIcon className={className} />;
     case "openai-responses":
     case "chatgpt":
       return <BrainIcon className={className} />;

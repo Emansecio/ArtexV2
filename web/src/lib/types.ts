@@ -187,7 +187,7 @@ export interface Settings {
   task_concurrency_enabled?: boolean; task_concurrency_limit?: number; llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean;
   constraints_inject_planner?: boolean; constraints_inject_worker?: boolean; noa_compaction?: boolean;
   notify_enabled?: boolean; notify_public_base_url?: string; notify_digest_interval_min?: number;
-  notify_summary_max_runes?: number; notify_assets_max_shown?: number; noise_profile?: NoiseProfileName;
+  notify_summary_max_runes?: number; notify_assets_max_shown?: number; noise_profile?: NoiseProfileName; unattended_mode?: boolean;
   stop_loss_seconds?: number; stop_loss_tokens?: number; stop_loss_min_findings?: number;
   stop_loss_min_severity?: string; stop_loss_require_verified?: boolean; stop_loss_action?: string;
 }
@@ -216,7 +216,7 @@ export interface NotificationDelivery { id: number; finding_id: string; event_ki
 // ---- LLM, Agents, MCP, Skills, Tools ----
 export interface LLMProfile {
   id: string; name: string;
-  format: "chatgpt" | "claude-cli" | "anthropic-oauth" | "antigravity-cli" | "devin" | "opencode-zen" | "opencode-go" | "anthropic" | "openai" | "openai-responses" | "ollama";
+  format: "chatgpt" | "claude-cli" | "anthropic-oauth" | "antigravity-cli" | "devin" | "qoder-cli" | "opencode-zen" | "opencode-go" | "opendesign" | "anthropic" | "openai" | "openai-responses" | "ollama";
   base_url?: string; proxy?: string; model: string; api_key_hint?: string; rate_per_second: number; rate_per_minute: number;
   context_window_k?: number; thinking_type?: string; thinking_budget?: number; thinking_display?: string; reasoning_effort?: string;
   is_default: boolean; priority?: number; pool_exclude?: boolean; streaming?: boolean;
@@ -227,7 +227,7 @@ export interface LLMRetryOverride { connect: LLMRetryRule; empty: LLMRetryRule; 
 export interface LLMRetryPolicy extends LLMRetryOverride { breaker: LLMRetryRule; intent: LLMRetryRule; }
 export interface LLMPoolMember { profile_id: string; name: string; model: string; format: string; priority: number; active: boolean; excluded: boolean; state: "ok" | "degraded" | "tripped"; fails: number; trips: number; cooldown_secs: number; last_error?: string; last_at?: string; safeguard_refusals?: number; last_safeguard_error?: string; last_safeguard_at?: string; }
 export interface LLMPoolStatus { enabled: boolean; bind_fallback: boolean; chain: LLMPoolMember[]; }
-export type OAuthProviderId = "chatgpt" | "claude-cli" | "devin" | "antigravity-cli";
+export type OAuthProviderId = "chatgpt" | "claude-cli" | "devin" | "antigravity-cli" | "qoder-cli";
 export type ProviderConnState = "connected" | "disconnected" | "error";
 export interface OAuthProviderStatus { provider: OAuthProviderId; state?: ProviderConnState; connected: boolean; pending: boolean; account_hint?: string; expires_at?: number; verified_at?: number; last_error?: string; }
 export interface OllamaStatus { state: ProviderConnState; detail?: string; }

@@ -197,6 +197,20 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		}
 	}
 	scope, gated := g.gateScope(ctx)
+	if rawScope, ok := intercept.TargetScopeFromContext(ctx); ok && rawScope.CharterCheck != nil {
+		if blocked, reason := rawScope.CharterCheck(effTool, effInput); blocked {
+			ctx = intercept.WithCall(ctx, effTool, effInput)
+			msg := "[CHARTER STOP-CONDITION] " + strings.TrimSpace(reason)
+			if g.interceptor != nil {
+				g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), intercept.Decision{
+					Action:   "deny",
+					RuleName: "charter_stop_condition",
+					Message:  msg,
+				}, effTool, effInput, "denied")
+			}
+			return g.block(effTool, systemBlockMessage(msg), cmd)
+		}
+	}
 	rules := !g.targetOnly && g.interceptor != nil && (g.interceptor.IsToolEnabled(effTool) || (unwrapped && g.interceptor.IsToolEnabled(ev.ToolName)))
 	// Persistence tools (custom tools, MCP servers, skills) always meet their built-in
 	// approval, in the target-only guard too; see intercept.MatchPersistence.
@@ -242,7 +256,12 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		return g.block(effTool, systemBlockMessage(dec.Message), cmd)
 	}
 	if dec.Action == "ask" && unattended {
-		return g.unattendedFastDeny(ctx, effEv, cmd, ceiling, dec)
+		convID := intercept.ConvIDFromContext(ctx)
+		if !g.interceptor.HandleAsk(ctx, convID, dec, effTool, effInput) {
+			return g.block(effTool, systemBlockMessage(intercept.UnattendedFastDenyReason(ceiling)), cmd)
+		}
+		// HandleAsk already audited the autonomous closed-judge allow decision.
+		dec.Action = ""
 	}
 	var unpinned []intercept.TargetRequest
 	if gated {

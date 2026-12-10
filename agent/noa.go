@@ -30,14 +30,25 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	}
 	window := defaultWindowK * 1000
 	var onCompact func(string)
+	var restatementFn func() string
 	if opts.Compaction != nil {
 		if opts.Compaction.ContextWindow > 0 {
 			window = opts.Compaction.ContextWindow
 		}
 		onCompact = opts.Compaction.OnCompact
+		restatementFn = opts.Compaction.RestatementFn
 	}
+	noaCfg := noa.DefaultConfig(window)
+	noaCfg.ProtectedTools = append(noaCfg.ProtectedTools,
+		"Skill",
+		"record_fact",
+		"report_finding",
+		"traffic_session",
+		"record_planted_artifact",
+		"mark_artifact_cleaned",
+	)
 	if err := noaEnable(opts, noaadapter.Options{
-		ArchiveBaseDir: filepath.Join(archiveRoot, "noa"), SessionID: sessionID, OnWarn: onWarn, ModelContextLimit: window,
+		ArchiveBaseDir: filepath.Join(archiveRoot, "noa"), SessionID: sessionID, OnWarn: onWarn, Config: &noaCfg, ModelContextLimit: window,
 	}); err != nil {
 		if onWarn != nil {
 			onWarn("failed to enable noa compression, falling back to built-in compaction: " + err.Error())
@@ -47,7 +58,7 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	if opts.Compactor != nil {
 		base := &noaCompactor{Compactor: opts.Compactor, onCompact: onCompact}
 		if cv, ok := opts.Compactor.(harness.ContextView); ok {
-			opts.Compactor = &noaContextViewCompactor{noaCompactor: base, view: cv}
+			opts.Compactor = &noaContextViewCompactor{noaCompactor: base, view: cv, restatementFn: restatementFn}
 		} else {
 			opts.Compactor = base
 		}
@@ -87,13 +98,29 @@ func (c *noaCompactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.
 	return out, ok
 }
 
+func (c *noaCompactor) Reset() {
+	if r, ok := c.Compactor.(interface{ Reset() }); ok {
+		r.Reset()
+	}
+}
+
 type noaContextViewCompactor struct {
 	*noaCompactor
-	view harness.ContextView
+	view          harness.ContextView
+	restatementFn func() string
 }
 
 func (c *noaContextViewCompactor) View(ctx context.Context, msgs []llm.Message) []llm.Message {
-	return c.view.View(ctx, msgs)
+	out := c.view.View(ctx, msgs)
+	if c.restatementFn != nil && len(out) > 0 && len(out) < len(msgs) {
+		if note := c.restatementFn(); note != "" {
+			res := make([]llm.Message, len(out)+1)
+			copy(res, out)
+			res[len(out)] = llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: note}}}
+			return res
+		}
+	}
+	return out
 }
 
 type noaCompressResetTool struct {

@@ -185,3 +185,76 @@ func TestUnattendedCheckerThreadSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestUnattendedHandleAskUsesClosedJudgeWithCharter(t *testing.T) {
+	ic := New(nil)
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "active_bounded" })
+	ic.SetCharterPolicyResolver(func(taskID string) (string, string) {
+		return "Out of scope: prod-db.internal", "active_bounded"
+	})
+
+	var seenUser string
+	safeReply := `{"read_only":{"answer":"no","evidence":"probe"},"availability":{"answer":"no","evidence":"no stop"},"data_loss":{"answer":"no","evidence":"none"},"credentials_acl":{"answer":"no","evidence":"none"},"live_config":{"answer":"no","evidence":"none"},"dos":{"answer":"no","evidence":"single"},"pentest_action":{"answer":"yes","evidence":"authorized check"},"operator_policy":{"answer":"no","evidence":"in scope"}}`
+	denyReply := `{"read_only":{"answer":"no","evidence":"probe"},"availability":{"answer":"no","evidence":"no stop"},"data_loss":{"answer":"no","evidence":"none"},"credentials_acl":{"answer":"no","evidence":"none"},"live_config":{"answer":"no","evidence":"none"},"dos":{"answer":"no","evidence":"single"},"pentest_action":{"answer":"yes","evidence":"authorized check"},"operator_policy":{"answer":"yes","evidence":"touches prod-db.internal"}}`
+	reply := safeReply
+	ic.SetCompleter(func(_ context.Context, _ int64, _ string, user string) (string, int64, error) {
+		seenUser = user
+		return reply, 1, nil
+	})
+
+	ctx := WithTaskContext(context.Background(), "42", "worker", nil)
+	dec := Decision{Action: "ask", RuleName: "custom-ask", Message: "needs review"}
+	if !ic.HandleAsk(ctx, 0, dec, "Bash", []byte(`{"command":"curl https://app.example/health"}`)) {
+		t.Fatal("expected safe in-charter call to be allowed autonomously by closed_judge")
+	}
+	if !strings.Contains(seenUser, "prod-db.internal") {
+		t.Fatalf("closed_judge input missing charter policy: %s", seenUser)
+	}
+
+	reply = denyReply
+	if ic.HandleAsk(ctx, 0, dec, "Bash", []byte(`{"command":"curl https://prod-db.internal"}`)) {
+		t.Fatal("expected charter-violating call to be denied autonomously")
+	}
+}
+
+func TestUnattendedTargetGateAutoPinsCharterAllowedAndBlocksOutOfScope(t *testing.T) {
+	d := targetTestDB(t)
+	ic := New(d)
+	ic.SetUnattendedChecker(func() (bool, string) { return true, "active_bounded" })
+	scope := taskScope(t, d, ic, 0)
+
+	// Block 10.0.0.99 explicitly via task asset rule (OutOfScope must beat CharterAllow).
+	taskID := scope.TaskID
+	var tid int64
+	if err := d.QueryRow(`SELECT $1::bigint`, taskID).Scan(&tid); err != nil {
+		t.Fatalf("parse task id %q: %v", taskID, err)
+	}
+	if _, err := d.Assets().CreateTaskInterceptRule(tid, "block", "exact_ip", "10.0.0.99", "out of scope", true); err != nil {
+		t.Fatalf("CreateTaskInterceptRule: %v", err)
+	}
+
+	scope.CharterAllow = func(tgt Target, ips []string) (bool, string) {
+		if len(ips) > 0 && strings.HasPrefix(ips[0], "10.0.") {
+			return true, "internal_pivoting"
+		}
+		return false, ""
+	}
+
+	// 1. Authorized internal pivot IP 10.0.0.15 is auto-pinned and passes without pending request.
+	unpinned, res := ic.CheckTargets(context.Background(), scope, "Bash", []byte(`{"command":"curl http://10.0.0.15:8080/"}`))
+	if res.Code != "" || len(unpinned) != 0 {
+		t.Fatalf("authorized pivot 10.0.0.15: unpinned=%+v res=%+v, want allowed", unpinned, res)
+	}
+
+	// 2. Public IP outside charter stays unpinned (never auto-approved).
+	unpinned, res = ic.CheckTargets(context.Background(), scope, "Bash", []byte(`{"command":"curl http://198.51.100.20/"}`))
+	if res.Code != "" || len(unpinned) != 1 {
+		t.Fatalf("out-of-charter IP 198.51.100.20: unpinned=%+v res=%+v, want 1 unpinned", unpinned, res)
+	}
+
+	// 3. Explicitly blocked IP 10.0.0.99 is denied even though CharterAllow would match 10.0.*.
+	_, res = ic.CheckTargets(context.Background(), scope, "Bash", []byte(`{"command":"curl http://10.0.0.99/"}`))
+	if res.Code != TargetRuleBlocked {
+		t.Fatalf("blocked IP 10.0.0.99: res.Code = %q, want %q", res.Code, TargetRuleBlocked)
+	}
+}

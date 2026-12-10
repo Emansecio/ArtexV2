@@ -99,7 +99,7 @@ func (m *Manager) syncTaskRewriteOverlay(taskID int64) {
 	}
 
 	var hs *traffic.HookSet
-	if traffic.TamperHooksEnabledFromEnv() {
+	if traffic.TaskTamperHooksEnabledFromEnv() {
 		if hookRows, herr := m.pg.ListTaskTamperHooks(taskID); herr == nil && len(hookRows) > 0 {
 			defs := make([]traffic.HookDef, 0, len(hookRows))
 			for _, row := range hookRows {
@@ -313,9 +313,9 @@ func (s *Server) toolTrafficRewriteRule() actool.CoreTool {
 				resp := map[string]any{
 					"created": true, "kind": "hook", "id": created.ID, "name": created.Name,
 					"phase": created.Phase, "enabled": created.Enabled,
-					"active_in_proxy": traffic.TamperHooksEnabledFromEnv(),
+					"active_in_proxy": traffic.TaskTamperHooksEnabledFromEnv(),
 				}
-				if !traffic.TamperHooksEnabledFromEnv() {
+				if !traffic.TaskTamperHooksEnabledFromEnv() {
 					resp["warning"] = "ARTEX_TAMPER_HOOKS_ENABLED is disabled; saved hook will not run in live proxy"
 				}
 				return jsonResult(resp)

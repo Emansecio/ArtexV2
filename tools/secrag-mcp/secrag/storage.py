@@ -21,6 +21,7 @@ from usearch.index import Index
 from . import EMBED_DIM
 from .versions import (
     ecosystem_query_values,
+    extract_package_artifact,
     normalize_ecosystem,
     normalize_package,
     parse_ghsa_affected_markdown,
@@ -325,8 +326,8 @@ class KnowledgeStore:
             conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA temp_store = MEMORY")
         if read_only:
-            conn.execute("PRAGMA cache_size = -8192")
-            conn.execute("PRAGMA mmap_size = 67108864")
+            conn.execute("PRAGMA cache_size = -16384")
+            conn.execute("PRAGMA mmap_size = 536870912")
         else:
             conn.execute("PRAGMA cache_size = -65536")
             conn.execute("PRAGMA mmap_size = 268435456")
@@ -440,6 +441,7 @@ class KnowledgeStore:
                 ecosystem TEXT NOT NULL DEFAULT '',
                 package_name TEXT NOT NULL,
                 package_norm TEXT NOT NULL,
+                artifact_norm TEXT NOT NULL DEFAULT '',
                 introduced TEXT NOT NULL DEFAULT '',
                 fixed TEXT NOT NULL DEFAULT '',
                 last_affected TEXT NOT NULL DEFAULT '',
@@ -478,6 +480,7 @@ class KnowledgeStore:
         if "char_len" not in sec_cols:
             self.conn.execute("ALTER TABLE sections ADD COLUMN char_len INTEGER NOT NULL DEFAULT 0")
         self._has_sec_char_len_cached = True
+        self._ensure_advisory_artifact_column_and_index()
 
         # Drop legacy SQL triggers; chunks_fts is maintained directly in Python.
         for trig_name in ("chunks_ai", "chunks_ad", "chunks_au"):
@@ -865,6 +868,7 @@ class KnowledgeStore:
                             normalize_ecosystem(eco or ""),
                             pkg_name.strip(),
                             p_norm,
+                            extract_package_artifact(p_norm),
                             (intro or "").strip(),
                             (fix or "").strip(),
                             (last_aff or "").strip(),
@@ -876,9 +880,9 @@ class KnowledgeStore:
                     self.conn.executemany(
                         """
                         INSERT INTO advisory_packages(
-                            doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm,
+                            doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm, artifact_norm,
                             introduced, fixed, last_affected, severity, summary
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         pkg_rows,
                     )
@@ -1707,10 +1711,11 @@ class KnowledgeStore:
         cur = self.conn.cursor()
         cur.row_factory = None
 
-        # 1. Ensure sections.char_len exists and drop legacy triggers before bulk updates.
+        # 1. Ensure sections.char_len and advisory_packages.artifact_norm exist, and drop legacy triggers.
         if not self._has_sections_char_len():
             self.conn.execute("ALTER TABLE sections ADD COLUMN char_len INTEGER NOT NULL DEFAULT 0")
             self._has_sec_char_len_cached = True
+        self._ensure_advisory_artifact_column_and_index()
         for trig_name in ("chunks_ai", "chunks_ad", "chunks_au"):
             self.conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
         self.conn.commit()
@@ -2556,6 +2561,72 @@ class KnowledgeStore:
             self._has_pkg_table_cached = True
         return exists
 
+    def _has_advisory_artifact_index(self) -> bool:
+        if getattr(self, "_has_pkg_artifact_idx_cached", False):
+            return True
+        exists = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_adv_pkg_artifact'"
+            ).fetchone()
+            is not None
+        )
+        if exists:
+            self._has_pkg_artifact_idx_cached = True
+        return exists
+
+    def _ensure_advisory_artifact_column_and_index(self, batch_size: int = 5000) -> int:
+        """Add advisory_packages.artifact_norm, backfill namespaced rows, and create its partial index."""
+        cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(advisory_packages)").fetchall()
+        }
+        if "artifact_norm" not in cols:
+            self.conn.execute(
+                "ALTER TABLE advisory_packages ADD COLUMN artifact_norm TEXT NOT NULL DEFAULT ''"
+            )
+        has_idx = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_adv_pkg_artifact'"
+            ).fetchone()
+            is not None
+        )
+        updated = 0
+        if not has_idx:
+            last_id = 0
+            while True:
+                rows = self.conn.execute(
+                    """
+                    SELECT id, package_norm
+                    FROM advisory_packages
+                    WHERE id > ? AND artifact_norm = ''
+                      AND (INSTR(package_norm, ':') > 0 OR INSTR(package_norm, '/') > 0)
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (last_id, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                updates: list[tuple[str, int]] = []
+                for r in rows:
+                    rid = int(r["id"])
+                    last_id = rid
+                    art = extract_package_artifact(str(r["package_norm"] or ""))
+                    if art:
+                        updates.append((art, rid))
+                if updates:
+                    self.conn.executemany(
+                        "UPDATE advisory_packages SET artifact_norm = ? WHERE id = ?",
+                        updates,
+                    )
+                    updated += len(updates)
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_adv_pkg_artifact "
+                "ON advisory_packages(artifact_norm, ecosystem) WHERE artifact_norm != ''"
+            )
+        self._has_pkg_artifact_idx_cached = True
+        return updated
+
     def backfill_advisory_packages(self, batch_size: int = 1000) -> int:
         """Populate advisory_packages offline from existing ghsa-advisories documents.
 
@@ -2603,6 +2674,7 @@ class KnowledgeStore:
                             eco,
                             pkg_name,
                             p_norm,
+                            extract_package_artifact(p_norm),
                             intro,
                             fix,
                             last_aff,
@@ -2614,9 +2686,9 @@ class KnowledgeStore:
                 self.conn.executemany(
                     """
                     INSERT INTO advisory_packages(
-                        doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm,
+                        doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm, artifact_norm,
                         introduced, fixed, last_affected, severity, summary
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     to_insert,
                 )
@@ -2686,29 +2758,53 @@ class KnowledgeStore:
 
         # Controlled suffix fallback for namespaced ecosystems (Maven group:artifact, Go github.com/org/repo, npm @scope/pkg)
         if not rows and ":" not in pkg_norm and "/" not in pkg_norm:
-            escaped_pkg = pkg_norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            like_params: list = [f"%:{escaped_pkg}", f"%/{escaped_pkg}"]
-            if eco_values:
-                like_params.extend(eco_values)
-            rows = self.conn.execute(
-                f"""
-                SELECT ap.doc_id, ap.advisory_id, ap.cve_id, ap.ecosystem, ap.package_name,
-                       ap.introduced, ap.fixed, ap.last_affected, ap.severity, ap.summary,
-                       d.source, d.title, d.url,
-                       EXISTS(
-                           SELECT 1 FROM cve_index ci
-                           WHERE ci.is_kev = 1 AND (ci.doc_id = ap.doc_id OR (ap.cve_id != '' AND ci.cve_id = ap.cve_id))
-                       ) AS is_kev,
-                       {epss_select}
-                FROM advisory_packages ap
-                JOIN documents d ON d.id = ap.doc_id
-                {epss_join}
-                WHERE (ap.package_norm LIKE ? ESCAPE '\\' OR ap.package_norm LIKE ? ESCAPE '\\'){where_eco}
-                ORDER BY ap.id ASC
-                LIMIT 500
-                """,
-                like_params,
-            ).fetchall()
+            if self._has_advisory_artifact_index():
+                art_params: list = [pkg_norm]
+                if eco_values:
+                    art_params.extend(eco_values)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT ap.doc_id, ap.advisory_id, ap.cve_id, ap.ecosystem, ap.package_name,
+                           ap.introduced, ap.fixed, ap.last_affected, ap.severity, ap.summary,
+                           d.source, d.title, d.url,
+                           EXISTS(
+                               SELECT 1 FROM cve_index ci
+                               WHERE ci.is_kev = 1 AND (ci.doc_id = ap.doc_id OR (ap.cve_id != '' AND ci.cve_id = ap.cve_id))
+                           ) AS is_kev,
+                           {epss_select}
+                    FROM advisory_packages ap
+                    JOIN documents d ON d.id = ap.doc_id
+                    {epss_join}
+                    WHERE ap.artifact_norm != '' AND ap.artifact_norm = ?{where_eco}
+                    ORDER BY ap.id ASC
+                    LIMIT 500
+                    """,
+                    art_params,
+                ).fetchall()
+            else:
+                escaped_pkg = pkg_norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like_params: list = [f"%:{escaped_pkg}", f"%/{escaped_pkg}"]
+                if eco_values:
+                    like_params.extend(eco_values)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT ap.doc_id, ap.advisory_id, ap.cve_id, ap.ecosystem, ap.package_name,
+                           ap.introduced, ap.fixed, ap.last_affected, ap.severity, ap.summary,
+                           d.source, d.title, d.url,
+                           EXISTS(
+                               SELECT 1 FROM cve_index ci
+                               WHERE ci.is_kev = 1 AND (ci.doc_id = ap.doc_id OR (ap.cve_id != '' AND ci.cve_id = ap.cve_id))
+                           ) AS is_kev,
+                           {epss_select}
+                    FROM advisory_packages ap
+                    JOIN documents d ON d.id = ap.doc_id
+                    {epss_join}
+                    WHERE (ap.package_norm LIKE ? ESCAPE '\\' OR ap.package_norm LIKE ? ESCAPE '\\'){where_eco}
+                    ORDER BY ap.id ASC
+                    LIMIT 500
+                    """,
+                    like_params,
+                ).fetchall()
 
         if not rows:
             if eco_values:

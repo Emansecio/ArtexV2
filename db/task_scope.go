@@ -167,6 +167,9 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	}
 	switch kind {
 	case "company":
+		if source != "manual" {
+			return ts, fmt.Errorf("company scope can only be added by an operator (source %q is not permitted for kind=company)", source)
+		}
 		if s.company == nil {
 			return ts, fmt.Errorf("company store is not enabled")
 		}
@@ -345,7 +348,7 @@ const covTargetCTE = `
 eligible_scope AS MATERIALIZED (
   SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
   FROM task_scope ts
-  WHERE ts.task_id = $1 AND ` + declaredScopeFilter + `
+  WHERE ts.task_id = $1 AND (ts.kind <> 'company' OR ts.source = 'manual') AND ` + declaredScopeFilter + `
 ),
 target_ids AS (
   SELECT a.id FROM eligible_scope s JOIN assets a ON s.kind = 'company' AND a.company_id IS NOT NULL AND a.company_id = s.company_id

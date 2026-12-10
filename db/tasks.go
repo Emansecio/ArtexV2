@@ -14,17 +14,38 @@ import (
 
 // EngagementCharter stores structured engagement metadata extracted at round 0.
 type EngagementCharter struct {
-	Program            string   `json:"program,omitempty"`
-	AuthorizationBasis string   `json:"authorization_basis,omitempty"`
-	InScope            []string `json:"in_scope,omitempty"`
-	OutOfScope         []string `json:"out_of_scope,omitempty"`
-	TestingBounds      []string `json:"testing_bounds,omitempty"`
-	Objectives         []string `json:"objectives,omitempty"`
+	Program               string   `json:"program,omitempty"`
+	AuthorizationBasis    string   `json:"authorization_basis,omitempty"`
+	InScope               []string `json:"in_scope,omitempty"`
+	OutOfScope            []string `json:"out_of_scope,omitempty"`
+	TestingBounds         []string `json:"testing_bounds,omitempty"`
+	Objectives            []string `json:"objectives,omitempty"`
+	AllowInternalPivoting bool     `json:"allow_internal_pivoting,omitempty"`
+	AllowedSubnets        []string `json:"allowed_subnets,omitempty"`
+	DeniedIdentities      []string `json:"denied_identities,omitempty"`
+	MaxAuthAttempts       int      `json:"max_auth_attempts,omitempty"`
+	AutonomyCeiling       string   `json:"autonomy_ceiling,omitempty"`
+	CleanupOnFinish       bool     `json:"cleanup_on_finish,omitempty"`
 }
 
 func (c EngagementCharter) IsEmpty() bool {
 	return strings.TrimSpace(c.Program) == "" && strings.TrimSpace(c.AuthorizationBasis) == "" &&
-		len(c.InScope) == 0 && len(c.OutOfScope) == 0 && len(c.TestingBounds) == 0 && len(c.Objectives) == 0
+		len(c.InScope) == 0 && len(c.OutOfScope) == 0 && len(c.TestingBounds) == 0 && len(c.Objectives) == 0 &&
+		!c.AllowInternalPivoting && len(c.AllowedSubnets) == 0 && len(c.DeniedIdentities) == 0 &&
+		c.MaxAuthAttempts <= 0 && strings.TrimSpace(c.AutonomyCeiling) == "" && !c.CleanupOnFinish
+}
+
+func normalizeAutonomyCeiling(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "passive", "read_only", "recon_only":
+		return "passive"
+	case "active_bounded":
+		return "active_bounded"
+	case "full_redteam", "full", "unrestricted":
+		return "full_redteam"
+	default:
+		return ""
+	}
 }
 
 // Normalize trims, deduplicates, and bounds every field of the charter.
@@ -66,13 +87,25 @@ func (c EngagementCharter) Normalize() EngagementCharter {
 		}
 		return out
 	}
+	maxAuth := c.MaxAuthAttempts
+	if maxAuth < 0 {
+		maxAuth = 0
+	} else if maxAuth > 100 {
+		maxAuth = 100
+	}
 	return EngagementCharter{
-		Program:            trimCap(c.Program),
-		AuthorizationBasis: trimCap(c.AuthorizationBasis),
-		InScope:            normList(c.InScope),
-		OutOfScope:         normList(c.OutOfScope),
-		TestingBounds:      normList(c.TestingBounds),
-		Objectives:         normList(c.Objectives),
+		Program:               trimCap(c.Program),
+		AuthorizationBasis:    trimCap(c.AuthorizationBasis),
+		InScope:               normList(c.InScope),
+		OutOfScope:            normList(c.OutOfScope),
+		TestingBounds:         normList(c.TestingBounds),
+		Objectives:            normList(c.Objectives),
+		AllowInternalPivoting: c.AllowInternalPivoting,
+		AllowedSubnets:        normList(c.AllowedSubnets),
+		DeniedIdentities:      normList(c.DeniedIdentities),
+		MaxAuthAttempts:       maxAuth,
+		AutonomyCeiling:       normalizeAutonomyCeiling(c.AutonomyCeiling),
+		CleanupOnFinish:       c.CleanupOnFinish,
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
@@ -177,10 +178,87 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	if req.Params == nil {
 		req.Params = map[string]any{}
 	}
+	toolKey := cmp.Or(strings.TrimSpace(req.Key), "test")
+	if dec, evalTool, evalInput, blocked := s.evalCustomToolTestIntercept(toolKey, req.Kind, req.Exec, req.Params); blocked {
+		if s.m.interceptor != nil {
+			s.m.interceptor.Log(r.Context(), 0, dec, evalTool, evalInput, "denied")
+		}
+		msg := strings.TrimSpace(dec.Message)
+		if msg == "" {
+			msg = "blocked by intercept rule"
+		}
+		if dec.Action == "ask" {
+			msg = "requires interactive approval (not allowed in non-interactive custom tool test): " + msg
+		}
+		writeErr(w, http.StatusForbidden, msg)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	res, _ := s.dispatchCustomTool(ctx, "test", req.Kind, req.Exec, req.Params, &actool.ToolContext{WorkingDir: s.m.dir})
+	tc := &actool.ToolContext{
+		WorkingDir: s.m.dir,
+		ShellWrapper: agent.NewBashSandboxWrapper(agent.SandboxConfig{
+			DataDir:   s.m.dir,
+			RunDir:    s.m.dir,
+			DenyFiles: sensitiveArtexSecretFiles(s.keyDir, config.Path()),
+		}),
+	}
+	res, _ := s.dispatchCustomTool(ctx, "test", req.Kind, req.Exec, req.Params, tc)
 	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
+}
+
+func (s *Server) evalCustomToolTestIntercept(toolKey, kind string, execRaw json.RawMessage, params map[string]any) (intercept.Decision, string, []byte, bool) {
+	if s == nil || s.m == nil || s.m.interceptor == nil {
+		return intercept.Decision{}, "", nil, false
+	}
+	type evalCandidate struct {
+		tool     string
+		matchIn  []byte
+		logInput []byte
+	}
+	var candidates []evalCandidate
+	switch kind {
+	case "command":
+		var spec commandExec
+		_ = json.Unmarshal(execRaw, &spec)
+		renderedCmd := renderTemplate(spec.Command, params, shellQuote)
+		cmdInput, _ := json.Marshal(map[string]any{"command": renderedCmd})
+		candidates = append(candidates, evalCandidate{tool: "Bash", matchIn: cmdInput, logInput: cmdInput})
+		if toolKey != "Bash" {
+			candidates = append(candidates, evalCandidate{tool: toolKey, matchIn: cmdInput, logInput: cmdInput})
+		}
+	case "script":
+		var spec scriptExec
+		_ = json.Unmarshal(execRaw, &spec)
+		rendered := renderTemplate(spec.Code, params, identity)
+		scriptInput, _ := json.Marshal(map[string]any{"code": rendered, "params": params})
+		candidates = append(candidates,
+			evalCandidate{tool: toolKey, matchIn: []byte(rendered), logInput: scriptInput},
+			evalCandidate{tool: toolKey, matchIn: scriptInput, logInput: scriptInput},
+		)
+	case "http":
+		var spec httpExec
+		_ = json.Unmarshal(execRaw, &spec)
+		method := cmp.Or(strings.ToUpper(strings.TrimSpace(spec.Method)), "GET")
+		rawURL := renderTemplate(spec.URL, params, identity)
+		httpInput, _ := json.Marshal(map[string]any{"method": method, "url": rawURL})
+		candidates = append(candidates, evalCandidate{tool: toolKey, matchIn: httpInput, logInput: httpInput})
+	}
+	ic := s.m.interceptor
+	for _, c := range candidates {
+		enabled := ic.IsToolEnabled(c.tool)
+		dec, matched := ic.Match(c.tool, c.matchIn)
+		if !matched {
+			continue
+		}
+		if enabled && (dec.Action == "deny" || dec.Action == "ask") {
+			return dec, c.tool, c.logInput, true
+		}
+		if !enabled && dec.Action == "deny" && strings.HasPrefix(dec.RuleName, "[built-in]") {
+			return dec, c.tool, c.logInput, true
+		}
+	}
+	return intercept.Decision{}, "", nil, false
 }
 
 func detectPython() string {
@@ -192,6 +270,9 @@ func detectPython() string {
 	return ""
 }
 func (s *Server) storedPythonInterp() string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return ""
+	}
 	if v, ok, _ := s.m.pg.GetSetting(settingPythonInterp); ok {
 		return strings.TrimSpace(v)
 	}
@@ -399,6 +480,13 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if tc != nil {
 		workDir, sessionEnv, wrapper = cmp.Or(tc.WorkingDir, workDir), tc.Env, tc.ShellWrapper
 	}
+	if wrapper == nil && s != nil && s.m != nil {
+		wrapper = agent.NewBashSandboxWrapper(agent.SandboxConfig{
+			DataDir:   s.m.dir,
+			RunDir:    workDir,
+			DenyFiles: sensitiveArtexSecretFiles(s.keyDir, config.Path()),
+		})
+	}
 	body, err := execPythonWrapped(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), s.execPriv, wrapper)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -475,6 +563,12 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	if res := intercept.GateRenderedURL(ctx, key, rawURL); res.Code != "" {
 		return actool.Errorf(guard.TargetBlockMessage(res)), nil
 	}
+	if intercept.GateOn(ctx) && !spec.UseRecordingProxy && strings.TrimSpace(spec.Proxy) != "" {
+		return actool.Errorf(guard.TargetBlockMessage(intercept.TargetResult{
+			Code:   intercept.TargetGateUnavailable,
+			Reason: "custom external proxy cannot bypass target gate pinning",
+		})), nil
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -518,13 +612,16 @@ func (s *Server) httpToolTransportWithCleanup(ctx context.Context, key string, s
 	} else if sc, ok := intercept.TargetScopeFromContext(ctx); ok && sc.TaskID != "" {
 		taskID = sc.TaskID
 	}
-	if tr, cached := s.httpProxyTransportForTaskCached(spec, taskID); tr != nil {
-		if !cached {
-			return tr, tr.CloseIdleConnections
+	gated := intercept.GateOn(ctx)
+	if !gated || spec.UseRecordingProxy {
+		if tr, cached := s.httpProxyTransportForTaskCached(spec, taskID); tr != nil {
+			if !cached {
+				return tr, tr.CloseIdleConnections
+			}
+			return tr, nil
 		}
-		return tr, nil
 	}
-	if !intercept.GateOn(ctx) {
+	if !gated {
 		return nil, nil
 	}
 	base, ok := http.DefaultTransport.(*http.Transport)
@@ -576,12 +673,15 @@ func (s *Server) evictOneHTTPProxyTransport(skipKey any) bool {
 func (s *Server) httpProxyTransportForTaskCached(spec httpExec, taskID string) (*http.Transport, bool) {
 	proxyStr, caFile := proxyURLString(spec.Proxy), ""
 	if spec.UseRecordingProxy {
-		rawAddr := s.m.ProxyAddr()
-		if taskID != "" {
-			rawAddr = s.m.ProxyAddrForTask(taskID)
-		}
-		if addr := proxyURLString(rawAddr); addr != "" {
-			proxyStr, caFile = addr, s.m.ProxyCACert()
+		proxyStr = ""
+		if s != nil && s.m != nil {
+			rawAddr := s.m.ProxyAddr()
+			if taskID != "" {
+				rawAddr = s.m.ProxyAddrForTask(taskID)
+			}
+			if addr := proxyURLString(rawAddr); addr != "" {
+				proxyStr, caFile = addr, s.m.ProxyCACert()
+			}
 		}
 	}
 	if proxyStr == "" {

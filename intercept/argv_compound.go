@@ -1,6 +1,8 @@
 package intercept
 
 import (
+	"bytes"
+	"encoding/json"
 	"path"
 	"strings"
 	"sync"
@@ -1543,4 +1545,46 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// bashDecodedInput normalizes shell-tool JSON inputs by decoding the case-insensitive
+// "command" field (following Go encoding/json last-key-wins semantics) and re-encoding
+// it under the canonical "command" key without HTML escaping so regex/string tool_input
+// rules see the same decoded command string that the shell tool executes.
+func bashDecodedInput(toolName string, input []byte) []byte {
+	switch toolName {
+	case "Bash", "shell_open", "Monitor":
+	default:
+		return input
+	}
+	var in struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(input, &in) != nil {
+		return input
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(input))
+	dec.UseNumber()
+	if dec.Decode(&obj) != nil || obj == nil {
+		return input
+	}
+	hasCmdKey := false
+	for k := range obj {
+		if strings.EqualFold(k, "command") {
+			hasCmdKey = true
+			delete(obj, k)
+		}
+	}
+	if !hasCmdKey {
+		return input
+	}
+	obj["command"] = in.Command
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(obj) != nil {
+		return input
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }

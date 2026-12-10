@@ -71,6 +71,14 @@ func (s dbTargetStore) Exemptions() ([]db.TargetExemption, string, error) {
 	return list, digestInput([]byte(raw)), err
 }
 
+type targetPinWriter interface {
+	AutoPinTarget(scope db.TargetScopeRef, t *db.InterceptTarget, reason string) (*db.TargetPin, error)
+}
+
+func (s dbTargetStore) AutoPinTarget(scope db.TargetScopeRef, t *db.InterceptTarget, reason string) (*db.TargetPin, error) {
+	return s.d.AutoPinTarget(scope, t, reason)
+}
+
 func (s dbTargetStore) LogDecision(r db.TargetDecision) error {
 	_, err := s.d.LogTargetDecision(r)
 	return err
@@ -125,6 +133,7 @@ const (
 	coverStored   = "stored"    // a stored exemption that holds
 	coverPin      = "pin"       // a pin that holds every resolved address
 	coverNameOnly = "name_only" // a pin that is name-only for this call
+	coverCharter  = "charter"   // auto-pinned under unattended mode via EngagementCharter
 )
 
 // checkedTarget is one target of the call and what the gate learned about it.
@@ -261,6 +270,26 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			}
 			uses = append(uses, func() { c.pinUsed(ct, pin, nameOnly) })
 			continue
+		}
+		if unattended, _ := i.UnattendedPolicy(); unattended && c.scope.CharterAllow != nil {
+			if allowed, reason := c.scope.CharterAllow(ct.Target, ct.ips); allowed {
+				autoReason := "auto-approved by engagement charter in unattended mode"
+				if strings.TrimSpace(reason) != "" {
+					autoReason += ": " + strings.TrimSpace(reason)
+				}
+				if pw, ok := i.targets.(targetPinWriter); ok && len(ct.ips) > 0 {
+					auditTarget := ct.audit("pinned")
+					auditTarget.NameOnlyEffective = nameOnly
+					if pinned, perr := pw.AutoPinTarget(c.ref, &auditTarget, autoReason); perr == nil && pinned != nil {
+						ct.cover = coverCharter
+						uses = append(uses, func() { c.pinUsed(ct, pinned, nameOnly) })
+						continue
+					}
+				} else if len(ct.ips) > 0 {
+					ct.cover = coverCharter
+					continue
+				}
+			}
 		}
 		req := TargetRequest{Host: ct.Host, Port: ct.Port, Kind: ct.Kind, ResolvedIPs: ct.ips,
 			Resolver: ct.resolver, ResolvedAt: ct.resolvedAt, Reason: "no_pin", ExemptVoid: ct.exemptVoid}

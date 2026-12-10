@@ -287,9 +287,12 @@ function RunningPill({ count, className }: { count: number; className?: string }
 }
 
 function NavLinkItem({ item, isActive, showIconFallback, pendingCount, runningCount }: NavLinkItemProps) {
+  const showRunningDot = item.id === "tasks" && runningCount > 0;
+  const tooltip = showRunningDot ? `${item.title} (${runningCount})` : item.title;
+
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
+      <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={tooltip} isActive={isActive}>
         <Link
           prefetch={false}
           href={item.url}
@@ -300,6 +303,12 @@ function NavLinkItem({ item, isActive, showIconFallback, pendingCount, runningCo
           <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
+      {showRunningDot && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1.5 right-1.5 hidden size-2 rounded-full bg-blue-500 ring-2 ring-sidebar group-data-[collapsible=icon]:block"
+        />
+      )}
       {item.id === "approvals" && pendingCount > 0 ? (
         <SidebarMenuBadge>
           <PendingPill count={pendingCount} />

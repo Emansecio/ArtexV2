@@ -31,6 +31,7 @@ func TestLLMTestStoredKeyFallbackIsTrimmed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.allowLoopbackModels = true
 
 	var gotKey atomic.Value
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +112,7 @@ func TestLLMTestStoredProfileUsesProfileEndpoint(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.allowLoopbackModels = true
 
 	var hits atomic.Int32
 	var gotKey atomic.Value
@@ -170,6 +172,7 @@ func TestSaveProfileCopiesKeyFromSourceProfileSameEndpoint(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.allowLoopbackModels = true
 
 	srcID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:    "src-profile",

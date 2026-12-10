@@ -149,8 +149,8 @@ func TestTaskRoleLLMPrecedenceAndGoalsInheritance(t *testing.T) {
 			t.Fatalf("%s fallback resolution = %+v, err=%v; want agent_binding/model-global-bind", role, res, err)
 		}
 	}
-	if sel, err := goalsRT.currentFor(context.Background()); err != nil || sel.healthProfileID != globalBindID {
-		t.Fatalf("goals global fallback currentFor = %+v, err=%v; want health=%d", sel, err, globalBindID)
+	if sel, err := goalsRT.currentFor(context.Background()); err != nil || selectionPrimaryProfileID(sel) != globalBindID {
+		t.Fatalf("goals global fallback currentFor = %+v, err=%v; want primary=%d", sel, err, globalBindID)
 	}
 	if !s.taskRuntimeAvailable(task, "planner", "goals", "worker") {
 		t.Fatal("taskRuntimeAvailable = false when global bindings cover all roles")

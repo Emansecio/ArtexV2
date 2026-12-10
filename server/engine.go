@@ -79,27 +79,31 @@ type Engine struct {
 
 	started, lastAct, llmCalls, goalFP, paused, deleting, dropCnt, plannerRound sync.Map
 	settling, stamped, inflight, coordStarted, budgets, stopLossTokens          sync.Map
-	preReconDone                                                                sync.Map
+	preReconDone, wafNotified                                                   sync.Map
 
 	// Lock order: deleteMu -> runtimeMu -> taskRuntime.workersMu.
-	deleteMu                                                                    sync.RWMutex
-	runtimeMu, bootstrapMu, execMu, workMu, steerMu, usageMu, autoRecoverMu     sync.Mutex
-	draining, resolveAuthoritative                                              bool
-	runtimes                                                                    map[string]*taskRuntime
-	retiring                                                                    map[string][]*taskRuntime
-	bootstrapping                                                               map[string]chan struct{}
-	execCancel                                                                  map[string]context.CancelCauseFunc
-	execCtx                                                                     map[string]context.Context
-	work                                                                        map[int64]*workExecution
-	steerBox                                                                    map[int64][]string
-	deadlinePollOverride, settlePlannerWaitOverride, stopLossDrainGraceOverride time.Duration
-	resolve                                                                     func(t *Task) (*agent.Planner, *agent.Worker)
-	readiness                                                                   func() bool
-	deltaHub                                                                    *DeltaHub
-	llmHealth                                                                   *llmpool.Registry
-	recoverTaskChain                                                            func(t *Task) bool
-	usageQ                                                                      chan usageActivityWrite
-	autoRecover                                                                 map[string]map[int64]int
+	deleteMu                                                                                                    sync.RWMutex
+	runtimeMu, bootstrapMu, execMu, workMu, steerMu, usageMu, autoRecoverMu                                     sync.Mutex
+	wafStepDownMu                                                                                               sync.Mutex
+	lastWafStepDown                                                                                             time.Time
+	watchdogCheckOverride, watchdogStallOverride                                                                time.Duration
+	draining, resolveAuthoritative                                                                              bool
+	runtimes                                                                                                    map[string]*taskRuntime
+	retiring                                                                                                    map[string][]*taskRuntime
+	bootstrapping                                                                                               map[string]chan struct{}
+	execCancel                                                                                                  map[string]context.CancelCauseFunc
+	execCtx                                                                                                     map[string]context.Context
+	work                                                                                                        map[int64]*workExecution
+	steerBox                                                                                                    map[int64][]string
+	deadlinePollOverride, settlePlannerWaitOverride, stopLossDrainGraceOverride, stopLossVerifyDrainCapOverride time.Duration
+	resolve                                                                                                     func(t *Task) (*agent.Planner, *agent.Worker)
+	readiness                                                                                                   func() bool
+	deltaHub                                                                                                    *DeltaHub
+	llmHealth                                                                                                   *llmpool.Registry
+	recoverTaskChain                                                                                            func(t *Task) bool
+	selectIntentProfile                                                                                         func(taskID string, intent *db.Node) (int64, bool)
+	usageQ                                                                                                      chan usageActivityWrite
+	autoRecover                                                                                                 map[string]map[int64]int
 }
 
 type usageActivityWrite struct {
@@ -125,10 +129,14 @@ type workExecution struct {
 func (e *Engine) SetDeltaHub(h *DeltaHub)                    { e.deltaHub = h }
 func (e *Engine) SetLLMHealth(r *llmpool.Registry)           { e.llmHealth = r }
 func (e *Engine) SetTaskChainRecovery(fn func(t *Task) bool) { e.recoverTaskChain = fn }
-func (e *Engine) SetReadiness(fn func() bool)                { e.readiness = fn }
-func (e *Engine) Broadcaster() *Broadcaster                  { return e.bc }
-func (e *Engine) Ready() bool                                { return e.readiness != nil && e.readiness() }
-func (e *Engine) touch(taskID string)                        { e.lastAct.Store(taskID, time.Now().Unix()) }
+
+func (e *Engine) SetIntentProfileSelector(fn func(taskID string, intent *db.Node) (int64, bool)) {
+	e.selectIntentProfile = fn
+}
+func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
+func (e *Engine) Broadcaster() *Broadcaster   { return e.bc }
+func (e *Engine) Ready() bool                 { return e.readiness != nil && e.readiness() }
+func (e *Engine) touch(taskID string)         { e.lastAct.Store(taskID, time.Now().Unix()) }
 func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolve, e.resolveAuthoritative = fn, false
 }
@@ -168,6 +176,8 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
 	e.resetAutoRecoverForTask(taskID)
+	e.clearTaskEgressState(taskID)
+	e.clearWafNotifiedForTask(taskID)
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
 	return true
 }
@@ -410,6 +420,7 @@ func (e *Engine) retireTaskLoops(taskID string) {
 	}
 	e.runtimeMu.Unlock()
 	e.settling.Delete(taskID)
+	e.clearTaskEgressState(taskID)
 	if rt != nil {
 		rt.cancel(agent.AbortGoalMet)
 		go func() {
@@ -608,6 +619,7 @@ func NewEngine(m *Manager) *Engine {
 		fn := e.stopLossTokenSpend
 		m.liveTokenSpendFn.Store(&fn)
 	}
+	e.bindEgressQuarantine()
 	return e
 }
 
@@ -804,24 +816,43 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 const (
 	stallRepeatThreshold     = 4
 	stallErrorThreshold      = 6
+	stallZeroGainDefault     = 8
 	stallTurnsAfterNudgeWrap = 3
 	stallNudgeMessage        = "[Stall detector] You have repeated the same tool call or encountered consecutive errors without recording verified progress. Stop repeating the same probe: change strategy, inspect a different endpoint or parameter, or persist any discovered facts/findings and finish."
+	stallZeroGainNudge       = "[Progress detector] You have executed 8+ non-writing tool calls without recording any new fact, asset, credential, or finding. Either persist what you confirmed (including negative results/dead-ends) and change approach, or finish cleanly now."
 	stallWrapupMessage       = "[Stall wrap-up] Intent stalled without productive progress after course-correction. Do not run more probes; record any verified findings/facts/coverage and summarize your results in plain text now."
 )
 
 type workerStallHook struct {
-	inner           harness.HookRunner
-	mu              sync.Mutex
-	lastSig         string
-	repeatCount     int
-	consecErrors    int
-	nudged          bool
-	turnsSinceNudge int
-	terminated      bool
+	inner             harness.HookRunner
+	mu                sync.Mutex
+	lastSig           string
+	repeatCount       int
+	consecErrors      int
+	turnsSinceGain    int
+	zeroGainThreshold int
+	nudged            bool
+	turnsSinceNudge   int
+	terminated        bool
+}
+
+func resolveStallZeroGainThreshold() int {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_STALL_ZERO_GAIN_TURNS"))
+	if raw == "" {
+		return stallZeroGainDefault
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return stallZeroGainDefault
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func newWorkerStallHook(inner harness.HookRunner) *workerStallHook {
-	return &workerStallHook{inner: inner}
+	return &workerStallHook{inner: inner, zeroGainThreshold: resolveStallZeroGainThreshold()}
 }
 
 func isStallIgnoredPlanningTool(name string) bool {
@@ -837,7 +868,7 @@ func isStallProductiveWriteTool(name string) bool {
 		return true
 	}
 	switch name {
-	case "add_finding", "ingest_bbot", "ingest_scan_output", "save_task_credential", "clean_slate_checkpoint":
+	case "add_finding", "ingest_bbot", "ingest_scan_output", "save_task_credential", "clean_slate_checkpoint", "record_planted_artifact", "mark_artifact_cleaned":
 		return true
 	}
 	return false
@@ -892,6 +923,11 @@ func (h *workerStallHook) PreToolUse(ctx context.Context, name string, input []b
 		h.turnsSinceNudge = 0
 		return true, stallNudgeMessage, nil
 	}
+	if h.zeroGainThreshold > 0 && h.turnsSinceGain >= h.zeroGainThreshold {
+		h.nudged = true
+		h.turnsSinceNudge = 0
+		return true, stallZeroGainNudge, nil
+	}
 	return false, "", innerUpdated
 }
 
@@ -908,6 +944,7 @@ func (h *workerStallHook) PostToolUse(ctx context.Context, name string, input, r
 		h.lastSig = ""
 		h.repeatCount = 0
 		h.consecErrors = 0
+		h.turnsSinceGain = 0
 		h.nudged = false
 		h.turnsSinceNudge = 0
 		h.terminated = false
@@ -925,6 +962,7 @@ func (h *workerStallHook) PostToolUse(ctx context.Context, name string, input, r
 	} else {
 		h.consecErrors = 0
 	}
+	h.turnsSinceGain++
 	if h.nudged && !h.terminated {
 		h.turnsSinceNudge++
 	}
@@ -1188,16 +1226,21 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	e.deleteMu.RLock()
 	var rt *taskRuntime
 	if !e.IsDeleting(t.ID) {
-		rt = e.registerTaskRoutines(ctx, t.ID, 2)
+		rt = e.registerTaskRoutines(ctx, t.ID, 3)
 	}
 	e.deleteMu.RUnlock()
 	if rt == nil {
 		e.started.Delete(t.ID)
 		return
 	}
+	if e.m != nil && e.m.UnattendedMode() {
+		ensureAutonomousNoiseProfile(e.m.pg)
+	}
+	applyCharterEgressCap(t)
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
+	runTaskRoutine(rt, func(loopCtx context.Context) { e.autonomousWatchdogLoop(loopCtx, t) })
 	e.ReconcileTaskWorkers(t)
 	e.startDeadlineCoordinator(ctx, t)
 	if !e.IsPaused(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status) {
@@ -1501,6 +1544,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			return nextWait
 		case met:
 			planErrStreak, emptyFrontierStreak = 0, 0
+			if e.maybeScheduleAutonomousCleanup(t) {
+				log.Printf("[planner] task %s goals met; scheduled autonomous cleanup intent before closing", t.ID)
+				return nextWait
+			}
 			log.Printf("[planner] task %s judged all goals met: %s", t.ID, reason)
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
@@ -1830,6 +1877,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCtx = e.attachUsageSink(workCtx, t, extra)
 	hooks := newWorkerStallHook(steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }, nudges: &atomic.Int64{}, limit: e.emptyTurnNudgeLimit(), label: label, budget: meter})
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if _, pinned := llmProfilePinFrom(workCtx); !pinned && e.selectIntentProfile != nil {
+		if pinID, ok := e.selectIntentProfile(t.ID, intent); ok && pinID > 0 {
+			workCtx = withLLMProfilePin(workCtx, pinID)
+		}
+	}
 	execIntent := e.maybeAttachStaticPreScan(workCtx, t, intent)
 	execOnce := func() (harness.TerminalReason, agent.WriteCounts, error) {
 		e.BeginLLMCall(t.ID)
@@ -1948,6 +2000,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
+	if state == "exhausted" {
+		e.recordExhaustedHandoff(t, intent.ID, wrote)
+	}
 	e.touch(t.ID)
 	if isRefusal {
 		detail := ""

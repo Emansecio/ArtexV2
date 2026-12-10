@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { EllipsisVertical, Home } from "lucide-react";
+import { Check, EllipsisVertical, Globe, Home } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -11,10 +11,13 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
-import { t } from "@/i18n";
+import { LOCALES, type Locale, locale, setLocale, t } from "@/i18n";
 import { auth } from "@/lib/auth";
 import { getInitials } from "@/lib/utils";
 
@@ -92,6 +95,25 @@ export function NavUser({
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <Globe />
+                <span>{t("Language")}</span>
+                <span className="ml-auto text-muted-foreground text-xs">{locale}</span>
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="min-w-40">
+                {LOCALES.map((l) => (
+                  <DropdownMenuItem
+                    key={l.code}
+                    onClick={() => setLocale(l.code as Locale)}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <span>{l.label}</span>
+                    {locale === l.code && <Check className="size-3.5 text-primary" />}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             <DropdownMenuItem onClick={openWelcome}>
               <Home />
               {t("Welcome screen")}

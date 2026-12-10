@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"unsafe"
+
+	"golang.org/x/net/idna"
 )
 
 // Matching/enforcement layer for asset interception rules. asset_intercept.go only
@@ -186,34 +188,7 @@ func parseIPv4FirstOctetFast(s string) (byte, bool) {
 	return byte(v), true
 }
 
-// lowerASCIIOnlyFast lowercases s without computing a charMask (faster when
-// there are only 1-2 fuzzy rules and no exact rules).
-func lowerASCIIOnlyFast(s string, buf *[256]byte) string {
-	needsLower := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x80 {
-			return strings.ToLower(s)
-		}
-		if c >= 'A' && c <= 'Z' {
-			needsLower = true
-		}
-	}
-	if !needsLower {
-		return s
-	}
-	if len(s) > len(buf) {
-		return strings.ToLower(s)
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	return unsafe.String(&buf[0], len(s))
-}
+// parseTrimmedIPFast trims whitespace and parses an IPv4/IPv6 address fast.
 
 func parseTrimmedIPFast(s string, needAddr bool) (v4 uint32, isV4 bool, addr netip.Addr, ok bool, trimmed string) {
 	trimmed = trimSpaceASCIIFast(s)
@@ -249,6 +224,103 @@ func trimSpaceASCIIFast(s string) string {
 		return s
 	}
 	return strings.TrimSpace(s)
+}
+
+var assetDomainIDNA = idna.New(idna.MapForLookup(), idna.BidiRule())
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalDomainKey(s string) string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return ""
+	}
+	t = strings.TrimSuffix(t, ".")
+	if hasNonASCII(t) {
+		if ascii, err := assetDomainIDNA.ToASCII(t); err == nil && ascii != "" {
+			t = ascii
+		}
+	}
+	return strings.TrimSuffix(strings.ToLower(t), ".")
+}
+
+// lowerAndMaskASCIIOrDetect lowercases ASCII s and computes its charMask in one
+// pass, returning nonASCII=true if any byte >= 0x80 is present.
+func lowerAndMaskASCIIOrDetect(s string) (string, uint64, bool) {
+	var mask uint64
+	var orAll byte
+	n := len(s)
+	i := 0
+	for ; i+3 < n; i += 4 {
+		_ = s[i+3]
+		c0, c1, c2, c3 := s[i], s[i+1], s[i+2], s[i+3]
+		orAll |= c0 | c1 | c2 | c3
+		if uint8(c0-'A') <= 25 || uint8(c1-'A') <= 25 || uint8(c2-'A') <= 25 || uint8(c3-'A') <= 25 {
+			if hasNonASCII(s) {
+				return "", 0, true
+			}
+			ls, m := lowerAndMaskASCIISlow(s)
+			return ls, m, false
+		}
+		m0 := (uint64(1) << (c0 & 63)) | (uint64(1) << (c1 & 63))
+		m1 := (uint64(1) << (c2 & 63)) | (uint64(1) << (c3 & 63))
+		mask |= m0 | m1
+	}
+	for ; i < n; i++ {
+		c := s[i]
+		orAll |= c
+		if uint8(c-'A') <= 25 {
+			if hasNonASCII(s) {
+				return "", 0, true
+			}
+			ls, m := lowerAndMaskASCIISlow(s)
+			return ls, m, false
+		}
+		mask |= uint64(1) << (c & 63)
+	}
+	if orAll >= 0x80 {
+		return "", 0, true
+	}
+	return s, mask, false
+}
+
+func canonicalDomainAndMask(d string) (string, uint64) {
+	ld, cm, nonASCII := lowerAndMaskASCIIOrDetect(d)
+	if nonASCII {
+		dk := canonicalDomainKey(d)
+		return dk, stringCharMask(dk)
+	}
+	dk := domainKeyFromLower(ld)
+	if len(dk) != len(ld) {
+		cm = stringCharMask(dk)
+	}
+	return dk, cm
+}
+
+func prepareFuzzyIPCandidate(trimmed string, ok bool, addr netip.Addr) (rawLower string, cmRaw uint64, canon string, cmCanon uint64) {
+	rawLower, cmRaw = lowerAndMaskASCIIFast(trimmed)
+	if ok {
+		c := addr.String()
+		if c != rawLower {
+			canon = c
+			cmCanon = stringCharMask(c)
+		}
+	}
+	return rawLower, cmRaw, canon, cmCanon
+}
+
+func matchFuzzyIPRule(f *compiledFuzzy, rawLower string, cmRaw uint64, canon string, cmCanon uint64) bool {
+	if (cmRaw&f.charMask) == f.charMask && strings.Contains(rawLower, f.pattern) {
+		return true
+	}
+	return canon != "" && (cmCanon&f.charMask) == f.charMask && strings.Contains(canon, f.pattern)
 }
 
 // lowerAndMaskASCIIFast lowercases s and computes its 64-bit byte-presence
@@ -336,7 +408,7 @@ func CompileAssetInterceptRules(rules []AssetInterceptRule) *CompiledRuleSet {
 		}
 		switch r.Kind {
 		case "exact_domain":
-			kp := DomainKey(p)
+			kp := canonicalDomainKey(p)
 			if kp == "" {
 				continue
 			}
@@ -389,7 +461,10 @@ func CompileAssetInterceptRules(rules []AssetInterceptRule) *CompiledRuleSet {
 			}
 			cs.hasAnyMatch = true
 		case "fuzzy_domain":
-			lp := strings.ToLower(p)
+			lp := canonicalDomainKey(p)
+			if lp == "" {
+				continue
+			}
 			if len(lp) < cs.fuzzyDomainMinLen {
 				cs.fuzzyDomainMinLen = len(lp)
 			}
@@ -406,9 +481,13 @@ func CompileAssetInterceptRules(rules []AssetInterceptRule) *CompiledRuleSet {
 			})
 			cs.hasAnyMatch = true
 		case "fuzzy_ip":
+			lp := strings.ToLower(p)
+			if a, err := netip.ParseAddr(lp); err == nil && a.Zone() == "" {
+				lp = a.Unmap().String()
+			}
 			cs.fuzzyIP = append(cs.fuzzyIP, compiledFuzzy{
-				pattern:  p,
-				charMask: stringCharMask(p),
+				pattern:  lp,
+				charMask: stringCharMask(lp),
 				idx:      i,
 			})
 			cs.hasAnyMatch = true
@@ -492,9 +571,11 @@ func (cs *CompiledRuleSet) Match(domains, ips, urls []string) (AssetInterceptRul
 			if d == "" {
 				continue
 			}
-			ld, cm := lowerAndMaskASCIIFast(d)
+			dk, cm := canonicalDomainAndMask(d)
+			if dk == "" {
+				continue
+			}
 			if len(cs.exactDomain) > 0 {
-				dk := domainKeyFromLower(ld)
 				if n := len(dk); n >= cs.exactDomainMinLen && n <= cs.exactDomainMaxLen && hasBit256(&cs.exactDomainFirstByte, dk[0]) {
 					if idx, ok := cs.exactDomain[dk]; ok && idx < bestIdx {
 						bestIdx = idx
@@ -505,14 +586,14 @@ func (cs *CompiledRuleSet) Match(domains, ips, urls []string) (AssetInterceptRul
 					}
 				}
 			}
-			if len(cs.fuzzyDomain) > 0 && len(ld) >= cs.fuzzyDomainMinLen && cs.fuzzyDomain[0].idx < bestIdx &&
+			if len(cs.fuzzyDomain) > 0 && len(dk) >= cs.fuzzyDomainMinLen && cs.fuzzyDomain[0].idx < bestIdx &&
 				(cm&cs.fuzzyDomainCommonMask) == cs.fuzzyDomainCommonMask {
 				for i := range cs.fuzzyDomain {
 					f := &cs.fuzzyDomain[i]
 					if f.idx >= bestIdx {
 						break
 					}
-					if (cm&f.charMask) == f.charMask && containsSuffixFirst(ld, f.pattern) {
+					if (cm&f.charMask) == f.charMask && containsSuffixFirst(dk, f.pattern) {
 						bestIdx = f.idx
 						bestVal = d
 						break
@@ -524,13 +605,16 @@ func (cs *CompiledRuleSet) Match(domains, ips, urls []string) (AssetInterceptRul
 
 	// 2. IP candidates (exact_ip + cidr + fuzzy_ip)
 	if len(ips) > 0 && (len(cs.exactIP) > 0 || len(cs.exactIPRaw) > 0 || len(cs.cidrV4) > 0 || len(cs.cidrV6) > 0 || len(cs.fuzzyIP) > 0) {
-		needAddr := len(cs.exactIP) > 0
+		needAddr := len(cs.exactIP) > 0 || len(cs.fuzzyIP) > 0
 		cidrV4Only := !needAddr && len(cs.exactIPRaw) == 0 && len(cs.cidrV6) == 0 && !cs.hasShortCIDRV4 && len(cs.cidrV4) > 0
 		needParse := needAddr || len(cs.exactIPRaw) > 0 || len(cs.cidrV4) > 0 || len(cs.cidrV6) > 0
 		for _, ip := range ips {
 			if ip == "" {
 				continue
 			}
+			var addr netip.Addr
+			var ok bool
+			var trimmed string
 			if needParse {
 				if cidrV4Only {
 					t := trimSpaceASCIIFast(ip)
@@ -538,7 +622,9 @@ func (cs *CompiledRuleSet) Match(domains, ips, urls []string) (AssetInterceptRul
 						goto checkFuzzyIP
 					}
 				}
-				v4, isV4, addr, ok, trimmed := parseTrimmedIPFast(ip, needAddr)
+				var v4 uint32
+				var isV4 bool
+				v4, isV4, addr, ok, trimmed = parseTrimmedIPFast(ip, needAddr)
 				if ok {
 					if needAddr {
 						if idx, hit := cs.exactIP[addr]; hit && idx < bestIdx {
@@ -587,14 +673,14 @@ func (cs *CompiledRuleSet) Match(domains, ips, urls []string) (AssetInterceptRul
 				}
 			}
 		checkFuzzyIP:
-			if len(cs.fuzzyIP) > 0 && cs.fuzzyIP[0].idx < bestIdx {
-				cm := stringCharMask(ip)
+			if len(cs.fuzzyIP) > 0 && cs.fuzzyIP[0].idx < bestIdx && trimmed != "" {
+				rawLower, cmRaw, canon, cmCanon := prepareFuzzyIPCandidate(trimmed, ok, addr)
 				for i := range cs.fuzzyIP {
 					f := &cs.fuzzyIP[i]
 					if f.idx >= bestIdx {
 						break
 					}
-					if (cm&f.charMask) == f.charMask && strings.Contains(ip, f.pattern) {
+					if matchFuzzyIPRule(f, rawLower, cmRaw, canon, cmCanon) {
 						bestIdx = f.idx
 						bestVal = ip
 						break
@@ -652,40 +738,35 @@ func (cs *CompiledRuleSet) MatchAny(domains, ips, urls []string) bool {
 		return false
 	}
 	if len(domains) > 0 && (len(cs.exactDomain) > 0 || len(cs.fuzzyDomain) > 0) {
-		var lbuf [256]byte
 		useMask := len(cs.fuzzyDomain) > 2
 		for _, d := range domains {
 			if d == "" {
 				continue
 			}
-			var ld string
-			var cm uint64
-			if useMask {
-				ld, cm = lowerAndMaskASCIIFast(d)
-			} else {
-				ld = lowerASCIIOnlyFast(d, &lbuf)
+			dk, cm := canonicalDomainAndMask(d)
+			if dk == "" {
+				continue
 			}
 			if len(cs.exactDomain) > 0 {
-				dk := domainKeyFromLower(ld)
 				if n := len(dk); n >= cs.exactDomainMinLen && n <= cs.exactDomainMaxLen && hasBit256(&cs.exactDomainFirstByte, dk[0]) {
 					if _, ok := cs.exactDomain[dk]; ok {
 						return true
 					}
 				}
 			}
-			if len(cs.fuzzyDomain) > 0 && len(ld) >= cs.fuzzyDomainMinLen {
+			if len(cs.fuzzyDomain) > 0 && len(dk) >= cs.fuzzyDomainMinLen {
 				if useMask {
 					if (cm & cs.fuzzyDomainCommonMask) == cs.fuzzyDomainCommonMask {
 						for i := range cs.fuzzyDomain {
 							f := &cs.fuzzyDomain[i]
-							if (cm&f.charMask) == f.charMask && containsSuffixFirst(ld, f.pattern) {
+							if (cm&f.charMask) == f.charMask && containsSuffixFirst(dk, f.pattern) {
 								return true
 							}
 						}
 					}
 				} else {
 					for i := range cs.fuzzyDomain {
-						if containsSuffixFirst(ld, cs.fuzzyDomain[i].pattern) {
+						if containsSuffixFirst(dk, cs.fuzzyDomain[i].pattern) {
 							return true
 						}
 					}
@@ -694,16 +775,21 @@ func (cs *CompiledRuleSet) MatchAny(domains, ips, urls []string) bool {
 		}
 	}
 	if len(ips) > 0 && (len(cs.exactIP) > 0 || len(cs.exactIPRaw) > 0 || len(cs.cidrV4) > 0 || len(cs.cidrV6) > 0 || len(cs.fuzzyIP) > 0) {
-		needAddr := len(cs.exactIP) > 0
+		needAddr := len(cs.exactIP) > 0 || len(cs.fuzzyIP) > 0
 		needParse := needAddr || len(cs.exactIPRaw) > 0 || len(cs.cidrV4) > 0 || len(cs.cidrV6) > 0
 		for _, ip := range ips {
 			if ip == "" {
 				continue
 			}
+			var addr netip.Addr
+			var ok bool
+			var trimmed string
 			if needParse {
-				v4, isV4, addr, ok, trimmed := parseTrimmedIPFast(ip, needAddr)
+				var v4 uint32
+				var isV4 bool
+				v4, isV4, addr, ok, trimmed = parseTrimmedIPFast(ip, needAddr)
 				if ok {
-					if needAddr {
+					if len(cs.exactIP) > 0 {
 						if _, hit := cs.exactIP[addr]; hit {
 							return true
 						}
@@ -729,11 +815,10 @@ func (cs *CompiledRuleSet) MatchAny(domains, ips, urls []string) bool {
 					}
 				}
 			}
-			if len(cs.fuzzyIP) > 0 {
-				cm := stringCharMask(ip)
+			if len(cs.fuzzyIP) > 0 && trimmed != "" {
+				rawLower, cmRaw, canon, cmCanon := prepareFuzzyIPCandidate(trimmed, ok, addr)
 				for i := range cs.fuzzyIP {
-					f := &cs.fuzzyIP[i]
-					if (cm&f.charMask) == f.charMask && strings.Contains(ip, f.pattern) {
+					if matchFuzzyIPRule(&cs.fuzzyIP[i], rawLower, cmRaw, canon, cmCanon) {
 						return true
 					}
 				}
@@ -793,28 +878,26 @@ func (m *AssetGateMatcher) Evaluate(domains, ips, urls []string) AssetGateDecisi
 			(len(a.exactDomain) > 0 || len(a.fuzzyDomain) > 0) &&
 			len(b.exactURL) == 0 && len(b.fuzzyURL) == 0 {
 			d := domains[0]
-			ld, cm := lowerAndMaskASCIIFast(d)
+			dk, cm := canonicalDomainAndMask(d)
 
 			// 1. Block domain check.
 			domainHit := false
-			if len(b.exactDomain) > 0 {
-				dk := ld
-				if dk[0] <= ' ' || dk[len(dk)-1] <= ' ' || dk[len(dk)-1] == '.' {
-					dk = domainKeyFromLower(ld)
-				}
-				if n := len(dk); n >= b.exactDomainMinLen && n <= b.exactDomainMaxLen && hasBit256(&b.exactDomainFirstByte, dk[0]) {
-					if _, ok := b.exactDomain[dk]; ok {
-						domainHit = true
+			if dk != "" {
+				if len(b.exactDomain) > 0 {
+					if n := len(dk); n >= b.exactDomainMinLen && n <= b.exactDomainMaxLen && hasBit256(&b.exactDomainFirstByte, dk[0]) {
+						if _, ok := b.exactDomain[dk]; ok {
+							domainHit = true
+						}
 					}
 				}
-			}
-			if !domainHit && len(b.fuzzyDomain) > 0 && len(ld) >= b.fuzzyDomainMinLen &&
-				(cm&b.fuzzyDomainCommonMask) == b.fuzzyDomainCommonMask {
-				for i := range b.fuzzyDomain {
-					f := &b.fuzzyDomain[i]
-					if (cm&f.charMask) == f.charMask && containsSuffixFirst(ld, f.pattern) {
-						domainHit = true
-						break
+				if !domainHit && len(b.fuzzyDomain) > 0 && len(dk) >= b.fuzzyDomainMinLen &&
+					(cm&b.fuzzyDomainCommonMask) == b.fuzzyDomainCommonMask {
+					for i := range b.fuzzyDomain {
+						f := &b.fuzzyDomain[i]
+						if (cm&f.charMask) == f.charMask && containsSuffixFirst(dk, f.pattern) {
+							domainHit = true
+							break
+						}
 					}
 				}
 			}
@@ -847,29 +930,27 @@ func (m *AssetGateMatcher) Evaluate(domains, ips, urls []string) AssetGateDecisi
 				}
 			}
 
-			// 3. Allow domain check (reuse ld + cm!).
-			if len(a.exactDomain) > 0 {
-				dk := ld
-				if dk[0] <= ' ' || dk[len(dk)-1] <= ' ' || dk[len(dk)-1] == '.' {
-					dk = domainKeyFromLower(ld)
-				}
-				if n := len(dk); n >= a.exactDomainMinLen && n <= a.exactDomainMaxLen && hasBit256(&a.exactDomainFirstByte, dk[0]) {
-					if _, ok := a.exactDomain[dk]; ok {
-						return AssetGateDecision{Allowed: true}
+			// 3. Allow domain check (reuse dk + cm!).
+			if dk != "" {
+				if len(a.exactDomain) > 0 {
+					if n := len(dk); n >= a.exactDomainMinLen && n <= a.exactDomainMaxLen && hasBit256(&a.exactDomainFirstByte, dk[0]) {
+						if _, ok := a.exactDomain[dk]; ok {
+							return AssetGateDecision{Allowed: true}
+						}
 					}
 				}
-			}
-			if nFuzzy := len(a.fuzzyDomain); nFuzzy == 1 {
-				pat := a.fuzzyDomain[0].pattern
-				if len(ld) >= len(pat) && (ld[len(ld)-len(pat):] == pat || strings.Contains(ld, pat)) {
-					return AssetGateDecision{Allowed: true}
-				}
-			} else if nFuzzy > 1 && len(ld) >= a.fuzzyDomainMinLen &&
-				(cm&a.fuzzyDomainCommonMask) == a.fuzzyDomainCommonMask {
-				for i := range a.fuzzyDomain {
-					f := &a.fuzzyDomain[i]
-					if (cm&f.charMask) == f.charMask && containsSuffixFirst(ld, f.pattern) {
+				if nFuzzy := len(a.fuzzyDomain); nFuzzy == 1 {
+					pat := a.fuzzyDomain[0].pattern
+					if len(dk) >= len(pat) && (dk[len(dk)-len(pat):] == pat || strings.Contains(dk, pat)) {
 						return AssetGateDecision{Allowed: true}
+					}
+				} else if nFuzzy > 1 && len(dk) >= a.fuzzyDomainMinLen &&
+					(cm&a.fuzzyDomainCommonMask) == a.fuzzyDomainCommonMask {
+					for i := range a.fuzzyDomain {
+						f := &a.fuzzyDomain[i]
+						if (cm&f.charMask) == f.charMask && containsSuffixFirst(dk, f.pattern) {
+							return AssetGateDecision{Allowed: true}
+						}
 					}
 				}
 			}

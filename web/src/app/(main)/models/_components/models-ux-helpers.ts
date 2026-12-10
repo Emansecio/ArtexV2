@@ -316,14 +316,16 @@ export interface DuplicateSourceReuseResult {
 const CANONICAL_BASE_URLS: Record<string, string> = {
   "opencode-zen": "https://opencode.ai/zen/v1",
   "opencode-go": "https://opencode.ai/zen/go/v1",
+  opendesign: "https://amr-link.open-design.ai/v1",
   chatgpt: "https://api.openai.com/v1",
   "anthropic-oauth": "https://api.anthropic.com",
+  "qoder-cli": "acp://qoder-cli",
   ollama: "http://127.0.0.1:11434/v1",
 };
 
 export function normalizeBaseUrlForScope(format: string, baseUrl?: string | null): string {
   let u = (baseUrl ?? "").trim().replace(/\/+$/, "");
-  if (format === "openai" || format === "opencode-zen" || format === "opencode-go") {
+  if (format === "openai" || format === "opencode-zen" || format === "opencode-go" || format === "opendesign") {
     u = u.replace(/\/chat\/completions$/, "").replace(/\/+$/, "");
   } else if (format === "openai-responses" || format === "chatgpt") {
     u = u.replace(/\/responses$/, "").replace(/\/+$/, "");

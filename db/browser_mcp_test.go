@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"testing"
 )
@@ -289,4 +290,77 @@ func readBrowserMCP(t *testing.T, d *DB) (command string, args []string, raw []b
 		}
 	}
 	return
+}
+
+func TestMigrateBrowserMCPCapsAndVisibility(t *testing.T) {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("ARTEX_PG_DSN not set")
+	}
+	d, err := Open(dsn)
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if !hasCLIFlag([]string{"--headless", "--browser", "chromium", "--caps", "storage,network"}, "--caps") {
+		t.Fatal("hasCLIFlag failed to detect --caps")
+	}
+	var seedArgs []string
+	if err := json.Unmarshal([]byte(browserMCPSeedArgs), &seedArgs); err != nil {
+		t.Fatalf("unmarshal browserMCPSeedArgs: %v", err)
+	}
+	if !hasCLIFlag(seedArgs, "--caps") {
+		t.Fatalf("browserMCPSeedArgs missing --caps: %v", seedArgs)
+	}
+
+	// Simulate an existing DB with patchright-mcp lacking --caps and worker opted out.
+	origCmd, origArgs, _ := readBrowserMCP(t, d)
+	t.Cleanup(func() {
+		putBrowserMCP(t, d, origCmd, origArgs)
+		_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)
+	})
+	putBrowserMCP(t, d, browserMCPCommand, []string{"--headless", "--browser", "chromium"})
+	_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)
+	var mcpID int64
+	if err := d.QueryRow(`SELECT id FROM mcp_servers WHERE name=$1`, browserMCPName).Scan(&mcpID); err != nil {
+		t.Fatal(err)
+	}
+	var workerID int64
+	if err := d.QueryRow(`SELECT id FROM agents WHERE key='worker'`).Scan(&workerID); err == nil {
+		_, _ = d.Exec(`INSERT INTO agent_visibility(agent_id, resource_kind, resource_id, mcp_tool_name, enabled) VALUES ($1,'mcp',$2,'',false) ON CONFLICT (agent_id, resource_kind, resource_id, mcp_tool_name) DO UPDATE SET enabled=false`, workerID, mcpID)
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND mcp_tool_name=''`, workerID, mcpID)
+		})
+	}
+
+	if err := d.migrateBrowserMCPCapsAndVisibility(); err != nil {
+		t.Fatalf("migrateBrowserMCPCapsAndVisibility: %v", err)
+	}
+	_, gotArgs, _ := readBrowserMCP(t, d)
+	if !hasCLIFlag(gotArgs, "--caps") || !slices.Contains(gotArgs, "storage,network") {
+		t.Fatalf("migrated browser args = %v, want --caps storage,network", gotArgs)
+	}
+	if workerID > 0 {
+		var enabled bool
+		if err := d.QueryRow(`SELECT enabled FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND mcp_tool_name=''`, workerID, mcpID).Scan(&enabled); err != nil {
+			t.Fatal(err)
+		}
+		if enabled {
+			t.Fatal("migrateBrowserMCPCapsAndVisibility overwrote explicit worker opt-out (enabled=false)")
+		}
+	}
+
+	// Regression: non-array args JSON must not be clobbered by migration.
+	_, _ = d.Exec(`UPDATE mcp_servers SET args=$1 WHERE name=$2`, `{"custom":true}`, browserMCPName)
+	_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, browserMCPCapsSetting)
+	if err := d.migrateBrowserMCPCapsAndVisibility(); err != nil {
+		t.Fatalf("migrateBrowserMCPCapsAndVisibility(non-array): %v", err)
+	}
+	var rawArgs string
+	if err := d.QueryRow(`SELECT args::text FROM mcp_servers WHERE name=$1`, browserMCPName).Scan(&rawArgs); err != nil {
+		t.Fatal(err)
+	}
+	if rawArgs != `{"custom": true}` && rawArgs != `{"custom":true}` {
+		t.Fatalf("non-array args JSON was overwritten: %s", rawArgs)
+	}
 }

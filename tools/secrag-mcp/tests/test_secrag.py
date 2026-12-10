@@ -4709,6 +4709,243 @@ def test_ingest_bughunter_playbooks_offline_and_search(tmp_path):
         store.close()
 
 
+def test_kb_stats_reports_embedder_warm_for_fe_and_mps_models(tmp_path, monkeypatch):
+    import secrag.server as srv
+    from secrag.embeddings import LocalEmbedder, LocalReranker
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    store.close()
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    emb = LocalEmbedder()
+    rer = LocalReranker()
+    monkeypatch.setattr(srv, "_store", ro)
+    monkeypatch.setattr(srv, "_retriever", HybridRetriever(store=ro, embedder=emb, reranker=rer))
+    try:
+        assert "Embedder warm: **lazy**" in srv.kb_stats()
+
+        emb._fe_model = object()
+        assert "Embedder warm: **yes**" in srv.kb_stats()
+
+        emb._fe_model = None
+        emb._mps_model = object()
+        assert "Embedder warm: **yes**" in srv.kb_stats()
+    finally:
+        ro.close()
+
+
+def test_kb_check_package_unparsed_header_shows_truncation_count(tmp_path, monkeypatch):
+    import secrag.server as srv
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    try:
+        for j in range(7):
+            adv = f"GHSA-990{j}-1111-2222"
+            store.upsert_document(
+                source="ghsa-advisories",
+                category="cve",
+                rel_path=f"unparsed_hdr_{j}.md",
+                title=f"{adv} unparsed advisory",
+                url="",
+                tags=["cve"],
+                cves=[],
+                full_text=f"# {adv}\nUnparsed range.",
+                sections_with_chunks=[("Summary", "Summary", "Unparsed range.", ["Unparsed range."])],
+                cve_entries=[(adv, "medium", False, f"unparsed {j}")],
+                package_entries=[
+                    (adv, "", "npm", "unparsedpkg", f"custom-tag-{j}", "", "", "medium", f"unparsed {j}"),
+                ],
+            )
+        store.conn.commit()
+    finally:
+        store.close()
+
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    monkeypatch.setattr(srv, "_store", ro)
+    try:
+        out = srv.kb_check_package("unparsedpkg", "2.0.0", ecosystem="npm")
+        assert "## Unparsed / Indeterminate Ranges (showing top 5 of 7) (manual check recommended)" in out
+        unparsed_section = out.split("## Unparsed / Indeterminate Ranges", 1)[1]
+        item_lines = [ln for ln in unparsed_section.splitlines() if ln.startswith("- `GHSA-")]
+        assert len(item_lines) == 5
+    finally:
+        ro.close()
+
+
+def test_advisory_packages_artifact_norm_index_migration_and_legacy_fallback(tmp_path):
+    import sqlite3
+    from secrag.versions import extract_package_artifact
+
+    assert extract_package_artifact("org.springframework.boot:spring-boot") == "spring-boot"
+    assert extract_package_artifact("github.com/gin-gonic/gin") == "gin"
+    assert extract_package_artifact("@babel/core") == "core"
+    assert extract_package_artifact("next") == ""
+    assert extract_package_artifact("foo/") == ""
+    assert extract_package_artifact("a/b:c") == "c"
+
+    # 1. Fresh DB uses idx_adv_pkg_artifact without SCAN ap.
+    fresh_dir = tmp_path / "fresh"
+    store = KnowledgeStore(data_dir=fresh_dir)
+    try:
+        store.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="spring_boot.md",
+            title="GHSA-aaaa-bbbb-cccc spring-boot advisory",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2024-7001"],
+            full_text="# Spring Boot",
+            sections_with_chunks=[("Summary", "Summary", "Spring Boot flaw.", ["Spring Boot flaw."])],
+            cve_entries=[("CVE-2024-7001", "high", False, "spring boot")],
+            package_entries=[
+                ("GHSA-aaaa-bbbb-cccc", "CVE-2024-7001", "maven", "org.springframework.boot:spring-boot", "3.0.0", "3.0.5", "", "high", "spring flaw"),
+                ("GHSA-dddd-eeee-ffff", "CVE-2024-7002", "go", "github.com/gin-gonic/gin", "1.7.0", "1.9.1", "", "high", "gin flaw"),
+            ],
+        )
+        store.conn.commit()
+    finally:
+        store.close()
+
+    ro = KnowledgeStore(data_dir=fresh_dir, read_only=True)
+    try:
+        res_mv = ro.check_package("spring-boot", "3.0.2", ecosystem="maven")
+        assert res_mv["vulnerable_count"] == 1
+        assert res_mv["vulnerable"][0]["package_name"] == "org.springframework.boot:spring-boot"
+
+        res_go = ro.check_package("gin", "1.8.0", ecosystem="go")
+        assert res_go["vulnerable_count"] == 1
+        assert res_go["vulnerable"][0]["package_name"] == "github.com/gin-gonic/gin"
+
+        plan_rows = ro.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM advisory_packages ap "
+            "WHERE ap.artifact_norm != '' AND ap.artifact_norm = ? AND ap.ecosystem IN (?) "
+            "ORDER BY ap.id ASC LIMIT 500",
+            ("spring-boot", "maven"),
+        ).fetchall()
+        plan = " | ".join(str(r["detail"]) for r in plan_rows)
+        assert "idx_adv_pkg_artifact" in plan, plan
+        assert "SCAN ap" not in plan, plan
+    finally:
+        ro.close()
+
+    # 2. Legacy DB (without artifact_norm column or index) stays compatible in RO mode,
+    #    then migrates idempotently on RW open.
+    legacy_dir = tmp_path / "legacy"
+    seed = KnowledgeStore(data_dir=legacy_dir)
+    try:
+        seed.upsert_document(
+            source="ghsa-advisories",
+            category="cve",
+            rel_path="legacy_spring.md",
+            title="GHSA-1234-5678-9012 legacy spring-boot",
+            url="",
+            tags=["cve"],
+            cves=["CVE-2024-7010"],
+            full_text="# Legacy Spring",
+            sections_with_chunks=[("Summary", "Summary", "Legacy spring.", ["Legacy spring."])],
+            cve_entries=[("CVE-2024-7010", "high", False, "legacy spring")],
+            package_entries=[
+                ("GHSA-1234-5678-9012", "CVE-2024-7010", "maven", "org.springframework.boot:spring-boot", "3.0.0", "3.0.5", "", "high", "legacy spring flaw"),
+            ],
+        )
+        seed.conn.commit()
+    finally:
+        seed.close()
+
+    raw_conn = sqlite3.connect(legacy_dir / "kb.sqlite")
+    try:
+        raw_conn.executescript(
+            """
+            DROP INDEX IF EXISTS idx_adv_pkg_artifact;
+            CREATE TABLE advisory_packages_legacy (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                advisory_id TEXT NOT NULL,
+                cve_id TEXT NOT NULL DEFAULT '',
+                ecosystem TEXT NOT NULL DEFAULT '',
+                package_name TEXT NOT NULL,
+                package_norm TEXT NOT NULL,
+                introduced TEXT NOT NULL DEFAULT '',
+                fixed TEXT NOT NULL DEFAULT '',
+                last_affected TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO advisory_packages_legacy(
+                id, doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm,
+                introduced, fixed, last_affected, severity, summary
+            )
+            SELECT id, doc_id, advisory_id, cve_id, ecosystem, package_name, package_norm,
+                   introduced, fixed, last_affected, severity, summary
+            FROM advisory_packages;
+            DROP TABLE advisory_packages;
+            ALTER TABLE advisory_packages_legacy RENAME TO advisory_packages;
+            CREATE INDEX idx_adv_pkg_norm ON advisory_packages(package_norm, ecosystem);
+            CREATE INDEX idx_adv_pkg_doc ON advisory_packages(doc_id);
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    legacy_ro = KnowledgeStore(data_dir=legacy_dir, read_only=True)
+    try:
+        assert not legacy_ro._has_advisory_artifact_index()
+        res_legacy = legacy_ro.check_package("spring-boot", "3.0.2", ecosystem="maven")
+        assert res_legacy["vulnerable_count"] == 1
+    finally:
+        legacy_ro.close()
+
+    migrated_rw = KnowledgeStore(data_dir=legacy_dir, read_only=False)
+    try:
+        assert migrated_rw._has_advisory_artifact_index()
+        # Idempotent second call must be a no-op.
+        assert migrated_rw._ensure_advisory_artifact_column_and_index() == 0
+    finally:
+        migrated_rw.close()
+
+    migrated_ro = KnowledgeStore(data_dir=legacy_dir, read_only=True)
+    try:
+        assert migrated_ro._has_advisory_artifact_index()
+        res_after = migrated_ro.check_package("spring-boot", "3.0.2", ecosystem="maven")
+        assert res_after["vulnerable_count"] == 1
+        plan_rows = migrated_ro.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM advisory_packages ap "
+            "WHERE ap.artifact_norm != '' AND ap.artifact_norm = ? AND ap.ecosystem IN (?) "
+            "ORDER BY ap.id ASC LIMIT 500",
+            ("spring-boot", "maven"),
+        ).fetchall()
+        plan = " | ".join(str(r["detail"]) for r in plan_rows)
+        assert "idx_adv_pkg_artifact" in plan, plan
+    finally:
+        migrated_ro.close()
+
+
+def test_ro_connection_pragmas_and_compact_tool_schemas(tmp_path):
+    import secrag.server as srv
+
+    store = KnowledgeStore(data_dir=tmp_path)
+    store.close()
+    ro = KnowledgeStore(data_dir=tmp_path, read_only=True)
+    try:
+        cache_sz = int(ro.conn.execute("PRAGMA cache_size").fetchone()[0])
+        mmap_sz = int(ro.conn.execute("PRAGMA mmap_size").fetchone()[0])
+        assert cache_sz == -16384
+        assert mmap_sz == 536870912
+    finally:
+        ro.close()
+
+    search_doc = srv.kb_search.__doc__ or ""
+    assert "~482k docs" not in search_doc
+    assert "Optional category:" not in search_doc
+    assert "Optional focus:" not in search_doc
+    assert "Top sources:" not in search_doc
+
+    pkg_doc = srv.kb_check_package.__doc__ or ""
+    assert "Optional ecosystem:" not in pkg_doc
+
+
+
 
 
 

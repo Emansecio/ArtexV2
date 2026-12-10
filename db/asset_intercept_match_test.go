@@ -128,3 +128,81 @@ func TestAssetInterceptCandidates(t *testing.T) {
 		t.Fatalf("an IP in a URL should be hit by CIDR, ips=%v rule=%+v", ips, r)
 	}
 }
+
+func TestAssetInterceptCanonicalization(t *testing.T) {
+	domainCases := []struct {
+		name    string
+		rule    AssetInterceptRule
+		domains []string
+		want    bool
+	}{
+		{"exact_domain unicode rule matches punycode candidate", rule("exact_domain", "münchen.de", true), []string{"xn--mnchen-3ya.de"}, true},
+		{"exact_domain punycode rule matches unicode uppercase trailing dot", rule("exact_domain", "XN--MNCHEN-3YA.DE.", true), []string{"  MÜNCHEN.DE.  "}, true},
+		{"exact_domain unicode ideographic dot matches punycode", rule("exact_domain", "bücher.example", true), []string{"xn--bcher-kva.example。"}, true},
+		{"fuzzy_domain trailing dot in pattern matches canonical", rule("fuzzy_domain", ".gov.cn.", true), []string{"www.beijing.gov.cn"}, true},
+		{"fuzzy_domain unicode rule matches punycode subdomain", rule("fuzzy_domain", ".münchen.de", true), []string{"api.xn--mnchen-3ya.de"}, true},
+		{"fuzzy_domain punycode rule matches unicode uppercase", rule("fuzzy_domain", "xn--bcher-kva.example.", true), []string{"SHOP.BÜCHER.EXAMPLE."}, true},
+		{"fuzzy_domain non-matching unicode", rule("fuzzy_domain", ".münchen.de", true), []string{"api.berlin.de"}, false},
+	}
+	for _, tc := range domainCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{tc.rule}, tc.domains, nil, nil)
+			if ok != tc.want {
+				t.Fatalf("MatchAssetInterceptRules = %v, want %v", ok, tc.want)
+			}
+			cs := CompileAssetInterceptRules([]AssetInterceptRule{tc.rule})
+			if got := cs.MatchAny(tc.domains, nil, nil); got != tc.want {
+				t.Fatalf("MatchAny = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	ipCases := []struct {
+		name string
+		rule AssetInterceptRule
+		ips  []string
+		want bool
+	}{
+		{"fuzzy_ip v4-mapped rule matches canonical v4", rule("fuzzy_ip", "::ffff:127.0.0.1", true), []string{"127.0.0.1"}, true},
+		{"fuzzy_ip v4 prefix rule matches v4-mapped target", rule("fuzzy_ip", "127.0.0.", true), []string{"::ffff:127.0.0.1"}, true},
+		{"fuzzy_ip uppercase compressed v6 matches expanded target", rule("fuzzy_ip", "2001:DB8::1", true), []string{"2001:0db8:0000:0000:0000:0000:0000:0001"}, true},
+		{"fuzzy_ip expanded v6 rule matches compressed target", rule("fuzzy_ip", "2001:0DB8:0000:0000:0000:0000:0000:0001", true), []string{"2001:db8::1"}, true},
+		{"fuzzy_ip v6 prefix uppercase matches canonical v6", rule("fuzzy_ip", "2001:DB8:", true), []string{"2001:0db8::42"}, true},
+		{"fuzzy_ip v4-mapped prefix uppercase matches uppercase target", rule("fuzzy_ip", "::FFFF:192.0.2.", true), []string{"::ffff:192.0.2.9"}, true},
+		{"fuzzy_ip non-matching", rule("fuzzy_ip", "::ffff:127.0.0.1", true), []string{"127.0.0.2"}, false},
+	}
+	for _, tc := range ipCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{tc.rule}, nil, tc.ips, nil)
+			if ok != tc.want {
+				t.Fatalf("MatchAssetInterceptRules = %v, want %v", ok, tc.want)
+			}
+			cs := CompileAssetInterceptRules([]AssetInterceptRule{tc.rule})
+			if got := cs.MatchAny(nil, tc.ips, nil); got != tc.want {
+				t.Fatalf("MatchAny = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// EvaluateAssetGate fast-path (single domain + block + allow) must honor IDN and fuzzy_ip canonicalization.
+	block := []AssetInterceptRule{
+		rule("fuzzy_domain", ".münchen.de", true),
+		rule("fuzzy_ip", "::ffff:127.0.0.1", true),
+	}
+	allow := []AssetInterceptRule{
+		rule("exact_domain", "bücher.example", true),
+		rule("fuzzy_ip", "2001:DB8::1", true),
+	}
+	if d := EvaluateAssetGate(block, allow, []string{"api.xn--mnchen-3ya.de"}, nil, nil); d.Allowed {
+		t.Fatal("fast-path block IDN domain should reject")
+	}
+	if d := EvaluateAssetGate(block, allow, []string{"xn--bcher-kva.example."}, []string{"127.0.0.1"}, nil); d.Allowed {
+		t.Fatal("fast-path block fuzzy_ip ::ffff:127.0.0.1 should reject 127.0.0.1")
+	}
+	if d := EvaluateAssetGate(block, allow, []string{"BÜCHER.EXAMPLE."}, nil, nil); !d.Allowed {
+		t.Fatalf("fast-path allow IDN domain should allow: %+v", d)
+	}
+	if d := EvaluateAssetGate(block, allow, []string{"other.example"}, []string{"2001:0db8::1"}, nil); !d.Allowed {
+		t.Fatalf("fast-path allow canonicalized fuzzy_ip should allow: %+v", d)
+	}
+}

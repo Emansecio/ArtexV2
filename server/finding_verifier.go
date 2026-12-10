@@ -247,6 +247,10 @@ func (s *Server) evaluateFindingOracleWith(ctx context.Context, f *db.DBFinding,
 		if err == nil && promoted {
 			s.recordFindingCoverageAuto(f, bindings, db.OutcomeReported, fmt.Sprintf("finding #%d oracle %s", f.ID, res.Oracle), res.Summary, "oracle")
 			s.triggerReporterForVerifiedFinding(f.ID)
+			s.notifyTaskFindingVerified(f)
+			if f.TaskID != nil && *f.TaskID > 0 {
+				s.extractTaskLessonsAsync(*f.TaskID)
+			}
 			s.m.wakeNotifier()
 		}
 		return bindings, res, oracleRaw, true, err
@@ -258,6 +262,9 @@ func (s *Server) evaluateFindingOracleWith(ctx context.Context, f *db.DBFinding,
 				reasonText = "deterministic oracle disproved"
 			}
 			s.recordFindingCoverageAuto(f, bindings, db.OutcomeRuledOut, fmt.Sprintf("finding #%d oracle %s", f.ID, res.Oracle), reasonText, "oracle")
+			if f.TaskID != nil && *f.TaskID > 0 {
+				s.extractTaskLessonsAsync(*f.TaskID)
+			}
 		}
 		return bindings, res, oracleRaw, true, err
 	default:
@@ -798,7 +805,25 @@ func (s *Server) triggerReporterForVerifiedFinding(findingID int64) {
 	}
 	inputRaw, _ := json.Marshal(map[string]any{"vulnclass": f.VulnClass, "name": f.Name, "severity": f.Severity, "summary": f.Summary, "evidence": trunc(f.Evidence, 800)})
 	outputPayload, _ := json.Marshal(map[string]any{"finding_id": f.ID, "finding_node_id": f.NodeID, "verification_status": f.VerificationStatus, "poe_level": f.PoELevel, "oracle_result": json.RawMessage(f.OracleResult)})
+	var nodeID int64
+	if f.NodeID != nil {
+		nodeID = *f.NodeID
+	}
 	msgCtx := fmt.Sprintf("\n\n[This run was triggered by a verified finding]\nTool: report_finding\nInput: %s\nOutput: finding recorded: %d\n%s",
-		trunc(string(inputRaw), 1500), f.NodeID, trunc(string(outputPayload), 1500))
+		trunc(string(inputRaw), 1500), nodeID, trunc(string(outputPayload), 1500))
 	s.StartTriggeredRun("reporter", fmt.Sprintf("Verified finding · task#%d · #%d", *f.TaskID, f.ID), triggers[idx].ToolCallMessage+msgCtx, *f.TaskID, true, taskDesc, taskGoal)
+}
+
+func (s *Server) notifyTaskFindingVerified(f *db.DBFinding) {
+	if s == nil || s.m == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return
+	}
+	taskKey := strconv.FormatInt(*f.TaskID, 10)
+	if s.engine != nil && (s.engine.IsPaused(taskKey) || s.engine.IsDeleting(taskKey)) {
+		return
+	}
+	if t, ok := s.m.Task(taskKey); ok && t != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+		summary := fmt.Sprintf("[%s] %s (%s)", f.Severity, f.Name, f.VulnClass)
+		t.NotifyFindingVerified(f.ID, summary)
+	}
 }

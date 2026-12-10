@@ -16,10 +16,12 @@ export function modelDisplayName(entry: { model?: string | null; name?: string |
 const PROVIDER_LABELS: Record<string, string> = {
   "opencode-go": "OpenCode Go",
   "opencode-zen": "OpenCode Zen",
+  opendesign: "OpenDesign",
   "antigravity-cli": "Antigravity CLI",
   "claude-cli": "Claude Code",
   "anthropic-oauth": "Claude Code",
   devin: "Devin",
+  "qoder-cli": "Qoder CLI",
   chatgpt: "ChatGPT",
   anthropic: "Anthropic",
   openai: "OpenAI",

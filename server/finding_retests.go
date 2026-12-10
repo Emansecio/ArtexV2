@@ -760,9 +760,11 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 		s.launchConsensusVerificationRound(out.FindingID)
 		return
 	}
+	var promotedFinding *db.DBFinding
 	if out.FindingID > 0 && out.FinalStatus == "completed" {
 		if out.PromotedToVerified || out.Verdict == "false_positive" {
 			if f, ferr := s.m.pg.GetFinding(out.FindingID); ferr == nil && f != nil {
+				promotedFinding = f
 				var bindings []db.FindingTrafficBinding
 				if ft, ftErr := s.m.pg.GetFindingTraffic(context.Background(), f.ID); ftErr == nil && ft != nil {
 					bindings = ft.Bindings
@@ -770,18 +772,28 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 				switch {
 				case out.PromotedToVerified && f.VerificationStatus == db.VerificationVerified:
 					s.recordFindingCoverageAuto(f, bindings, db.OutcomeReported, fmt.Sprintf("retest #%d %s", id, out.Verdict), f.VerificationNote, "retester")
+					if f.TaskID != nil && *f.TaskID > 0 {
+						s.extractTaskLessonsAsync(*f.TaskID)
+					}
 				case out.Verdict == "false_positive" && f.VerificationStatus == db.VerificationFalsePositive:
 					reasonText := f.VerificationNote
 					if strings.TrimSpace(reasonText) == "" {
 						reasonText = fmt.Sprintf("retest #%d false_positive", id)
 					}
 					s.recordFindingCoverageAuto(f, bindings, db.OutcomeRuledOut, fmt.Sprintf("retest #%d false_positive", id), reasonText, "retester")
+					if f.TaskID != nil && *f.TaskID > 0 {
+						s.extractTaskLessonsAsync(*f.TaskID)
+					}
 				}
 			}
 		}
 	}
 	if out.PromotedToVerified && out.FindingID > 0 {
 		s.triggerReporterForVerifiedFinding(out.FindingID)
+		if promotedFinding == nil && s.m != nil && s.m.pg != nil {
+			promotedFinding, _ = s.m.pg.GetFinding(out.FindingID)
+		}
+		s.notifyTaskFindingVerified(promotedFinding)
 		if s.m != nil {
 			s.m.wakeNotifier()
 		}

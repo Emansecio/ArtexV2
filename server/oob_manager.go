@@ -93,6 +93,28 @@ type OOBManager struct {
 	mu         sync.Mutex
 	runners    map[int64]*taskOOBRunner
 	closed     bool
+	onHit      func(taskID int64, saved int)
+}
+
+// SetOnHit registers an optional callback invoked (outside locks) whenever the
+// poller persists one or more new OOB interactions for a task.
+func (m *OOBManager) SetOnHit(fn func(taskID int64, saved int)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onHit = fn
+	m.mu.Unlock()
+}
+
+func (m *OOBManager) getOnHit() func(taskID int64, saved int) {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	fn := m.onHit
+	m.mu.Unlock()
+	return fn
 }
 
 func newOOBManager(pg *db.DB) *OOBManager {
@@ -247,6 +269,16 @@ func (m *OOBManager) pollLoop(ctx context.Context, r *taskOOBRunner) {
 }
 
 func (m *OOBManager) pollRunnerOnce(ctx context.Context, r *taskOOBRunner) (int, error) {
+	saved, err := m.pollRunnerOnceLocked(ctx, r)
+	if saved > 0 {
+		if fn := m.getOnHit(); fn != nil {
+			fn(r.taskID, saved)
+		}
+	}
+	return saved, err
+}
+
+func (m *OOBManager) pollRunnerOnceLocked(ctx context.Context, r *taskOOBRunner) (int, error) {
 	backend, _, stopped := r.getBackend()
 	if stopped || backend == nil {
 		return 0, nil

@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
@@ -23,6 +24,11 @@ type paceLease struct {
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
+	}
+	if isPlainHTTPFlow(f) {
+		// Prevent go-mitmproxy from reusing ConnContext.ServerConn across
+		// plain-HTTP requests on the same client TCP connection.
+		f.UseSeparateClient = true
 	}
 	if nonce, present := takeReplayNonce(f.Request.Header); present && f.Request.Method != http.MethodConnect && f.Request.URL != nil {
 		if entry, ok := consumeReplayNonceMeta(nonce); ok {
@@ -62,7 +68,16 @@ func (s *sink) Responseheaders(f *mproxy.Flow) {
 	if f.Request == nil || f.Request.URL == nil || f.Response == nil {
 		return
 	}
+	if isPlainHTTPFlow(f) && f.Response.StatusCode != http.StatusSwitchingProtocols {
+		if f.Response.Header == nil {
+			f.Response.Header = make(http.Header)
+		}
+		f.Response.Header.Set("Connection", "close")
+	}
 	if s.isFlowReplay(f) {
+		return
+	}
+	if f.Response.Header != nil && f.Response.Header.Get("X-Artex-Policy-Block") != "" {
 		return
 	}
 	var latency time.Duration
@@ -70,7 +85,21 @@ func (s *sink) Responseheaders(f *mproxy.Flow) {
 		latency = time.Since(f.StartTime)
 	}
 	host := egress.HostKey(f.Request.URL)
-	egress.Current().ObserveResponse(host, f.Response.StatusCode, f.Response.Header, latency, false)
+	gov := egress.Current()
+	gov.ObserveResponse(host, f.Response.StatusCode, f.Response.Header, latency, false)
+	if isAuth, authKey := egress.ClassifyAuthAttempt(f.Request.Method, f.Request.URL); isAuth && egress.IsAuthSuccessResponse(f.Response.StatusCode, f.Response.Header, authKey) {
+		taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(s.peekTaskID(f)), 10, 64)
+		gov.RecordAuthSuccess(taskID, host, authKey)
+	}
+}
+
+func isPlainHTTPFlow(f *mproxy.Flow) bool {
+	return f != nil &&
+		f.Request != nil &&
+		f.Request.Method != http.MethodConnect &&
+		f.ConnContext != nil &&
+		f.ConnContext.ClientConn != nil &&
+		!f.ConnContext.ClientConn.Tls
 }
 
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
@@ -84,6 +113,21 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	}
 }
 
+func (s *sink) blockFlowWithPolicyResponse(f *mproxy.Flow, status int, reason, body string) {
+	if f == nil {
+		return
+	}
+	f.Response = &mproxy.Response{
+		StatusCode: status,
+		Header: http.Header{
+			"Content-Type":         {"text/plain; charset=utf-8"},
+			"X-Artex-Policy-Block": {reason},
+			"Retry-After":          {"30"},
+		},
+		Body: []byte(body),
+	}
+}
+
 func (s *sink) pace(f *mproxy.Flow) {
 	ctx := context.Background()
 	if raw := f.Request.Raw(); raw != nil {
@@ -93,22 +137,45 @@ func (s *sink) pace(f *mproxy.Flow) {
 	defer cancel()
 	gov := egress.Current()
 	host := egress.HostKey(f.Request.URL)
-	if gov.Profile().RPS <= 0 {
-		// Preserve off-profile zero-count behavior while still honoring adaptive backoff/quarantine.
+	taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(s.peekTaskID(f)), 10, 64)
+	isAuth, authKey := egress.ClassifyAuthAttempt(f.Request.Method, f.Request.URL)
+	if gov.Profile().RPS <= 0 && !isAuth {
+		// Preserve off-profile zero-count behavior while still enforcing fail-closed quarantine.
 		if err := gov.Wait(ctx, host); err != nil {
+			if errors.Is(err, egress.ErrHostQuarantined) {
+				s.blockFlowWithPolicyResponse(f, http.StatusTooManyRequests, "host_quarantined",
+					"Artex egress policy blocked request: host "+host+" is in temporary WAF/timeout quarantine; wait or switch strategy.")
+				return
+			}
 			log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
 		}
 		return
 	}
-	taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(s.peekTaskID(f)), 10, 64)
+	lane := egress.LaneActive
+	if isAuth {
+		lane = egress.LaneSession
+	}
 	release, err := gov.Admit(ctx, egress.AdmitReq{
-		Host:   host,
-		TaskID: taskID,
-		Lane:   egress.LaneActive,
+		Host:          host,
+		TaskID:        taskID,
+		Lane:          lane,
+		AuthKey:       authKey,
+		IsAuthAttempt: isAuth,
 	})
 	if err != nil {
-		log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
-		return
+		switch {
+		case errors.Is(err, egress.ErrAuthAttemptBudgetExceeded):
+			s.blockFlowWithPolicyResponse(f, http.StatusTooManyRequests, "auth_budget_exceeded",
+				"Artex egress policy blocked request: auth attempt budget exceeded for "+authKey+" (anti-lockout cap). Stop password guessing and pivot strategy.")
+			return
+		case errors.Is(err, egress.ErrHostQuarantined):
+			s.blockFlowWithPolicyResponse(f, http.StatusTooManyRequests, "host_quarantined",
+				"Artex egress policy blocked request: host "+host+" is quarantined after repeated WAF/timeout blocks. Reduce noise or switch vector.")
+			return
+		default:
+			log.Printf("[traffic] pacing a Bash request to %s stopped waiting (%v); sending it unpaced", host, err)
+			return
+		}
 	}
 	if release != nil {
 		if prev, loaded := s.paceRelease.Swap(keyOf(f), paceLease{release: release, done: f.Done()}); loaded {

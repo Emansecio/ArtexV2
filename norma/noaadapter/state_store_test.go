@@ -194,3 +194,30 @@ func TestSessionReportsConfigWarnings(t *testing.T) {
 		t.Fatalf("warnings = %v, want one naming MaxTier", warns)
 	}
 }
+
+func TestStateStoreAndArchiverOwnerOnlyPermissions(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "noa", "sess-perm")
+	s := NewStateStore(root)
+	if err := s.Save(sampleState()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	arch := NewFileArchiver(root)
+	archPath, _, err := arch.Write(1, "b1", "m00001", "m00002", []byte("archive body"))
+	if err != nil {
+		t.Fatalf("Write archive: %v", err)
+	}
+	for _, p := range []string{
+		root,
+		filepath.Join(root, "state.json"),
+		filepath.Dir(archPath),
+		archPath,
+	} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("%s has non-owner-only mode %04o", p, perm)
+		}
+	}
+}

@@ -431,7 +431,7 @@ const STATIC_GET: Record<string, () => unknown> = {
   "/llm": () => D.llmConfig,
   "/llm/profiles": () => ({ profiles: D.llmProfiles }),
   "/llm/pool": () => D.llmPool,
-  "/llm/oauth/status": () => ({ providers: ["chatgpt", "claude-cli", "devin", "antigravity-cli"].map((provider) => ({ provider, connected: false, pending: false })) }),
+  "/llm/oauth/status": () => ({ providers: ["chatgpt", "claude-cli", "devin", "antigravity-cli", "qoder-cli"].map((provider) => ({ provider, connected: false, pending: false })) }),
   "/agents": () => ({ agents: D.agents }),
   "/tools": () => ({ tools: D.tools }),
   "/mcp": () => ({ servers: D.mcpServers }),

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,5 +196,116 @@ func TestDirectVisibleOverridesSkillGatedAndPropagatesInstructions(t *testing.T)
 	}
 	if def.SkillHints[gatedTool] != skillName {
 		t.Fatalf("expected SkillHints[%s]=%q, got %+v", gatedTool, skillName, def.SkillHints)
+	}
+}
+
+func TestSecragInstructionsSuppressedWhenEagerAndKeptWhenDeferred(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer pg.Close()
+	if err := pg.InitSecrets(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+
+	plannerAg, _ := pg.GetAgentByKey("planner")
+	autoAg, _ := pg.GetAgentByKey("auto")
+	if plannerAg == nil || autoAg == nil {
+		t.Fatal("planner or auto agent missing")
+	}
+
+	mcps, err := pg.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrag *db.MCPServer
+	for _, m := range mcps {
+		if m.Name == "secrag" {
+			secrag = m
+			break
+		}
+	}
+	var secragID int64
+	if secrag == nil {
+		secragID, err = pg.SaveMCP(&db.MCPServer{Name: "secrag", Transport: "stdio", Command: "true", Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.DeleteMCP(secragID) })
+	} else {
+		orig := *secrag
+		secragID = secrag.ID
+		secrag.Enabled = true
+		if _, err := pg.SaveMCP(secrag); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = pg.SaveMCP(&orig) })
+	}
+
+	for _, ag := range []*db.Agent{plannerAg, autoAg} {
+		origVis, _ := pg.AgentVisible(ag.ID, "mcp")
+		if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", []int64{secragID}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.SetAgentVisibilityKind(ag.ID, "mcp", origVis) })
+	}
+
+	const secragInst = "Local offline security reference library instructions."
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	defer poolCancel()
+	pool := newMCPPool(poolCtx)
+	pool.connectFn = func(_ context.Context, m *db.MCPServer, _ ExecPrivilege) (mcpClient, error) {
+		return &fakeInstructMCPClient{
+			instructions: secragInst,
+			fakeMCPClient: fakeMCPClient{
+				onTools: func(_ context.Context) ([]actool.CoreTool, error) {
+					names := []string{
+						"mcp__secrag__kb_search",
+						"mcp__secrag__kb_read_section",
+						"mcp__secrag__kb_lookup_cve",
+						"mcp__secrag__kb_check_package",
+						"mcp__secrag__kb_stats",
+					}
+					out := make([]actool.CoreTool, 0, len(names))
+					for _, n := range names {
+						out = append(out, actool.Build(actool.Spec{Name: n, Description: n}))
+					}
+					return out, nil
+				},
+			},
+		}, nil
+	}
+
+	wireAgentAugmentWithPool(pool, pg, t.TempDir(), nil, ExecPrivilege{}, nil)
+	t.Cleanup(func() { agent.SetToolAugment(nil) })
+
+	// Eager role (planner): only kb_stats is deferred, so # secrag: instructions must be suppressed.
+	_, plannerDef, plannerCleanup := agent.ToolAugment()(context.Background(), "planner")
+	defer plannerCleanup()
+	if plannerDef.ServerInstructions["secrag"] != "" {
+		t.Fatalf("expected secrag ServerInstructions suppressed for eager planner, got %q", plannerDef.ServerInstructions["secrag"])
+	}
+	if !slices.Contains(plannerDef.GlobalNames, "mcp__secrag__kb_stats") {
+		t.Fatalf("expected mcp__secrag__kb_stats in planner GlobalNames, got %v", plannerDef.GlobalNames)
+	}
+	plannerBlock := actool.RenderDeferredToolsBlockWithMeta(plannerDef.GlobalNames, plannerDef.ServerInstructions)
+	if strings.Contains(plannerBlock, "# secrag:") {
+		t.Fatalf("unexpected duplicated # secrag: note in planner deferred block:\n%s", plannerBlock)
+	}
+
+	// Deferred-only role (auto): all secrag tools are deferred, so # secrag: instructions must remain.
+	_, autoDef, autoCleanup := agent.ToolAugment()(context.Background(), "auto")
+	defer autoCleanup()
+	if autoDef.ServerInstructions["secrag"] != secragInst {
+		t.Fatalf("expected secrag ServerInstructions kept for auto, got %q", autoDef.ServerInstructions["secrag"])
+	}
+	autoBlock := actool.RenderDeferredToolsBlockWithMeta(autoDef.GlobalNames, autoDef.ServerInstructions)
+	if !strings.Contains(autoBlock, "# secrag: "+secragInst) {
+		t.Fatalf("expected # secrag: instructions in auto deferred block:\n%s", autoBlock)
 	}
 }

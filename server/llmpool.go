@@ -283,22 +283,28 @@ func (s *Server) poolForTaskChain(orderedIDs []int64, headProv llm.Provider, hea
 	if err != nil || headProfile == nil {
 		return headProv
 	}
+	headTier := classifyModelTier(headProfile.Model, headProfile.Format)
 	members := []*llmpool.Member{newPoolMember(headProfile, llmpool.RankActive, headProv, headCfg)}
 	seen, rankOffset := map[int64]bool{headID: true}, 1
-	addProfile := func(p *db.LLMProfile) {
+	addProfile := func(p *db.LLMProfile, allowPeerRank bool) {
 		if p == nil || seen[p.ID] {
 			return
 		}
 		seen[p.ID] = true
-		if m := s.poolMember(p, llmpool.RankActive-rankOffset); m != nil {
-			members = append(members, m)
+		rank := llmpool.RankActive - rankOffset
+		if allowPeerRank && classifyModelTier(p.Model, p.Format) == headTier {
+			rank = llmpool.RankActive
+		} else {
 			rankOffset++
+		}
+		if m := s.poolMember(p, rank); m != nil {
+			members = append(members, m)
 		}
 	}
 	for _, id := range orderedIDs[1:] {
 		if id > 0 && !seen[id] {
 			if p, perr := s.m.pg.ProfileByID(id); perr == nil && p != nil {
-				addProfile(p)
+				addProfile(p, true)
 			} else {
 				seen[id] = true
 			}
@@ -308,11 +314,11 @@ func (s *Server) poolForTaskChain(orderedIDs []int64, headProv llm.Provider, hea
 		if profs, perr := s.m.pg.PoolProfiles(); perr == nil {
 			for _, p := range profs {
 				if p != nil && p.IsDefault {
-					addProfile(p)
+					addProfile(p, false)
 				}
 			}
 			for _, p := range profs {
-				addProfile(p)
+				addProfile(p, false)
 			}
 		}
 	}

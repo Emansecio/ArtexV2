@@ -542,6 +542,17 @@ func NewManager(dir, proxyAddr string) (mgr *Manager, err error) {
 	m.interceptor.SetUnattendedChecker(func() (bool, string) {
 		return m.UnattendedMode(), intercept.DefaultUnattendedCeiling
 	})
+	m.interceptor.SetCharterPolicyResolver(func(taskID string) (string, string) {
+		t := m.ResolveTask(taskID)
+		if t == nil {
+			return "", ""
+		}
+		c := t.EngagementCharter()
+		if c.IsEmpty() {
+			return "", ""
+		}
+		return agent.CharterPromptBlock(c), c.AutonomyCeiling
+	})
 	if proxyAddr != "" {
 		if err = m.initTrafficProxy(dir, proxyAddr); err != nil {
 			return nil, err
@@ -549,6 +560,14 @@ func NewManager(dir, proxyAddr string) (mgr *Manager, err error) {
 	}
 	m.sessions = newSessionManager(pg, m.traffic, m.interceptor)
 	m.oob = newOOBManager(pg)
+	m.oob.SetOnHit(func(taskID int64, saved int) {
+		if saved <= 0 || taskID <= 0 {
+			return
+		}
+		if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+			t.NotifyOOBHit(saved)
+		}
+	})
 	m.trafficOn = defaultTrafficCaptureEnabled(pg)
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
 	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
@@ -575,6 +594,7 @@ func NewManager(dir, proxyAddr string) (mgr *Manager, err error) {
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	m.bootstrapAutoCapabilities()
 	m.syncBrowserMCPProxy()
 	managersByPG.Store(pg, m)
 	m.sessions.setBrowserRefreshFn(m.browserRefreshForProfile)
@@ -659,9 +679,21 @@ func (m *Manager) LLMRecordEnabled() bool { return m.readBool(&m.llmRecOn) }
 func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	return m.setBoolSetting(settingLLMRecord, on, &m.llmRecOn)
 }
-func (m *Manager) NoaCompactionEnabled() bool      { return m.pg.GetBool(settingNoaCompaction, false) }
-func (m *Manager) SetNoaCompaction(on bool) error  { return m.pg.SetBool(settingNoaCompaction, on) }
-func (m *Manager) LLMPoolEnabled() bool            { return m.pg != nil && m.pg.GetBool(settingLLMPoolOn, false) }
+func (m *Manager) NoaCompactionEnabled() bool     { return m.pg.GetBool(settingNoaCompaction, false) }
+func (m *Manager) SetNoaCompaction(on bool) error { return m.pg.SetBool(settingNoaCompaction, on) }
+func (m *Manager) LLMPoolEnabled() bool {
+	if m == nil || m.pg == nil {
+		return false
+	}
+	if v, ok, err := m.pg.GetSetting(settingLLMPoolOn); err == nil && ok && strings.TrimSpace(v) != "" {
+		return parseEnvBoolFlag(v)
+	}
+	var count int
+	if err := m.pg.QueryRow(`SELECT COUNT(*) FROM llm_profiles`).Scan(&count); err == nil {
+		return count >= 2
+	}
+	return false
+}
 func (m *Manager) SetLLMPoolEnabled(on bool) error { return m.pg.SetBool(settingLLMPoolOn, on) }
 func (m *Manager) LLMPoolBindFallback() bool {
 	return m.pg != nil && m.pg.GetBool(settingLLMPoolBindFallback, true)
@@ -1314,7 +1346,14 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 }
 
 func (t *Task) targetScope(wait time.Duration) intercept.TargetScope {
-	return intercept.TargetScope{TaskID: t.ID, Enabled: t.targetGate.Load, WaitBound: wait, Interceptor: t.interceptor}
+	return intercept.TargetScope{
+		TaskID:       t.ID,
+		Enabled:      t.targetGate.Load,
+		WaitBound:    wait,
+		Interceptor:  t.interceptor,
+		CharterAllow: taskCharterAllowFunc(t),
+		CharterCheck: taskCharterCheckFunc(t),
+	}
 }
 
 var searchBackendEndpoints = map[string]string{
@@ -2140,6 +2179,15 @@ func (t *Task) NotifyRefused(intentID int64, detail string) {
 func (t *Task) NotifyFinding(intentID int64, summary string) {
 	t.pushTrigger(agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
 }
+func (t *Task) NotifyFindingVerified(findingID int64, summary string) {
+	t.pushTrigger(agent.TriggerEvent{Kind: "finding_verified", IntentID: findingID, Detail: strings.TrimSpace(summary)})
+}
+func (t *Task) NotifyOOBHit(count int) {
+	if count <= 0 {
+		return
+	}
+	t.pushTrigger(agent.TriggerEvent{Kind: "oob_hit", Detail: fmt.Sprintf("%d new out-of-band callback(s) captured", count)})
+}
 func (t *Task) NotifyGoal(texts []string) {
 	if len(texts) > 0 {
 		t.pushTrigger(agent.TriggerEvent{Kind: "goal", Goals: texts})
@@ -2203,12 +2251,14 @@ func (t *Task) SetEngagementCharter(c pgdb.EngagementCharter) {
 	}
 }
 func (m *Manager) SetTaskEngagementCharter(taskID string, c pgdb.EngagementCharter) error {
-	norm := c.Normalize()
-	if norm.IsEmpty() || m == nil {
+	if m == nil {
 		return nil
 	}
-	if m.pg != nil {
-		if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && id > 0 {
+	norm := c.Normalize()
+	var parsedID int64
+	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && id > 0 {
+		parsedID = id
+		if m.pg != nil {
 			if err := m.pg.UpdateTaskEngagementCharter(id, norm); err != nil {
 				return err
 			}
@@ -2216,6 +2266,7 @@ func (m *Manager) SetTaskEngagementCharter(taskID string, c pgdb.EngagementChart
 	}
 	if t, ok := m.Task(taskID); ok {
 		t.SetEngagementCharter(norm)
+		m.CompileCharterPolicies(parsedID, t, norm)
 	}
 	return nil
 }

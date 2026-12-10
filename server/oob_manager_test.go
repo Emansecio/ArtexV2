@@ -331,3 +331,51 @@ func (b *slowPollFastMintBackend) Poll(_ context.Context) ([]traffic.RawOOBInter
 }
 
 func (b *slowPollFastMintBackend) Close() error { return nil }
+
+func TestOOBManagerPollInvokesOnHitCallback(t *testing.T) {
+	pg := openTestPGForAutonomous(t)
+	task, err := pg.CreateTask("oob onHit callback test", "test", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
+
+	stub := &stubOOBBackend{
+		hits: []traffic.RawOOBInteraction{{
+			CorrID:     "cb1234567890abcdefgh",
+			Protocol:   "http",
+			RemoteAddr: "198.51.100.7:44321",
+			Summary:    "GET /cb",
+			ReceivedAt: time.Now().UTC(),
+		}},
+	}
+	mgr := newOOBManager(pg)
+	mgr.backoffs = []time.Duration{time.Hour}
+	mgr.newBackend = func(context.Context) (traffic.OOBBackend, string, error) {
+		return stub, "interactsh", nil
+	}
+	t.Cleanup(mgr.Close)
+
+	var gotTaskID int64
+	var gotSaved int
+	mgr.SetOnHit(func(taskID int64, saved int) {
+		// Calling Status inside onHit verifies the callback runs outside locks (no deadlock).
+		_ = mgr.Status(taskID)
+		gotTaskID, gotSaved = taskID, saved
+	})
+
+	r, err := mgr.ensureRunner(context.Background(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.Mint(context.Background(), task.ID, 0, "ssrf", "", "url", "ssrf"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := mgr.pollRunnerOnce(context.Background(), r)
+	if err != nil || saved != 1 {
+		t.Fatalf("pollRunnerOnce = (%d, %v), want (1, nil)", saved, err)
+	}
+	if gotTaskID != task.ID || gotSaved != 1 {
+		t.Fatalf("onHit = (%d, %d), want (%d, 1)", gotTaskID, gotSaved, task.ID)
+	}
+}

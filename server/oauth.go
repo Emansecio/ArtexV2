@@ -183,6 +183,9 @@ func (s *Server) oauthLogout(w http.ResponseWriter, r *http.Request) {
 			if prov == oauth.ProviderClaudeCLI {
 				llm.ShutdownClaudeCLIPool()
 			}
+			if prov == oauth.ProviderQoderCLI {
+				llm.ShutdownQoderCLIPool()
+			}
 			s.invalidateModelCatalogCache(prov)
 			s.invalidateProfileAgents()
 			s.reapplyActiveProfile()

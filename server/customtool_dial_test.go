@@ -131,8 +131,8 @@ func TestCustomHTTPGateOffTransportUnchanged(t *testing.T) {
 			t.Fatalf("%s: transport %+v, want nil (http.DefaultTransport)", name, tr)
 		}
 	}
-	if tr := s.httpToolTransport(scope(true), "probe", httpExec{URL: direct.URL, Proxy: "http://127.0.0.1:1"}); tr == nil || tr.Proxy == nil || tr.DialContext != nil {
-		t.Fatalf("operator proxy: transport %+v, want the proxy transport without a dialer", tr)
+	if tr := s.httpToolTransport(scope(true), "probe", httpExec{URL: direct.URL, Proxy: "http://127.0.0.1:1"}); tr == nil || tr.Proxy != nil || tr.DialContext == nil || !tr.DisableKeepAlives {
+		t.Fatalf("gated custom proxy transport %+v, want pinned direct transport", tr)
 	}
 	if tr := s.httpToolTransport(scope(true), "probe", direct); tr == nil || tr.Proxy != nil || tr.DialContext == nil || !tr.DisableKeepAlives {
 		t.Fatalf("gated direct call: transport %+v", tr)
@@ -240,12 +240,8 @@ func TestCustomToolTestEndpointDialUngated(t *testing.T) {
 	}
 }
 
-// Documents a known limit: a custom http tool that goes through a proxy is not
-// bound to pins. The pinned dialer covers direct connections only; through a
-// proxy the connection to the target is the proxy's, and the proxy here
-// connects to a peer nobody pinned. Step 2.2 binds the recording proxy (and
-// flips its half of this test); an operator-written proxy stays unbound
-// (OPEN-6).
+// Under an active target gate, an operator-supplied external proxy cannot bypass
+// target pinning; only the recording proxy (use_recording_proxy) is permitted.
 func TestBypass_CustomHTTPProxyPeerNotPinned(t *testing.T) {
 	g := newGateServer(t)
 	on := true
@@ -281,15 +277,13 @@ func TestBypass_CustomHTTPProxyPeerNotPinned(t *testing.T) {
 		g.m.globalProxy = ""
 		g.m.mu.Unlock()
 	})
-	for name, exec := range map[string]map[string]any{
-		"operator proxy":      {"url": url, "proxy": proxy.URL},
-		"use_recording_proxy": {"url": url, "use_recording_proxy": true},
-	} {
-		before := hits.Load()
-		tool := g.s.buildCustomTool(&db.Tool{Key: "probe_bypass", Kind: "http", Exec: execJSON(t, exec)})
-		if out, isErr := callTool(t, tool, gatedCtx(task, 0), `{}`, nil); isErr || !strings.Contains(out, "probe-reached") || hits.Load() != before+1 {
-			t.Fatalf("%s: error=%v out=%q", name, isErr, out)
-		}
+	opTool := g.s.buildCustomTool(&db.Tool{Key: "probe_bypass", Kind: "http", Exec: execJSON(t, map[string]any{"url": url, "proxy": proxy.URL})})
+	if out, isErr := callTool(t, opTool, gatedCtx(task, 0), `{}`, nil); !isErr || !strings.Contains(out, "TARGET_GATE_UNAVAILABLE") || hits.Load() != 0 {
+		t.Fatalf("operator proxy under gate: error=%v out=%q hits=%d, want TARGET_GATE_UNAVAILABLE with 0 hits", isErr, out, hits.Load())
+	}
+	recTool := g.s.buildCustomTool(&db.Tool{Key: "probe_bypass", Kind: "http", Exec: execJSON(t, map[string]any{"url": url, "use_recording_proxy": true})})
+	if out, isErr := callTool(t, recTool, gatedCtx(task, 0), `{}`, nil); isErr || !strings.Contains(out, "probe-reached") || hits.Load() != 1 {
+		t.Fatalf("use_recording_proxy: error=%v out=%q hits=%d", isErr, out, hits.Load())
 	}
 	if got := dialer.calls(); len(got) != 0 {
 		t.Fatalf("dialled %v; the pinned address 203.0.113.7 is never dialled through a proxy", got)

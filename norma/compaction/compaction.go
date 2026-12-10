@@ -367,7 +367,10 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 
 	tok := c.count(msgs, lastInputTokens)
 	overRatio := tok > c.microThreshold()
-	needMicro := !cacheWarm && (overRatio || (c.cfg.MicroStaleMaxChars > 0 && c.staleCompactableChars(msgs) >= c.cfg.MicroStaleMaxChars))
+	// Allow incremental MicroCompact even while cache is warm once usage reaches
+	// 50% of the context window, preventing abrupt flushes during rapid turn bursts.
+	warmHalfWindow := cacheWarm && tok >= c.contextWindow()/2
+	needMicro := (!cacheWarm && (overRatio || (c.cfg.MicroStaleMaxChars > 0 && c.staleCompactableChars(msgs) >= c.cfg.MicroStaleMaxChars))) || warmHalfWindow
 	needAuto := tok >= c.autoThreshold() || c.predictiveOver(tok)
 	needSpec := !needAuto && c.cfg.SpeculativePreCompact && !c.Tripped() && c.summarize != nil && tok >= int(float64(c.autoThreshold())*0.90)
 	if !needMicro && !needAuto && !needSpec {

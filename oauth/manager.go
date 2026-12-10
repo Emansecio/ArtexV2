@@ -200,6 +200,7 @@ type pendingLogin struct {
 	cancel        context.CancelFunc
 	agy           *agyPendingLogin
 	claudeCLI     *claudeCLIPendingLogin
+	qoderCLI      *qoderCLIPendingLogin
 }
 
 func (pl *pendingLogin) closeResources() {
@@ -212,6 +213,7 @@ func (pl *pendingLogin) closeResources() {
 	pl.cb.Close()
 	pl.agy.cleanup()
 	pl.claudeCLI.cleanup()
+	pl.qoderCLI.cleanup()
 }
 
 type refreshFlight struct {
@@ -271,6 +273,10 @@ type Manager struct {
 	claudeStatusAt    time.Time
 	claudeProbeFlight *claudeProbeFlight
 	claudeProbeSeq    uint64
+	qoderStatus       *llm.QoderCLIAuthStatus
+	qoderStatusAt     time.Time
+	qoderProbeFlight  *qoderProbeFlight
+	qoderProbeSeq     uint64
 	refreshOnce       sync.Once
 	onLogin           func(provider string)
 }
@@ -328,13 +334,13 @@ func (m *Manager) installPending(pl *pendingLogin) {
 // ValidProvider reports whether provider is a supported OAuth provider key.
 func ValidProvider(provider string) bool {
 	switch provider {
-	case ProviderChatGPT, ProviderAnthropic, ProviderDevin, ProviderAntigravity, ProviderClaudeCLI:
+	case ProviderChatGPT, ProviderAnthropic, ProviderDevin, ProviderAntigravity, ProviderClaudeCLI, ProviderQoderCLI:
 		return true
 	}
 	return false
 }
 
-var activeProviders = []string{ProviderChatGPT, ProviderDevin, ProviderAntigravity, ProviderClaudeCLI}
+var activeProviders = []string{ProviderChatGPT, ProviderDevin, ProviderAntigravity, ProviderClaudeCLI, ProviderQoderCLI}
 
 // Statuses returns the UI-safe status of all active subscription OAuth/CLI providers.
 func (m *Manager) Statuses() []Status {
@@ -349,6 +355,9 @@ func (m *Manager) Statuses() []Status {
 func (m *Manager) StatusOf(provider string) Status {
 	if provider == ProviderClaudeCLI {
 		return m.claudeCLIStatus(context.Background(), false)
+	}
+	if provider == ProviderQoderCLI {
+		return m.qoderCLIStatus(context.Background(), false)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -383,6 +392,9 @@ func (m *Manager) Verify(ctx context.Context, provider string, force bool) Statu
 	}
 	if provider == ProviderClaudeCLI {
 		return m.claudeCLIStatus(ctx, force)
+	}
+	if provider == ProviderQoderCLI {
+		return m.qoderCLIStatus(ctx, force)
 	}
 	m.mu.Lock()
 	cred, vAt, gen := m.loadLocked(provider), m.verifiedAt[provider], m.generation[provider]
@@ -433,6 +445,9 @@ func (m *Manager) IsConnected(provider string) bool {
 	if provider == ProviderClaudeCLI {
 		return m.claudeCLIStatus(context.Background(), false).Connected
 	}
+	if provider == ProviderQoderCLI {
+		return m.qoderCLIStatus(context.Background(), false).Connected
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.loadLocked(provider)
@@ -468,6 +483,8 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 		return m.startAntigravityLogin()
 	case ProviderClaudeCLI:
 		return m.startClaudeCLILogin()
+	case ProviderQoderCLI:
+		return m.startQoderCLILogin()
 	}
 
 	verifier, state := RandomToken(), RandomToken()
@@ -537,6 +554,9 @@ func (m *Manager) StartLogin(provider string) (*StartResult, error) {
 func (m *Manager) CompleteManual(ctx context.Context, provider, input string) (*Status, error) {
 	if provider == ProviderClaudeCLI {
 		return nil, errors.New("Claude Code CLI finishes sign-in automatically in your browser; no manual code is needed")
+	}
+	if provider == ProviderQoderCLI {
+		return nil, errors.New("Qoder CLI finishes sign-in automatically in your browser; no manual code is needed")
 	}
 	m.mu.Lock()
 	pl := m.pending[provider]
@@ -634,6 +654,9 @@ func (m *Manager) SignOut(provider string) error {
 	}
 	if provider == ProviderClaudeCLI {
 		return m.signOutClaudeCLI()
+	}
+	if provider == ProviderQoderCLI {
+		return m.signOutQoderCLI()
 	}
 	m.mu.Lock()
 	m.generation[provider]++

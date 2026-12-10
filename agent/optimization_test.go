@@ -24,6 +24,26 @@ func TestMaxToolOutputCharsEnv(t *testing.T) {
 	}
 }
 
+func TestDynamicCompactWindowProportionalAndEnvOverride(t *testing.T) {
+	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "")
+	if got := compactionConfig(200000).ContextWindow; got != 150000 {
+		t.Fatalf("200K proportional ContextWindow = %d, want 150000", got)
+	}
+	if got := compactionConfig(1000000).ContextWindow; got != 180000 {
+		t.Fatalf("1M proportional ContextWindow = %d, want capped 180000", got)
+	}
+	if got := compactionConfig(100000).ContextWindow; got != 96000 {
+		t.Fatalf("100K proportional ContextWindow = %d, want floor 96000", got)
+	}
+	if got := compactionConfig(64000).ContextWindow; got != 64000 {
+		t.Fatalf("64K ContextWindow = %d, want 64000 (never exceed model window)", got)
+	}
+	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "80")
+	if got := compactionConfig(200000).ContextWindow; got != 80000 {
+		t.Fatalf("explicit env cap ContextWindow = %d, want 80000", got)
+	}
+}
+
 func TestCompactionConfigOptimizations(t *testing.T) {
 	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "80")
 	t.Setenv("ARTEX_MICRO_COMPACT_RATIO", "0.30")
@@ -184,8 +204,8 @@ func TestDeferBuiltinToolsAndPlannerOverviewFacts(t *testing.T) {
 func TestOnda1CompactionAndReasoningDefaults(t *testing.T) {
 	t.Setenv("ARTEX_COMPACT_WINDOW_CAP_K", "")
 	cfg := compactionConfig(200000)
-	if cfg.ContextWindow != 96000 {
-		t.Fatalf("default ContextWindow=%d, want 96000", cfg.ContextWindow)
+	if cfg.ContextWindow != 150000 {
+		t.Fatalf("default ContextWindow=%d, want proportional 150000", cfg.ContextWindow)
 	}
 	if cfg.MicroKeepRecent != defaultMicroKeepRecent {
 		t.Fatalf("default MicroKeepRecent=%d, want %d", cfg.MicroKeepRecent, defaultMicroKeepRecent)

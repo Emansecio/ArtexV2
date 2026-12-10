@@ -220,10 +220,10 @@ func (s *Store) runWriter() {
 			if err := s.decompressIfNeeded(path); err != nil {
 				return err
 			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 			if err != nil {
 				return err
 			}
@@ -654,13 +654,13 @@ func (s *Store) decompressIfNeeded(path string) error {
 		_ = f.Close()
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		_ = rc.Close()
 		_ = f.Close()
 		return err
 	}
 	tmpPath := path + ".dec.tmp"
-	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		_ = rc.Close()
 		_ = f.Close()
@@ -746,7 +746,7 @@ func (s *Store) compactPath(path string, skipIfOpen bool) (bool, int64, error) {
 		}
 		return false, 0, err
 	}
-	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		_ = src.Close()
 		return false, 0, err

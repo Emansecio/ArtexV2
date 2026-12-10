@@ -111,6 +111,44 @@ func (g *Governor) adaptiveEnabled() bool {
 	return AdaptiveEnabled()
 }
 
+func (g *Governor) authMaxAttemptsForTaskLocked(taskID int64) int {
+	if taskID > 0 && g.taskAuthMax != nil {
+		if n := g.taskAuthMax[taskID]; n > 0 {
+			return n
+		}
+	}
+	return g.authMaxAttempts()
+}
+
+// SetTaskAuthMaxAttempts overrides the per-window auth attempt cap for taskID.
+// Passing maxAttempts <= 0 clears the task override and falls back to the default.
+func (g *Governor) SetTaskAuthMaxAttempts(taskID int64, maxAttempts int) {
+	if g == nil || taskID <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if maxAttempts <= 0 {
+		delete(g.taskAuthMax, taskID)
+		return
+	}
+	if g.taskAuthMax == nil {
+		g.taskAuthMax = map[int64]int{}
+	}
+	g.taskAuthMax[taskID] = maxAttempts
+}
+
+// SetOnQuarantine registers a callback invoked (outside g.mu) whenever a host
+// transitions into quarantine. Passing nil clears the callback.
+func (g *Governor) SetOnQuarantine(fn func(host, reason string)) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.onQuarantine = fn
+	g.mu.Unlock()
+}
+
 func (g *Governor) authMaxAttempts() int {
 	if raw := strings.TrimSpace(os.Getenv("ARTEX_AUTH_MAX_ATTEMPTS")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
@@ -405,19 +443,21 @@ func (g *Governor) autoQuarantineDuration() time.Duration {
 	return defaultAutoQuarantineDuration
 }
 
-func (g *Governor) quarantineLocked(h *hostState, now time.Time, d time.Duration, reason string) {
+func (g *Governor) quarantineLocked(h *hostState, now time.Time, d time.Duration, reason string) bool {
 	if d <= 0 {
 		h.quarantineUntil = time.Time{}
 		h.quarantineReason = ""
 		h.wafBurstStreak = 0
 		h.connFailStreak = 0
-		return
+		return false
 	}
+	wasQuarantined := h.quarantineUntil.After(now)
 	until := now.Add(d)
 	if until.After(h.quarantineUntil) {
 		h.quarantineUntil = until
 		h.quarantineReason = reason
 	}
+	return !wasQuarantined
 }
 
 // ObserveResponse applies AIMD concurrency adjustments and automatic host
@@ -438,8 +478,10 @@ func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ t
 		status == http.StatusServiceUnavailable ||
 		wafChallenge
 
+	var notifyFn func(string, string)
+	var notifyReason string
+
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	now := g.now()
 	h := g.hostLocked(host, now)
 
@@ -453,7 +495,9 @@ func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ t
 			h.wafBurstStreak++
 			if h.wafBurstStreak >= autoQuarantineWAFThreshold {
 				h.wafBurstStreak = 0
-				g.quarantineLocked(h, now, g.autoQuarantineDuration(), "waf_challenge_burst")
+				if g.quarantineLocked(h, now, g.autoQuarantineDuration(), "waf_challenge_burst") && g.onQuarantine != nil {
+					notifyFn, notifyReason = g.onQuarantine, "waf_challenge_burst"
+				}
 			}
 		} else {
 			h.wafBurstStreak = 0
@@ -471,7 +515,9 @@ func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ t
 		h.connFailStreak++
 		if h.connFailStreak >= autoQuarantineTimeoutThreshold {
 			h.connFailStreak = 0
-			g.quarantineLocked(h, now, g.autoQuarantineDuration(), "timeout_burst")
+			if g.quarantineLocked(h, now, g.autoQuarantineDuration(), "timeout_burst") && g.onQuarantine != nil {
+				notifyFn, notifyReason = g.onQuarantine, "timeout_burst"
+			}
 		}
 	case status >= 100 && status < 500:
 		h.timeoutStreak = 0
@@ -490,6 +536,10 @@ func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ t
 		h.timeoutStreak = 0
 		h.wafBurstStreak = 0
 		h.connFailStreak = 0
+	}
+	g.mu.Unlock()
+	if notifyFn != nil {
+		notifyFn(host, notifyReason)
 	}
 }
 
@@ -668,7 +718,7 @@ func (g *Governor) authBudgetAvailableLocked(taskID int64, host, authKey string,
 	} else {
 		g.authAttempts[k] = kept
 	}
-	return len(kept) < g.authMaxAttempts()
+	return len(kept) < g.authMaxAttemptsForTaskLocked(taskID)
 }
 
 func (g *Governor) debitAuthAttemptLocked(taskID int64, host, authKey string, now time.Time) {
@@ -703,17 +753,24 @@ func (g *Governor) QuarantineHost(host string, d time.Duration) {
 	if host == "" {
 		return
 	}
+	var notifyFn func(string, string)
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	now := g.now()
 	if d <= 0 {
 		if h := g.hosts[host]; h != nil {
 			g.quarantineLocked(h, now, 0, "")
 		}
+		g.mu.Unlock()
 		return
 	}
 	h := g.hostLocked(host, now)
-	g.quarantineLocked(h, now, d, "manual")
+	if g.quarantineLocked(h, now, d, "manual") && g.onQuarantine != nil {
+		notifyFn = g.onQuarantine
+	}
+	g.mu.Unlock()
+	if notifyFn != nil {
+		notifyFn(host, "manual")
+	}
 }
 
 // HostLimit returns the current dynamic concurrency limit for host, or 0 if

@@ -39,6 +39,15 @@ func WithToolQuery(ctx context.Context, q string) context.Context {
 	return context.WithValue(ctx, toolQueryKey{}, q)
 }
 
+// ToolQueryFrom extracts the retrieval query attached via WithToolQuery.
+func ToolQueryFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	q, _ := ctx.Value(toolQueryKey{}).(string)
+	return q
+}
+
 // ToolScorer returns one relevance score per tool (higher is more relevant).
 type ToolScorer func(query string, tools []actool.CoreTool) ([]float64, error)
 

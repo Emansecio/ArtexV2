@@ -298,6 +298,32 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 	return nil
 }
 
+// UpdateNodePayload replaces the JSON payload of a node in this exploration and
+// bumps content_version so caches observe the change.
+func (s *ExplorationStore) UpdateNodePayload(id int64, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	n, err := execAffected(s.db, `UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("node %d does not exist", id)
+	}
+	return nil
+}
+
+// ListNodesByOrigin returns nodes matching kind and origin for this exploration,
+// newest first, without scanning unrelated nodes of the same kind.
+func (s *ExplorationStore) ListNodesByOrigin(kind, origin string, limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 AND origin=$3 ORDER BY id DESC LIMIT $4`, s.expID, kind, origin, limit)
+}
+
 // DeleteGoal hard-deletes a goal node in this exploration.
 func (s *ExplorationStore) DeleteGoal(id int64) error {
 	n, err := execAffected(s.db, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, id, s.expID)

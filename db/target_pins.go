@@ -310,6 +310,37 @@ func (d *DB) LogTargetDecision(r TargetDecision) (int64, error) {
 		convID, taskID, utf8Clean(r.AgentName), utf8Clean(r.ToolName), cleanInterceptInput(r.ToolInput), r.Status, utf8Clean(r.Reason), firstAudit([]*InterceptAudit{r.Audit}))
 }
 
+// AutoPinTarget records an audited charter-authorized target approval and writes
+// the corresponding active pin atomically (used in unattended mode for targets
+// explicitly covered by the task's EngagementCharter).
+func (d *DB) AutoPinTarget(scope TargetScopeRef, t *InterceptTarget, reason string) (*TargetPin, error) {
+	if t == nil {
+		return nil, ErrTargetPinEmpty
+	}
+	if err := scope.check(); err != nil {
+		return nil, err
+	}
+	var pin *TargetPin
+	err := withTx(d, func(tx *sql.Tx) error {
+		taskID, convID := scope.pendingScope()
+		audit := &InterceptAudit{
+			EffectiveAction: "allow",
+			DecisionReason:  utf8Clean(reason),
+			ExecutionStatus: "unknown",
+			Targets:         []InterceptTarget{*t},
+		}
+		auditID, err := queryScalar[int64](tx, `INSERT INTO intercept_pending(conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit, decided_by)
+			VALUES ($1, $2, 'charter', 'target_gate', '{}', 'allowed', $3, NOW(), 'target', $4, 'charter') RETURNING id`,
+			convID, taskID, utf8Clean(reason), firstAudit([]*InterceptAudit{audit}))
+		if err != nil {
+			return err
+		}
+		pin, err = writeTargetPin(tx, scope, auditID, t, "charter", "unattended")
+		return err
+	})
+	return pin, err
+}
+
 const SettingTargetExemptHosts = "target_gate_exempt_hosts"
 
 type TargetExemption struct {

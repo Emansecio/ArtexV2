@@ -69,3 +69,4 @@ benchmark-results/
 # compiled Go test binaries and local scratch/tooling artifacts
 *.test
 .slim/
+cmd-output/

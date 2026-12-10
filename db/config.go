@@ -146,7 +146,7 @@ func (d *DB) SetProfileAPIKeyIfEmpty(id int64, apiKey string) error {
 // PoolProfiles returns the failover chain in priority order (default first).
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
 	return querySlice(d, scanProfileKey, `SELECT `+profileColsKey+` FROM llm_profiles
-		WHERE (COALESCE(api_key,'') <> '' OR format IN ('ollama','chatgpt','devin','antigravity-cli','claude-cli'))
+		WHERE (COALESCE(api_key,'') <> '' OR format IN ('ollama','chatgpt','devin','antigravity-cli','claude-cli','qoder-cli'))
 		  AND (is_default OR NOT pool_exclude)
 		ORDER BY is_default DESC, priority DESC, id ASC`)
 }

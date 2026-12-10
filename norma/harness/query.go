@@ -59,6 +59,8 @@ type QueryInput struct {
 	// per-tool output budget (head size; 0 = default 30000). See tool.Capture.
 	ToolOutputDir      string
 	MaxToolOutputChars int
+	// ToolOutputCaps optionally overrides MaxToolOutputChars for specific tool names.
+	ToolOutputCaps map[string]int
 	// UntrustedOutputBoundary, when set, frames every text tool result as
 	// untrusted data between nonce-tagged markers, holds back a fixed reserve
 	// from the output cap for the framing, and appends one fixed note to System

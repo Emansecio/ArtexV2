@@ -230,7 +230,7 @@ def kb_search(
     ] = "",
     source: Annotated[
         str,
-        Field(description="Optional source corpus filter (e.g. artex-playbooks, hackerone-disclosed, portswigger-labs, assetnote-research, oauth-auth, api-security, hacktricks, owasp, semgrep-rules, ghsa-advisories)."),
+        Field(description="Optional source corpus filter (e.g. hackerone-disclosed, portswigger-labs, assetnote-research, oauth-auth, api-security, hacktricks, owasp, semgrep-rules, ghsa-advisories, or opt-in artex-playbooks)."),
     ] = "",
     focus: Annotated[
         FocusLiteral | str,
@@ -241,14 +241,10 @@ def kb_search(
         Field(ge=1, le=8, description="Maximum number of results to return (1-8, default 5)."),
     ] = 5,
 ) -> str:
-    """Hybrid search (BM25 + embeddings + reranker) over the local offline security library (~482k docs, zero network I/O).
+    """Hybrid search (BM25 + embeddings + reranker) over the local offline security library (zero network I/O).
 
-    Prioritizes tactical playbooks, operator artex-playbooks, and disclosed writeups over raw CVE stubs unless a CVE/GHSA ID or focus="cve" is given.
-    Use concise English technical terms only (never target names, hostnames, or secrets).
-    Optional focus: bounty, whitebox, cloud, ad, mobile, cve, exploit, bypass (auto-detected if omitted).
-    Optional category: web, api, cloud, ad, privesc, mobile, network, binary, cve, mitre, detection, exploits, writeups, threat-intel.
-    Top sources: artex-playbooks, hackerone-disclosed, portswigger-labs, web-research, assetnote-research, oauth-auth, api-security, hacktricks, owasp, semgrep-rules, ghsa-advisories, hacking-the-cloud, mobile-security, the-hacker-recipes.
-    Returns excerpts with doc_id/section_id; read the 1-2 best hits via kb_read_section.
+    Prioritizes tactical playbooks (incl. opt-in artex-playbooks), portswigger-labs, and hackerone-disclosed writeups over raw CVE stubs unless a CVE/GHSA ID or focus="cve" is given.
+    Use parameter filters (category, source, focus) only when narrowing; returns excerpts with doc_id/section_id to inspect via kb_read_section.
     """
     cat = category.strip().lower()
     if cat in CATEGORY_ALIASES:
@@ -477,7 +473,6 @@ def kb_check_package(
     """Deterministic SemVer/range check against indexed GHSA, OSV, and CVE package advisories (with CISA KEV, EPSS, and PoC/exploit availability).
 
     Call first whenever you identify a concrete library and version (e.g. package="next-auth", version="4.20.0", ecosystem="npm") to avoid false positives on patched versions.
-    Optional ecosystem: npm, pypi, go, maven, packagist, rubygems, nuget, crates.io, hex, pub, swift, cocoapods, wordpress.
     """
     if not package or not package.strip():
         return "Please provide a package name (e.g. 'next-auth' or 'dompurify')."
@@ -530,7 +525,12 @@ def kb_check_package(
         )
 
     if res["unparsed"]:
-        lines.append("\n## Unparsed / Indeterminate Ranges (manual check recommended)")
+        unparsed_note = (
+            f" (showing top {len(res['unparsed'])} of {res['unparsed_count']})"
+            if res["unparsed_count"] > len(res["unparsed"])
+            else ""
+        )
+        lines.append(f"\n## Unparsed / Indeterminate Ranges{unparsed_note} (manual check recommended)")
         for m in res["unparsed"]:
             cve_u = f" ({m['cve_id']})" if m.get("cve_id") and m["cve_id"] != m["advisory_id"] else ""
             sev_u = f" | severity: `{m['severity']}`" if m.get("severity") else ""
@@ -561,7 +561,10 @@ def kb_stats() -> str:
     embedder_ready = False
     reranker_ready = False
     if _retriever is not None:
-        embedder_ready = getattr(_retriever.embedder, "_model", None) is not None
+        embedder_ready = (
+            getattr(_retriever.embedder, "_fe_model", None) is not None
+            or getattr(_retriever.embedder, "_mps_model", None) is not None
+        )
         reranker_ready = getattr(_retriever.reranker, "_model", None) is not None
     retrieval_mode = "hybrid" if st.get("vector_index_entries", 0) > 0 else "fts_only"
     lines = [

@@ -197,6 +197,11 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 		case "finding":
 			fmt.Fprintf(&b, "\n- The worker of intent #%d reported a finding:\n%s\n%s", ev.IntentID,
 				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("finding", ev.Detail))
+		case "finding_verified":
+			fmt.Fprintf(&b, "\n- Finding #%d was promoted to VERIFIED — review updated chain_candidates in graph_overview and dispatch follow-up chaining/impact-escalation intents if applicable:\n%s",
+				ev.IntentID, env.wrap("finding", ev.Detail))
+		case "oob_hit":
+			fmt.Fprintf(&b, "\n- Asynchronous out-of-band (OOB) callback received (%s) — inspect oob_hits in graph_overview / traffic_oob(action='poll') and dispatch verification or exploitation follow-up.", ev.Detail)
 		case "cancelled":
 			sm := ev.Summary
 			if sm == "" {
@@ -560,6 +565,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.killWork, tsx.steerWork = p.killWork, p.steerWork
 	tsx.SetOnIntentCreated(p.onIntentCreated)
 	tsx.SetTrafficOverviewProvider(p.trafficOverview)
+	tsx.SetStagnationKBProvider(p.stagnationKB)
 
 	triggerIDs := make([]int64, 0, len(triggers))
 	for _, ev := range triggers {
@@ -695,6 +701,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if pruned {
 		hooks = &plannerPruneHook{next: hooks}
 	}
+	hooks = newPlannerStopHook(hooks, ts, tsx)
 	sessionID := fmt.Sprintf("exp%d-planner", ts.ID())
 	ctx = p.finalizeSessionOptions(ctx, &opts, hooks, sessionID, sessionID)
 
@@ -747,6 +754,14 @@ func (h *plannerPruneHook) Stop(ctx context.Context, messages []llm.Message) (bo
 		return h.next.Stop(ctx, messages)
 	}
 	return false, nil, ""
+}
+
+func (h *plannerPruneHook) FireSessionStart(ctx context.Context) {
+	delegateSessionStart(ctx, h.next)
+}
+
+func (h *plannerPruneHook) FireUserPromptSubmit(ctx context.Context, prompt string) string {
+	return delegateUserPromptSubmit(ctx, h.next, prompt)
 }
 
 func overviewHasFacts(overview map[string]any) bool {

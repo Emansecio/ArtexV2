@@ -64,7 +64,7 @@ Register the scope via add_task_scope first (if any), then call set_goals to sub
 const goalsCharterTail = `
 
 **Optional structured Engagement Charter**:
-If the task goal or description states program details, authorization basis, explicit in-scope/out-of-scope targets, or testing bounds, call set_engagement_charter once with ONLY the facts explicitly written in the input (never invent values; omit any field not stated).`
+If the task goal or description states program details, authorization basis, explicit in-scope/out-of-scope targets, allowed subnets, internal pivoting authorization, off-limits accounts/identities, login/lockout attempt caps, cleanup requirements, or testing bounds, call set_engagement_charter once with ONLY the facts explicitly written in the input (never invent values; omit any field not stated).`
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {

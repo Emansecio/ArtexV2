@@ -417,7 +417,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','chatgpt','anthropic-oauth','opencode-zen','opencode-go','devin','antigravity-cli','claude-cli')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','chatgpt','anthropic-oauth','opencode-zen','opencode-go','opendesign','devin','antigravity-cli','claude-cli','qoder-cli')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -480,7 +480,7 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL 
 -- Runs at every startup, idempotent: drop the old CHECK first, then create the new four-value CHECK.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses','ollama','chatgpt','anthropic-oauth','opencode-zen','opencode-go','devin','antigravity-cli','claude-cli'));
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','chatgpt','anthropic-oauth','opencode-zen','opencode-go','opendesign','devin','antigravity-cli','claude-cli','qoder-cli'));
 
 -- Output cap and its field name; backfills old databases. Defaults 0 / '' = send no cap and keep the max_tokens field name;
 -- old configs behave exactly as before.
@@ -1136,7 +1136,8 @@ CREATE TABLE IF NOT EXISTS skill_usage (
     args_len       INTEGER NOT NULL DEFAULT 0,
     -- false = the model named a skill that does not exist (a miss). These rows are kept too: they reflect
     -- a "wanted but missing" gap and inform which skills to add.
-    found          BOOLEAN NOT NULL DEFAULT true
+    found          BOOLEAN NOT NULL DEFAULT true,
+    miss_reason    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
@@ -1776,6 +1777,8 @@ CREATE TABLE IF NOT EXISTS rsi_lessons (
     company_id  BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     status      TEXT NOT NULL DEFAULT 'candidate'
                 CHECK (status IN ('candidate','adopted','retired')),
+    tech_tags   TEXT[] NOT NULL DEFAULT '{}',
+    vuln_class  TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );

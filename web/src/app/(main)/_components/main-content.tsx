@@ -5,7 +5,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ShieldAlert, X } from "lucide-react";
+import { Bot, ShieldAlert, X } from "lucide-react";
 
 import {
   Breadcrumb,
@@ -20,6 +20,7 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { useInterceptPendingCount } from "@/lib/intercept-pending";
 import { useRunningTasksCount } from "@/lib/running-tasks";
+import { useUnattendedMode } from "@/lib/unattended-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { cn } from "@/lib/utils";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
@@ -74,6 +75,7 @@ export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const pendingCount = useInterceptPendingCount();
   const runningCount = useRunningTasksCount();
+  const unattendedMode = useUnattendedMode();
   const crumb = resolveBreadcrumb(pathname);
   const [version, setVersion] = useState("");
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
@@ -162,6 +164,29 @@ export function MainContent({ children }: { children: ReactNode }) {
           </div>
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <SearchDialog />
+            {unattendedMode !== null && (
+              <Link
+                href="/system/settings#autonomous-mode"
+                className={cn(
+                  "hidden h-7 items-center gap-1.5 rounded-md border px-2 font-medium text-xs transition-colors sm:inline-flex",
+                  unattendedMode
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400"
+                    : "border-border bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+                title={
+                  unattendedMode
+                    ? t("Autonomous mode is on. Click to configure.")
+                    : t("Supervised mode is on. Click to enable autonomous mode.")
+                }
+              >
+                {unattendedMode ? (
+                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                ) : (
+                  <Bot className="size-3.5 shrink-0" />
+                )}
+                <span>{unattendedMode ? t("Autonomous") : t("Supervised")}</span>
+              </Link>
+            )}
             {pendingCount > 0 && (
               <Link
                 href="/system/intercept/approvals"

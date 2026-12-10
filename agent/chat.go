@@ -130,16 +130,17 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	extraSys := chatExtraSystemFrom(ctx) + referenceDirsBlock(refDirs)
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir)+extraSys, def)
 	toolOutDir := SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir)
-	kbDedup := newKBReadDedup()
+	kbDedup, kbBudget := newKBReadDedup(), newKBCallBudget(resolveKBBudget(defaultChatKBBudget))
 	compCfg := compactionConfigWithSpill(c.window, toolOutDir)
 	compCfg.MicroCacheTTL = microCacheTTLFor("1h")
-	attachKBCompactionReset(compCfg, kbDedup)
-	chatTools := wrapKBTools(withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), kbDedup, nil, nil)
+	attachKBCompactionResetWithBudget(compCfg, kbDedup, kbBudget)
+	chatTools := wrapKBTools(withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), kbDedup, kbBudget, nil)
 	opts := c.baseOptions(runnerOptSpec{
 		WS: ws, System: system, Boundary: boundary, Tools: chatTools, Def: def,
 		WorkDir: sessionWorkDir, ToolOutDir: toolOutDir, CompCfg: compCfg, Todos: actool.NewTodoStore(),
 		Settle: wrapupSettlement(agentKey, nil), MaxTurns: maxTurns, MaxDur: maxDuration,
 		PromptCacheKey: fmt.Sprintf("artex-chat-%s", sessionID), PromptCacheTTL: "1h", PromptCacheTailTTL: "1h",
+		DetectSoftRefusal:       chatDetectSoftRefusal(agentKey),
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	})
 	var hooks harness.HookRunner
@@ -163,6 +164,15 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	})
 	return text, err
+}
+
+func chatDetectSoftRefusal(agentKey string) bool {
+	switch strings.ToLower(strings.TrimSpace(agentKey)) {
+	case "retester", "pentest", "reporter":
+		return true
+	default:
+		return false
+	}
 }
 
 var chatDeferredBuiltins = []string{

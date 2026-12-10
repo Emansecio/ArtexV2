@@ -595,3 +595,142 @@ func TestAutoQuarantineOnWAFAndTimeoutBursts(t *testing.T) {
 		}
 	})
 }
+
+func TestClassifyAuthAttemptRoutesAndMethods(t *testing.T) {
+	cases := []struct {
+		method string
+		rawURL string
+		want   bool
+	}{
+		{http.MethodPost, "https://app.example/login", true},
+		{http.MethodPost, "https://app.example/admin/login", true},
+		{http.MethodPost, "https://app.example/oauth2/token", true},
+		{http.MethodPut, "https://app.example/api/auth/session", true},
+		{http.MethodGet, "https://app.example/login", false},
+		{http.MethodPost, "https://app.example/api/items", false},
+	}
+	for _, tc := range cases {
+		u, _ := url.Parse(tc.rawURL)
+		got, key := ClassifyAuthAttempt(tc.method, u)
+		if got != tc.want {
+			t.Errorf("ClassifyAuthAttempt(%s %s) = (%v, %q), want %v", tc.method, tc.rawURL, got, key, tc.want)
+		}
+		if got && key == "" {
+			t.Errorf("ClassifyAuthAttempt(%s %s) returned empty authKey", tc.method, tc.rawURL)
+		}
+	}
+}
+
+func TestTaskAuthMaxAttemptsOverrideAndStepDownQuarantineCallback(t *testing.T) {
+	g := New(Profile{Name: "test", RPS: 1000, Burst: 1000, MaxPerHost: 8, MaxGlobal: 16})
+	g.SetTaskAuthMaxAttempts(77, 2)
+	for i := range 2 {
+		rel, err := g.Admit(t.Context(), AdmitReq{Host: "auth.example", TaskID: 77, Lane: LaneSession, AuthKey: "post:/login", IsAuthAttempt: true})
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+		rel()
+	}
+	if _, err := g.Admit(t.Context(), AdmitReq{Host: "auth.example", TaskID: 77, Lane: LaneSession, AuthKey: "post:/login", IsAuthAttempt: true}); !errors.Is(err, ErrAuthAttemptBudgetExceeded) {
+		t.Fatalf("3rd attempt err = %v, want ErrAuthAttemptBudgetExceeded", err)
+	}
+
+	// Verify quarantine callback runs outside g.mu (no deadlock when calling Snapshot inside callback).
+	prev := CurrentProfile()
+	t.Cleanup(func() {
+		Current().QuarantineHost("waf-cb.example", 0)
+		Current().SetTaskAuthMaxAttempts(78, 0)
+		SetProfile(prev)
+	})
+	SetProfile(Profiles["aggressive"])
+	gotHost, gotReason := "", ""
+	Current().SetOnQuarantine(func(host, reason string) {
+		_ = Current().Snapshot()
+		gotHost, gotReason = host, reason
+	})
+	t.Cleanup(func() { Current().SetOnQuarantine(nil) })
+
+	// Debit auth attempts before step-down to verify anti-lockout survives SetProfile.
+	Current().SetTaskAuthMaxAttempts(78, 2)
+	for i := range 2 {
+		rel, err := Current().Admit(t.Context(), AdmitReq{Host: "auth-step.example", TaskID: 78, Lane: LaneSession, AuthKey: "post:/login", IsAuthAttempt: true})
+		if err != nil {
+			t.Fatalf("pre-stepdown auth attempt %d: %v", i+1, err)
+		}
+		rel()
+	}
+
+	wafHdr := http.Header{"cf-mitigated": {"challenge"}}
+	for range autoQuarantineWAFThreshold {
+		Current().ObserveResponse("waf-cb.example", http.StatusForbidden, wafHdr, time.Millisecond, false)
+	}
+	if gotHost != "waf-cb.example" || gotReason != "waf_challenge_burst" {
+		t.Fatalf("onQuarantine = (%q, %q), want (waf-cb.example, waf_challenge_burst)", gotHost, gotReason)
+	}
+
+	if old, next, changed := StepDownProfile(); !changed || old != "aggressive" || next != "balanced" {
+		t.Fatalf("StepDownProfile #1 = (%q, %q, %v), want (aggressive, balanced, true)", old, next, changed)
+	}
+	// Quarantine and auth-attempt budget must survive StepDownProfile / SetProfile.
+	if _, err := Current().Admit(t.Context(), AdmitReq{Host: "waf-cb.example", Lane: LaneActive}); !errors.Is(err, ErrHostQuarantined) {
+		t.Fatalf("after StepDownProfile, quarantined host admit err = %v, want ErrHostQuarantined", err)
+	}
+	if _, err := Current().Admit(t.Context(), AdmitReq{Host: "auth-step.example", TaskID: 78, Lane: LaneSession, AuthKey: "post:/login", IsAuthAttempt: true}); !errors.Is(err, ErrAuthAttemptBudgetExceeded) {
+		t.Fatalf("after StepDownProfile, 3rd auth attempt err = %v, want ErrAuthAttemptBudgetExceeded", err)
+	}
+	if old, next, changed := StepDownProfile(); !changed || old != "balanced" || next != "quiet" {
+		t.Fatalf("StepDownProfile #2 = (%q, %q, %v), want (balanced, quiet, true)", old, next, changed)
+	}
+	if old, next, changed := StepDownProfile(); changed || old != "quiet" || next != "quiet" {
+		t.Fatalf("StepDownProfile #3 = (%q, %q, %v), want (quiet, quiet, false)", old, next, changed)
+	}
+}
+
+func TestIsAuthSuccessResponseHTML200DoesNotResetBudget(t *testing.T) {
+	// Classic web portals return 200 OK text/html on invalid password — must NOT count as auth success.
+	if IsAuthSuccessResponse(http.StatusOK, http.Header{"Content-Type": {"text/html; charset=utf-8"}}, "post:/login") {
+		t.Fatal("bare HTML 200 OK on /login must not be classified as auth success")
+	}
+	// 200 OK with real session Set-Cookie (including names containing "lang" substring) IS auth success.
+	if !IsAuthSuccessResponse(http.StatusOK, http.Header{"Set-Cookie": {"sid=abc; HttpOnly"}}, "post:/login") {
+		t.Fatal("200 OK with Set-Cookie should be classified as auth success")
+	}
+	if !IsAuthSuccessResponse(http.StatusOK, http.Header{"Set-Cookie": {"golang_session=abc; HttpOnly"}}, "post:/login") {
+		t.Fatal("200 OK with golang_session Set-Cookie should be classified as auth success")
+	}
+	// OAuth /token and REST /api/login, /auth/login 200 OK application/json ARE auth success.
+	for _, key := range []string{"post:/oauth/token", "post:/api/login", "post:/auth/login"} {
+		if !IsAuthSuccessResponse(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, key) {
+			t.Fatalf("200 OK JSON on %s should be classified as auth success", key)
+		}
+	}
+	// Deletion/expired/CSRF/flash cookies must NOT reset the anti-lockout budget.
+	for _, cookie := range []string{
+		"sid=; Max-Age=0; Path=/",
+		"sid=abc; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+		"csrftoken=xyz123; Path=/",
+		"flash_error=invalid_password; Path=/",
+	} {
+		if IsAuthSuccessResponse(http.StatusOK, http.Header{"Set-Cookie": {cookie}}, "post:/login") {
+			t.Fatalf("non-session/deleted Set-Cookie %q must not be classified as auth success", cookie)
+		}
+	}
+	// 302 redirect back to login or error page with Set-Cookie must NOT count as auth success.
+	if IsAuthSuccessResponse(http.StatusFound, http.Header{
+		"Location":   {"/login?error=invalid_credentials"},
+		"Set-Cookie": {"sid=anon123; Path=/"},
+	}, "post:/login") {
+		t.Fatal("302 back to /login?error=... must not be classified as auth success")
+	}
+	// 302 redirect to dashboard with session Set-Cookie IS auth success.
+	if !IsAuthSuccessResponse(http.StatusFound, http.Header{
+		"Location":   {"/dashboard"},
+		"Set-Cookie": {"sid=real-session; HttpOnly"},
+	}, "post:/login") {
+		t.Fatal("302 to /dashboard with session Set-Cookie should be classified as auth success")
+	}
+	// 401/403 is never auth success even with headers.
+	if IsAuthSuccessResponse(http.StatusUnauthorized, http.Header{"Set-Cookie": {"sid=reset"}}, "post:/login") {
+		t.Fatal("401 must never be classified as auth success")
+	}
+}

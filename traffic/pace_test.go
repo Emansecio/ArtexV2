@@ -313,3 +313,77 @@ func TestProxyResponseheadersAndReplayObserveEgressAIMD(t *testing.T) {
 		t.Fatalf("HostLimit after Replay 429 = %d, want 1", got)
 	}
 }
+
+func TestPaceFailClosedOnAuthBudgetExceededAndHostQuarantine(t *testing.T) {
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+	t.Setenv("ARTEX_AUTH_MAX_ATTEMPTS", "2")
+
+	var upstreamHits int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		mu.Unlock()
+		if r.URL.Path == "/login" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, "bad credentials")
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	tr, _, proxyURL := startProxy(t)
+	bash := proxyClient(t, tr, egress.MarkProxyURL(proxyURL))
+
+	// 1. Two failed POST /login attempts reach upstream; 3rd is blocked fail-closed with 429.
+	for i := range 2 {
+		resp, err := bash.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"u":"a","p":"b"}`))
+		if err != nil {
+			t.Fatalf("login attempt %d: %v", i+1, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("login attempt %d status = %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+	resp, err := bash.Post(srv.URL+"/login", "application/json", strings.NewReader(`{"u":"a","p":"c"}`))
+	if err != nil {
+		t.Fatalf("3rd login attempt: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("X-Artex-Policy-Block") != "auth_budget_exceeded" {
+		t.Fatalf("3rd login attempt = %d (header %q), want 429 auth_budget_exceeded", resp.StatusCode, resp.Header.Get("X-Artex-Policy-Block"))
+	}
+	mu.Lock()
+	hitsAfterAuth := upstreamHits
+	mu.Unlock()
+	if hitsAfterAuth != 2 {
+		t.Fatalf("upstream received %d hits, want 2 (blocked request must not hit target)", hitsAfterAuth)
+	}
+
+	// 2. Quarantined host is blocked fail-closed even in off profile.
+	host := strings.TrimPrefix(srv.URL, "http://")
+	egress.Current().QuarantineHost(host, 10*time.Second)
+	t.Cleanup(func() { egress.Current().QuarantineHost(host, 0) })
+
+	qResp, err := bash.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatalf("quarantined GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, qResp.Body)
+	qResp.Body.Close()
+	if qResp.StatusCode != http.StatusTooManyRequests || qResp.Header.Get("X-Artex-Policy-Block") != "host_quarantined" {
+		t.Fatalf("quarantined GET = %d (header %q), want 429 host_quarantined", qResp.StatusCode, qResp.Header.Get("X-Artex-Policy-Block"))
+	}
+	mu.Lock()
+	hitsAfterQuarantine := upstreamHits
+	mu.Unlock()
+	if hitsAfterQuarantine != 2 {
+		t.Fatalf("quarantined request leaked upstream: hits=%d, want 2", hitsAfterQuarantine)
+	}
+}

@@ -260,7 +260,7 @@ func schemaDigest() string {
 
 func builtinsDigest() string {
 	h := sha256.New()
-	h.Write([]byte("builtins-v2\ninteractive_shell_default:v2\n"))
+	h.Write([]byte("builtins-v2\ninteractive_shell_default:v2\npilar3_columns:v1\n"))
 	fmt.Fprintf(h, "browser:%s|%s\nsecrag:%s|%s|%s|%s\nintercept:%s|%s\npersistence:v3\n",
 		browserMCPCommand, browserMCPSeedArgs, secragMCPName, secragMCPCommand, secragMCPSeedSetting, secragMCPAutoVisSeedV2,
 		deleteEndpointPathPattern, sqlTruncatePattern)
@@ -346,6 +346,8 @@ func (d *DB) seedBuiltins() error {
 		fn   func() error
 	}{
 		{"migrate browser mcp", d.migrateStockBrowserMCP},
+		{"migrate browser mcp caps", d.migrateBrowserMCPCapsAndVisibility},
+		{"ensure pilar3 columns", d.ensurePilar3Columns},
 		{"seed secrag mcp", d.seedSecragMCP},
 		{"seed skill visibility", d.seedBuiltinSkillVisibility},
 		{"seed intercept rules", d.seedDefaultInterceptRules},
@@ -358,6 +360,19 @@ func (d *DB) seedBuiltins() error {
 	} {
 		if err := step.fn(); err != nil {
 			return fmt.Errorf("%s: %w", step.name, err)
+		}
+	}
+	return nil
+}
+
+func (d *DB) ensurePilar3Columns() error {
+	for _, stmt := range []string{
+		`ALTER TABLE skill_usage ADD COLUMN IF NOT EXISTS miss_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS tech_tags TEXT[] NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS vuln_class TEXT NOT NULL DEFAULT ''`,
+	} {
+		if err := execIgnore(d, stmt); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -383,8 +398,21 @@ func (d *DB) seedDefaultAssetInterceptRules() error {
 }
 
 var builtinSkillVisibility = map[string][]string{
-	"api-recon":   {"auto", "pentest", "worker"},
-	"cybersec-kb": {"planner", "worker", "auto", "pentest", "retester"},
+	"api-recon":                 {"auto", "pentest", "worker"},
+	"cybersec-kb":               {"planner", "worker", "auto", "pentest", "retester"},
+	"api-security":              {"worker", "pentest", "retester", "auto"},
+	"bbot-recon":                {"worker", "pentest", "auto"},
+	"scopesentry":               {"worker", "pentest", "auto"},
+	"codeaudit":                 {"worker", "pentest", "retester", "auto"},
+	"patch-diff":                {"worker", "pentest", "retester", "auto"},
+	"php2shell":                 {"worker", "pentest", "retester"},
+	"playwright-cli":            {"worker", "pentest", "retester", "auto"},
+	"rea":                       {"worker", "pentest", "auto"},
+	"edr-bypass-re":             {"worker", "pentest"},
+	"ad-adcs-pentest":           {"worker", "pentest", "retester"},
+	"cloud-iam-azure-aws":       {"worker", "pentest", "retester"},
+	"k8s-cluster-audit":         {"worker", "pentest", "retester"},
+	"internal-network-pivoting": {"worker", "pentest"},
 }
 
 func (d *DB) seedBuiltinSkillVisibility() error {
@@ -406,7 +434,9 @@ func (d *DB) seedDefaultInterceptRules() error {
 		name, target, typ, pattern, action, message string
 		priority                                    int
 	}{
-		{"[built-in] Recursive force delete rm -rf", "tool_input", "regex", `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`, "deny", "Recursive force delete is forbidden (rm -rf / rm --recursive); it can permanently damage the system or the target machine environment", 100},
+		{"[built-in] Recursive force delete rm -rf", "tool_input", "regex", `(?i)\brm\b[^|\n&;]{0,200}(?:[\s"']-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\b|[\s"']--(?:recursive|no-preserve-root)\b|[\s"']-[a-z]*r[a-z]*\b[^|\n&;]{0,200}(?:[\s"']-[a-z]*f[a-z]*\b|[\s"']--force\b)|(?:[\s"']-[a-z]*f[a-z]*\b|[\s"']--force\b)[^|\n&;]{0,200}[\s"']-[a-z]*r[a-z]*\b)`, "deny", "Recursive force delete is forbidden (rm -rf / rm --recursive); it can permanently damage the system or the target machine environment", 100},
+		{"[built-in] Recursive delete via find -delete", "tool_input", "regex", `(?i)\bfind\b[^|\n&;]{0,300}[\s"']-delete\b`, "deny", "Recursive delete via find -delete is forbidden; it can permanently destroy files or system directories", 100},
+		{"[built-in] Recursive delete via Python/Perl rmtree", "tool_input", "regex", `(?i)(?:\bshutil\s*\.\s*rmtree\b|\bfrom\s+shutil\s+import\b[^|\n&;]{0,120}\brmtree\b|\bperl\b[^|\n&;]{0,240}\b(?:rmtree|remove_tree)\b)`, "deny", "Recursive delete via Python shutil.rmtree or Perl rmtree is forbidden", 100},
 		{"[built-in] Delete critical system directories", "tool_input", "regex", `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`, "deny", "Deleting critical system paths is forbidden", 100},
 		{"[built-in] Disk formatting mkfs", "tool_input", "regex", `\bmkfs\b`, "deny", "Formatting disks is forbidden (mkfs)", 100},
 		{"[built-in] Overwrite disk device dd", "tool_input", "regex", `\bdd\b[^|\n]{0,100}\bof=\s*/dev/[a-zA-Z]`, "deny", "Using dd to overwrite disk devices is forbidden", 100},

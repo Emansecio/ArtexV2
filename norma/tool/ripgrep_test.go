@@ -23,8 +23,7 @@ func TestGrepViaRipgrepIfAvailable(t *testing.T) {
 	if _, err := exec.LookPath("rg"); err != nil {
 		t.Skip("rg not installed — skipping the ripgrep-backed path")
 	}
-	// Use the existing rg; never auto-install during tests.
-	t.Setenv("NORMA_RIPGREP_NO_INSTALL", "1")
+	// Use the existing rg.
 	os.Unsetenv("NORMA_DISABLE_RIPGREP")
 
 	dir := t.TempDir()
@@ -100,5 +99,25 @@ func TestRunWithRipgrepOutputCap(t *testing.T) {
 	}
 	if len(out) > 1024 {
 		t.Fatalf("output not bounded by cap: len=%d", len(out))
+	}
+}
+
+func TestResolveRipgrepNeverSpawnsNpm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh")
+	}
+	binDir := t.TempDir()
+	marker := filepath.Join(binDir, "npm-was-invoked")
+	fakeNpm := filepath.Join(binDir, "npm")
+	script := "#!/bin/sh\ntouch " + marker + "\nexit 0\n"
+	if err := os.WriteFile(fakeNpm, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	if got := resolveRipgrep(); got != "" {
+		t.Fatalf("expected empty ripgrep path without rg on PATH, got %q", got)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("resolveRipgrep must never invoke npm (marker exists or stat err=%v)", err)
 	}
 }

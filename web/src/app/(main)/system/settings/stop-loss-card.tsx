@@ -102,7 +102,7 @@ export function StopLossSettingsCard() {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <OctagonPauseIcon className="size-4" />
-          {t("Result-based stop-loss")}
+          {t("Auto-stop without findings (stop-loss)")}
         </CardTitle>
         <CardDescription>
           {t(

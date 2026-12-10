@@ -137,6 +137,7 @@ type passiveIntelBridge struct {
 	dedupMu             sync.Mutex
 	routeCount          map[string]int
 	routeSeen, techSeen map[string]bool
+	onTechDiscovered    func(taskID, assetID int64, technologies []string)
 }
 
 func newPassiveIntelBridge(m *Manager) *passiveIntelBridge {
@@ -394,8 +395,10 @@ func (b *passiveIntelBridge) persistTechs(taskID int64, hints []analyzer.TechHin
 		}
 	})
 	for rawURL, techs := range byURL {
-		if _, err := b.m.assets.UpsertHTTPService(pgdb.UpsertHTTPServiceReq{URL: rawURL, Technologies: techs, TaskID: taskID}); err != nil {
+		if assetID, err := b.m.assets.UpsertHTTPService(pgdb.UpsertHTTPServiceReq{URL: rawURL, Technologies: techs, TaskID: taskID}); err != nil {
 			log.Printf("[passive-intel] upsert tech service %s: %v", rawURL, err)
+		} else if b.onTechDiscovered != nil {
+			b.onTechDiscovered(taskID, assetID, techs)
 		}
 	}
 }

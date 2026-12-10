@@ -2,6 +2,7 @@
   "name": "artex-web",
   "version": "2.2.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "sync:locales": "node -e \"const fs=require('fs');fs.mkdirSync('public/locales',{recursive:true});for(const f of fs.readdirSync('src/i18n/locales'))if(f.endsWith('.json'))fs.copyFileSync('src/i18n/locales/'+f,'public/locales/'+f)\"",
     "dev": "npm run sync:locales && next dev",

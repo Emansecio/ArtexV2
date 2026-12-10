@@ -63,7 +63,7 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		       COALESCE(t.category_id,0),
 		       COALESCE(
 		           (SELECT ts.company_id FROM task_scope ts
-		            WHERE ts.task_id=t.id AND ts.kind='company' AND ts.company_id IS NOT NULL
+		            WHERE ts.task_id=t.id AND ts.kind='company' AND ts.source='manual' AND ts.company_id IS NOT NULL
 		            ORDER BY ts.id LIMIT 1),
 		           t.company_id,
 		           0

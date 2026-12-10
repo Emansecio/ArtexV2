@@ -141,8 +141,9 @@ func TestTaskRewritesCRUDDryRunAndTeardown(t *testing.T) {
 		t.Fatalf("after teardown remaining = %+v err=%v, want only userRule", remaining, err)
 	}
 
-	// Regression 1: ARTEX_TAMPER_HOOKS_ENABLED="" blocks task tamper hook live execution.
-	t.Setenv("ARTEX_TAMPER_HOOKS_ENABLED", "")
+	// Regression 1: ARTEX_TAMPER_HOOKS_ENABLED="0" explicitly disables task tamper hook live execution,
+	// whereas unset ("") enables task-scoped HookVM hooks by default.
+	t.Setenv("ARTEX_TAMPER_HOOKS_ENABLED", "0")
 	hookRes, herr := tool.Call(ctx1, json.RawMessage(`{
 		"action": "create_hook",
 		"name": "disabled-hook",
@@ -151,13 +152,21 @@ func TestTaskRewritesCRUDDryRunAndTeardown(t *testing.T) {
 		"hook_source": "package hook\nfunc OnResponse(req *Request, resp *Response) error { resp.SetHeader(\"X-Hook-Ran\", \"1\"); return nil }"
 	}`), nil)
 	if herr != nil || hookRes.IsError || !strings.Contains(hookRes.Flatten(), `"active_in_proxy":false`) {
-		t.Fatalf("expected active_in_proxy=false when env disabled, got err=%v out=%s", herr, hookRes.Flatten())
+		t.Fatalf("expected active_in_proxy=false when env explicitly disabled, got err=%v out=%s", herr, hookRes.Flatten())
 	}
 	resNoHook, err := tr.Replay(context.Background(), traffic.ReplayRequest{
 		Method: http.MethodGet, URL: srv.URL + "/no-hook", TaskID: strconv.FormatInt(task1.ID, 10), ApplyRules: true,
 	})
 	if err != nil || strings.Contains(resNoHook.Raw, "X-Hook-Ran") {
-		t.Fatalf("tamper hook executed despite ARTEX_TAMPER_HOOKS_ENABLED=false: err=%v raw=%s", err, resNoHook.Raw)
+		t.Fatalf("tamper hook executed despite ARTEX_TAMPER_HOOKS_ENABLED=0: err=%v raw=%s", err, resNoHook.Raw)
+	}
+	t.Setenv("ARTEX_TAMPER_HOOKS_ENABLED", "")
+	m.syncTaskRewriteOverlay(task1.ID)
+	resDefaultHook, err := tr.Replay(context.Background(), traffic.ReplayRequest{
+		Method: http.MethodGet, URL: srv.URL + "/default-hook", TaskID: strconv.FormatInt(task1.ID, 10), ApplyRules: true,
+	})
+	if err != nil || !strings.Contains(resDefaultHook.Raw, "X-Hook-Ran: 1") {
+		t.Fatalf("expected task tamper hook to execute by default when env unset: err=%v raw=%s", err, resDefaultHook.Raw)
 	}
 
 	// Regression 2: TTL expiration evicts in-memory rewrite rule without manual reload.

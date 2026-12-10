@@ -79,6 +79,9 @@ const (
 	// FormatClaudeCLI delegates authenticated inference to the local `claude` CLI
 	// strictly as a thin transport pipe (host retains system prompt, history & tools).
 	FormatClaudeCLI Format = "claude-cli"
+	// FormatQoderCLI delegates authenticated inference to the local `qodercli --acp`
+	// subprocess with ArtexV2 tools bridged over loopback Streamable-HTTP MCP.
+	FormatQoderCLI Format = "qoder-cli"
 )
 
 // MaxTokensFieldCompletion is the Config.MaxTokensField value that moves the
@@ -469,8 +472,10 @@ func NewProvider(cfg Config) (Provider, error) {
 		return newAntigravityProvider(cfg), nil
 	case FormatClaudeCLI:
 		return newClaudeCLIProvider(cfg), nil
+	case FormatQoderCLI:
+		return newQoderCLIProvider(cfg), nil
 	default:
-		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai, openai-responses, devin, antigravity-cli or claude-cli)", cfg.Format)
+		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai, openai-responses, devin, antigravity-cli, claude-cli or qoder-cli)", cfg.Format)
 	}
 }
 

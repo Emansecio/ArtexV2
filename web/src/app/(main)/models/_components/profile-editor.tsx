@@ -609,6 +609,7 @@ export function ProfileEditorSheet({
   const oauthLabels: Record<string, string> = {
     chatgpt: t("Sign in with ChatGPT"), "claude-cli": t("Sign in with Claude Code"),
     devin: t("Sign in with Devin"), "antigravity-cli": t("Sign in with Google"),
+    "qoder-cli": t("Sign in with Qoder"),
   };
 
   const detectedSummary = React.useMemo(() => {
@@ -789,6 +790,8 @@ export function ProfileEditorSheet({
                   <div className="grid gap-1.5 border-t pt-2.5">
                     {oauthProv === "claude-cli" ? (
                       <p className="text-muted-foreground text-xs">{t("Waiting for Claude Code CLI sign-in to complete in your browser…")}</p>
+                    ) : oauthProv === "qoder-cli" ? (
+                      <p className="text-muted-foreground text-xs">{t("Waiting for Qoder CLI sign-in to complete in your browser…")}</p>
                     ) : (
                       <>
                         <button type="button" className="text-left text-muted-foreground text-xs hover:text-foreground" onClick={() => setManualOpen((v) => !v)}>

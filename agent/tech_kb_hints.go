@@ -204,6 +204,22 @@ func buildTechKBHints(technologies []string) []TechKBHint {
 	return hints
 }
 
+// ExtractVersionedPackages returns the subset of TechKBHints that carry an
+// exact package@version pair eligible for zero-turn SecRAG CVE lookups.
+func ExtractVersionedPackages(technologies []string) []TechKBHint {
+	all := buildTechKBHints(technologies)
+	if len(all) == 0 {
+		return nil
+	}
+	var out []TechKBHint
+	for _, h := range all {
+		if h.Package != "" && h.Version != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 func matchesTechRule(normalizedTechs, aliases []string) bool {
 	for _, tech := range normalizedTechs {
 		for _, alias := range aliases {

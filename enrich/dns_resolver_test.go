@@ -3,6 +3,8 @@ package enrich
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -372,15 +374,126 @@ func TestDNSResolver_NormalizationAndDefaults(t *testing.T) {
 	if !slices.Equal(r.resolvers, want) {
 		t.Fatalf("resolvers = %v, want %v", r.resolvers, want)
 	}
+	if !r.explicit {
+		t.Fatal("expected explicit=true when resolvers are passed directly")
+	}
 
 	if _, err := r.QueryMultiple(context.Background(), "   "); err == nil {
 		t.Fatal("expected error for empty/whitespace host")
 	}
 
-	def := newDNSResolver()
+	// Empty resolv.conf without ARTEX_DNS_NO_PUBLIC_FALLBACK falls back to defaults.
+	t.Setenv("ARTEX_DNS_RESOLVERS", "")
+	t.Setenv("ARTEX_DNS_NO_PUBLIC_FALLBACK", "")
+	emptyResolv := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(emptyResolv, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	def := newDNSResolverWithResolvConf(emptyResolv)
+	if def == nil {
+		t.Fatal("expected fallback resolver when resolv.conf is empty and no-public-fallback is unset")
+	}
 	for _, fb := range defaultFallbackResolvers {
 		if !slices.Contains(def.resolvers, fb) {
 			t.Fatalf("default resolver list %v missing fallback %s", def.resolvers, fb)
 		}
+	}
+}
+
+func TestDNSResolver_EnvConfigAndFailClosed(t *testing.T) {
+	// 1. Deployment resolv.conf with >=1 server must NOT include public fallbacks.
+	t.Setenv("ARTEX_DNS_RESOLVERS", "")
+	t.Setenv("ARTEX_DNS_NO_PUBLIC_FALLBACK", "")
+	deployResolv := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(deployResolv, []byte("nameserver 10.10.0.53\nnameserver 10.10.0.54\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newDNSResolverWithResolvConf(deployResolv)
+	if r == nil {
+		t.Fatal("expected deployment resolver")
+	}
+	if want := []string{"10.10.0.53:53", "10.10.0.54:53"}; !slices.Equal(r.resolvers, want) {
+		t.Fatalf("deployment resolvers = %v, want %v", r.resolvers, want)
+	}
+	for _, fb := range defaultFallbackResolvers {
+		if slices.Contains(r.resolvers, fb) {
+			t.Fatalf("deployment resolvers %v unexpectedly contain public fallback %s", r.resolvers, fb)
+		}
+	}
+	if r.explicit {
+		t.Fatal("expected explicit=false for resolv.conf resolvers")
+	}
+
+	// 2. Explicit ARTEX_DNS_RESOLVERS uses ONLY configured servers (no fallback).
+	t.Setenv("ARTEX_DNS_RESOLVERS", "192.168.10.53, 192.168.10.54:5353")
+	r = newDNSResolverWithResolvConf(deployResolv)
+	if r == nil {
+		t.Fatal("expected explicit env resolver")
+	}
+	if want := []string{"192.168.10.53:53", "192.168.10.54:5353"}; !slices.Equal(r.resolvers, want) {
+		t.Fatalf("ARTEX_DNS_RESOLVERS = %v, want %v", r.resolvers, want)
+	}
+	if !r.explicit {
+		t.Fatal("expected explicit=true for ARTEX_DNS_RESOLVERS")
+	}
+	for _, fb := range defaultFallbackResolvers {
+		if slices.Contains(r.resolvers, fb) {
+			t.Fatalf("explicit resolvers %v unexpectedly contain public fallback %s", r.resolvers, fb)
+		}
+	}
+
+	// 3. off/none/disabled modes return nil (fail-closed).
+	for _, mode := range []string{"off", "OFF", "none", "disabled", "  Disabled "} {
+		t.Setenv("ARTEX_DNS_RESOLVERS", mode)
+		if got := newDNSResolverWithResolvConf(deployResolv); got != nil {
+			t.Fatalf("ARTEX_DNS_RESOLVERS=%q returned %+v, want nil", mode, got)
+		}
+	}
+
+	// 4. ARTEX_DNS_NO_PUBLIC_FALLBACK fails closed when resolv.conf has 0 servers.
+	t.Setenv("ARTEX_DNS_RESOLVERS", "")
+	emptyResolv := filepath.Join(t.TempDir(), "empty.conf")
+	if err := os.WriteFile(emptyResolv, []byte("# no nameservers\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"1", "true", "TRUE"} {
+		t.Setenv("ARTEX_DNS_NO_PUBLIC_FALLBACK", flag)
+		got := newDNSResolverWithResolvConf(emptyResolv)
+		if got != nil {
+			t.Fatalf("ARTEX_DNS_NO_PUBLIC_FALLBACK=%q with empty resolv.conf returned %+v, want nil", flag, got)
+		}
+		if _, err := got.QueryMultiple(context.Background(), "example.test"); err == nil {
+			t.Fatalf("expected nil resolver QueryMultiple error")
+		}
+	}
+}
+
+func TestEngine_DNSFailClosedOnProxy(t *testing.T) {
+	t.Setenv("ARTEX_DNS_FAIL_CLOSED_ON_PROXY", "1")
+	t.Setenv("ARTEX_DNS_RESOLVERS", "")
+
+	proxyOn := func() string { return "http://127.0.0.1:8888" }
+	proxyOff := func() string { return "" }
+
+	// Non-explicit resolver + active proxy -> skip DNS enrichment.
+	e := New(nil, proxyOn, 1)
+	defer e.Close()
+	if !e.shouldSkipDNSForProxy() {
+		t.Fatal("expected shouldSkipDNSForProxy()=true when ARTEX_DNS_FAIL_CLOSED_ON_PROXY=1, proxy active, and no explicit resolvers")
+	}
+
+	// Empty proxy() -> allow DNS enrichment.
+	eNoProxy := New(nil, proxyOff, 1)
+	defer eNoProxy.Close()
+	if eNoProxy.shouldSkipDNSForProxy() {
+		t.Fatal("expected shouldSkipDNSForProxy()=false when proxy() returns empty string")
+	}
+
+	// Explicit ARTEX_DNS_RESOLVERS + active proxy -> allow DNS enrichment.
+	t.Setenv("ARTEX_DNS_RESOLVERS", "127.0.0.1:5353")
+	eExplicit := New(nil, proxyOn, 1)
+	defer eExplicit.Close()
+	if eExplicit.shouldSkipDNSForProxy() {
+		t.Fatal("expected shouldSkipDNSForProxy()=false when explicit ARTEX_DNS_RESOLVERS is configured")
 	}
 }

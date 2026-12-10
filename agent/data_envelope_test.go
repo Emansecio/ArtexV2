@@ -90,6 +90,9 @@ func envelopeOverview() map[string]any {
 			Count: 1,
 			Names: []string{envRewrite},
 		},
+		"active_planted_artifacts": []map[string]any{
+			{"id": 12, "artifact_kind": "webshell", "host": "web01.example.test", "location": "/uploads/shell.ashx"},
+		},
 		"chain_candidates": []ExploitChainCandidate{
 			{
 				FindingAID: 10, FindingBID: 11,

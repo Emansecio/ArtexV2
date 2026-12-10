@@ -20,6 +20,15 @@ type Scheduler struct {
 	tick      time.Duration
 	wake      chan struct{}
 	timeoutMu sync.Mutex // serializes schedKeyFiredTimeouts between fire and revive clear
+	startRun  func(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string)
+}
+
+func (sc *Scheduler) dispatchTriggerRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
+	if sc.startRun != nil {
+		sc.startRun(agentKey, title, message, taskID, mergeable, taskDesc, taskGoal)
+		return
+	}
+	sc.s.StartTriggeredRun(agentKey, title, message, taskID, mergeable, taskDesc, taskGoal)
 }
 
 const (
@@ -249,6 +258,20 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 }
 func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	want := filterTriggers(triggers, func(tr *db.AgentTrigger) bool { return tr.OnToolCall && len(tr.ToolNames) > 0 })
+	type reporterBatchKey struct {
+		triggerID int64
+		taskID    int64
+	}
+	type reporterBatch struct {
+		tr       *db.AgentTrigger
+		taskID   int64
+		taskDesc string
+		taskGoal string
+		contexts []string
+	}
+	var batchOrder []reporterBatchKey
+	batches := map[reporterBatchKey]*reporterBatch{}
+
 	sc.fireSince(schedKeyLastToolCall, len(want) > 0, sc.pg.NewToolCallsSince, func(e db.TaskEvent) {
 		if e.ToolIsErr && e.Tool == "report_finding" {
 			return
@@ -272,10 +295,34 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 				if f, fErr := sc.pg.GetFinding(fid); fErr != nil || f == nil || f.VerificationStatus != db.VerificationVerified {
 					continue
 				}
+				key := reporterBatchKey{triggerID: tr.ID, taskID: e.TaskID}
+				b := batches[key]
+				if b == nil {
+					b = &reporterBatch{tr: tr, taskID: e.TaskID, taskDesc: e.TaskDesc, taskGoal: e.TaskGoal}
+					batches[key] = b
+					batchOrder = append(batchOrder, key)
+				}
+				b.contexts = append(b.contexts, msgCtx)
+				continue
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+			sc.dispatchTriggerRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	})
+
+	for _, key := range batchOrder {
+		b := batches[key]
+		if len(b.contexts) == 1 {
+			sc.dispatchTriggerRun(b.tr.AgentKey, fmt.Sprintf("Tool trigger · report_finding · task#%d", b.taskID), b.tr.ToolCallMessage+b.contexts[0], b.taskID, true, b.taskDesc, b.taskGoal)
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString(b.tr.ToolCallMessage)
+		fmt.Fprintf(&sb, "\n\n[Batched report trigger: %d verified findings for task#%d — process each finding below and update its report]", len(b.contexts), b.taskID)
+		for idx, c := range b.contexts {
+			fmt.Fprintf(&sb, "\n\n--- Finding %d/%d ---%s", idx+1, len(b.contexts), c)
+		}
+		sc.dispatchTriggerRun(b.tr.AgentKey, fmt.Sprintf("Tool trigger · report_finding (%d findings) · task#%d", len(b.contexts), b.taskID), sb.String(), b.taskID, true, b.taskDesc, b.taskGoal)
+	}
 }
 
 func parseReportedFindingNodeID(output string) int64 {

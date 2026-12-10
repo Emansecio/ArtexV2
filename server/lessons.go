@@ -16,13 +16,32 @@ import (
 
 func rsiLessonsMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_RSI_LESSONS"))) {
+	case "", "inject", "1", "true", "on":
+		return "inject"
 	case "shadow":
 		return "shadow"
-	case "inject":
-		return "inject"
+	case "off", "0", "false", "no":
+		return "off"
 	default:
 		return "off"
 	}
+}
+
+// extractTaskLessonsAsync incrementally updates RSI lessons in the background
+// whenever a finding finishes deterministic or blind verification.
+func (s *Server) extractTaskLessonsAsync(taskID int64) {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return
+	}
+	s.goBG(func() {
+		ctx := s.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, err := s.m.pg.ExtractLessonsForTask(ctx, taskID); err != nil {
+			log.Printf("[rsi] incremental lesson extraction failed for task %d: %v", taskID, err)
+		}
+	})
 }
 
 func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {

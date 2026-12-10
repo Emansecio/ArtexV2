@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -1082,6 +1083,69 @@ func (s *Server) loadPlaybookFinding(w http.ResponseWriter, r *http.Request) (*d
 		return nil, false
 	}
 	return f, true
+}
+
+// autoExportVerifiedFindingPlaybook runs the fail-closed sanitizer and indexes
+// a finalized verified finding report into artex-playbooks via secrag-ingest
+// in the background. Any sanitization failure (host/secret leak) or missing
+// indexer aborts silently without affecting the finding report.
+func (s *Server) autoExportVerifiedFindingPlaybook(findingID int64) {
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
+		return
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil {
+		return
+	}
+	if f.VerificationStatus != db.VerificationVerified || strings.TrimSpace(f.Report) == "" {
+		return
+	}
+	if f.Status == db.FindingFalsePositive || f.Status == db.FindingDuplicate || f.Status == db.FindingIgnored {
+		return
+	}
+	targetTerms := s.collectFindingTargetTermsWithCache(f, nil)
+	pb, err := sanitizeFindingToPlaybook(f, targetTerms)
+	if err != nil {
+		log.Printf("[playbook-auto] finding #%d failed fail-closed sanitization (skipped): %v", f.ID, err)
+		return
+	}
+	contentHash := playbookContentHash(pb)
+	if f.PlaybookContentHash != "" && f.PlaybookContentHash == contentHash {
+		return
+	}
+	bin, err := s.resolveSecragIngestBin()
+	if err != nil {
+		return
+	}
+	tmpPath, err := writeTempPlaybookFile("", "artex-auto-playbook-*.md", pb.Markdown)
+	if err != nil {
+		return
+	}
+	defer os.Remove(tmpPath)
+
+	s.kbPlaybookMu.Lock()
+	defer s.kbPlaybookMu.Unlock()
+	var res struct {
+		OK        bool  `json:"ok"`
+		DocID     int64 `json:"doc_id"`
+		Unchanged bool  `json:"unchanged"`
+	}
+	args := []string{
+		"--add-playbook", tmpPath,
+		"--playbook-title", pb.Title,
+		"--playbook-category", pb.Category,
+		"--playbook-rel-path", pb.RelPath,
+		"--playbook-tags", strings.Join(pb.Tags, ","),
+	}
+	if code, msg := s.execSecragCLI(bin, 60*time.Second, args, &res, true, "secrag-ingest auto-export failed"); code != 0 || !res.OK {
+		log.Printf("[playbook-auto] finding #%d secrag-ingest skipped/failed (code=%d): %s", f.ID, code, msg)
+		return
+	}
+	if err := s.m.pg.SetFindingPlaybookState(f.ID, res.DocID, time.Now().UTC(), contentHash); err != nil {
+		log.Printf("[playbook-auto] finding #%d persist playbook state failed: %v", f.ID, err)
+		return
+	}
+	log.Printf("[playbook-auto] finding #%d auto-exported to artex-playbooks (doc_id=%d unchanged=%v)", f.ID, res.DocID, res.Unchanged)
 }
 
 func (s *Server) exportFindingPlaybook(w http.ResponseWriter, r *http.Request) {

@@ -9,7 +9,7 @@ import (
 func TestConsoleBrowserProtections(t *testing.T) {
 	handler := (&Server{}).Handler()
 	headers := map[string]string{
-		"Content-Security-Policy": "frame-ancestors 'self'",
+		"Content-Security-Policy": "frame-ancestors 'self'; img-src 'self' data: blob:",
 		"X-Frame-Options":         "SAMEORIGIN",
 		"Referrer-Policy":         "same-origin",
 	}

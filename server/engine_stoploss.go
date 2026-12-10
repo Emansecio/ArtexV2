@@ -14,7 +14,10 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-const stopLossDrainGrace = 30 * time.Second
+const (
+	stopLossDrainGrace     = 30 * time.Second
+	stopLossVerifyDrainCap = 120 * time.Second
+)
 
 func (e *Engine) stopLossTokenCounter(taskID string) *atomic.Int64 {
 	if v, ok := e.stopLossTokens.Load(taskID); ok {
@@ -181,6 +184,33 @@ func (e *Engine) evaluateAndEnforceStopLoss(ctx context.Context, t *Task, metric
 			break
 		}
 		if sleepCtx(ctx, 200*time.Millisecond) {
+			e.settling.Delete(t.ID)
+			return false
+		}
+	}
+
+	// If candidate findings or blind auto_verify runs are still in flight, extend
+	// the drain up to stopLossVerifyDrainCap so slow verifications can rescue the task
+	// before CommitStopLossTerminal closes it with end_reason='no_result'.
+	verifyCap := stopLossVerifyDrainCap
+	verifyPoll := 500 * time.Millisecond
+	if e.stopLossVerifyDrainCapOverride > 0 {
+		verifyCap = e.stopLossVerifyDrainCapOverride
+		if verifyPoll > verifyCap/4 {
+			verifyPoll = max(20*time.Millisecond, verifyCap/4)
+		}
+	}
+	verifyDeadline := time.Now().Add(verifyCap)
+	for {
+		inflightVerify, verr := e.m.pg.HasInflightCandidateVerification(ctx, taskIDNum)
+		if verr != nil || !inflightVerify {
+			break
+		}
+		if time.Now().After(verifyDeadline) {
+			log.Printf("[stop-loss] task %s candidate verification drain cap reached (%s); proceeding to final evaluation", t.ID, verifyCap)
+			break
+		}
+		if sleepCtx(ctx, verifyPoll) {
 			e.settling.Delete(t.ID)
 			return false
 		}

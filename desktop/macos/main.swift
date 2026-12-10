@@ -1,14 +1,63 @@
 import Cocoa
+import Darwin
 import WebKit
 
-private let artexServerPort = 8797
+private let artexDefaultServerPort = 8797
+private let artexDefaultProxyPort = 8798
+private let artexMaxPortScan = 30
+
+private let artexPortLock = NSLock()
+private var artexActiveServerPortStorage = artexDefaultServerPort
+
+private func activeArtexServerPort() -> Int {
+    artexPortLock.lock()
+    defer { artexPortLock.unlock() }
+    return artexActiveServerPortStorage
+}
+
+private func setActiveArtexServerPort(_ port: Int) {
+    artexPortLock.lock()
+    artexActiveServerPortStorage = port
+    artexPortLock.unlock()
+}
+
+private func isLoopbackPortAvailable(_ port: Int) -> Bool {
+    guard port > 0 && port <= 65535 else { return false }
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(UInt16(port).bigEndian)
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let res = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    return res == 0
+}
+
+private func pickAvailableLoopbackPort(startingAt startPort: Int, excluding: Set<Int> = []) -> Int? {
+    for offset in 0..<artexMaxPortScan {
+        let candidate = startPort + offset
+        if candidate > 65535 || excluding.contains(candidate) {
+            continue
+        }
+        if isLoopbackPortAvailable(candidate) {
+            return candidate
+        }
+    }
+    return nil
+}
 
 private func isArtexLoopbackOrigin(scheme: String?, host: String?, port: Int?) -> Bool {
     guard let scheme = scheme?.lowercased(),
           scheme == "http" || scheme == "https",
           let host = host?.lowercased(),
           host == "127.0.0.1" || host == "localhost",
-          port == artexServerPort else {
+          port == activeArtexServerPort() else {
         return false
     }
     return true
@@ -157,8 +206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private let appDir = ProcessInfo.processInfo.environment["ARTEX_HOME"] ?? "\(NSHomeDirectory())/ArtexV2"
-    private let serverAddr = "127.0.0.1:\(artexServerPort)"
-    private let proxyAddr = "127.0.0.1:8798"
+    private var serverPort: Int = artexDefaultServerPort
+    private var proxyPort: Int = artexDefaultProxyPort
+    private var serverAddr: String { "127.0.0.1:\(serverPort)" }
+    private var proxyAddr: String { "127.0.0.1:\(proxyPort)" }
     private var baseURL: URL { URL(string: "http://\(serverAddr)/")! }
     private var healthURL: URL { URL(string: "http://\(serverAddr)/api/health")! }
 
@@ -176,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             self.ensureBackendRunning { ok, errMsg in
                 DispatchQueue.main.async {
                     if ok {
+                        self.installDesktopFlagScript()
                         self.webView.load(URLRequest(url: self.baseURL))
                     } else {
                         self.loadSplashHTML(message: "Falha ao iniciar o servidor ArtexV2:\n\(errMsg ?? "erro desconhecido")")
@@ -259,15 +311,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        let desktopFlagScript = WKUserScript(
-            source: "if ((location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port === '\(artexServerPort)') { window.__ARTEX_DESKTOP__ = true; }",
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        config.userContentController.addUserScript(desktopFlagScript)
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "artexPickDirectory")
 
         webView = ArtexWebView(frame: window.contentView!.bounds, configuration: config)
+        installDesktopFlagScript()
         webView.autoresizingMask = [.width, .height]
         webView.uiDelegate = self
         webView.navigationDelegate = self
@@ -278,6 +325,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         window.contentView?.addSubview(webView)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func installDesktopFlagScript() {
+        let port = activeArtexServerPort()
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        let script = WKUserScript(
+            source: "if ((location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port === '\(port)') { window.__ARTEX_DESKTOP__ = true; }",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(script)
     }
 
     private func loadSplashHTML(message: String) {
@@ -452,102 +511,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         if !FileManager.default.fileExists(atPath: logPath) {
             FileManager.default.createFile(atPath: logPath, contents: nil)
         }
-        let logHandle = FileHandle(forWritingAtPath: logPath)
-        logHandle?.seekToEndOfFile()
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binPath)
-        proc.currentDirectoryURL = URL(fileURLWithPath: workingDir)
-        proc.arguments = ["-addr", serverAddr, "-proxy", proxyAddr]
-        proc.environment = env
-        if let fh = logHandle {
-            proc.standardOutput = fh
-            proc.standardError = fh
-        }
-        proc.terminationHandler = { [weak self] terminated in
-            guard let self = self else { return }
-            self.backendQueue.async {
-                self.handleBackendExit(terminated: terminated)
-            }
-        }
+        let maxSpawnAttempts = 6
+        var excludedServerPorts = Set<Int>()
+        var excludedProxyPorts = Set<Int>()
+        var lastErrorMsg = "erro desconhecido"
 
-        enum SpawnResult {
-            case skippedQuitting
-            case started
-            case failed(Error)
-        }
-        let spawnResult: SpawnResult = {
-            spawnLock.lock()
-            defer { spawnLock.unlock() }
-            if withStateLock({ isQuitting }) {
-                return .skippedQuitting
-            }
-            do {
-                try proc.run()
-            } catch {
-                return .failed(error)
-            }
-            withStateLock {
-                serverProcess = proc
-                startedByApp = true
-                backendWasHealthy = false
-                lastBackendStartAt = Date()
-            }
-            return .started
-        }()
-        switch spawnResult {
-        case .skippedQuitting:
-            return
-        case .failed(let error):
-            completion(false, error.localizedDescription)
-            return
-        case .started:
-            break
-        }
-
-        let deadline = Date().addingTimeInterval(20.0)
-        while Date() < deadline {
-            if withStateLock({ isQuitting }) {
-                let procToStop = withStateLock { claimServerProcessToStopLocked(matching: proc) }
-                stopClaimedProcess(procToStop)
+        for _ in 0..<maxSpawnAttempts {
+            guard let chosenServer = pickAvailableLoopbackPort(startingAt: artexDefaultServerPort, excluding: excludedServerPorts) else {
+                completion(false, "Nenhuma porta disponível a partir de \(artexDefaultServerPort). Veja \(logPath)")
                 return
             }
-            if !proc.isRunning {
+            var proxyExclusions = excludedProxyPorts
+            proxyExclusions.insert(chosenServer)
+            guard let chosenProxy = pickAvailableLoopbackPort(startingAt: artexDefaultProxyPort, excluding: proxyExclusions) else {
+                completion(false, "Nenhuma porta de proxy disponível a partir de \(artexDefaultProxyPort). Veja \(logPath)")
+                return
+            }
+            serverPort = chosenServer
+            proxyPort = chosenProxy
+            setActiveArtexServerPort(chosenServer)
+
+            let logHandle = FileHandle(forWritingAtPath: logPath)
+            logHandle?.seekToEndOfFile()
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: binPath)
+            proc.currentDirectoryURL = URL(fileURLWithPath: workingDir)
+            proc.arguments = ["-addr", serverAddr, "-proxy", proxyAddr]
+            proc.environment = env
+            if let fh = logHandle {
+                proc.standardOutput = fh
+                proc.standardError = fh
+            }
+            proc.terminationHandler = { [weak self] terminated in
+                guard let self = self else { return }
+                self.backendQueue.async {
+                    self.handleBackendExit(terminated: terminated)
+                }
+            }
+
+            enum SpawnResult {
+                case skippedQuitting
+                case started
+                case failed(Error)
+            }
+            let spawnResult: SpawnResult = {
+                spawnLock.lock()
+                defer { spawnLock.unlock() }
+                if withStateLock({ isQuitting }) {
+                    return .skippedQuitting
+                }
+                do {
+                    try proc.run()
+                } catch {
+                    return .failed(error)
+                }
                 withStateLock {
-                    if serverProcess === proc {
-                        serverProcess = nil
-                        startedByApp = false
-                        backendWasHealthy = false
-                    }
+                    serverProcess = proc
+                    startedByApp = true
+                    backendWasHealthy = false
+                    lastBackendStartAt = Date()
                 }
-                completion(false, "O processo ./artex encerrou com código \(proc.terminationStatus). Veja \(logPath)")
+                return .started
+            }()
+            switch spawnResult {
+            case .skippedQuitting:
                 return
+            case .failed(let error):
+                completion(false, error.localizedDescription)
+                return
+            case .started:
+                break
             }
-            if isHealthy() {
-                let (quittingNow, procToStop): (Bool, Process?) = withStateLock {
-                    if isQuitting {
-                        return (true, claimServerProcessToStopLocked(matching: proc))
-                    }
-                    backendWasHealthy = true
-                    return (false, nil)
-                }
-                if quittingNow {
+
+            let deadline = Date().addingTimeInterval(20.0)
+            var shouldRetryNextPort = false
+            while Date() < deadline {
+                if withStateLock({ isQuitting }) {
+                    let procToStop = withStateLock { claimServerProcessToStopLocked(matching: proc) }
                     stopClaimedProcess(procToStop)
                     return
                 }
-                completion(true, nil)
+                if !proc.isRunning {
+                    withStateLock {
+                        if serverProcess === proc {
+                            serverProcess = nil
+                            startedByApp = false
+                            backendWasHealthy = false
+                        }
+                    }
+                    lastErrorMsg = "O processo ./artex encerrou com código \(proc.terminationStatus) na porta \(chosenServer). Veja \(logPath)"
+                    if !isLoopbackPortAvailable(chosenServer) || !isLoopbackPortAvailable(chosenProxy) {
+                        excludedServerPorts.insert(chosenServer)
+                        excludedProxyPorts.insert(chosenProxy)
+                        shouldRetryNextPort = true
+                    }
+                    break
+                }
+                if isHealthy() {
+                    let (quittingNow, procToStop): (Bool, Process?) = withStateLock {
+                        if isQuitting {
+                            return (true, claimServerProcessToStopLocked(matching: proc))
+                        }
+                        backendWasHealthy = true
+                        return (false, nil)
+                    }
+                    if quittingNow {
+                        stopClaimedProcess(procToStop)
+                        return
+                    }
+                    completion(true, nil)
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            if shouldRetryNextPort {
+                continue
+            }
+            if proc.isRunning {
+                let (quittingAtTimeout, procToStop): (Bool, Process?) = withStateLock {
+                    (isQuitting, claimServerProcessToStopLocked(matching: proc))
+                }
+                stopClaimedProcess(procToStop)
+                if quittingAtTimeout {
+                    return
+                }
+                completion(false, "Timeout aguardando http://\(serverAddr)/api/health. Veja \(logPath)")
                 return
             }
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        let (quittingAtTimeout, procToStop): (Bool, Process?) = withStateLock {
-            (isQuitting, claimServerProcessToStopLocked(matching: proc))
-        }
-        stopClaimedProcess(procToStop)
-        if quittingAtTimeout {
+            completion(false, lastErrorMsg)
             return
         }
-        completion(false, "Timeout aguardando http://\(serverAddr)/api/health. Veja \(logPath)")
+        completion(false, lastErrorMsg)
     }
 
     private func handleBackendExit(terminated: Process) {
@@ -595,6 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 self.ensureBackendRunning { ok, errMsg in
                     DispatchQueue.main.async {
                         if ok {
+                            self.installDesktopFlagScript()
                             self.webView.load(URLRequest(url: self.baseURL))
                         } else {
                             self.loadSplashHTML(message: "Falha ao reiniciar o servidor ArtexV2:\n\(errMsg ?? "erro desconhecido")")

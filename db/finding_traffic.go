@@ -457,9 +457,10 @@ type RecordFindingInput struct {
 }
 
 type RecordedFinding struct {
-	FindingID int64           `json:"finding_id,string"`
-	NodeID    int64           `json:"finding_node_id,string"`
-	Traffic   *FindingTraffic `json:"traffic"`
+	FindingID           int64           `json:"finding_id,string"`
+	NodeID              int64           `json:"finding_node_id,string"`
+	MergedIntoFindingID int64           `json:"merged_into_finding_id,omitempty,string"`
+	Traffic             *FindingTraffic `json:"traffic"`
 }
 
 func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
@@ -492,6 +493,56 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		}
 		if !ok {
 			return nil, errors.New("intent_id must be an intent of this task (intents of associated tasks are read-only)")
+		}
+	}
+	// Structural deduplication at creation time: if an active finding in this task
+	// shares the same canonical fingerprint (vulnclass + host/template path + param),
+	// merge new evidence and traffic refs into the existing finding instead of
+	// spawning duplicate candidates and redundant verifiers.
+	if in.TaskID > 0 {
+		var prepURLs []string
+		for _, p := range prepared {
+			if u := strings.TrimSpace(p.Snapshot.URL); u != "" {
+				prepURLs = append(prepURLs, u)
+			}
+		}
+		if fp := ComputeFindingFingerprint(in.VulnClass, in.Name, in.Summary, in.Evidence, in.AssetIDs, prepURLs); fp != "" {
+			dup, derr := findDuplicateActiveFindingTx(tx, in.TaskID, fp)
+			if derr != nil {
+				return nil, derr
+			}
+			if dup != nil {
+				if err := AddFindingTrafficTx(tx, dup.ID, prepared); err != nil {
+					return nil, err
+				}
+				newEv := strings.TrimSpace(in.Evidence)
+				if newEv != "" && !strings.Contains(dup.Evidence, newEv) {
+					mergedEv := dup.Evidence
+					if strings.TrimSpace(mergedEv) != "" {
+						mergedEv += "\n\n---\n[Merged additional evidence by " + in.Worker + "]:\n" + newEv
+					} else {
+						mergedEv = newEv
+					}
+					if err := execIgnore(tx, `UPDATE findings SET evidence=$2, evidence_version=evidence_version+1 WHERE id=$1`, dup.ID, mergedEv); err != nil {
+						return nil, err
+					}
+				} else if len(prepared) > 0 {
+					_ = execIgnore(tx, `UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, dup.ID)
+				}
+				if in.IntentID > 0 && dup.NodeID > 0 {
+					_ = execIgnore(tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, in.ExplorationID, in.IntentID, RelYields, dup.NodeID)
+				}
+				tr, terr := FindingTrafficTx(tx, dup.ID)
+				if terr != nil {
+					return nil, terr
+				}
+				return &RecordedFinding{
+					FindingID:           dup.ID,
+					NodeID:              dup.NodeID,
+					MergedIntoFindingID: dup.ID,
+					Traffic:             tr,
+				}, nil
+			}
 		}
 	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})

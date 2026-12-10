@@ -2051,6 +2051,19 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "OAuth credentials are only sent to the canonical provider endpoint; custom base_url is not allowed")
 		return
 	}
+	guard := newModelURLGuard(s)
+	if targetCfg.Format != agent.FormatAntigravity && targetCfg.Format != agent.FormatClaudeCLI && targetCfg.Format != agent.FormatQoderCLI && strings.TrimSpace(p.BaseURL) != "" {
+		if _, _, _, err := guard.validateURLSyntax(p.BaseURL, "base_url", false); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(p.Proxy) != "" {
+		if _, _, _, err := guard.validateURLSyntax(p.Proxy, "proxy", true); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	// Preserve stored prices or auto-seed catalog prices (per 1M tokens) only when
 	// the request omitted all price fields, allowing operators to explicitly zero prices.
 	if !hasExplicitPrices && p.PriceInputPerM == 0 && p.PriceOutputPerM == 0 && p.PriceCacheReadPerM == 0 && p.PriceCacheWritePerM == 0 {
@@ -2308,6 +2321,8 @@ func urlEffectivePort(u *url.URL) (int, bool) {
 		return 80, true
 	case "https":
 		return 443, true
+	case "socks5":
+		return 1080, true
 	}
 	return 0, false
 }
@@ -2435,40 +2450,56 @@ func (g *modelURLGuard) blockDial(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// validateURL enforces public-only http(s) endpoints unless exact host:port is in ARTEX_LLM_PRIVATE_ENDPOINTS.
-func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*url.URL, error) {
+// validateURLSyntax validates scheme, host, port, and literal/localhost SSRF policy without DNS resolution.
+func (g *modelURLGuard) validateURLSyntax(rawURL, role string, allowSocks5 bool) (*url.URL, string, bool, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
 	}
-	if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http or https", role)}
+	scheme := strings.ToLower(u.Scheme)
+	allowedScheme := scheme == "http" || scheme == "https" || (allowSocks5 && scheme == "socks5")
+	if !allowedScheme {
+		if allowSocks5 {
+			return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http, https, or socks5", role)}
+		}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http or https", role)}
 	}
 	if u.Opaque != "" {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
 	}
 	port, ok := urlEffectivePort(u)
 	if !ok {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
 	}
 	kind, normHost, ok := normalizeModelHost(u.Hostname())
 	if !ok {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL host", role)}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL host", role)}
 	}
 	allowPrivate := g.privateEndpoints[net.JoinHostPort(normHost, strconv.Itoa(port))]
 	if kind == intercept.TargetIP {
 		addr, err := netip.ParseAddr(normHost)
 		if err != nil || g.s.isBlockedModelAddr(addr, allowPrivate) {
-			return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+			return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
 		}
 		if allowPrivate {
 			g.allowDialAddr(addr, port)
 		}
-		return u, nil
+		return u, normHost, true, nil
 	}
 	if !allowPrivate && !(g.s != nil && g.s.allowLoopbackModels) && (normHost == "localhost" || strings.HasSuffix(normHost, ".localhost")) {
-		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+		return nil, "", false, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
 	}
+	return u, normHost, false, nil
+}
+
+// validateURL enforces public-only http(s) endpoints unless exact host:port is in ARTEX_LLM_PRIVATE_ENDPOINTS.
+func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*url.URL, error) {
+	u, normHost, isIP, err := g.validateURLSyntax(rawURL, role, false)
+	if err != nil || isIP {
+		return u, err
+	}
+	port, _ := urlEffectivePort(u)
+	allowPrivate := g.privateEndpoints[net.JoinHostPort(normHost, strconv.Itoa(port))]
 	addrs, err := g.s.lookupModelIPs(ctx, normHost)
 	if err != nil || len(addrs) == 0 {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("failed to resolve %s host", role)}
@@ -2584,6 +2615,8 @@ func (s *Server) pgListDevinOrAgyModels(w http.ResponseWriter, r *http.Request, 
 		oauthProv = oauth.ProviderDevin
 	} else if provider == "claude-cli" {
 		oauthProv = oauth.ProviderClaudeCLI
+	} else if provider == "qoder-cli" {
+		oauthProv = oauth.ProviderQoderCLI
 	}
 	if !s.ensureOAuth().IsConnected(oauthProv) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "OAuth account is not signed in; click Sign in first"})
@@ -2756,6 +2789,61 @@ func (s *Server) fetchDevinOrAgyLive(ctx context.Context, provider, rawProxy str
 		}
 		return models, details, !usedFallback, ""
 	}
+	if provider == "qoder-cli" {
+		entries, probeErr := llm.ProbeQoderCLIModels(ctx, strings.TrimSpace(rawProxy))
+		usedFallback := probeErr != nil || len(entries) == 0
+		if usedFallback {
+			entries = llm.QoderCLIFallbackCatalog()
+		}
+		src := "api"
+		if usedFallback {
+			src = "known"
+		}
+		models, details := make([]string, 0, len(entries)), make([]modelDetail, 0, len(entries))
+		for _, e := range entries {
+			d := modelDetail{
+				ID:              e.ID,
+				Label:           e.DisplayName,
+				ContextWindow:   e.ContextWindow,
+				ContextWindowK:  tokensToK(e.ContextWindow),
+				MaxOutputTokens: e.MaxOutputTokens,
+				ReasoningLevels: append([]string(nil), e.ReasoningLevels...),
+				Source:          src,
+			}
+			if e.SupportsVision {
+				v := true
+				d.SupportsVision = &v
+			}
+			// Qoder ACP advertises reasoning capability authoritatively per model; only enrich
+			// context_window / max_output_tokens / metadata from models.dev and knownModelRules.
+			for _, key := range []string{e.DisplayName, e.ID} {
+				key = strings.TrimSpace(key)
+				if key == "" {
+					continue
+				}
+				if reg != nil {
+					if md, ok := reg.Lookup(provider, key); ok {
+						mergeModelDetailMetadataOnly(&d, md)
+					}
+				}
+				if known, ok := lookupKnownModelSpec(provider, key); ok {
+					mergeModelDetailMetadataOnly(&d, known)
+				}
+			}
+			fillDefaultReasoningEffort(&d)
+			if d.ContextWindow == 0 {
+				d.ContextWindow, d.ContextWindowK = 200_000, tokensToK(200_000)
+			}
+			if d.MaxOutputTokens == 0 {
+				d.MaxOutputTokens = 64_000
+			}
+			models, details = append(models, e.ID), append(details, d)
+		}
+		if !usedFallback && len(models) > 0 {
+			s.commitModelCatalogIfCurrent(provider, expectedGen, oauth.ProviderQoderCLI, models, details, true)
+		}
+		return models, details, !usedFallback, ""
+	}
 	cred, err := s.ensureOAuth().Credential(ctx, oauth.ProviderAntigravity, false)
 	if err != nil {
 		return nil, nil, false, err.Error()
@@ -2836,7 +2924,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		apiKey = s.findEndpointAPIKey(req.Provider, req.BaseURL, req.Proxy)
 	}
 	provider := strings.TrimSpace(req.Provider)
-	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" {
+	if provider == "devin" || provider == "antigravity-cli" || provider == "claude-cli" || provider == "qoder-cli" {
 		s.pgListDevinOrAgyModels(w, r, provider, req.BaseURL, req.Proxy, req.Force)
 		return
 	}
@@ -2919,6 +3007,16 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			baseURL = "https://api.openai.com/v1"
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
+		candidates = append(candidates, candidate{url: b + "/models", hdr: bearerHdr()})
+	case "opendesign":
+		if baseURL == "" {
+			baseURL = agent.DefaultOpenDesignBaseURL
+		}
+		b := strings.TrimRight(baseURL, "/")
+		b = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(b, "/chat/completions"), "/responses"), "/messages"), "/")
+		if !strings.HasSuffix(b, "/v1") && strings.Contains(strings.ToLower(b), "open-design.ai") {
+			b += "/v1"
+		}
 		candidates = append(candidates, candidate{url: b + "/models", hdr: bearerHdr()})
 	case "opencode-zen", "opencode-go":
 		if baseURL == "" {
