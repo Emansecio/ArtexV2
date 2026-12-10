@@ -183,6 +183,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		if lc.StopLoss.Enabled() && lc.StopLossCheckedAt == 0 {
 			if lc.StopLoss.Tokens > 0 && e.stopLossTokenSpend(t.ID)-lc.StopLossBaseTokens >= lc.StopLoss.Tokens {
 				if e.evaluateAndEnforceStopLoss(ctx, t, "tokens") {
+					e.runTerminalAutonomousCleanup(ctx, t, "stop_loss")
 					return
 				}
 				continue
@@ -192,6 +193,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 					wait = min(wait, e.deadlinePoll())
 				} else if elapsed := lc.activeRunSecondsAt(time.Now().Unix()) - lc.StopLossBaseSeconds; elapsed >= int64(lc.StopLoss.Seconds) {
 					if e.evaluateAndEnforceStopLoss(ctx, t, "time") {
+						e.runTerminalAutonomousCleanup(ctx, t, "stop_loss")
 						return
 					}
 					continue
@@ -232,6 +234,11 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) (committe
 			return false
 		}
 	}
+	exitKind := "timeout"
+	if budget {
+		exitKind = "budget"
+	}
+	e.runTerminalAutonomousCleanup(ctx, t, exitKind)
 	met := e.runFinalPlannerRound(ctx, t, budget)
 	if !e.beginTaskOperation(t.ID) {
 		return false

@@ -2001,3 +2001,59 @@ CREATE TABLE IF NOT EXISTS traffic_tamper_hook_versions (
 );
 CREATE INDEX IF NOT EXISTS idx_tamper_hook_versions_hook
     ON traffic_tamper_hook_versions(hook_id, version DESC);
+
+-- Finding screenshot evidence bindings (U19.4).
+CREATE TABLE IF NOT EXISTS finding_screenshot_bindings (
+    id          BIGSERIAL PRIMARY KEY,
+    finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    blob_sha256 TEXT NOT NULL,
+    byte_size   BIGINT NOT NULL CHECK (byte_size > 0),
+    mime_type   TEXT NOT NULL DEFAULT 'image/png',
+    caption     TEXT NOT NULL DEFAULT '',
+    metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(finding_id, blob_sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_screenshots_finding
+    ON finding_screenshot_bindings(finding_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_finding_screenshots_sha256
+    ON finding_screenshot_bindings(blob_sha256);
+
+-- Cross-task advisory surface memory & PostgreSQL KB outcome telemetry (U22).
+CREATE TABLE IF NOT EXISTS company_surface_memory (
+    id           BIGSERIAL PRIMARY KEY,
+    company_id   BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+    task_id      BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    host         TEXT NOT NULL,
+    endpoint     TEXT NOT NULL,
+    method       TEXT NOT NULL DEFAULT 'GET',
+    auth_role    TEXT NOT NULL DEFAULT 'anonymous',
+    summary      TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(company_id, host, endpoint, method, auth_role)
+);
+CREATE INDEX IF NOT EXISTS idx_company_surface_memory_company_ttl
+    ON company_surface_memory(company_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_company_surface_memory_last_seen
+    ON company_surface_memory(last_seen_at);
+
+CREATE TABLE IF NOT EXISTS kb_outcomes (
+    id                  BIGSERIAL PRIMARY KEY,
+    kb_doc_id           TEXT NOT NULL,
+    section_id          TEXT NOT NULL DEFAULT '',
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    intent_id           BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    finding_id          BIGINT REFERENCES findings(id) ON DELETE CASCADE,
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_kb_outcomes_doc_section
+    ON kb_outcomes(kb_doc_id, section_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_outcomes_task
+    ON kb_outcomes(task_id, created_at DESC)
+    WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_kb_outcomes_finding
+    ON kb_outcomes(finding_id)
+    WHERE finding_id IS NOT NULL;

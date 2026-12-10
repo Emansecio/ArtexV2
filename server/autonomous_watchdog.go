@@ -15,12 +15,15 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/enrich"
+	"github.com/Autumn-27/norma/harness"
 )
 
 const (
-	defaultWatchdogCheckInterval = 60 * time.Second
-	defaultWatchdogStallLimit    = 10 * time.Minute
-	wafStepDownCooldown          = 5 * time.Minute
+	defaultWatchdogCheckInterval  = 60 * time.Second
+	defaultWatchdogStallLimit     = 10 * time.Minute
+	wafStepDownCooldown           = 5 * time.Minute
+	defaultTerminalCleanupReserve = 45 * time.Second
 )
 
 func (e *Engine) watchdogTiming() (checkInterval, stallLimit time.Duration) {
@@ -122,13 +125,17 @@ func (e *Engine) recoverStalledTaskOnce(t *Task, silentFor time.Duration, recove
 		Kind:    "text",
 		Summary: summary,
 	})
+	hasQuotaBlocked := false
 	if t.Store != nil {
-		_, _ = t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMTransient)
-		_, _ = t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota)
+		if qItems, qErr := t.Store.ListBlockedIntentsByReason(db.IntentBlockedLLMQuota); qErr == nil && len(qItems) > 0 {
+			hasQuotaBlocked = true
+		}
 	}
-	if recoveryCount >= 2 && e.recoverTaskChain != nil {
+	// Attempt LLM chain recovery before reopening quota-blocked intents so
+	// reopened intents do not immediately hit an exhausted/tripped profile.
+	if (hasQuotaBlocked || recoveryCount >= 2) && e.recoverTaskChain != nil {
 		if rotated := e.recoverTaskChain(t); rotated {
-			log.Printf("[watchdog] task %s: rotated/recovered LLM chain after sustained stall", t.ID)
+			log.Printf("[watchdog] task %s: rotated/recovered LLM chain after stall", t.ID)
 			e.emitActivity(t, db.Activity{
 				Worker:  "system",
 				Kind:    "text",
@@ -136,6 +143,12 @@ func (e *Engine) recoverStalledTaskOnce(t *Task, silentFor time.Duration, recove
 			})
 		}
 	}
+	if t.Store != nil {
+		_, _ = t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMTransient)
+	}
+	// Quota-blocked intents are only reopened when a healthy/recovered profile
+	// is available, never on permanent billing/credit errors, and subject to ceiling.
+	e.reopenQuotaBlockedIntentsNow(t)
 	e.touch(t.ID)
 	t.WakeWorkers()
 	t.Notify()
@@ -347,7 +360,7 @@ func (e *Engine) maybeScheduleAutonomousCleanup(t *Task) bool {
 	// Once it has reached a terminal state, emit an explicit warning if active
 	// planted artifacts remain.
 	if existing, err := t.Store.FindLatestNodeByOrigin(db.KindIntent, "autonomous_cleanup"); err == nil && existing != nil {
-		if existing.State == "open" || existing.State == "claimed" {
+		if existing.State == "open" || existing.State == "claimed" || existing.State == "running" {
 			return true
 		}
 		if remaining := activePlantedArtifacts(t.Store); len(remaining) > 0 {
@@ -401,6 +414,95 @@ func (e *Engine) maybeScheduleAutonomousCleanup(t *Task) bool {
 		Summary: fmt.Sprintf("Scheduled autonomous cleanup intent #%d for %d active planted artifact(s)", id, len(artifacts)),
 	})
 	t.WakeWorkers()
+	return true
+}
+
+func (e *Engine) terminalCleanupReserve() time.Duration {
+	if e != nil && e.terminalCleanupReserveOverride > 0 {
+		return e.terminalCleanupReserveOverride
+	}
+	return defaultTerminalCleanupReserve
+}
+
+// runTerminalAutonomousCleanup schedules and executes the one-shot autonomous
+// cleanup intent with a short bounded time/budget reserve across non-goal-met
+// terminal exit paths (timeout, budget, stop-loss) whenever Charter.CleanupOnFinish
+// is enabled. Because maybeScheduleAutonomousCleanup runs at most once per task,
+// this never loops even if cleanup fails or leaves artifacts behind.
+func (e *Engine) runTerminalAutonomousCleanup(parentCtx context.Context, t *Task, exitKind string) bool {
+	if e == nil || t == nil || t.Store == nil || e.IsDeleting(t.ID) {
+		return false
+	}
+	if !e.maybeScheduleAutonomousCleanup(t) {
+		return false
+	}
+	cleanupIntent, err := t.Store.FindLatestNodeByOrigin(db.KindIntent, "autonomous_cleanup")
+	if err != nil || cleanupIntent == nil {
+		return false
+	}
+	if cleanupIntent.State != "open" {
+		// Cleanup is already claimed/running or terminal; never duplicate or loop.
+		return false
+	}
+	_, worker := e.snapshotFor(t)
+	if worker == nil {
+		log.Printf("[cleanup] task %s (%s): worker unavailable for terminal cleanup intent #%d; marking exhausted", t.ID, exitKind, cleanupIntent.ID)
+		_, _ = t.Store.CompareAndSetIntentState(cleanupIntent.ID, "open", "exhausted")
+		_ = e.maybeScheduleAutonomousCleanup(t)
+		return true
+	}
+	token, err := t.Store.ClaimIntentToken(cleanupIntent.ID, "cleanup")
+	if err != nil || token == "" {
+		log.Printf("[cleanup] task %s (%s): failed to claim terminal cleanup intent #%d: %v", t.ID, exitKind, cleanupIntent.ID, err)
+		return false
+	}
+	if !e.beginTaskOperation(t.ID) {
+		_ = t.Store.SettleIntentClaim(cleanupIntent.ID, token, "exhausted")
+		_ = e.maybeScheduleAutonomousCleanup(t)
+		return true
+	}
+	defer e.decInflight(t.ID)
+
+	reserve := e.terminalCleanupReserve()
+	baseCtx := parentCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	// Detach from task loop cancellation (e.g. stop-loss retireTaskLoops) while
+	// keeping a strict short reserve deadline so terminal cleanup can run cleanly.
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), reserve)
+	defer cancel()
+
+	em := e.newTaskEmitter(t)
+	defer em.flush()
+	iid := cleanupIntent.ID
+	taskEmit := func(a db.Activity) { nid := iid; a.NodeID, a.Worker = &nid, "cleanup"; em.emit(a) }
+	cleanCtx = e.attachDeltaSink(cleanCtx, t.ID, "cleanup", &iid)
+	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	var assets *db.AssetStore
+	var enricher *enrich.Engine
+	if e.m != nil {
+		assets = e.m.assets
+		enricher = e.m.enrich
+	}
+	log.Printf("[cleanup] task %s (%s): running terminal cleanup intent #%d with %s reserve", t.ID, exitKind, iid, reserve)
+	e.BeginLLMCall(t.ID)
+	reason, _, runErr := worker.Execute(cleanCtx, "cleanup", wTaskID, assets, t.Store, cleanupIntent, t.Guard.Hooks(), taskEmit, enricher, nil)
+	e.EndLLMCall(t.ID)
+
+	state := "done"
+	switch {
+	case runErr != nil || reason == harness.ReasonRefusal:
+		state = "blocked"
+	case reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout || cleanCtx.Err() != nil:
+		state = "exhausted"
+	}
+	if serr := t.Store.SettleIntentClaim(iid, token, state); serr != nil {
+		log.Printf("[cleanup] task %s (%s): settle terminal cleanup intent #%d (%s) failed: %v", t.ID, exitKind, iid, state, serr)
+	}
+	// Re-invoke once so remaining active artifacts emit an explicit warning and
+	// confirm that cleanup will not be re-scheduled.
+	_ = e.maybeScheduleAutonomousCleanup(t)
 	return true
 }
 

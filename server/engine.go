@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
+	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -50,18 +51,20 @@ func preview(s string, n int) string {
 }
 
 const (
-	modelErrorRetries          = 2
-	modelErrorExhaustedRetries = 3
-	modelErrorRetryBackoff     = 3 * time.Second
-	maxAutoReopenPerIntent     = 6
-	workControlWaitTimeout     = 30 * time.Second
-	defaultEmptyTurnNudges     = 2
-	emptyTurnNudge             = "[Idle-turn reminder] Your last turn produced only thinking — no body reply and no tool calls — " +
+	modelErrorRetries           = 2
+	modelErrorExhaustedRetries  = 3
+	modelErrorRetryBackoff      = 3 * time.Second
+	maxAutoReopenPerIntent      = 6
+	maxQuotaAutoReopenPerIntent = 3
+	workControlWaitTimeout      = 30 * time.Second
+	defaultEmptyTurnNudges      = 2
+	emptyTurnNudge              = "[Idle-turn reminder] Your last turn produced only thinking — no body reply and no tool calls — " +
 		"so this turn yielded nothing. Execute the next step you just planned: either call a tool or write your conclusion. Do not repeat the thinking."
 )
 
 var (
 	autoReopenLadder         = []time.Duration{45 * time.Second, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+	quotaAutoReopenLadder    = []time.Duration{3 * time.Minute, 10 * time.Minute, 30 * time.Minute}
 	plannerErrorRetryLadder  = []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second, 2 * time.Minute, 5 * time.Minute}
 	emptyFrontierRetryLadder = []time.Duration{30 * time.Second, 60 * time.Second, 2 * time.Minute, 5 * time.Minute}
 	errWorkControlConflict   = errors.New("work control conflict")
@@ -96,14 +99,18 @@ type Engine struct {
 	work                                                                                                        map[int64]*workExecution
 	steerBox                                                                                                    map[int64][]string
 	deadlinePollOverride, settlePlannerWaitOverride, stopLossDrainGraceOverride, stopLossVerifyDrainCapOverride time.Duration
+	terminalCleanupReserveOverride, antiStagnationTimeoutOverride                                               time.Duration
 	resolve                                                                                                     func(t *Task) (*agent.Planner, *agent.Worker)
 	readiness                                                                                                   func() bool
 	deltaHub                                                                                                    *DeltaHub
 	llmHealth                                                                                                   *llmpool.Registry
 	recoverTaskChain                                                                                            func(t *Task) bool
 	selectIntentProfile                                                                                         func(taskID string, intent *db.Node) (int64, bool)
+	antiStagnationAdvisor                                                                                       func(ctx context.Context, t *Task, intentID int64) (string, error)
 	usageQ                                                                                                      chan usageActivityWrite
 	autoRecover                                                                                                 map[string]map[int64]int
+	quotaAutoRecover                                                                                            map[string]map[int64]int
+	quotaBlockErr                                                                                               map[string]map[int64]string
 }
 
 type usageActivityWrite struct {
@@ -132,6 +139,9 @@ func (e *Engine) SetTaskChainRecovery(fn func(t *Task) bool) { e.recoverTaskChai
 
 func (e *Engine) SetIntentProfileSelector(fn func(taskID string, intent *db.Node) (int64, bool)) {
 	e.selectIntentProfile = fn
+}
+func (e *Engine) SetAntiStagnationAdvisor(fn func(ctx context.Context, t *Task, intentID int64) (string, error)) {
+	e.antiStagnationAdvisor = fn
 }
 func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
 func (e *Engine) Broadcaster() *Broadcaster   { return e.bc }
@@ -814,13 +824,15 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 }
 
 const (
-	stallRepeatThreshold     = 4
-	stallErrorThreshold      = 6
-	stallZeroGainDefault     = 8
-	stallTurnsAfterNudgeWrap = 3
-	stallNudgeMessage        = "[Stall detector] You have repeated the same tool call or encountered consecutive errors without recording verified progress. Stop repeating the same probe: change strategy, inspect a different endpoint or parameter, or persist any discovered facts/findings and finish."
-	stallZeroGainNudge       = "[Progress detector] You have executed 8+ non-writing tool calls without recording any new fact, asset, credential, or finding. Either persist what you confirmed (including negative results/dead-ends) and change approach, or finish cleanly now."
-	stallWrapupMessage       = "[Stall wrap-up] Intent stalled without productive progress after course-correction. Do not run more probes; record any verified findings/facts/coverage and summarize your results in plain text now."
+	stallRepeatThreshold         = 4
+	stallErrorThreshold          = 6
+	stallSideQuestionThreshold   = 4
+	stallZeroGainDefault         = 8
+	stallTurnsAfterNudgeWrap     = 3
+	antiStagnationDefaultTimeout = 15 * time.Second
+	stallNudgeMessage            = "[Stall detector] You have repeated the same tool call or encountered consecutive errors without recording verified progress. Stop repeating the same probe: change strategy, inspect a different endpoint or parameter, or persist any discovered facts/findings and finish."
+	stallZeroGainNudge           = "[Progress detector] You have executed 8+ non-writing tool calls without recording any new fact, asset, credential, or finding. Either persist what you confirmed (including negative results/dead-ends) and change approach, or finish cleanly now."
+	stallWrapupMessage           = "[Stall wrap-up] Intent stalled without productive progress after course-correction. Do not run more probes; record any verified findings/facts/coverage and summarize your results in plain text now."
 )
 
 type workerStallHook struct {
@@ -831,6 +843,9 @@ type workerStallHook struct {
 	consecErrors      int
 	turnsSinceGain    int
 	zeroGainThreshold int
+	sideThreshold     int
+	sideTriggered     bool
+	onAntiStagnation  func(ctx context.Context, turnsSinceGain int)
 	nudged            bool
 	turnsSinceNudge   int
 	terminated        bool
@@ -852,7 +867,11 @@ func resolveStallZeroGainThreshold() int {
 }
 
 func newWorkerStallHook(inner harness.HookRunner) *workerStallHook {
-	return &workerStallHook{inner: inner, zeroGainThreshold: resolveStallZeroGainThreshold()}
+	return &workerStallHook{
+		inner:             inner,
+		zeroGainThreshold: resolveStallZeroGainThreshold(),
+		sideThreshold:     stallSideQuestionThreshold,
+	}
 }
 
 func isStallIgnoredPlanningTool(name string) bool {
@@ -938,16 +957,19 @@ func (h *workerStallHook) PostToolUse(ctx context.Context, name string, input, r
 	if isStallIgnoredPlanningTool(name) {
 		return
 	}
+	var triggerFn func(context.Context, int)
+	var triggerTurns int
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if !isErr && isStallProductiveWriteTool(name) {
 		h.lastSig = ""
 		h.repeatCount = 0
 		h.consecErrors = 0
 		h.turnsSinceGain = 0
+		h.sideTriggered = false
 		h.nudged = false
 		h.turnsSinceNudge = 0
 		h.terminated = false
+		h.mu.Unlock()
 		return
 	}
 	sig := normalizeStallToolSig(name, input)
@@ -966,6 +988,49 @@ func (h *workerStallHook) PostToolUse(ctx context.Context, name string, input, r
 	if h.nudged && !h.terminated {
 		h.turnsSinceNudge++
 	}
+	if !h.sideTriggered && !h.terminated && h.sideThreshold > 0 && h.turnsSinceGain >= h.sideThreshold && h.onAntiStagnation != nil {
+		h.sideTriggered = true
+		triggerFn = h.onAntiStagnation
+		triggerTurns = h.turnsSinceGain
+	}
+	h.mu.Unlock()
+	if triggerFn != nil {
+		go triggerFn(ctx, triggerTurns)
+	}
+}
+
+func (e *Engine) triggerWorkerAntiStagnation(workCtx context.Context, t *Task, intentID int64, turns int) {
+	if e == nil || e.antiStagnationAdvisor == nil || t == nil || intentID <= 0 || workCtx.Err() != nil {
+		return
+	}
+	timeout := antiStagnationDefaultTimeout
+	if e.antiStagnationTimeoutOverride > 0 {
+		timeout = e.antiStagnationTimeoutOverride
+	}
+	advCtx, cancel := context.WithTimeout(workCtx, timeout)
+	defer cancel()
+	hypothesis, err := e.antiStagnationAdvisor(advCtx, t, intentID)
+	if err != nil {
+		log.Printf("[anti-stagnation] task %s intent #%d sidequestion skipped: %v", t.ID, intentID, err)
+		return
+	}
+	hypothesis = strings.TrimSpace(hypothesis)
+	if hypothesis == "" || workCtx.Err() != nil {
+		return
+	}
+	msg := "[Anti-stagnation second opinion] " + hypothesis
+	if serr := e.SteerWork(intentID, msg); serr != nil {
+		log.Printf("[anti-stagnation] task %s intent #%d steer skipped: %v", t.ID, intentID, serr)
+		return
+	}
+	iid := intentID
+	e.emitActivity(t, db.Activity{
+		NodeID:  &iid,
+		Worker:  "system",
+		Kind:    "text",
+		Summary: fmt.Sprintf("Injected anti-stagnation sidequestion hypothesis into intent #%d after %d zero-gain probes", intentID, turns),
+		Detail:  msg,
+	})
 }
 
 func (h *workerStallHook) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
@@ -1491,6 +1556,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers()
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				if e.maybeScheduleAutonomousCleanup(t) {
+					log.Printf("[goalless] task %s scheduled autonomous cleanup intent before closing", t.ID)
+					return
+				}
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done", ""); err != nil {
 					log.Printf("[goalless] task %s failed to settle into done: %v", t.ID, err)
 				} else if won {
@@ -1527,6 +1596,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			planWait = 0
 		}
 		pctx := e.attachDeltaSink(e.budgetRoundCtx(e.plannerGateContext(ectx, t, planWait), t, false), t.ID, "planner", nil)
+		if taskIDInt > 0 && t.ExpID > 0 {
+			pctx = sidequestion.WithContextCapture(pctx, sidequestion.Parent{TaskID: taskIDInt, ExplorationID: t.ExpID, Role: "planner"}, true)
+		}
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(pctx, taskIDInt, e.m.assets, t.Store, t.Goal, t.drainTriggers(), t.TargetGuard.Hooks(), em.emit)
 		e.EndLLMCall(t.ID)
@@ -1634,14 +1706,219 @@ func (e *Engine) clearAutoRecoverIntent(taskID string, intentID int64) {
 			delete(e.autoRecover, taskID)
 		}
 	}
+	if qm := e.quotaAutoRecover[taskID]; qm != nil {
+		delete(qm, intentID)
+		if len(qm) == 0 {
+			delete(e.quotaAutoRecover, taskID)
+		}
+	}
+	if em := e.quotaBlockErr[taskID]; em != nil {
+		delete(em, intentID)
+		if len(em) == 0 {
+			delete(e.quotaBlockErr, taskID)
+		}
+	}
 	e.autoRecoverMu.Unlock()
 }
 func (e *Engine) resetAutoRecoverForTask(taskID string) {
 	if e != nil {
 		e.autoRecoverMu.Lock()
 		delete(e.autoRecover, taskID)
+		delete(e.quotaAutoRecover, taskID)
+		delete(e.quotaBlockErr, taskID)
 		e.autoRecoverMu.Unlock()
 	}
+}
+func (e *Engine) quotaAutoRecoverAttempt(taskID string, intentID int64) int {
+	e.autoRecoverMu.Lock()
+	defer e.autoRecoverMu.Unlock()
+	return e.quotaAutoRecover[taskID][intentID]
+}
+func (e *Engine) bumpQuotaAutoRecoverAttempt(taskID string, intentID int64) int {
+	e.autoRecoverMu.Lock()
+	defer e.autoRecoverMu.Unlock()
+	if e.quotaAutoRecover == nil {
+		e.quotaAutoRecover = map[string]map[int64]int{}
+	}
+	if e.quotaAutoRecover[taskID] == nil {
+		e.quotaAutoRecover[taskID] = map[int64]int{}
+	}
+	e.quotaAutoRecover[taskID][intentID]++
+	return e.quotaAutoRecover[taskID][intentID]
+}
+func (e *Engine) recordQuotaBlockError(taskID string, intentID int64, err error) {
+	if e == nil || taskID == "" || intentID <= 0 || err == nil {
+		return
+	}
+	e.autoRecoverMu.Lock()
+	if e.quotaBlockErr == nil {
+		e.quotaBlockErr = map[string]map[int64]string{}
+	}
+	if e.quotaBlockErr[taskID] == nil {
+		e.quotaBlockErr[taskID] = map[int64]string{}
+	}
+	e.quotaBlockErr[taskID][intentID] = err.Error()
+	e.autoRecoverMu.Unlock()
+}
+func (e *Engine) quotaBlockError(taskID string, intentID int64) string {
+	if e == nil || taskID == "" || intentID <= 0 {
+		return ""
+	}
+	e.autoRecoverMu.Lock()
+	defer e.autoRecoverMu.Unlock()
+	return e.quotaBlockErr[taskID][intentID]
+}
+func (e *Engine) quotaAutoReopenCooldown(attempt int) time.Duration {
+	return quotaAutoReopenLadder[min(max(attempt, 0), len(quotaAutoReopenLadder)-1)]
+}
+
+// isPermanentBillingError identifies deterministic billing, credit exhaustion,
+// or revoked-credential errors that will never recover via backoff retries.
+func isPermanentBillingError(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"insufficient_quota",
+		"insufficient balance",
+		"insufficient_balance",
+		"insufficient credit",
+		"insufficient_credits",
+		"insufficient funds",
+		"credit balance is too low",
+		"out of credit",
+		"no credits",
+		"add credits",
+		"purchase credits",
+		"top up",
+		"billing hard limit",
+		"billing_not_active",
+		"billing limit",
+		"check your plan and billing",
+		"payment required",
+		"http 402",
+		"status 402",
+		"account_deactivated",
+		"account suspended",
+		"api key revoked",
+		"invalid_api_key",
+		"invalid api key",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasHealthyProfileForQuotaReopen reports whether at least one healthy or
+// recovered LLM profile is available to serve reopened quota-blocked intents.
+// Returns false on permanent billing/credit errors or when every candidate
+// profile has an open circuit breaker.
+func (e *Engine) hasHealthyProfileForQuotaReopen(t *Task) bool {
+	if e == nil || t == nil {
+		return false
+	}
+	st := t.llmStateSnapshot()
+	if isPermanentBillingError(st.FailoverReason) {
+		return false
+	}
+	if len(st.ProfileIDs) > 0 {
+		if st.FailoverState == "chain_exhausted" || st.ActiveID == nil {
+			return false
+		}
+		if e.llmHealth != nil {
+			candidates := make([]int64, 0, len(st.ProfileIDs)+1)
+			candidates = append(candidates, *st.ActiveID)
+			for _, pid := range st.ProfileIDs {
+				if pid > 0 && pid != *st.ActiveID {
+					candidates = append(candidates, pid)
+				}
+			}
+			for _, pid := range candidates {
+				hs := e.llmHealth.Get(pid)
+				if !hs.Open() && !isPermanentBillingError(hs.LastError) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	if e.llmHealth != nil {
+		snap := e.llmHealth.Snapshot()
+		if len(snap) > 0 {
+			healthy := false
+			for _, hs := range snap {
+				if !hs.Open() && !isPermanentBillingError(hs.LastError) {
+					healthy = true
+					break
+				}
+			}
+			if !healthy {
+				return false
+			}
+		}
+	}
+	if e.resolve != nil && !e.ReadyFor(t) {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) reopenQuotaBlockedIntents(t *Task) int {
+	return e.reopenQuotaBlockedIntentsWithMode(t, false)
+}
+func (e *Engine) reopenQuotaBlockedIntentsNow(t *Task) int {
+	return e.reopenQuotaBlockedIntentsWithMode(t, true)
+}
+
+func (e *Engine) reopenQuotaBlockedIntentsWithMode(t *Task, force bool) int {
+	if e == nil || t == nil || t.Store == nil || e.isSettling(t.ID) || e.budgetBlocksClaim(t.ID) {
+		return 0
+	}
+	items, err := t.Store.ListBlockedIntentsByReason(db.IntentBlockedLLMQuota)
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	if !e.hasHealthyProfileForQuotaReopen(t) {
+		return 0
+	}
+	reopened := 0
+	for _, item := range items {
+		if isPermanentBillingError(e.quotaBlockError(t.ID, item.ID)) {
+			continue
+		}
+		attempt := e.quotaAutoRecoverAttempt(t.ID, item.ID)
+		if attempt >= maxQuotaAutoReopenPerIntent || (!force && item.BlockedFor < e.quotaAutoReopenCooldown(attempt)) {
+			continue
+		}
+		if ok, rerr := t.Store.ReopenIntent(item.ID); rerr != nil {
+			log.Printf("[engine] task %s quota auto-reopen intent #%d failed: %v", t.ID, item.ID, rerr)
+			continue
+		} else if !ok {
+			continue
+		}
+		nextAttempt := e.bumpQuotaAutoRecoverAttempt(t.ID, item.ID)
+		e.autoRecoverMu.Lock()
+		if em := e.quotaBlockErr[t.ID]; em != nil {
+			delete(em, item.ID)
+			if len(em) == 0 {
+				delete(e.quotaBlockErr, t.ID)
+			}
+		}
+		e.autoRecoverMu.Unlock()
+		reopened++
+		iid := item.ID
+		e.emitActivity(t, db.Activity{NodeID: &iid, Worker: "system", Kind: "text",
+			Summary: fmt.Sprintf("Auto-reopened intent #%d after LLM quota recovery (recovery %d/%d) — resuming from saved transcript", item.ID, nextAttempt, maxQuotaAutoReopenPerIntent)})
+	}
+	if reopened > 0 {
+		log.Printf("[engine] task %s auto-reopened %d intent(s) blocked by LLM quota", t.ID, reopened)
+		t.WakeWorkers()
+	}
+	return reopened
 }
 func (e *Engine) autoReopenCooldown(attempt int) time.Duration {
 	return autoReopenLadder[min(max(attempt, 0), len(autoReopenLadder)-1)]
@@ -1732,6 +2009,7 @@ func (e *Engine) claimSweepLoopWithInterval(ctx context.Context, t *Task, interv
 			e.recoverTaskChain(t)
 		}
 		e.reopenTransientBlockedIntents(t)
+		e.reopenQuotaBlockedIntents(t)
 		e.decInflight(t.ID)
 	}
 }
@@ -1876,6 +2154,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	workCtx = e.attachUsageSink(workCtx, t, extra)
 	hooks := newWorkerStallHook(steerHooks{inner: t.Guard.Hooks(), drain: func() (string, bool) { return e.drainSteer(iid) }, nudges: &atomic.Int64{}, limit: e.emptyTurnNudgeLimit(), label: label, budget: meter})
+	hooks.onAntiStagnation = func(_ context.Context, turns int) {
+		e.triggerWorkerAntiStagnation(workCtx, t, iid, turns)
+	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	if _, pinned := llmProfilePinFrom(workCtx); !pinned && e.selectIntentProfile != nil {
 		if pinID, ok := e.selectIntentProfile(t.ID, intent); ok && pinID > 0 {
@@ -1984,6 +2265,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	case state == "blocked" && isRefusal:
 		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMRefusal)
 	case state == "blocked" && isTaskLLMChainExhausted(err):
+		e.recordQuotaBlockError(t.ID, intent.ID, err)
 		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMQuota)
 	case state == "blocked" && retryableWorkerModelError(reason, err):
 		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMTransient)

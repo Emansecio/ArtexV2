@@ -60,6 +60,9 @@ func (s *Server) initSideQuestions() {
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
+	if s.engine != nil {
+		s.engine.SetAntiStagnationAdvisor(s.askAntiStagnationSideQuestion)
+	}
 	if s.m.pg == nil {
 		close(s.side.done)
 		return
@@ -251,13 +254,80 @@ func (s *Server) sideProvider(model sidequestion.Model) (llm.Provider, error) {
 			return nil, errors.New(errChanged)
 		}
 		p, cfg, ok = s.providerForProfile(model.ProfileID)
-	} else {
-		withLock(&s.cfgMu, func() { p, cfg, ok = s.llmDirect, s.llmCfg, s.llmOn })
+		if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
+			return nil, errors.New(errChanged)
+		}
+		if pool := s.poolChain(model.ProfileID, p, cfg); pool != nil {
+			return pool, nil
+		}
+		return p, nil
 	}
+	var pooled llm.Provider
+	withLock(&s.cfgMu, func() { p, pooled, cfg, ok = s.llmDirect, s.llmProv, s.llmCfg, s.llmOn })
 	if !ok || p == nil || sideModel(cfg, model.ProfileID, model.Name).Identity != model.Identity {
 		return nil, errors.New(errChanged)
 	}
+	if s.m != nil && s.m.LLMPoolEnabled() && pooled != nil {
+		return pooled, nil
+	}
 	return p, nil
+}
+
+const (
+	antiStagnationSideTimeout   = 15 * time.Second
+	antiStagnationMaxOutputToks = 512
+	antiStagnationMaxRunes      = 800
+	antiStagnationSidePrompt    = "The worker has executed several consecutive probes without recording new verified progress. Based strictly on the current session context, propose exactly ONE concrete alternative hypothesis or different verification angle (specific endpoint, parameter, auth role, or technique not yet tried). Be concise (2-4 sentences). Do not call tools."
+)
+
+// askAntiStagnationSideQuestion runs an internal, tool-less sidequestion against
+// the worker's latest warm snapshot to generate a single alternative hypothesis
+// for injection via SteerWork. Errors or missing snapshots fail closed without blocking.
+func (s *Server) askAntiStagnationSideQuestion(ctx context.Context, t *Task, intentID int64) (string, error) {
+	if s == nil || s.side == nil || s.m == nil || t == nil || intentID <= 0 {
+		return "", nil
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return "", nil
+	}
+	parent := sidequestion.Parent{TaskID: taskID, ExplorationID: t.ExpID, IntentID: intentID}
+	snap, err := s.sideSnapshot(ctx, parent)
+	if err != nil || snap == nil {
+		return "", err
+	}
+	provider, err := s.sideProvider(snap.Model)
+	if err != nil {
+		return "", err
+	}
+	callCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, antiStagnationSideTimeout)
+		defer cancel()
+	}
+	callCtx = llmrec.WithTaskID(callCtx, t.ID)
+	var summaryProv llm.Provider
+	if s.m.pg != nil {
+		summaryProv, _, _ = agent.SummaryProviderFromEnvWithOAuth(s.ensureOAuth())
+	}
+	ans, _, err := (sidequestion.SideQuestionService{
+		Provider:        provider,
+		SummaryProvider: summaryProv,
+	}).Respond(callCtx, *snap, antiStagnationSidePrompt, sidequestion.Replay{}, sidequestion.ContextOptions{
+		OutputTokens: antiStagnationMaxOutputToks,
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(ans.Text)
+	if text == "" || ans.ToolUse {
+		return "", nil
+	}
+	if r := []rune(text); len(r) > antiStagnationMaxRunes {
+		text = strings.TrimSpace(string(r[:antiStagnationMaxRunes])) + "..."
+	}
+	return text, nil
 }
 
 func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string) (sidequestion.Parent, bool) {
@@ -284,6 +354,10 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 		return p, false
 	}
 	p.TaskID, p.ExplorationID = id, t.ExpID
+	if kind == "planner" {
+		p.Role = "planner"
+		return p, true
+	}
 	if kind == "worker" {
 		iid, ok := requirePathID(w, r, "iid", "intent id")
 		if !ok {
@@ -299,7 +373,7 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 
 func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 	for _, route := range []struct{ path, kind string }{
-		{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/intents/{iid}", "worker"},
+		{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/planner", "planner"}, {"/api/tasks/{id}/intents/{iid}", "worker"},
 	} {
 		for _, method := range []string{"GET", "POST", "DELETE"} {
 			mux.HandleFunc(method+" "+route.path+"/side-questions", func(w http.ResponseWriter, r *http.Request) {

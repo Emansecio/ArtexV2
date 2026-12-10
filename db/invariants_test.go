@@ -133,7 +133,8 @@ func TestMigrationsSequentialIdempotentAndImmutable(t *testing.T) {
 // nonSecretSchemaColumns explicitly documents columns whose names match
 // sensitive keywords but store only masked/non-secret metadata.
 var nonSecretSchemaColumns = map[string]bool{
-	"llm_profiles.api_key_hint": true,
+	"llm_profiles.api_key_hint":        true,
+	"company_surface_memory.auth_role": true,
 }
 
 func TestSecretSchemaColumnsRegistered(t *testing.T) {

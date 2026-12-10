@@ -257,6 +257,7 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		return req, err
 	}
 	req.MaxTokens = outputBudget(req, options.OutputTokens)
+	applySideReasoningEffort(snapshot.Model, &req)
 	base := llm.MessagesForAPI(req.Messages)
 	limit := inputBudget(snapshot, req.MaxTokens)
 	if force {

@@ -91,6 +91,14 @@ func assemble(req llm.CompletionRequest, base []llm.Message, summary string, his
 	return req
 }
 
+func applySideReasoningEffort(model Model, req *llm.CompletionRequest) {
+	// Keep Anthropic thinking parameters intact when sharing the main cache key;
+	// non-Anthropic backends do not key prefix caches on reasoning_effort.
+	if model.Format != "anthropic" && req.ReasoningEffort != "none" {
+		req.ReasoningEffort = "low"
+	}
+}
+
 func BuildRequest(s Snapshot, history []Exchange, question string) (llm.CompletionRequest, error) {
 	req, err := CloneRequest(s.Request)
 	if err != nil {
@@ -101,11 +109,7 @@ func BuildRequest(s Snapshot, history []Exchange, question string) (llm.Completi
 	// caching on Anthropic/OpenAI. Only strip tools if routed to a distinct model.
 	base := llm.MessagesForAPI(req.Messages)
 	req.MaxTokens = outputBudget(req, 0)
-	// Keep Anthropic thinking parameters intact when sharing the main cache key;
-	// non-Anthropic backends do not key prefix caches on reasoning_effort.
-	if s.Model.Format != "anthropic" && req.ReasoningEffort != "none" {
-		req.ReasoningEffort = "low"
-	}
+	applySideReasoningEffort(s.Model, &req)
 	var success []Exchange
 	for _, e := range history {
 		if e.Status == "completed" {

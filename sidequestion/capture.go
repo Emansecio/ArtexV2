@@ -17,10 +17,11 @@ import (
 )
 
 type Parent struct {
-	ConversationID int64 `json:"conversation_id,omitempty"`
-	TaskID         int64 `json:"task_id,omitempty"`
-	ExplorationID  int64 `json:"exploration_id,omitempty"`
-	IntentID       int64 `json:"intent_id,omitempty"`
+	ConversationID int64  `json:"conversation_id,omitempty"`
+	TaskID         int64  `json:"task_id,omitempty"`
+	ExplorationID  int64  `json:"exploration_id,omitempty"`
+	IntentID       int64  `json:"intent_id,omitempty"`
+	Role           string `json:"role,omitempty"`
 }
 
 func (p Parent) Key() string {
@@ -29,6 +30,9 @@ func (p Parent) Key() string {
 	}
 	if p.IntentID > 0 {
 		return fmt.Sprintf("task-%d-exp-%d-worker-i%d", p.TaskID, p.ExplorationID, p.IntentID)
+	}
+	if p.Role == "planner" {
+		return fmt.Sprintf("task-%d-exp-%d-planner", p.TaskID, p.ExplorationID)
 	}
 	return fmt.Sprintf("task-%d-exp-%d-main", p.TaskID, p.ExplorationID)
 }
@@ -137,12 +141,28 @@ func WithPublisher(ctx context.Context, publish Publisher) context.Context {
 }
 
 type Capture struct {
-	mu      sync.Mutex
-	parent  Parent
-	runID   int64
-	version int64
-	publish Publisher
-	last    *Snapshot
+	mu           sync.Mutex
+	parent       Parent
+	runID        int64
+	version      int64
+	publish      Publisher
+	requireTools bool
+	last         *Snapshot
+}
+
+// WithContextCapture attaches a Capture directly to ctx so runs that do not
+// wrap harness.QueryDeps (such as planner rounds) still capture checkpoints
+// when executing through a bound provider. When requireTools is true, tool-less
+// auxiliary completions (such as compaction summaries) are ignored so they
+// cannot clobber the main checkpoint.
+func WithContextCapture(ctx context.Context, parent Parent, requireTools bool) context.Context {
+	publish, _ := ctx.Value(publisherKey{}).(Publisher)
+	if publish == nil {
+		return ctx
+	}
+	c := &Capture{parent: parent, runID: time.Now().UnixNano(), publish: publish, requireTools: requireTools}
+	ctx = context.WithValue(ctx, attemptKey{}, c)
+	return context.WithValue(ctx, captureKey{}, c)
 }
 
 // Attach uses QueryDeps rather than a global provider hook so compaction and
@@ -222,6 +242,9 @@ func Bind(inner llm.Provider, model Model) llm.Provider { return &boundProvider{
 func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		c, _ := ctx.Value(attemptKey{}).(*Capture)
+		if c != nil && c.requireTools && len(req.Tools) == 0 {
+			c = nil
+		}
 		if c == nil {
 			for ev, err := range p.inner.Stream(ctx, req) {
 				if !yield(ev, err) {
@@ -257,6 +280,9 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 
 func (p *boundProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	c, _ := ctx.Value(attemptKey{}).(*Capture)
+	if c != nil && c.requireTools && len(req.Tools) == 0 {
+		c = nil
+	}
 	if c != nil {
 		c.save(req, p.model)
 	}
