@@ -296,6 +296,19 @@ type ExploitChainCandidate struct {
 	Score            int      `json:"score"`
 }
 
+// TrafficEgressHealth summarizes a degraded/throttled/quarantined host for graph_overview.
+type TrafficEgressHealth struct {
+	Host             string  `json:"host"`
+	Status           string  `json:"status"` // "quarantined" | "throttled" | "backoff"
+	WAFVendor        string  `json:"waf_vendor,omitempty"`
+	CurLimit         int     `json:"cur_limit,omitempty"`
+	MaxLimit         int     `json:"max_limit,omitempty"`
+	Rate403          float64 `json:"rate_403,omitempty"`
+	Rate429          float64 `json:"rate_429,omitempty"`
+	CooldownSec      int     `json:"cooldown_sec,omitempty"`
+	QuarantineReason string  `json:"quarantine_reason,omitempty"`
+}
+
 // TrafficOverviewData carries optional runtime traffic suite summaries injected by server/.
 // Empty/zero fields are omitted from graph_overview.
 type TrafficOverviewData struct {
@@ -304,6 +317,7 @@ type TrafficOverviewData struct {
 	OOB             *TrafficOOBOverview      `json:"oob_interactions,omitempty"`
 	ActiveRewrites  *TrafficRewritesOverview `json:"active_task_rewrites,omitempty"`
 	ChainCandidates []ExploitChainCandidate  `json:"chain_candidates,omitempty"`
+	EgressHealth    []TrafficEgressHealth    `json:"egress_health,omitempty"`
 }
 
 // TrafficOverviewProvider supplies live traffic suite summaries for a task without coupling agent/ to traffic/ or server/.
@@ -996,6 +1010,9 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 	}
 	if len(trafficData.ChainCandidates) > 0 {
 		out["chain_candidates"] = trafficData.ChainCandidates
+	}
+	if len(trafficData.EgressHealth) > 0 {
+		out["egress_health"] = trafficData.EgressHealth
 	}
 	if cacheKey != "" && len(related) == 0 {
 		now := time.Now()

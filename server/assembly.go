@@ -376,13 +376,14 @@ var deferredTrafficSuiteTools = []string{
 	"traffic_rewrite_rule",
 	"traffic_ws_send",
 	"traffic_token_entropy",
+	"traffic_signals",
 }
 
 func trafficToolDefaultAgents(name string) []string {
 	switch name {
 	case "traffic_search", "traffic_get", "traffic_blob", "traffic_messages":
 		return []string{"worker", "reporter", "retester", "pentest"}
-	case "traffic_sitemap":
+	case "traffic_sitemap", "traffic_signals":
 		return []string{"worker", "planner", "reporter", "retester", "pentest"}
 	case "traffic_oob":
 		return []string{"worker", "planner", "retester", "pentest"}

@@ -154,8 +154,13 @@ func (b *passiveIntelBridge) Observe(ex traffic.ObservedExchange) {
 	if b == nil {
 		return
 	}
-	if ex.IsReplay && ex.Status >= 500 {
-		if res, ok := analyzer.AnalyzeActive5xxDBMSError(ex); ok {
+	if ex.IsReplay {
+		if ex.Status >= 500 {
+			if res, ok := analyzer.AnalyzeActive5xxDBMSError(ex); ok {
+				b.onResult(res)
+			}
+		}
+		if res, ok := analyzer.AnalyzeReplayAnomalies(ex); ok {
 			b.onResult(res)
 		}
 	}

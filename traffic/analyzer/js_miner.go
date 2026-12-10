@@ -62,17 +62,17 @@ func matchRBACMarkerBytes(b []byte) bool {
 func isStage2TokenBytes(b []byte) bool {
 	switch len(b) {
 	case 4:
-		return equalFoldASCIIBytes(b, "open") || equalFoldASCIIBytes(b, "path") || equalFoldASCIIBytes(b, "role") || equalFoldASCIIBytes(b, "plan") || equalFoldASCIIBytes(b, "tier")
+		return equalFoldASCIIBytes(b, "open") || equalFoldASCIIBytes(b, "path") || equalFoldASCIIBytes(b, "role") || equalFoldASCIIBytes(b, "plan") || equalFoldASCIIBytes(b, "tier") || equalFoldASCIIBytes(b, "eval") || equalFoldASCIIBytes(b, "hash")
 	case 5:
-		return equalFoldASCIIBytes(b, "fetch") || equalFoldASCIIBytes(b, "axios") || equalFoldASCIIBytes(b, "route") || equalFoldASCIIBytes(b, "roles") || equalFoldASCIIBytes(b, "admin") || equalFoldASCIIBytes(b, "orgid") || equalFoldASCIIBytes(b, "scope")
+		return equalFoldASCIIBytes(b, "fetch") || equalFoldASCIIBytes(b, "axios") || equalFoldASCIIBytes(b, "route") || equalFoldASCIIBytes(b, "roles") || equalFoldASCIIBytes(b, "admin") || equalFoldASCIIBytes(b, "orgid") || equalFoldASCIIBytes(b, "scope") || equalFoldASCIIBytes(b, "write")
 	case 6:
-		return equalFoldASCIIBytes(b, "org_id") || equalFoldASCIIBytes(b, "scopes")
+		return equalFoldASCIIBytes(b, "org_id") || equalFoldASCIIBytes(b, "scopes") || equalFoldASCIIBytes(b, "search")
 	case 7:
 		return equalFoldASCIIBytes(b, "isadmin") || equalFoldASCIIBytes(b, "balance") || equalFoldASCIIBytes(b, "credits") || equalFoldASCIIBytes(b, "hasrole")
 	case 8:
-		return equalFoldASCIIBytes(b, "endpoint") || equalFoldASCIIBytes(b, "is_admin") || equalFoldASCIIBytes(b, "tenantid") || equalFoldASCIIBytes(b, "verified")
+		return equalFoldASCIIBytes(b, "endpoint") || equalFoldASCIIBytes(b, "is_admin") || equalFoldASCIIBytes(b, "tenantid") || equalFoldASCIIBytes(b, "verified") || equalFoldASCIIBytes(b, "referrer")
 	case 9:
-		return equalFoldASCIIBytes(b, "tenant_id") || equalFoldASCIIBytes(b, "checkrole") || equalFoldASCIIBytes(b, "canaccess") || equalFoldASCIIBytes(b, "superuser")
+		return equalFoldASCIIBytes(b, "tenant_id") || equalFoldASCIIBytes(b, "checkrole") || equalFoldASCIIBytes(b, "canaccess") || equalFoldASCIIBytes(b, "superuser") || equalFoldASCIIBytes(b, "innerhtml") || equalFoldASCIIBytes(b, "outerhtml")
 	case 10:
 		return equalFoldASCIIBytes(b, "isverified") || equalFoldASCIIBytes(b, "privileges")
 	case 11:
@@ -81,6 +81,12 @@ func isStage2TokenBytes(b []byte) bool {
 		return equalFoldASCIIBytes(b, "is_superuser")
 	case 13:
 		return equalFoldASCIIBytes(b, "haspermission")
+	case 15:
+		return equalFoldASCIIBytes(b, "urlsearchparams")
+	case 16:
+		return equalFoldASCIIBytes(b, "addeventlistener")
+	case 23:
+		return equalFoldASCIIBytes(b, "dangerouslysetinnerhtml")
 	}
 	return false
 }
@@ -213,6 +219,8 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 					}
 				}
 			}
+		case js.TemplateStartToken:
+			needAST = true
 		case js.StringToken, js.TemplateToken:
 			rawInner := unquoteJSBytes(text)
 			if len(rawInner) == 0 {
@@ -238,7 +246,15 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 	// Stage 2: selective AST walk for HTTP call sinks, route tables, BOPLA, and RBAC.
 	if needAST && len(body) <= maxASTJSBytes && ctx.Err() == nil {
 		if astTree, err := js.Parse(parse.NewInputBytes(body), js.Options{}); err == nil && astTree != nil {
-			w := &jsASTWalker{ctx: ctx, addRoute: addRoute, boplaHit: make(map[string]bool), rbacHit: make(map[string]bool)}
+			w := &jsASTWalker{
+				ctx:        ctx,
+				addRoute:   addRoute,
+				boplaHit:   make(map[string]bool),
+				rbacHit:    make(map[string]bool),
+				baseConsts: make(map[string]string),
+				domSinks:   make(map[string]bool),
+				domSources: make(map[string]bool),
+			}
 			js.Walk(w, astTree)
 			if len(w.boplaHit) >= 2 && len(routes) > 0 {
 				keys := mapKeysSorted(w.boplaHit, 8)
@@ -253,6 +269,20 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 					"Client-side RBAC/admin gating detected in JS ("+strings.Join(checks, ", ")+")",
 					"Bundle implements role/admin UI checks; inspect backend endpoints behind guarded routes for missing server-side BFLA enforcement.",
 					"checks="+strings.Join(checks, ","), map[string]any{"checks": checks}))
+			}
+			if w.postMsgNoOrigin {
+				signals = append(signals, newSignal(ex, tmpl, "js_postmessage_no_origin_check", "client_side", SeverityMedium,
+					"Client-side postMessage listener lacks origin validation",
+					"JS registers window.addEventListener('message', ...) without checking event.origin; test cross-origin message injection.",
+					"addEventListener('message', ...)", nil))
+			}
+			if len(w.domSinks) > 0 && len(w.domSources) > 0 {
+				sinks := mapKeysSorted(w.domSinks, 6)
+				sources := mapKeysSorted(w.domSources, 6)
+				signals = append(signals, newSignal(ex, tmpl, "js_dom_xss_sink", "client_side", SeverityMedium,
+					"Client-side DOM XSS sink near untrusted source ("+strings.Join(sinks, ", ")+")",
+					"JS bundle combines untrusted client sources ("+strings.Join(sources, ", ")+") with dangerous DOM sinks ("+strings.Join(sinks, ", ")+").",
+					"sinks="+strings.Join(sinks, ","), map[string]any{"sinks": sinks, "sources": sources}))
 			}
 		}
 	}
@@ -275,10 +305,14 @@ func analyzeJSExchange(ctx context.Context, ex traffic.ObservedExchange, tmpl st
 }
 
 type jsASTWalker struct {
-	ctx      context.Context
-	addRoute func(method, target, source string, params []map[string]any)
-	boplaHit map[string]bool
-	rbacHit  map[string]bool
+	ctx             context.Context
+	addRoute        func(method, target, source string, params []map[string]any)
+	boplaHit        map[string]bool
+	rbacHit         map[string]bool
+	baseConsts      map[string]string
+	domSinks        map[string]bool
+	domSources      map[string]bool
+	postMsgNoOrigin bool
 }
 
 func (w *jsASTWalker) Enter(n js.INode) js.IVisitor {
@@ -288,12 +322,62 @@ func (w *jsASTWalker) Enter(n js.INode) js.IVisitor {
 	switch node := n.(type) {
 	case *js.CallExpr:
 		w.inspectCall(node)
+	case *js.NewExpr:
+		if strings.Contains(strings.ToLower(exprCalleeName(node.X)), "urlsearchparams") {
+			w.domSources["URLSearchParams"] = true
+		}
 	case *js.ObjectExpr:
 		w.inspectObject(node)
-	case *js.DotExpr:
-		if v, ok := node.Y.(*js.Var); ok && matchRBACMarkerBytes(v.Data) {
-			w.rbacHit[string(v.Data)] = true
+	case *js.BindingElement:
+		if v, ok := node.Binding.(*js.Var); ok && node.Default != nil {
+			name := strings.ToLower(string(v.Data))
+			if strings.Contains(name, "base") || strings.Contains(name, "api") || strings.Contains(name, "url") {
+				if val, ok := extractStringExpr(node.Default); ok && (strings.HasPrefix(val, "/") || strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://")) {
+					w.baseConsts[string(v.Data)] = strings.TrimRight(val, "/")
+				}
+			}
 		}
+	case *js.BinaryExpr:
+		if node.Op == js.AddToken {
+			if v, ok := node.X.(*js.Var); ok {
+				if base, exists := w.baseConsts[string(v.Data)]; exists {
+					if rhs, ok := extractStringExpr(node.Y); ok && strings.HasPrefix(rhs, "/") {
+						w.addRoute("GET", base+rhs, "js_ast_concat", nil)
+					}
+				}
+			}
+		}
+	case *js.TemplateExpr:
+		if len(node.List) > 0 || len(node.Tail) > 0 {
+			var b strings.Builder
+			for _, part := range node.List {
+				raw := strings.TrimPrefix(strings.TrimPrefix(string(part.Value), "`"), "}")
+				raw = strings.TrimSuffix(raw, "${")
+				b.WriteString(raw)
+				b.WriteString(":var")
+			}
+			tail := strings.TrimSuffix(strings.TrimPrefix(string(node.Tail), "}"), "`")
+			b.WriteString(tail)
+			s := b.String()
+			if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+				w.addRoute("GET", s, "js_ast_template", nil)
+			}
+		}
+	case *js.DotExpr:
+		prop := strings.TrimSpace(node.Y.String())
+		if v, ok := node.Y.(*js.Var); ok {
+			prop = string(v.Data)
+			if matchRBACMarkerBytes(v.Data) {
+				w.rbacHit[prop] = true
+			}
+		}
+		switch prop {
+		case "innerHTML", "outerHTML", "dangerouslySetInnerHTML":
+			w.domSinks[prop] = true
+		case "search", "hash", "referrer":
+			w.domSources[prop] = true
+		}
+		return w
 	case *js.Var:
 		if matchRBACMarkerBytes(node.Data) {
 			w.rbacHit[string(node.Data)] = true
@@ -357,6 +441,17 @@ func (w *jsASTWalker) inspectCall(c *js.CallExpr) {
 				w.addRoute(m, u, "js_ast_xhr", nil)
 			}
 		}
+	case strings.Contains(strings.ToLower(c.X.String()), "addeventlistener") && len(c.Args.List) >= 2:
+		if evName, ok := extractStringExpr(c.Args.List[0].Value); ok && strings.EqualFold(evName, "message") {
+			handlerSrc := strings.ToLower(c.Args.List[1].Value.String())
+			if !strings.Contains(handlerSrc, ".origin") {
+				w.postMsgNoOrigin = true
+			}
+		}
+	case callee == "eval" || callee == "document.write":
+		w.domSinks[callee] = true
+	case strings.Contains(callee, "urlsearchparams"):
+		w.domSources["URLSearchParams"] = true
 	}
 }
 

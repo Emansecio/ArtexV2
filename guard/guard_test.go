@@ -422,3 +422,21 @@ func TestExecuteExtraToolUnwrappingInGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestPostToolUseTracksTrafficAndBrowserBlocks(t *testing.T) {
+	g := New()
+	ctx := context.Background()
+	for _, tool := range []string{"traffic_replay", "traffic_fuzz", "WebFetch", "mcp__browser__browser_navigate"} {
+		g.Hooks().PostToolUse(ctx, tool, nil, []byte(`{"status":403,"error":"403 Forbidden by WAF"}`), true)
+	}
+	// Non-egress tools should still be ignored.
+	g.Hooks().PostToolUse(ctx, "Read", nil, []byte("403 forbidden"), true)
+
+	attr := g.Attributions()
+	if attr["blocked"] != 4 {
+		t.Fatalf("blocked = %d, want 4 (attr=%+v)", attr["blocked"], attr)
+	}
+	if attr["blocked:traffic_replay"] != 1 || attr["blocked:mcp__browser__browser_navigate"] != 1 {
+		t.Fatalf("missing per-tool blocked attribution: %+v", attr)
+	}
+}

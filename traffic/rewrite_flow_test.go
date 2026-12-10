@@ -503,15 +503,21 @@ func TestRewriteRequestErrorKeepsInterception(t *testing.T) {
 		t.Fatal("request not rewritten")
 	}
 	s.RequestError(f, protoErr)
+	f2 := withID(newFlow("rw.example", "GET", "/", nil, nil), 2)
+	s.Request(f2)
+	s.RequestError(f2, protoErr)
 	if _, flagged := tr.pass.Load("rw.example"); flagged {
 		t.Fatal("a rewritten request flagged its host for passthrough")
 	}
 	if e, ok := errs.Get(9); !ok || e.Class != rewrite.ErrClassTransport {
 		t.Fatalf("last error %+v %v", e, ok)
 	}
-	g := withID(newFlow("plain.example", "GET", "/", nil, nil), 2)
+	g := withID(newFlow("plain.example", "GET", "/", nil, nil), 3)
 	s.Request(g)
 	s.RequestError(g, protoErr)
+	g2 := withID(newFlow("plain.example", "GET", "/", nil, nil), 4)
+	s.Request(g2)
+	s.RequestError(g2, protoErr)
 	if _, flagged := tr.pass.Load("plain.example"); !flagged {
 		t.Fatal("an unrewritten request no longer flags its host")
 	}

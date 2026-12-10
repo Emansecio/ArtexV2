@@ -71,6 +71,20 @@ func TestMaybePassthroughFlagsHostOnce(t *testing.T) {
 	}
 }
 
+func TestMaybePassthroughRequiresTwoH2Strikes(t *testing.T) {
+	tr := &Traffic{}
+	f := &mproxy.Flow{Request: &mproxy.Request{URL: &url.URL{Host: "h2.example.test:443"}}}
+	h2Err := errors.New("http2: server sent GOAWAY and closed the connection")
+	tr.maybePassthrough(f, h2Err)
+	if tr.tunneling("h2.example.test") {
+		t.Fatal("single transient HTTP/2 error must not immediately force passthrough")
+	}
+	tr.maybePassthrough(f, h2Err)
+	if !tr.tunneling("h2.example.test") {
+		t.Fatal("second HTTP/2 error within 30s must trigger passthrough")
+	}
+}
+
 func TestPassthroughMarkExpires(t *testing.T) {
 	tr := &Traffic{}
 	host := "expired.example"

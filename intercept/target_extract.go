@@ -46,7 +46,7 @@ var noTargetTools = toolSet(
 	// traffic_replay, traffic_auth_matrix, traffic_race, traffic_fuzz, traffic_ws_send,
 	// traffic_token_entropy, and traffic_session are intentionally omitted so they remain target-gated)
 	"traffic_search", "traffic_sitemap", "traffic_get", "traffic_blob", "traffic_messages",
-	"traffic_rewrite_rule", "traffic_oob",
+	"traffic_signals", "traffic_rewrite_rule", "traffic_oob",
 	// local offline cybersecurity knowledge base (secrag MCP, zero network I/O)
 	"mcp__secrag__kb_search", "mcp__secrag__kb_read_section",
 	"mcp__secrag__kb_lookup_cve", "mcp__secrag__kb_check_package", "mcp__secrag__kb_stats",

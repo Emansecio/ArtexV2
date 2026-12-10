@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +69,7 @@ type AuthMatrixCandidate struct {
 	Method         string      `json:"method"`
 	URL            string      `json:"url"`
 	Profile        string      `json:"profile"`
+	OperationName  string      `json:"operation_name,omitempty"`
 	Verdict        AuthVerdict `json:"verdict"`
 	BaseStatus     int         `json:"base_status"`
 	TestStatus     int         `json:"test_status"`
@@ -285,11 +289,11 @@ func (s *Server) RunAuthMatrix(ctx context.Context, taskID int64, spec AuthMatri
 		}
 		req := traffic.ReplayRequest{
 			Method:      item.reqSnap.Method,
-			URL:         applyObjectIDSwaps(item.reqSnap.URL, spec.ObjectIDSwaps),
+			URL:         applyURLObjectIDSwaps(item.reqSnap.URL, spec.ObjectIDSwaps),
 			TaskID:      strconv.FormatInt(taskID, 10),
 			SourceTool:  "traffic_auth_matrix",
 			Headers:     append([]traffic.ReplayHeader(nil), item.reqSnap.Headers...),
-			Body:        []byte(applyObjectIDSwaps(string(item.reqSnap.Body), spec.ObjectIDSwaps)),
+			Body:        applyBodyObjectIDSwaps(item.reqSnap.Body, headerValue(item.reqSnap.Headers, "Content-Type"), spec.ObjectIDSwaps),
 			DialContext: intercept.PinnedDialer("traffic_auth_matrix", false),
 			CheckURL:    targetGateURLChecker("traffic_auth_matrix"),
 		}
@@ -352,6 +356,7 @@ func (s *Server) RunAuthMatrix(ctx context.Context, taskID int64, spec AuthMatri
 			Method:         req.Method,
 			URL:            req.URL,
 			Profile:        profile,
+			OperationName:  extractGraphQLOperationName(req.URL, req.Body),
 			Verdict:        verdict,
 			BaseStatus:     item.respSnap.Status,
 			TestStatus:     res.Status,
@@ -539,6 +544,9 @@ func evaluateAuthEnforcement(
 	if defaultDenyBodyRE.Match(testRes.Body) && !defaultDenyBodyRE.Match(baseResp.Body) {
 		return VerdictEnforced, sim, nil, fmt.Sprintf("HTTP %d body contains denial marker", testRes.Status)
 	}
+	if isGraphQLDeniedResponse(testRes.Body) && !isGraphQLDeniedResponse(baseResp.Body) {
+		return VerdictEnforced, sim, nil, fmt.Sprintf("HTTP %d GraphQL errors with null/empty data", testRes.Status)
+	}
 
 	if testRes.Status >= 200 && testRes.Status < 300 {
 		if sim >= 0.75 && (len(sharedKeys) > 0 || hasSensitiveAccountKeys(testRes.Body) || len(testRes.Body) > 32) {
@@ -596,17 +604,197 @@ func sharedJSONObjectKeys(baseBody, testBody []byte) []string {
 	if json.Unmarshal(baseBody, &a) != nil || json.Unmarshal(testBody, &b) != nil {
 		return nil
 	}
+	keysA := map[string]bool{}
+	keysB := map[string]bool{}
+	collectJSONKeyPaths(a, "", 0, keysA)
+	collectJSONKeyPaths(b, "", 0, keysB)
 	var shared []string
-	for k := range a {
-		if _, ok := b[k]; ok {
+	for k := range keysA {
+		if keysB[k] {
 			shared = append(shared, k)
 		}
 	}
 	sort.Strings(shared)
-	if len(shared) > 12 {
-		shared = shared[:12]
+	if len(shared) > 20 {
+		shared = shared[:20]
 	}
 	return shared
+}
+
+func collectJSONKeyPaths(obj map[string]any, prefix string, depth int, out map[string]bool) {
+	if depth >= 4 || len(out) >= 64 {
+		return
+	}
+	for _, k := range slices.Sorted(maps.Keys(obj)) {
+		if len(out) >= 64 {
+			return
+		}
+		v := obj[k]
+		p := k
+		if prefix != "" {
+			p = prefix + "." + k
+		}
+		out[p] = true
+		if sub, ok := v.(map[string]any); ok {
+			collectJSONKeyPaths(sub, p, depth+1, out)
+		}
+	}
+}
+
+func isGraphQLDeniedResponse(body []byte) bool {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil || len(obj) == 0 {
+		return false
+	}
+	errs, ok := obj["errors"].([]any)
+	if !ok || len(errs) == 0 {
+		return false
+	}
+	data, hasData := obj["data"]
+	if !hasData || data == nil {
+		return true
+	}
+	if dataMap, ok := data.(map[string]any); ok {
+		for _, v := range dataMap {
+			if v != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func extractGraphQLOperationName(rawURL string, body []byte) string {
+	if !strings.Contains(strings.ToLower(rawURL), "graphql") && !strings.Contains(string(body), `"query"`) {
+		return ""
+	}
+	var obj struct {
+		OperationName string `json:"operationName"`
+	}
+	if json.Unmarshal(body, &obj) == nil && strings.TrimSpace(obj.OperationName) != "" {
+		return strings.TrimSpace(obj.OperationName)
+	}
+	return ""
+}
+
+func applyURLObjectIDSwaps(rawURL string, swaps map[string]string) string {
+	if rawURL == "" || len(swaps) == 0 {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return applyObjectIDSwaps(rawURL, swaps)
+	}
+	if u.Path != "" {
+		segs := strings.Split(u.Path, "/")
+		for i, seg := range segs {
+			if rep, ok := swaps[seg]; ok {
+				segs[i] = rep
+			}
+		}
+		u.Path = strings.Join(segs, "/")
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k, vals := range q {
+			for i, v := range vals {
+				if rep, ok := swaps[v]; ok {
+					vals[i] = rep
+					changed = true
+				}
+			}
+			q[k] = vals
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
+}
+
+func applyBodyObjectIDSwaps(body []byte, contentType string, swaps map[string]string) []byte {
+	if len(body) == 0 || len(swaps) == 0 {
+		return body
+	}
+	var parsed any
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.UseNumber()
+	if dec.Decode(&parsed) == nil && parsed != nil {
+		var extra any
+		if dec.Decode(&extra) == io.EOF {
+			switch parsed.(type) {
+			case map[string]any, []any:
+				mutated, changed := swapJSONValues(parsed, swaps)
+				if !changed {
+					return body
+				}
+				if out, err := json.Marshal(mutated); err == nil {
+					return out
+				}
+			}
+		}
+	}
+	if strings.Contains(strings.ToLower(contentType), "application/x-www-form-urlencoded") {
+		if vals, err := url.ParseQuery(string(body)); err == nil {
+			changed := false
+			for k, vs := range vals {
+				for i, v := range vs {
+					if rep, ok := swaps[v]; ok {
+						vs[i] = rep
+						changed = true
+					}
+				}
+				vals[k] = vs
+			}
+			if changed {
+				return []byte(vals.Encode())
+			}
+			return body
+		}
+	}
+	return []byte(applyObjectIDSwaps(string(body), swaps))
+}
+
+func swapJSONValues(v any, swaps map[string]string) (any, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, val := range x {
+			nv, ch := swapJSONValues(val, swaps)
+			if ch {
+				x[k] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case []any:
+		changed := false
+		for i, val := range x {
+			nv, ch := swapJSONValues(val, swaps)
+			if ch {
+				x[i] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case string:
+		if rep, ok := swaps[x]; ok {
+			return rep, true
+		}
+		return x, false
+	case json.Number:
+		if rep, ok := swaps[x.String()]; ok {
+			if _, err := strconv.ParseInt(rep, 10, 64); err == nil {
+				return json.Number(rep), true
+			}
+			return rep, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
 }
 
 func applyObjectIDSwaps(s string, swaps map[string]string) string {

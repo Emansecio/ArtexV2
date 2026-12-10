@@ -55,6 +55,7 @@ func (s *Server) trafficSuiteTools() []actool.CoreTool {
 		s.toolTrafficAuthMatrix(),
 		s.toolTrafficOOB(),
 		s.toolTrafficRewriteRule(),
+		s.toolTrafficSignals(),
 	}
 }
 

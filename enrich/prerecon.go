@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,12 @@ const (
 	preReconBootstrapDNSXCap        = 6 * time.Second
 	preReconBootstrapHTTPXCap       = 10 * time.Second
 	preReconBootstrapKatanaCap      = 8 * time.Second
+	preReconBootstrapTLSXCap        = 6 * time.Second
+	preReconBootstrapMaxTLSXSANs    = 30
+	preReconBootstrapNaabuCap       = 8 * time.Second
+	preReconBootstrapMaxNaabuPorts  = 40
+	preReconBootstrapGAUCap         = 8 * time.Second
+	preReconBootstrapMaxGAUURLs     = 40
 )
 
 // PreReconTarget identifies one seed HTTP asset for deterministic pre-recon.
@@ -920,8 +927,83 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 		}
 	}
 
+	// Stage 1b: tlsx on resolved domains to harvest SAN/CN hostnames within rootDomains.
+	if len(resolvedDomains) > 0 && len(parsed.rootDomains) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
+		tCtx, tCancel := subBudgetContext(ctx, preReconBootstrapTLSXCap)
+		lines, err := runTool(tCtx, "tlsx", []string{"-silent", "-nc", "-san", "-cn"}, resolvedDomains)
+		tCancel()
+		if err == nil && len(lines) > 0 {
+			added := 0
+			for _, line := range lines {
+				if added >= preReconBootstrapMaxTLSXSANs {
+					break
+				}
+				for _, tok := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ' ' || r == '[' || r == ']' }) {
+					rawTok := strings.TrimSpace(tok)
+					if rawTok == "" || strings.ContainsAny(rawTok, "=@:") {
+						continue
+					}
+					host := normalizeBootstrapHost(strings.TrimPrefix(strings.ToLower(rawTok), "*."))
+					if host == "" || !matchesAnyRootDomain(host, parsed.rootDomains) {
+						continue
+					}
+					if parsed.addDomain(host) {
+						added++
+						resolvedDomains = append(resolvedDomains, host)
+						if e != nil && e.as != nil && taskID > 0 {
+							_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: host, TaskID: taskID})
+						}
+						if added >= preReconBootstrapMaxTLSXSANs {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Stage 2b: naabu top-ports on IP/CIDR seeds to uncover non-default TCP services.
+	var naabuHostPorts []string
+	if len(parsed.ips) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
+		nCtx, nCancel := subBudgetContext(ctx, preReconBootstrapNaabuCap)
+		lines, err := runTool(nCtx, "naabu", []string{"-silent", "-nc", "-top-ports", "100"}, parsed.ips)
+		nCancel()
+		if err == nil && len(lines) > 0 {
+			for _, line := range lines {
+				if len(naabuHostPorts) >= preReconBootstrapMaxNaabuPorts {
+					break
+				}
+				hp := strings.TrimSpace(line)
+				h, portStr, splitErr := net.SplitHostPort(hp)
+				if splitErr != nil {
+					continue
+				}
+				portNum, portErr := strconv.Atoi(portStr)
+				if portErr != nil || portNum <= 0 || portNum > 65535 {
+					continue
+				}
+				addr, addrErr := netip.ParseAddr(h)
+				if addrErr != nil {
+					continue
+				}
+				inScope := parsed.seenIPs[addr.String()]
+				if !inScope {
+					for _, pfx := range parsed.prefixes {
+						if pfx.Contains(addr) {
+							inScope = true
+							break
+						}
+					}
+				}
+				if inScope {
+					naabuHostPorts = append(naabuHostPorts, net.JoinHostPort(addr.String(), strconv.Itoa(portNum)))
+				}
+			}
+		}
+	}
+
 	// Stage 3: httpx on resolved domains + IP/CIDR candidates (with e.client fallback).
-	probeHosts := mergeUniqueLimited(resolvedDomains, parsed.ips, preReconBootstrapMaxProbeHosts)
+	probeHosts := mergeUniqueLimited(resolvedDomains, mergeUniqueLimited(parsed.ips, naabuHostPorts, preReconBootstrapMaxProbeHosts), preReconBootstrapMaxProbeHosts)
 	var liveRoots []string
 	if len(probeHosts) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
 		hCtx, hCancel := subBudgetContext(ctx, preReconBootstrapHTTPXCap)
@@ -958,6 +1040,32 @@ func (e *Engine) BootstrapPreReconTargets(ctx context.Context, taskID int64, see
 				katanaURLs = append(katanaURLs, norm)
 			}
 			katanaURLs = mergeUniqueURLs(nil, katanaURLs, preReconBootstrapMaxKatanaURLs)
+		}
+	}
+
+	// Stage 4b: gau historical parameterized URLs within rootDomains (cap 8s / 40 URLs).
+	if len(parsed.rootDomains) > 0 && ctx.Err() == nil && !intercept.GateOn(ctx) {
+		gCtx, gCancel := subBudgetContext(ctx, preReconBootstrapGAUCap)
+		lines, err := runTool(gCtx, "gau", []string{"--threads", "4", "--subs"}, parsed.rootDomains)
+		gCancel()
+		if err == nil && len(lines) > 0 {
+			var gauURLs []string
+			for _, line := range lines {
+				if len(gauURLs) >= preReconBootstrapMaxGAUURLs {
+					break
+				}
+				if !strings.Contains(line, "?") {
+					continue
+				}
+				norm, ok := normalizeHTTPTargetURL(line)
+				if !ok || !parsed.inScope(norm, liveRoots) {
+					continue
+				}
+				gauURLs = append(gauURLs, norm)
+			}
+			if len(gauURLs) > 0 {
+				katanaURLs = mergeUniqueURLs(katanaURLs, gauURLs, preReconBootstrapMaxKatanaURLs+preReconBootstrapMaxGAUURLs)
+			}
 		}
 	}
 

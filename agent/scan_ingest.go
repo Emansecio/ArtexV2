@@ -437,6 +437,244 @@ func readFfufJSON(r io.Reader, s *scanIngest) error {
 	return nil
 }
 
+func (s *scanIngest) addKatana(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Endpoint string `json:"endpoint"`
+		Request  struct {
+			Endpoint string `json:"endpoint"`
+			Method   string `json:"method"`
+		} `json:"request"`
+	}
+	rawURL := ""
+	method := "GET"
+	if json.Unmarshal(line, &r) == nil {
+		rawURL = r.Request.Endpoint
+		if rawURL == "" {
+			rawURL = r.Endpoint
+		}
+		if r.Request.Method != "" {
+			method = r.Request.Method
+		}
+	} else {
+		rawURL = strings.TrimSpace(string(line))
+	}
+	u, host := scanURL(rawURL)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host], s.urls[u] = true, true
+	s.Assets = append(s.Assets, assetInputItem{Type: "endpoint", URL: u, Method: method})
+	s.note("urls", u)
+	s.fact(fmt.Sprintf("katana: discovered %s %s", method, u), map[string]any{"url": u, "method": method})
+}
+
+func (s *scanIngest) addNaabu(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Host string `json:"host"`
+		IP   string `json:"ip"`
+		Port int    `json:"port"`
+	}
+	if json.Unmarshal(line, &r) != nil || r.Port <= 0 || r.Port > 65535 {
+		s.Skipped++
+		return
+	}
+	host := scanHost(stripUserinfo(strings.TrimSpace(r.Host)))
+	ipStr := ""
+	if rawIP := strings.TrimSpace(r.IP); rawIP != "" {
+		if ip := net.ParseIP(rawIP); ip != nil {
+			ipStr = ip.String()
+		}
+	}
+	if ipStr == "" && host != "" {
+		if ip := net.ParseIP(host); ip != nil {
+			ipStr = ip.String()
+			host = ""
+		}
+	}
+	if host == "" && ipStr == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.Ports++
+	key := host
+	if key == "" {
+		key = ipStr
+	}
+	s.hosts[key] = true
+	s.Assets = append(s.Assets, assetInputItem{Type: "service", Domain: host, IP: ipStr, Port: r.Port, ServiceName: "unknown"})
+	s.note("ports", fmt.Sprintf("%s port %d", key, r.Port))
+	s.fact(fmt.Sprintf("naabu: open TCP port %s port %d", key, r.Port), map[string]any{"host": host, "ip": ipStr, "port": r.Port})
+}
+
+func (s *scanIngest) addDalfox(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Type   string `json:"type"`
+		Data   string `json:"data"`
+		PoC    string `json:"poc"`
+		Param  string `json:"param"`
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(line, &r) != nil {
+		s.Skipped++
+		return
+	}
+	rawURL := r.Data
+	if rawURL == "" {
+		rawURL = r.PoC
+	}
+	u, host := scanURL(rawURL)
+	if u == "" {
+		s.Skipped++
+		return
+	}
+	method := strings.ToUpper(strings.TrimSpace(r.Method))
+	if method == "" {
+		method = "GET"
+	}
+	s.Events++
+	s.hosts[host], s.urls[u] = true, true
+	s.Assets = append(s.Assets, assetInputItem{Type: "endpoint", URL: u, Method: method})
+	s.note("dalfox", fmt.Sprintf("%s param=%s (%s)", u, r.Param, r.Type))
+	s.fact(fmt.Sprintf("dalfox: candidate XSS signal on %s (param=%s, type=%s)", u, r.Param, r.Type),
+		map[string]any{"url": u, "param": r.Param, "type": r.Type, "method": method})
+}
+
+func (s *scanIngest) addTlsx(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Host      string   `json:"host"`
+		Port      string   `json:"port"`
+		SubjectCN string   `json:"subject_cn"`
+		SubjectAN []string `json:"subject_an"`
+	}
+	if json.Unmarshal(line, &r) != nil || strings.TrimSpace(r.Host) == "" {
+		s.Skipped++
+		return
+	}
+	host := scanHost(stripUserinfo(strings.TrimSpace(r.Host)))
+	if host == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	if net.ParseIP(host) != nil {
+		s.Assets = append(s.Assets, assetInputItem{Type: "ip", IP: host})
+	} else {
+		s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host})
+	}
+	for _, san := range r.SubjectAN {
+		if s.full() {
+			break
+		}
+		clean := scanHost(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(san)), "*."))
+		if clean != "" && net.ParseIP(clean) == nil && !s.hosts[clean] {
+			s.hosts[clean] = true
+			s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: clean})
+		}
+	}
+	s.note("tlsx", fmt.Sprintf("%s cn=%s sans=%d", host, r.SubjectCN, len(r.SubjectAN)))
+	s.fact(fmt.Sprintf("tlsx: certificate on %s (cn=%s, sans=%d)", host, r.SubjectCN, len(r.SubjectAN)),
+		map[string]any{"host": host, "port": r.Port, "subject_cn": r.SubjectCN, "subject_an": r.SubjectAN})
+}
+
+func (s *scanIngest) addDnsx(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Host  string   `json:"host"`
+		A     []string `json:"a"`
+		AAAA  []string `json:"aaaa"`
+		CNAME []string `json:"cname"`
+	}
+	if json.Unmarshal(line, &r) != nil || strings.TrimSpace(r.Host) == "" {
+		s.Skipped++
+		return
+	}
+	host := scanHost(stripUserinfo(strings.TrimSpace(r.Host)))
+	if host == "" {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	if net.ParseIP(host) == nil {
+		s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host})
+	}
+	for _, ipStr := range append(append([]string(nil), r.A...), r.AAAA...) {
+		if s.full() {
+			break
+		}
+		if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil {
+			s.Assets = append(s.Assets, assetInputItem{Type: "ip", IP: ip.String()})
+		}
+	}
+	s.note("dnsx", fmt.Sprintf("%s -> %v", host, r.A))
+	s.fact(fmt.Sprintf("dnsx: resolved %s", host), map[string]any{"host": host, "a": r.A, "aaaa": r.AAAA, "cname": r.CNAME})
+}
+
+func (s *scanIngest) addSubfinder(line []byte) {
+	if s.full() {
+		return
+	}
+	var r struct {
+		Host string `json:"host"`
+	}
+	host := ""
+	if json.Unmarshal(line, &r) == nil && r.Host != "" {
+		host = r.Host
+	} else {
+		host = strings.TrimSpace(string(line))
+	}
+	host = scanHost(stripUserinfo(strings.TrimSpace(host)))
+	if host == "" || net.ParseIP(host) != nil {
+		s.Skipped++
+		return
+	}
+	s.Events++
+	s.hosts[host] = true
+	s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host})
+	s.note("subdomains", host)
+}
+
+func readGauLines(r io.Reader, s *scanIngest) error {
+	oversized, err := readJSONLines(r, func(line []byte) {
+		if s.full() {
+			return
+		}
+		u, host := scanURL(strings.TrimSpace(string(line)))
+		if u == "" {
+			s.Skipped++
+			return
+		}
+		s.Events++
+		s.hosts[host], s.urls[u] = true, true
+		s.Assets = append(s.Assets, assetInputItem{Type: "endpoint", URL: u, Method: "GET"})
+		if strings.Contains(u, "?") {
+			s.note("parameterized_urls", u)
+		} else {
+			s.note("urls", u)
+		}
+	})
+	s.Oversized += oversized
+	return err
+}
+
 func (s *scanIngest) addFfuf(raw json.RawMessage) {
 	var r ffufResult
 	if s.full() {

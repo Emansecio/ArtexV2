@@ -105,6 +105,21 @@ func (e *Engine) processExchange(ex traffic.ObservedExchange) {
 		rawPath = u.EscapedPath()
 	}
 	tmpl := e.normalizer.Normalize(ex.Host, rawPath)
+	if ex.Method == "WS_FRAME" || ex.Method == "SSE_EVENT" {
+		payload := ex.RespBody
+		if len(payload) == 0 {
+			payload = ex.ReqBody
+		}
+		if sigs := analyzeStreamFrame(ex, tmpl, payload); len(sigs) > 0 && e.sink != nil {
+			e.sink(Result{
+				TaskID:     ex.TaskID,
+				Host:       ex.Host,
+				ExchangeID: ex.ID,
+				Signals:    sigs,
+			})
+		}
+		return
+	}
 	isAuth := hasSessionCredentials(ex)
 
 	maxResp := e.cfg.MaxAPIBodyBytes

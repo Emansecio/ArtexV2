@@ -105,6 +105,8 @@ type Traffic struct {
 	closed                                      chan struct{}
 	closeOnce                                   sync.Once
 	pass                                        sync.Map // host -> expiry time.Time (fail-open passthrough)
+	passStrikesMu                               sync.Mutex
+	passStrikes                                 map[string]time.Time // host -> first H2 strike in 30s window
 	upstream                                    atomic.Pointer[url.URL]
 	upstreamGate                                *mitmUpstreamGate
 	upstreamGateURL                             atomic.Pointer[url.URL]
@@ -498,6 +500,33 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" || t.tunneling(host) {
 		return
 	}
+	if isTransientH2Err(err) {
+		now := time.Now()
+		const h2StrikeWindow = 30 * time.Second
+		const maxPassStrikes = 512
+		t.passStrikesMu.Lock()
+		if t.passStrikes == nil {
+			t.passStrikes = make(map[string]time.Time)
+		}
+		if len(t.passStrikes) >= maxPassStrikes {
+			for k, ts := range t.passStrikes {
+				if now.Sub(ts) > h2StrikeWindow {
+					delete(t.passStrikes, k)
+				}
+			}
+			if len(t.passStrikes) >= maxPassStrikes {
+				clear(t.passStrikes)
+			}
+		}
+		if first, ok := t.passStrikes[host]; ok && now.Sub(first) <= h2StrikeWindow {
+			delete(t.passStrikes, host)
+			t.passStrikesMu.Unlock()
+		} else {
+			t.passStrikes[host] = now
+			t.passStrikesMu.Unlock()
+			return
+		}
+	}
 	if _, loaded := t.pass.LoadOrStore(host, time.Now().Add(passthroughTTL)); !loaded {
 		log.Printf("[traffic] MITM with %s failed, falling back to passthrough for %s: %v", host, passthroughTTL, err)
 	}
@@ -523,6 +552,17 @@ func proxyCausedErr(err error) bool {
 		}
 	}
 	return false
+}
+
+func isTransientH2Err(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "head request") {
+		return false
+	}
+	return strings.Contains(s, "http2") || strings.Contains(s, "http/2")
 }
 
 func (t *Traffic) record(f *mproxy.Flow) { t.recordWithMeta(f, recordMeta{}) }

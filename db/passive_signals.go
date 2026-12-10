@@ -45,6 +45,8 @@ type ActiveTaskScopeEntry struct {
 
 func severityRank(s string) int {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "critical":
+		return 5
 	case "high":
 		return 4
 	case "medium":
@@ -200,6 +202,9 @@ func (d *DB) ListTaskPassiveSignals(taskID int64, minSeverity string, limit int)
 			allowed = append(allowed, sev)
 		}
 	}
+	if len(allowed) == 0 {
+		return nil, nil
+	}
 	return querySlice(d, func(r rowScanner) (PassiveSignal, error) {
 		var s PassiveSignal
 		var metaRaw []byte
@@ -217,6 +222,60 @@ SELECT id, task_id, rule_id, category, severity, host, method, url_template,
 FROM passive_signals WHERE task_id = $1 AND severity = ANY($2::text[])
 ORDER BY (CASE severity WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END) DESC,
          hit_count DESC, last_seen_at DESC, id DESC LIMIT $3`, taskID, fmt.Sprintf("{%s}", strings.Join(allowed, ",")), limit)
+}
+
+// ListTaskPassiveSignalsFiltered returns passive signals for a task filtered by
+// optional host substring, category, and minimum severity.
+func (d *DB) ListTaskPassiveSignalsFiltered(taskID int64, host, category, minSeverity string, limit int) ([]PassiveSignal, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	minRank := severityRank(minSeverity)
+	if minRank == 0 {
+		minRank = severityRank("low")
+	}
+	var allowed []string
+	for _, sev := range []string{"high", "medium", "low", "info"} {
+		if severityRank(sev) >= minRank {
+			allowed = append(allowed, sev)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, nil
+	}
+	args := []any{taskID, fmt.Sprintf("{%s}", strings.Join(allowed, ","))}
+	var where strings.Builder
+	where.WriteString(`task_id = $1 AND severity = ANY($2::text[])`)
+	if h := strings.TrimSpace(host); h != "" {
+		args = append(args, "%"+strings.ToLower(h)+"%")
+		where.WriteString(fmt.Sprintf(` AND LOWER(host) LIKE $%d`, len(args)))
+	}
+	if c := strings.TrimSpace(category); c != "" {
+		args = append(args, strings.ToLower(c))
+		where.WriteString(fmt.Sprintf(` AND LOWER(category) = $%d`, len(args)))
+	}
+	args = append(args, limit)
+	query := fmt.Sprintf(`
+SELECT id, task_id, rule_id, category, severity, host, method, url_template,
+       title, detail, evidence_preview, exchange_id, metadata, hit_count, first_seen_at, last_seen_at
+FROM passive_signals WHERE %s
+ORDER BY (CASE severity WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END) DESC,
+         hit_count DESC, last_seen_at DESC, id DESC LIMIT $%d`, where.String(), len(args))
+	return querySlice(d, func(r rowScanner) (PassiveSignal, error) {
+		var s PassiveSignal
+		var metaRaw []byte
+		if err := r.Scan(&s.ID, &s.TaskID, &s.RuleID, &s.Category, &s.Severity, &s.Host, &s.Method, &s.URLTemplate,
+			&s.Title, &s.Detail, &s.EvidencePreview, &s.ExchangeID, &metaRaw, &s.HitCount, &s.FirstSeenAt, &s.LastSeenAt); err != nil {
+			return s, err
+		}
+		if len(metaRaw) > 0 && string(metaRaw) != "{}" {
+			_ = json.Unmarshal(metaRaw, &s.Metadata)
+		}
+		return s, nil
+	}, query, args...)
 }
 
 // ListActiveTaskScopesForRouting returns scope rows of live non-terminal tasks.

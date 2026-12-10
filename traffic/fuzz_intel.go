@@ -615,7 +615,9 @@ func findJSONKeyContainingMarker(body []byte, marker string) (string, bool) {
 // AnomalyScorer computes rarity-weighted anomaly scores Σ(weight/freq)*10000
 // across observed fuzz responses to rank outliers by signal rarity.
 type AnomalyScorer struct {
-	freq map[string]int
+	freq     map[string]int
+	medianMS float64
+	madMS    float64
 }
 
 type anomalyAttr struct {
@@ -623,15 +625,47 @@ type anomalyAttr struct {
 	weight float64
 }
 
-// NewAnomalyScorer builds frequency tables over observed responses.
+// NewAnomalyScorer builds frequency tables and robust median/MAD latency stats
+// over observed responses.
 func NewAnomalyScorer(observed []*fuzzResult) *AnomalyScorer {
-	freq := make(map[string]int, len(observed)*4)
-	for _, r := range observed {
-		for _, attr := range extractAnomalyAttrs(r) {
-			freq[attr.key]++
+	s := &AnomalyScorer{
+		freq: make(map[string]int, len(observed)*4),
+	}
+	if len(observed) > 0 {
+		durs := make([]float64, 0, len(observed))
+		for _, r := range observed {
+			if r != nil {
+				durs = append(durs, float64(r.durationMS))
+			}
+		}
+		if len(durs) > 0 {
+			s.medianMS = medianFloat64(durs)
+			devs := make([]float64, len(durs))
+			for i, d := range durs {
+				devs[i] = math.Abs(d - s.medianMS)
+			}
+			s.madMS = math.Max(medianFloat64(devs), 25.0)
 		}
 	}
-	return &AnomalyScorer{freq: freq}
+	for _, r := range observed {
+		for _, attr := range s.extractAttrs(r) {
+			s.freq[attr.key]++
+		}
+	}
+	return s
+}
+
+func medianFloat64(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := append([]float64(nil), vals...)
+	slices.Sort(cp)
+	mid := len(cp) / 2
+	if len(cp)%2 == 1 {
+		return cp[mid]
+	}
+	return (cp[mid-1] + cp[mid]) / 2.0
 }
 
 // Score computes Σ(weight/freq)*10000 for r.
@@ -640,7 +674,7 @@ func (s *AnomalyScorer) Score(r *fuzzResult) float64 {
 		return 0
 	}
 	var sum float64
-	for _, attr := range extractAnomalyAttrs(r) {
+	for _, attr := range s.extractAttrs(r) {
 		f := s.freq[attr.key]
 		if f < 1 {
 			f = 1
@@ -650,6 +684,31 @@ func (s *AnomalyScorer) Score(r *fuzzResult) float64 {
 	return math.Round(sum*100) / 100
 }
 
+// IsTimingOutlier reports whether r's latency exceeds the robust median+MAD threshold.
+func (s *AnomalyScorer) IsTimingOutlier(r *fuzzResult) bool {
+	return s != nil && r != nil && s.madMS > 0 && float64(r.durationMS) > s.medianMS+math.Max(5*s.madMS, 500)
+}
+
+func (s *AnomalyScorer) extractAttrs(r *fuzzResult) []anomalyAttr {
+	attrs := extractAnomalyAttrs(r)
+	if r == nil {
+		return attrs
+	}
+	timingOutlier := s.IsTimingOutlier(r)
+	timingWeight := 0.25
+	if timingOutlier {
+		timingWeight = 3.5
+	}
+	oobWeight := 0.25
+	if r.oobHit {
+		oobWeight = 5.0
+	}
+	attrs = append(attrs,
+		anomalyAttr{key: "timing_outlier:" + strconv.FormatBool(timingOutlier), weight: timingWeight},
+		anomalyAttr{key: "oob_hit:" + strconv.FormatBool(r.oobHit), weight: oobWeight},
+	)
+	return attrs
+}
 func extractAnomalyAttrs(r *fuzzResult) []anomalyAttr {
 	if r == nil {
 		return nil

@@ -128,12 +128,12 @@ func TestMicroCompactTTLGatedWhenCacheWarm(t *testing.T) {
 	msgs = append(msgs, makeTurn("r3", "recent")...)
 
 	c := New(Config{
-		ContextWindow:      96000,
+		ContextWindow:       96000,
 		MicroThresholdRatio: 0.90,
-		MicroStaleMaxChars: 4000,
-		MicroKeepRecent:    1,
-		MicroBatchInterval: 1,
-		MicroCacheTTL:      5 * time.Minute,
+		MicroStaleMaxChars:  4000,
+		MicroKeepRecent:     1,
+		MicroBatchInterval:  1,
+		MicroCacheTTL:       5 * time.Minute,
 	}, nil)
 	c.nowFn = func() time.Time { return now }
 
@@ -167,12 +167,12 @@ func TestMicroCompactTTLGatedWhenCacheWarm(t *testing.T) {
 func TestPreSkipsStaleScanWhenCacheWarm(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	c := New(Config{
-		ContextWindow:      96000,
+		ContextWindow:       96000,
 		MicroThresholdRatio: 0.90,
-		MicroStaleMaxChars: 1,
-		MicroKeepRecent:    1,
-		MicroBatchInterval: 1,
-		MicroCacheTTL:      5 * time.Minute,
+		MicroStaleMaxChars:  1,
+		MicroKeepRecent:     1,
+		MicroBatchInterval:  1,
+		MicroCacheTTL:       5 * time.Minute,
 	}, nil)
 	c.nowFn = func() time.Time { return now }
 

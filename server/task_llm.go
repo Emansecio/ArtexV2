@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
@@ -949,6 +950,71 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 				UniqueTemplates: sum.TotalUniqueRoutes,
 				Routes:          routes,
 			}
+		}
+	}
+	if snap := egress.Current().Snapshot(); len(snap) > 0 {
+		taskHosts := map[string]bool{}
+		if out.SurfaceSummary != nil {
+			for _, h := range out.SurfaceSummary.Hosts {
+				if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
+					taskHosts[nh] = true
+				}
+			}
+		}
+		if s.m.assets != nil && taskID > 0 {
+			if scopedHosts, err := s.m.assets.HostsByTaskWithSources(taskID); err == nil {
+				for _, h := range scopedHosts {
+					if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
+						taskHosts[nh] = true
+					}
+				}
+			}
+		}
+		now := time.Now().UTC()
+		var degraded []agent.TrafficEgressHealth
+		for _, hn := range snap {
+			status := ""
+			var cooldownSec int
+			switch {
+			case hn.Quarantined:
+				status = "quarantined"
+				if t, err := time.Parse(time.RFC3339, hn.QuarantineUntil); err == nil {
+					if rem := int(time.Until(t).Seconds()); rem > 0 {
+						cooldownSec = rem
+					}
+				}
+			case hn.BackoffUntil != "":
+				status = "backoff"
+				if t, err := time.Parse(time.RFC3339, hn.BackoffUntil); err == nil {
+					if rem := int(t.Sub(now).Seconds()); rem > 0 {
+						cooldownSec = rem
+					}
+				}
+			case hn.MaxLimit > 0 && hn.CurLimit < hn.MaxLimit:
+				status = "throttled"
+			default:
+				continue
+			}
+			if len(taskHosts) == 0 || !taskHosts[strings.ToLower(hn.Host)] {
+				continue
+			}
+			degraded = append(degraded, agent.TrafficEgressHealth{
+				Host:             hn.Host,
+				Status:           status,
+				WAFVendor:        hn.WAFVendor,
+				CurLimit:         hn.CurLimit,
+				MaxLimit:         hn.MaxLimit,
+				Rate403:          hn.Rate403,
+				Rate429:          hn.Rate429,
+				CooldownSec:      cooldownSec,
+				QuarantineReason: hn.QuarantineReason,
+			})
+			if len(degraded) >= 8 {
+				break
+			}
+		}
+		if len(degraded) > 0 {
+			out.EgressHealth = degraded
 		}
 	}
 	if s.m.pg == nil {

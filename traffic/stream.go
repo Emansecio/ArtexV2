@@ -30,13 +30,15 @@ const (
 
 type streamState struct {
 	mu                  sync.Mutex
-	id, kind            string
+	id, kind, taskID    string
 	consumed, stored    int
 	seq, storedBytes    int64
 	dropped             bool
 	droppedMsgs         int64
 	droppedBytes        int64
 	reqBytes, respBytes int64
+	sampled             int
+	sampleSeen          map[string]bool
 }
 
 type streamRow struct {
@@ -56,10 +58,77 @@ func (s *sink) SSEEnd(f *mproxy.Flow)         { s.finishFlowStream(f) }
 
 func (s *sink) drainStream(f *mproxy.Flow, st *streamState) {
 	if st.kind == "websocket" && f.WebScoket != nil {
-		s.t.persistStream(st, wsMessagesSince(f.WebScoket, st))
+		rows := wsMessagesSince(f.WebScoket, st)
+		s.t.persistStream(st, rows)
+		s.t.observeStreamRows(f, st, rows)
 	} else if st.kind == "sse" && f.SSE != nil {
-		s.t.persistStream(st, sseEventsSince(f.SSE, st))
+		rows := sseEventsSince(f.SSE, st)
+		s.t.persistStream(st, rows)
+		s.t.observeStreamRows(f, st, rows)
 	}
+}
+
+const (
+	maxObservedStreamFrames = 16
+	maxObservedStreamBytes  = 16 * 1024
+)
+
+func (t *Traffic) observeStreamRows(f *mproxy.Flow, st *streamState, rows []streamRow) {
+	if t == nil || st == nil || st.id == "" || len(rows) == 0 || !t.hasObserver() || st.sampled >= maxObservedStreamFrames {
+		return
+	}
+	if f == nil || f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if host == "" {
+		return
+	}
+	method := "WS_FRAME"
+	if st.kind == "sse" {
+		method = "SSE_EVENT"
+	}
+	if st.sampleSeen == nil {
+		st.sampleSeen = make(map[string]bool)
+	}
+	for _, r := range rows {
+		if st.sampled >= maxObservedStreamFrames {
+			break
+		}
+		if r.kind == wsBinary || len(r.payload) == 0 {
+			continue
+		}
+		payload := r.payload
+		if len(payload) > maxObservedStreamBytes {
+			payload = payload[:maxObservedStreamBytes]
+		}
+		sig := r.direction + ":" + streamFrameSignature(payload)
+		if st.sampleSeen[sig] {
+			continue
+		}
+		st.sampleSeen[sig] = true
+		st.sampled++
+		ex := ObservedExchange{
+			ID:          st.id,
+			TaskID:      st.taskID,
+			Host:        host,
+			URL:         f.Request.URL.String(),
+			Method:      method,
+			Status:      200,
+			ContentType: r.ctype,
+		}
+		if r.direction == "c2s" {
+			ex.ReqBody = append([]byte(nil), payload...)
+		} else {
+			ex.RespBody = append([]byte(nil), payload...)
+		}
+		t.emitObserved(ex)
+	}
+}
+
+func streamFrameSignature(payload []byte) string {
+	n := min(len(payload), 64)
+	return strings.TrimSpace(string(payload[:n]))
 }
 
 func (s *sink) onStreamMessage(f *mproxy.Flow) {
@@ -126,7 +195,7 @@ func (s *sink) startStream(f *mproxy.Flow, kind string) {
 		return
 	}
 	meta := s.takeAttribution(f)
-	st := &streamState{kind: kind}
+	st := &streamState{kind: kind, taskID: sanitizeTaskIDAttr(meta.taskID)}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	s.streams.Store(f, st)

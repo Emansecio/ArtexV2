@@ -455,10 +455,10 @@ func TestObservePassiveAuthRequiresTaskIDAndNeverClobbersInFlightOrPinnedProfile
 	}
 	var gotBrowserURL string
 	var gotSteps int
-	sm.setBrowserRefreshFn(func(_ context.Context, _ int64, recipe RefreshRecipe) error {
+	sm.setBrowserRefreshFn(func(_ context.Context, _ int64, recipe RefreshRecipe) (map[string]string, map[string]string, error) {
 		gotBrowserURL = recipe.BrowserRefreshURL
 		gotSteps = len(recipe.BrowserRefreshSteps)
-		return nil
+		return nil, nil, nil
 	})
 	if ok, rerr := sm.RefreshProfile(context.Background(), task1.ID, "spa_user"); rerr != nil || !ok {
 		t.Fatalf("RefreshProfile spa_user failed: ok=%v err=%v", ok, rerr)

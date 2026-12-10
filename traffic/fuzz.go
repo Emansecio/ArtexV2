@@ -63,6 +63,8 @@ type FuzzOutlier struct {
 	RespLen    int      `json:"len"`
 	DurationMS int64    `json:"ms"`
 	GrepMatch  string   `json:"grep_match,omitempty"`
+	OOBHit     bool     `json:"oob_hit,omitempty"`
+	OOBCorrID  string   `json:"oob_corr_id,omitempty"`
 	Reason     string   `json:"reason"`
 	Score      float64  `json:"score,omitempty"`
 }
@@ -438,6 +440,8 @@ type fuzzResult struct {
 	grepHit     bool
 	grepMatch   string
 	trafficID   string
+	oobCorrID   string
+	oobHit      bool
 }
 
 func countWordsBytes(b []byte) int {
@@ -737,6 +741,41 @@ func (t *Traffic) RunFuzz(ctx context.Context, spec FuzzSpec, opts ToolOptions) 
 		return FuzzReport{}, errors.New("no requests generated from the given targets and payload sets")
 	}
 
+	comboCorrIDs := make(map[int]string)
+	var fuzzIntentID int64
+	if opts.RunContextFrom != nil && ctx != nil {
+		_, fuzzIntentID = opts.RunContextFrom(ctx)
+	}
+	for i := range combos {
+		oobTargetIdx := -1
+		for _, sl := range combos[i].slots {
+			if strings.Contains(sl.payload, "{{OOB}}") {
+				oobTargetIdx = sl.target
+				break
+			}
+		}
+		if oobTargetIdx < 0 {
+			continue
+		}
+		if opts.OOB == nil {
+			return FuzzReport{}, errors.New("OOB provider unavailable for {{OOB}} placeholder")
+		}
+		paramName := ""
+		if oobTargetIdx < len(targets) {
+			paramName = targets[oobTargetIdx].name
+		} else if len(targets) > 0 {
+			paramName = targets[0].name
+		}
+		corrID, fqdn, merr := opts.OOB.Mint(runCtx, taskIDNum, fuzzIntentID, fmt.Sprintf("fuzz-%d", i), spec.FromID, paramName, "fuzz_oob")
+		if merr != nil {
+			return FuzzReport{}, fmt.Errorf("mint OOB token: %w", merr)
+		}
+		comboCorrIDs[i] = corrID
+		for j := range combos[i].slots {
+			combos[i].slots[j].payload = strings.ReplaceAll(combos[i].slots[j].payload, "{{OOB}}", fqdn)
+		}
+	}
+
 	hostURL, err := url.Parse(prototype.URL)
 	if err != nil {
 		return FuzzReport{}, fmt.Errorf("parse url: %w", err)
@@ -778,6 +817,30 @@ func (t *Traffic) RunFuzz(ctx context.Context, spec FuzzSpec, opts ToolOptions) 
 		}()
 	}
 	wg.Wait()
+	if len(comboCorrIDs) > 0 && opts.OOB != nil && (ctx == nil || ctx.Err() == nil) {
+		pollBase := ctx
+		if pollBase == nil {
+			pollBase = context.Background()
+		}
+		pollCtx, pollCancel := context.WithTimeout(pollBase, 3*time.Second)
+		hitCorr := map[string]bool{}
+		if hits, perr := opts.OOB.Poll(pollCtx, taskIDNum, "", true); perr == nil {
+			for _, h := range hits {
+				if h.CorrID != "" {
+					hitCorr[h.CorrID] = true
+				}
+			}
+		}
+		pollCancel()
+		for idx, corrID := range comboCorrIDs {
+			if idx >= 0 && idx < len(results) && results[idx] != nil {
+				results[idx].oobCorrID = corrID
+				if hitCorr[corrID] {
+					results[idx].oobHit = true
+				}
+			}
+		}
+	}
 
 	report := FuzzReport{
 		Mode:                mode,
@@ -942,7 +1005,7 @@ func (t *Traffic) runFuzzProbe(runCtx context.Context, client *http.Client, prot
 				gov.ObserveResponse(hostKey, 0, nil, time.Duration(resp.ms)*time.Millisecond, true)
 			}
 		} else {
-			gov.ObserveResponse(hostKey, resp.status, resp.header, time.Duration(resp.ms)*time.Millisecond, false)
+			gov.ObserveResponseWithBody(hostKey, resp.status, resp.header, resp.body, time.Duration(resp.ms)*time.Millisecond, false)
 		}
 	}
 	if err != nil {
@@ -1016,15 +1079,19 @@ func (t *Traffic) summarizeFuzz(ctx context.Context, observed []*fuzzResult, tas
 	if timed > 0 {
 		baselineAvgMS /= float64(timed)
 	}
-	isTimingSpike := func(ms int64) bool {
-		return baselineAvgMS > 0 && float64(ms) > 3*baselineAvgMS && ms >= 250
+	scorer := NewAnomalyScorer(observed)
+	isTimingSpike := func(r *fuzzResult) bool {
+		if scorer.IsTimingOutlier(r) {
+			return true
+		}
+		return baselineAvgMS > 0 && float64(r.durationMS) > 3*baselineAvgMS && r.durationMS >= 250
 	}
 
 	for start := 0; start < len(observed); start += recordBatchMax {
 		end := min(start+recordBatchMax, len(observed))
 		notifiers := make([]*recordResultNotifier, end-start)
 		for i := start; i < end; i++ {
-			headersOnly := (keys[i] == baseline || soft404Matched[i]) && !isTimingSpike(observed[i].durationMS)
+			headersOnly := (keys[i] == baseline || soft404Matched[i]) && !isTimingSpike(observed[i]) && !observed[i].oobHit
 			notifiers[i-start] = t.enqueueFuzzResult(observed[i], taskID, headersOnly)
 		}
 		for i, n := range notifiers {
@@ -1039,7 +1106,6 @@ func (t *Traffic) summarizeFuzz(ctx context.Context, observed []*fuzzResult, tas
 		}
 	}
 
-	scorer := NewAnomalyScorer(observed)
 	clusters := make([]FuzzCluster, 0, len(order))
 	outliers := make([]FuzzOutlier, 0)
 	for _, key := range order {
@@ -1056,7 +1122,7 @@ func (t *Traffic) summarizeFuzz(ctx context.Context, observed []*fuzzResult, tas
 	for i, r := range observed {
 		key := keys[i]
 		isBase := key == baseline || soft404Matched[i]
-		if isBase && !isTimingSpike(r.durationMS) {
+		if isBase && !isTimingSpike(r) && !r.oobHit {
 			continue
 		}
 		reasonKey := key
@@ -1070,7 +1136,9 @@ func (t *Traffic) summarizeFuzz(ctx context.Context, observed []*fuzzResult, tas
 			RespLen:    len(r.body),
 			DurationMS: r.durationMS,
 			GrepMatch:  r.grepMatch,
-			Reason:     fuzzOutlierReason(reasonKey, baseline, r.durationMS, baselineAvgMS),
+			OOBHit:     r.oobHit,
+			OOBCorrID:  r.oobCorrID,
+			Reason:     fuzzOutlierReason(reasonKey, baseline, r, baselineAvgMS, scorer),
 			Score:      scorer.Score(r),
 		})
 	}
@@ -1095,8 +1163,10 @@ func (t *Traffic) summarizeFuzz(ctx context.Context, observed []*fuzzResult, tas
 	return clusters, outliers
 }
 
-func fuzzOutlierReason(key, baseline FuzzClusterKey, durationMS int64, baselineAvgMS float64) string {
+func fuzzOutlierReason(key, baseline FuzzClusterKey, r *fuzzResult, baselineAvgMS float64, scorer *AnomalyScorer) string {
 	switch {
+	case r != nil && r.oobHit:
+		return "oob_hit"
 	case key == baseline:
 		return "timing_spike"
 	case key.GrepHit && !baseline.GrepHit:
@@ -1105,7 +1175,7 @@ func fuzzOutlierReason(key, baseline FuzzClusterKey, durationMS int64, baselineA
 		return "unique_status"
 	case key.LenBucket != baseline.LenBucket || key.WordBucket != baseline.WordBucket:
 		return "len_outlier"
-	case baselineAvgMS > 0 && float64(durationMS) > 3*baselineAvgMS:
+	case r != nil && (scorer.IsTimingOutlier(r) || (baselineAvgMS > 0 && float64(r.durationMS) > 3*baselineAvgMS)):
 		return "timing_spike"
 	}
 	return "outlier"

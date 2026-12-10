@@ -112,7 +112,9 @@ func (t *Traffic) SetUpstreamDialer(dial func(ctx context.Context, network, addr
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, //nolint:gosec // matches MITM proxy SslInsecure
 			MinVersion:         tls.VersionTLS12,
+			NextProtos:         []string{"http/1.1"},
 		},
+		TLSNextProto:    make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		IdleConnTimeout: 30 * time.Second,
 	}
 	g.srv = &http.Server{

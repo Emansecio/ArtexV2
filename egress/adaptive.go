@@ -464,7 +464,22 @@ func (g *Governor) quarantineLocked(h *hostState, now time.Time, d time.Duration
 // quarantine cooldowns for host based on HTTP status, WAF challenge bursts,
 // and consecutive timeout/connection failures when ARTEX_EGRESS_ADAPTIVE is
 // enabled.
-func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ time.Duration, timedOut bool) {
+const wafBodyPreviewMaxBytes = 4096
+
+func isWAFInspectableStatus(status int) bool {
+	return status == http.StatusForbidden ||
+		status == http.StatusNotAcceptable ||
+		status == http.StatusTooManyRequests ||
+		status == http.StatusServiceUnavailable
+}
+
+func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, elapsed time.Duration, timedOut bool) {
+	g.ObserveResponseWithBody(host, status, hdr, nil, elapsed, timedOut)
+}
+
+// ObserveResponseWithBody updates adaptive egress state using status, headers,
+// and an optional bounded body preview (up to 4 KiB) for WAF challenge detection.
+func (g *Governor) ObserveResponseWithBody(host string, status int, hdr http.Header, bodyPreview []byte, _ time.Duration, timedOut bool) {
 	if g == nil || !g.adaptiveEnabled() {
 		return
 	}
@@ -473,17 +488,27 @@ func (g *Governor) ObserveResponse(host string, status int, hdr http.Header, _ t
 		return
 	}
 
-	wafChallenge := isWAFChallenge(status, hdr)
+	wafChallenge, wafVendor := detectWAFChallenge(status, hdr, bodyPreview)
 	distress := status == http.StatusTooManyRequests ||
 		status == http.StatusServiceUnavailable ||
 		wafChallenge
-
 	var notifyFn func(string, string)
 	var notifyReason string
 
 	g.mu.Lock()
 	now := g.now()
 	h := g.hostLocked(host, now)
+	if status > 0 {
+		h.totalResponses++
+		if status == http.StatusForbidden {
+			h.status403Count++
+		} else if status == http.StatusTooManyRequests {
+			h.status429Count++
+		}
+	}
+	if wafVendor != "" {
+		h.wafVendor = wafVendor
+	}
 
 	switch {
 	case distress:
@@ -591,46 +616,86 @@ func headerValuesCI(hdr http.Header, key string) []string {
 	return nil
 }
 
-func isWAFChallenge(status int, hdr http.Header) bool {
-	if hdr == nil {
-		return false
-	}
-	if strings.Contains(strings.ToLower(headerGetCI(hdr, "cf-mitigated")), "challenge") {
-		return true
-	}
-	for _, k := range []string{
-		"X-Akamai-Challenge",
-		"Akamai-Challenge",
-		"X-Akamai-Bot-Challenge",
-		"X-Akamai-Captcha",
-		"X-Imperva-Challenge",
-		"X-Incapsula-Challenge",
-		"X-Incap-Challenge",
-		"X-WAF-Challenge",
-		"X-Bot-Challenge",
-		"X-Captcha-Challenge",
-	} {
-		if strings.TrimSpace(headerGetCI(hdr, k)) != "" {
-			return true
+func detectWAFChallenge(status int, hdr http.Header, bodyPreview []byte) (bool, string) {
+	if hdr != nil {
+		if strings.Contains(strings.ToLower(headerGetCI(hdr, "cf-mitigated")), "challenge") {
+			return true, "cloudflare"
 		}
-	}
-	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
-		for _, k := range []string{"X-Akamai-Bot-Action", "Akamai-Bot-Action", "X-WAF-Action", "X-Mitigated"} {
-			v := strings.ToLower(headerGetCI(hdr, k))
-			if strings.Contains(v, "challenge") || strings.Contains(v, "captcha") || strings.Contains(v, "deny") || strings.Contains(v, "tarpit") {
-				return true
+		for _, kv := range []struct {
+			key    string
+			vendor string
+		}{
+			{"X-Akamai-Challenge", "akamai"},
+			{"Akamai-Challenge", "akamai"},
+			{"X-Akamai-Bot-Challenge", "akamai"},
+			{"X-Akamai-Captcha", "akamai"},
+			{"X-Imperva-Challenge", "imperva"},
+			{"X-Incapsula-Challenge", "imperva"},
+			{"X-Incap-Challenge", "imperva"},
+			{"X-WAF-Challenge", "waf"},
+			{"X-Bot-Challenge", "waf"},
+			{"X-Captcha-Challenge", "waf"},
+		} {
+			if strings.TrimSpace(headerGetCI(hdr, kv.key)) != "" {
+				return true, kv.vendor
 			}
 		}
-		if strings.TrimSpace(headerGetCI(hdr, "X-Akamai-Reference-Error")) != "" {
-			return true
-		}
-		for _, c := range headerValuesCI(hdr, "Set-Cookie") {
-			if strings.Contains(strings.ToLower(c), "reese84=") {
-				return true
+		if isWAFInspectableStatus(status) {
+			for _, kv := range []struct {
+				key    string
+				vendor string
+			}{
+				{"X-Akamai-Bot-Action", "akamai"},
+				{"Akamai-Bot-Action", "akamai"},
+				{"X-WAF-Action", "waf"},
+				{"X-Mitigated", "waf"},
+			} {
+				v := strings.ToLower(headerGetCI(hdr, kv.key))
+				if strings.Contains(v, "challenge") || strings.Contains(v, "captcha") || strings.Contains(v, "deny") || strings.Contains(v, "tarpit") {
+					return true, kv.vendor
+				}
+			}
+			if strings.TrimSpace(headerGetCI(hdr, "X-Akamai-Reference-Error")) != "" {
+				return true, "akamai"
+			}
+			for _, c := range headerValuesCI(hdr, "Set-Cookie") {
+				if strings.Contains(strings.ToLower(c), "reese84=") {
+					return true, "imperva"
+				}
 			}
 		}
 	}
-	return false
+	if isWAFInspectableStatus(status) && len(bodyPreview) > 0 {
+		if len(bodyPreview) > wafBodyPreviewMaxBytes {
+			bodyPreview = bodyPreview[:wafBodyPreviewMaxBytes]
+		}
+		low := strings.ToLower(string(bodyPreview))
+		switch {
+		case strings.Contains(low, "cf-browser-verification"),
+			strings.Contains(low, "attention required! | cloudflare"),
+			strings.Contains(low, "error 1020") && strings.Contains(low, "cloudflare"),
+			strings.Contains(low, "just a moment...") && strings.Contains(low, "cloudflare"):
+			return true, "cloudflare"
+		case strings.Contains(low, "awswaf"),
+			strings.Contains(low, "request blocked") && strings.Contains(low, "cloudfront"),
+			strings.Contains(low, "x-amzn-errortype") && strings.Contains(low, "waf"):
+			return true, "aws_waf"
+		case strings.Contains(low, "mod_security"),
+			strings.Contains(low, "modsecurity"):
+			return true, "modsecurity"
+		case strings.Contains(low, "incapsula incident id"),
+			strings.Contains(low, "_incapsula_resource"),
+			strings.Contains(low, "powered by imperva"):
+			return true, "imperva"
+		case strings.Contains(low, "access denied") && strings.Contains(low, "reference #") && (strings.Contains(low, "edgesuite") || strings.Contains(low, "akamai")):
+			return true, "akamai"
+		case strings.Contains(low, "datadome"):
+			return true, "datadome"
+		case strings.Contains(low, "sucuri website firewall"):
+			return true, "sucuri"
+		}
+	}
+	return false, ""
 }
 
 // PreArm proactively lowers initial concurrency for hosts behind a detected CDN/WAF vendor.
@@ -652,6 +717,9 @@ func (g *Governor) PreArm(host, vendor string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := g.hostLocked(host, g.now())
+	if h.wafVendor == "" {
+		h.wafVendor = vendor
+	}
 	if h.preArmed {
 		return
 	}

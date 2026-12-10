@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -104,12 +105,58 @@ func (h *hostSurfaceTracker) setSpecAndDiff(ex traffic.ObservedExchange, spec *h
 			if len(observedMethods) > 0 && len(untestedMethods) < 8 {
 				untestedMethods = append(untestedMethods, r.method+" "+r.tmpl)
 			} else if len(observedMethods) == 0 && (r.privileged || r.unauthed) && len(specOnlyPriv) < 8 {
+				// handled above
 				specOnlyPriv = append(specOnlyPriv, r.method+" "+r.tmpl)
 			}
 		}
 		if len(r.readOnlyFld) > 0 && len(readOnlyHits) < 6 {
 			readOnlyHits = append(readOnlyHits, r.method+" "+r.tmpl+" ("+strings.Join(r.readOnlyFld, ",")+")")
 		}
+	}
+	var privCallTemplates, methodCallTemplates []map[string]any
+	routeKeys := slices.Sorted(maps.Keys(spec.routes))
+	for _, k := range routeKeys {
+		r := spec.routes[k]
+		if obsCopy[r.tmpl][r.method] {
+			continue
+		}
+		if !r.privileged && !r.unauthed {
+			continue
+		}
+		tpl := map[string]any{
+			"method": r.method,
+			"path":   r.rawPath,
+			"headers": map[string]string{
+				"Accept": "application/json",
+			},
+		}
+		if r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+			tpl["headers"].(map[string]string)["Content-Type"] = "application/json"
+			bodyObj := map[string]any{}
+			for _, f := range r.readOnlyFld {
+				bodyObj[f] = "test"
+			}
+			if raw, err := json.Marshal(bodyObj); err == nil {
+				tpl["body"] = string(raw)
+			}
+		}
+		if len(obsCopy[r.tmpl]) == 0 {
+			if len(privCallTemplates) < 15 {
+				privCallTemplates = append(privCallTemplates, tpl)
+			}
+		} else {
+			if len(methodCallTemplates) < 15 {
+				methodCallTemplates = append(methodCallTemplates, tpl)
+			}
+		}
+	}
+	privMeta := map[string]any{"routes": specOnlyPriv}
+	if len(privCallTemplates) > 0 {
+		privMeta["call_templates"] = privCallTemplates
+	}
+	var methodMeta map[string]any
+	if len(methodCallTemplates) > 0 {
+		methodMeta = map[string]any{"call_templates": methodCallTemplates}
 	}
 	for tmpl, ms := range obsCopy {
 		if strings.HasSuffix(tmpl, ".js") || strings.HasSuffix(tmpl, ".css") || strings.HasSuffix(tmpl, ".html") || !isShadowAPIPath(tmpl) {
@@ -127,8 +174,8 @@ func (h *hostSurfaceTracker) setSpecAndDiff(ex traffic.ObservedExchange, spec *h
 		rule, cat, title, detail string
 		meta                     map[string]any
 	}{
-		{specOnlyPriv, "openapi_untested_privileged_routes", "openapi", "OpenAPI spec exposes untested privileged/unauthenticated operations", "Specification declares high-value or security:[] routes not observed in traffic.", map[string]any{"routes": specOnlyPriv}},
-		{untestedMethods, "openapi_untested_http_methods", "openapi", "OpenAPI declares untested HTTP methods on observed endpoints", "Endpoints observed with one method also support additional verbs in the OpenAPI spec.", nil},
+		{specOnlyPriv, "openapi_untested_privileged_routes", "openapi", "OpenAPI spec exposes untested privileged/unauthenticated operations", "Specification declares high-value or security:[] routes not observed in traffic.", privMeta},
+		{untestedMethods, "openapi_untested_http_methods", "openapi", "OpenAPI declares untested HTTP methods on observed endpoints", "Endpoints observed with one method also support additional verbs in the OpenAPI spec.", methodMeta},
 		{shadowList, "openapi_shadow_api_routes", "openapi", "Shadow API routes observed outside OpenAPI specification", "Live traffic hits API paths absent from the documented OpenAPI contract (OWASP API9).", nil},
 		{readOnlyHits, "openapi_bopla_readonly_fields", "mass_assignment", "OpenAPI schema defines readOnly/privileged properties for mass-assignment testing", "Schemas contain readOnly or privileged properties (role, plan, status, balance) suitable for OWASP API3 BOPLA verification.", nil},
 	} {

@@ -896,8 +896,31 @@ func materializeBrowserMCPForTask(base *pgdb.MCPServer, taskID int64, proxyAddr,
 			env["NODE_EXTRA_CA_CERTS"] = caCert
 		}
 	}
+	if collectorPath := resolveBrowserClientCollector(dataDir); collectorPath != "" && !slices.Contains(args, "--init-script") {
+		args = append(args, "--init-script", collectorPath)
+	}
 	cp.Args, cp.Env = encodeJSON(args), encodeJSON(env)
 	return cp
+}
+
+func resolveBrowserClientCollector(dataDir string) string {
+	candidates := []string{
+		filepath.Join("tools", "patchright-mcp", "client-collector.js"),
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "tools", "patchright-mcp", "client-collector.js"))
+	}
+	if dataDir != "" {
+		candidates = append(candidates, filepath.Join(dataDir, "patchright-mcp", "client-collector.js"))
+	}
+	for _, p := range candidates {
+		if abs, err := filepath.Abs(p); err == nil {
+			if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+				return abs
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Manager) browserMCPForTask(base *pgdb.MCPServer, taskID int64) *pgdb.MCPServer {
@@ -926,17 +949,17 @@ func (m *Manager) execPrivilege() ExecPrivilege {
 	return m.execPriv
 }
 
-func (m *Manager) browserRefreshForProfile(ctx context.Context, taskID int64, recipe RefreshRecipe) error {
+func (m *Manager) acquireTaskBrowserTools(ctx context.Context, taskID int64) ([]actool.CoreTool, error) {
 	if m == nil || m.pg == nil {
-		return errors.New("manager unavailable")
+		return nil, errors.New("manager unavailable")
 	}
 	pool := m.MCPPool()
 	if pool == nil {
-		return errors.New("mcp pool unavailable for browser refresh")
+		return nil, errors.New("mcp pool unavailable for browser")
 	}
 	servers, err := m.pg.ListMCP()
 	if err != nil {
-		return fmt.Errorf("list mcp servers: %w", err)
+		return nil, fmt.Errorf("list mcp servers: %w", err)
 	}
 	var browserSrv *pgdb.MCPServer
 	for _, s := range servers {
@@ -946,15 +969,27 @@ func (m *Manager) browserRefreshForProfile(ctx context.Context, taskID int64, re
 		}
 	}
 	if browserSrv == nil {
-		return errors.New("browser MCP not configured or disabled for SPA refresh")
+		return nil, errors.New("browser MCP not configured or disabled")
 	}
 	scopedSrv := m.browserMCPForTask(browserSrv, taskID)
 	scope := fmt.Sprintf("task:%d", taskID)
 	tools, err := pool.AcquireScoped(ctx, scopedSrv, m.execPrivilege(), scope)
 	if err != nil {
-		return fmt.Errorf("acquire task browser MCP: %w", err)
+		return nil, fmt.Errorf("acquire task browser MCP: %w", err)
 	}
-	return runBrowserRefreshSteps(ctx, tools, recipe)
+	return tools, nil
+}
+
+func (m *Manager) browserRefreshForProfile(ctx context.Context, taskID int64, recipe RefreshRecipe) (map[string]string, map[string]string, error) {
+	tools, err := m.acquireTaskBrowserTools(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := runBrowserRefreshSteps(ctx, tools, recipe); err != nil {
+		return nil, nil, err
+	}
+	cookies, headers := harvestBrowserAuthState(ctx, tools, recipe.BrowserRefreshURL, recipe)
+	return cookies, headers, nil
 }
 
 func stripProxyArgs(args []string) []string {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,7 +46,7 @@ func (s *Server) toolTrafficSession() actool.CoreTool {
 		objSchema(map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []any{"list", "upsert", "capture_from_traffic", "verify", "refresh", "delete"},
+				"enum":        []any{"list", "upsert", "capture_from_traffic", "verify", "refresh", "delete", "apply_to_browser", "export_cli_env"},
 				"description": "Operation to perform on task auth profiles",
 			},
 			"name":            strParam("Profile name (e.g. 'unauth', 'user_a', 'user_b', 'admin')"),
@@ -157,6 +159,72 @@ func (s *Server) toolTrafficSession() actool.CoreTool {
 					"status": status,
 					"detail": detail,
 				})
+			case "apply_to_browser":
+				if strings.TrimSpace(in.Name) == "" {
+					return actool.Errorf("name is required for action=apply_to_browser"), nil
+				}
+				prof, err := s.m.pg.GetTaskAuthProfile(taskID, in.Name)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("auth profile %q not found: %v", in.Name, err)), nil
+				}
+				tools, err := s.m.acquireTaskBrowserTools(ctx, taskID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				applied, err := applyProfileToBrowserTools(ctx, prof, tools)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				res := map[string]any{
+					"applied":         true,
+					"profile":         prof.Name,
+					"cookie_count":    applied,
+					"applied_headers": 0,
+				}
+				if len(prof.Headers) > 0 {
+					res["skipped_headers"] = len(prof.Headers)
+					res["header_note"] = "HTTP headers (e.g. Authorization) are not injected into browser navigation automatically; use traffic_replay/traffic_rewrite_rule or localStorage if needed."
+				}
+				return jsonResult(res)
+			case "export_cli_env":
+				if strings.TrimSpace(in.Name) == "" {
+					return actool.Errorf("name is required for action=export_cli_env"), nil
+				}
+				prof, err := s.m.pg.GetTaskAuthProfile(taskID, in.Name)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("auth profile %q not found: %v", in.Name, err)), nil
+				}
+				if s.m.dir == "" {
+					return actool.Errorf("data directory unavailable for export_cli_env"), nil
+				}
+				outDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "session-env")
+				if err := os.MkdirAll(outDir, 0o700); err != nil {
+					return actool.Errorf(fmt.Sprintf("create session-env dir: %v", err)), nil
+				}
+				safeName := sanitizeSessionEnvName(prof.Name)
+				var hdrLines []string
+				if len(prof.Cookies) > 0 {
+					parts := make([]string, 0, len(prof.Cookies))
+					for _, k := range sortedMapKeys(prof.Cookies) {
+						parts = append(parts, k+"="+prof.Cookies[k])
+					}
+					hdrLines = append(hdrLines, "Cookie: "+strings.Join(parts, "; "))
+				}
+				for _, k := range sortedMapKeys(prof.Headers) {
+					hdrLines = append(hdrLines, k+": "+prof.Headers[k])
+				}
+				hdrFile := filepath.Join(outDir, fmt.Sprintf("headers-%s.txt", safeName))
+				if err := os.WriteFile(hdrFile, []byte(strings.Join(hdrLines, "\n")+"\n"), 0o600); err != nil {
+					return actool.Errorf(fmt.Sprintf("write headers file: %v", err)), nil
+				}
+				_ = shareRestoredSpillDir(s.m.execPrivilege(), outDir)
+				return jsonResult(map[string]any{
+					"exported":     true,
+					"profile":      prof.Name,
+					"headers_file": hdrFile,
+					"header_count": len(hdrLines),
+					"usage_hint":   "Pass -H @<headers_file> (or per-line headers) to nuclei/katana/ffuf/dalfox; file is task-scoped and auto-deleted on profile delete or task teardown.",
+				})
 			case "refresh":
 				if strings.TrimSpace(in.Name) == "" {
 					return actool.Errorf("name is required for action=refresh"), nil
@@ -177,9 +245,22 @@ func (s *Server) toolTrafficSession() actool.CoreTool {
 					return actool.Errorf(err.Error()), nil
 				}
 				sm.ClearCooldown(taskID, in.Name)
+				if s.m.dir != "" {
+					hdrFile := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "session-env", fmt.Sprintf("headers-%s.txt", sanitizeSessionEnvName(in.Name)))
+					_ = os.Remove(hdrFile)
+				}
 				return jsonResult(map[string]any{"deleted": true, "name": in.Name})
 			default:
 				return actool.Errorf(fmt.Sprintf("unsupported action %q", in.Action)), nil
 			}
 		})
+}
+
+func sanitizeSessionEnvName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, name)
 }

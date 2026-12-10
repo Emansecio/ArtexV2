@@ -32,6 +32,7 @@ func TestTrafficSuiteTargetGateClassification(t *testing.T) {
 		"traffic_get",
 		"traffic_blob",
 		"traffic_messages",
+		"traffic_signals",
 		"traffic_rewrite_rule",
 		"traffic_oob",
 	}

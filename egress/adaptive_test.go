@@ -734,3 +734,39 @@ func TestIsAuthSuccessResponseHTML200DoesNotResetBudget(t *testing.T) {
 		t.Fatal("401 must never be classified as auth success")
 	}
 }
+
+func TestWAFBodyDetectionAndSnapshotRates(t *testing.T) {
+	t.Setenv("ARTEX_EGRESS_ADAPTIVE", "1")
+	g := New(Profile{Name: "test", RPS: 100, Burst: 100, MaxPerHost: 4, MaxGlobal: 10})
+	g.PreArm("waf.example.com", "cloudflare")
+	g.ObserveResponseWithBody("waf.example.com", http.StatusOK, nil, []byte("ok"), 10*time.Millisecond, false)
+	g.ObserveResponseWithBody("waf.example.com", http.StatusForbidden, nil, []byte("<html><title>Attention Required! | Cloudflare</title></html>"), 10*time.Millisecond, false)
+	g.ObserveResponseWithBody("waf.example.com", http.StatusTooManyRequests, nil, []byte("rate limit"), 10*time.Millisecond, false)
+
+	matched, vendor := detectWAFChallenge(http.StatusForbidden, nil, []byte("ModSecurity blocked this request"))
+	if !matched || vendor != "modsecurity" {
+		t.Fatalf("detectWAFChallenge(modsecurity) = (%v, %q), want (true, modsecurity)", matched, vendor)
+	}
+	matched, vendor = detectWAFChallenge(http.StatusForbidden, nil, []byte("Incapsula incident ID: 12345"))
+	if !matched || vendor != "imperva" {
+		t.Fatalf("detectWAFChallenge(imperva) = (%v, %q), want (true, imperva)", matched, vendor)
+	}
+
+	snap := g.Snapshot()
+	var found *HostNoise
+	for i := range snap {
+		if snap[i].Host == "waf.example.com" {
+			found = &snap[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected waf.example.com in Snapshot(), got %+v", snap)
+	}
+	if found.WAFVendor != "cloudflare" {
+		t.Fatalf("WAFVendor = %q, want cloudflare", found.WAFVendor)
+	}
+	if found.Rate403 <= 0 || found.Rate429 <= 0 {
+		t.Fatalf("expected positive Rate403 and Rate429, got 403=%v 429=%v", found.Rate403, found.Rate429)
+	}
+}

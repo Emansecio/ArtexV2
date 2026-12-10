@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -166,6 +168,9 @@ func (m *Manager) teardownTaskTrafficSuite(taskID int64) {
 	}
 	if m.traffic != nil {
 		m.traffic.ClearTaskRewriteOverlay(strconv.FormatInt(taskID, 10))
+	}
+	if m.dir != "" {
+		_ = os.RemoveAll(filepath.Join(m.dir, "tasks", strconv.FormatInt(taskID, 10), "session-env"))
 	}
 }
 

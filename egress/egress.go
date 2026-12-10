@@ -282,6 +282,10 @@ type hostState struct {
 	connFailStreak   int
 	lastHalved       time.Time
 	preArmed         bool
+	wafVendor        string
+	totalResponses   int64
+	status403Count   int64
+	status429Count   int64
 	// noise counter of the current minute, and the peak per minute so far
 	sent, dupes, inflight, peakInflight, peakRPM int
 }
@@ -512,18 +516,21 @@ func (g *Governor) report() []string {
 // minute so far, current inflight count, dynamic concurrency limit, and any
 // active backoff or quarantine window.
 type HostNoise struct {
-	Host              string `json:"host"`
-	RPM               int    `json:"rpm"`
-	PeakRPM           int    `json:"peak_rpm"`
-	PeakInflight      int    `json:"peak_inflight"`
-	Inflight          int    `json:"inflight"`
-	DuplicatesAvoided int    `json:"duplicates_avoided"`
-	CurLimit          int    `json:"cur_limit"`
-	MaxLimit          int    `json:"max_limit"`
-	BackoffUntil      string `json:"backoff_until,omitempty"`
-	Quarantined       bool   `json:"quarantined,omitempty"`
-	QuarantineUntil   string `json:"quarantine_until,omitempty"`
-	QuarantineReason  string `json:"quarantine_reason,omitempty"`
+	Host              string  `json:"host"`
+	RPM               int     `json:"rpm"`
+	PeakRPM           int     `json:"peak_rpm"`
+	PeakInflight      int     `json:"peak_inflight"`
+	Inflight          int     `json:"inflight"`
+	DuplicatesAvoided int     `json:"duplicates_avoided"`
+	CurLimit          int     `json:"cur_limit"`
+	MaxLimit          int     `json:"max_limit"`
+	BackoffUntil      string  `json:"backoff_until,omitempty"`
+	Quarantined       bool    `json:"quarantined,omitempty"`
+	QuarantineUntil   string  `json:"quarantine_until,omitempty"`
+	QuarantineReason  string  `json:"quarantine_reason,omitempty"`
+	WAFVendor         string  `json:"waf_vendor,omitempty"`
+	Rate403           float64 `json:"rate_403,omitempty"`
+	Rate429           float64 `json:"rate_429,omitempty"`
 }
 
 // Snapshot returns the counter and adaptive egress state of every active,
@@ -550,6 +557,19 @@ func (g *Governor) Snapshot() []HostNoise {
 			DuplicatesAvoided: h.dupes,
 			CurLimit:          h.curLimit,
 			MaxLimit:          h.maxLimit,
+		}
+		if h.wafVendor != "" {
+			entry.WAFVendor = h.wafVendor
+		}
+		if h.totalResponses > 0 {
+			if h.status403Count > 0 {
+				r403 := float64(h.status403Count) / float64(h.totalResponses)
+				entry.Rate403 = float64(int64(r403*1000+0.5)) / 1000
+			}
+			if h.status429Count > 0 {
+				r429 := float64(h.status429Count) / float64(h.totalResponses)
+				entry.Rate429 = float64(int64(r429*1000+0.5)) / 1000
+			}
 		}
 		if backedOff {
 			entry.BackoffUntil = h.notBefore.UTC().Format(time.RFC3339)
@@ -865,7 +885,26 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 			t.g.ObserveResponse(host, 0, nil, elapsed, isTimeoutError(err))
 			return nil, err
 		}
-		t.g.ObserveResponse(host, resp.StatusCode, resp.Header, elapsed, false)
+		var bodyPreview []byte
+		if resp.Body != nil && t.g.adaptiveEnabled() && isWAFInspectableStatus(resp.StatusCode) {
+			origBody := resp.Body
+			preview, readErr := io.ReadAll(io.LimitReader(origBody, wafBodyPreviewMaxBytes))
+			bodyPreview = preview
+			var reader io.Reader
+			if readErr != nil {
+				reader = io.MultiReader(bytes.NewReader(preview), errReader{err: readErr})
+			} else {
+				reader = io.MultiReader(bytes.NewReader(preview), origBody)
+			}
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: reader,
+				Closer: origBody,
+			}
+		}
+		t.g.ObserveResponseWithBody(host, resp.StatusCode, resp.Header, bodyPreview, elapsed, false)
 		resp.Body = &releaseBody{resp.Body, release}
 		if t.g.off() || (resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable) {
 			return resp, nil
@@ -901,3 +940,7 @@ func (b *releaseBody) Close() error {
 	b.release()
 	return err
 }
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }

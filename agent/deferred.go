@@ -92,6 +92,7 @@ var trafficSuiteBeyondBaseline = []string{
 	"traffic_rewrite_rule",
 	"traffic_ws_send",
 	"traffic_token_entropy",
+	"traffic_signals",
 }
 
 func isTrafficSuiteBeyondBaseline(name string) bool {
@@ -174,6 +175,7 @@ func trafficSuiteGuidance(tools []actool.CoreTool, deferred, globalNames []strin
 		{name: "traffic_token_entropy", desc: "traffic_token_entropy (Shannon/FIPS)", spec: true},
 		{name: "traffic_blob", desc: "traffic_blob (blobs)", spec: false},
 		{name: "traffic_messages", desc: "traffic_messages (WS/SSE)", spec: false},
+		{name: "traffic_signals", desc: "traffic_signals (passive/replay signals + OpenAPI call_templates)", spec: false},
 	}
 	var eagerSpec, deferredList []string
 	for _, h := range extraHints {
@@ -193,6 +195,9 @@ func trafficSuiteGuidance(tools []actool.CoreTool, deferred, globalNames []strin
 		b.WriteString("\n- Deferred (SearchExtraTools query=\"select:...\"): ")
 		b.WriteString(strings.Join(deferredList, ", "))
 		b.WriteByte('.')
+	}
+	if usable("mcp__browser__browser_evaluate") {
+		b.WriteString("\n- Browser client intel: call mcp__browser__browser_evaluate with \"window.__ARTEX_CLIENT_INTEL__?.summary()\" to inspect captured SPA routes, postMessage listeners, CSP meta tags, and storage key names.")
 	}
 
 	b.WriteString("\n</traffic-suite-guidance>")

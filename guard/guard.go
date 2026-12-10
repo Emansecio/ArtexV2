@@ -431,8 +431,16 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
+func isEgressObservedTool(name string) bool {
+	switch name {
+	case "Bash", "WebFetch", "traffic_replay", "traffic_fuzz", "traffic_auth_matrix", "traffic_race":
+		return true
+	}
+	return strings.Contains(name, "browser_")
+}
+
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if ev.ToolName != "Bash" {
+	if !isEgressObservedTool(ev.ToolName) {
 		return hook.Result{}
 	}
 	class := "ok"
@@ -444,6 +452,9 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	}
 	g.mu.Lock()
 	g.attrib[class]++
+	if class == "blocked" {
+		g.attrib["blocked:"+ev.ToolName]++
+	}
 	g.mu.Unlock()
 	return hook.Result{}
 }

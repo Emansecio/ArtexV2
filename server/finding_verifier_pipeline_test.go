@@ -420,7 +420,7 @@ func TestAutoCoveragePopulatedFromAuthMatrixFuzzAndOracles(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/redir":
+		case "/redir", "/redir-safe":
 			http.Redirect(w, r, r.URL.Query().Get("next"), http.StatusFound)
 		case "/home":
 			w.WriteHeader(http.StatusOK)
@@ -481,7 +481,7 @@ func TestAutoCoveragePopulatedFromAuthMatrixFuzzAndOracles(t *testing.T) {
 		"name":      "Same origin FP",
 		"severity":  "medium",
 		"summary":   "redirects to /home",
-		"evidence":  fmt.Sprintf("GET %s/redir?next=/home stayed internal", srv.URL),
+		"evidence":  fmt.Sprintf("GET %s/redir-safe?next=/home stayed internal", srv.URL),
 	}, false)
 	var recFP db.RecordedFinding
 	if err := json.Unmarshal([]byte(strings.SplitN(rawFP, "\n", 2)[1]), &recFP); err != nil {
