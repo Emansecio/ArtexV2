@@ -24,10 +24,14 @@ const (
 	etagMetaFile = "etags.json"
 )
 
-// DefaultSources returns the default arkadiyt/bounty-targets-data URLs for all 5 platforms.
+// DefaultSources returns the default arkadiyt/bounty-targets-data URLs for active upstream platforms.
 func DefaultSources() map[string]string {
 	out := make(map[string]string, len(PlatformFiles))
 	for plat, file := range PlatformFiles {
+		// hackenproof_data.json was removed upstream (HTTP 404); local dumps still load via LoadDir.
+		if plat == PlatformHackenProof {
+			continue
+		}
 		out[plat] = DefaultBaseURL + "/" + file
 	}
 	return out
@@ -187,11 +191,15 @@ func (s *Syncer) needsInitialSync() bool {
 		if !ok {
 			continue
 		}
+		lastCheck := meta.CheckedAt[plat]
 		info, err := os.Stat(filepath.Join(s.dir, fname))
 		if err != nil || info.Size() == 0 {
+			// Respect recent checked_at (e.g., upstream 404) so an absent optional feed does not bust the 8h TTL.
+			if !lastCheck.IsZero() && now.Sub(lastCheck) < s.interval {
+				continue
+			}
 			return true
 		}
-		lastCheck := meta.CheckedAt[plat]
 		if lastCheck.IsZero() {
 			lastCheck = info.ModTime().UTC()
 		}
@@ -270,6 +278,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) SyncReport {
 		if resp.StatusCode != http.StatusOK {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusNotFound {
+				meta.CheckedAt[plat] = time.Now().UTC()
+				metaChanged = true
+			}
 			rep.Errors[plat] = fmt.Errorf("http %d", resp.StatusCode)
 			continue
 		}

@@ -109,6 +109,11 @@ func (t *Traffic) SetUpstreamDialer(dial func(ctx context.Context, network, addr
 		},
 		DisableCompression: true,
 		DisableKeepAlives:  true,
+		ForceAttemptHTTP2:  false,
+		// Force HTTP/1.1 ALPN for plain-HTTP/upstream-proxy RoundTrips handled by
+		// this gate transport. Note: HTTPS CONNECT tunnels in handleConnect splice
+		// raw TCP directly between go-mitmproxy and the origin/upstream, so TLS/ALPN
+		// for intercepted HTTPS flows is negotiated by go-mitmproxy itself.
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, //nolint:gosec // matches MITM proxy SslInsecure
 			MinVersion:         tls.VersionTLS12,

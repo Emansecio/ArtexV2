@@ -24,6 +24,9 @@ var (
 // refs from a kb_check_package tool response. Returns ok=false when no matches
 // are reported so negative lookups never pollute the exploration graph.
 func parseSecragCVEOutput(raw string) (advisories, docRefs []string, ok bool) {
+	if idx := strings.Index(strings.ToLower(raw), "## unparsed / indeterminate ranges"); idx >= 0 {
+		raw = raw[:idx]
+	}
 	low := strings.ToLower(strings.TrimSpace(raw))
 	if low == "" || strings.Contains(low, "no known vulnerabilit") || strings.Contains(low, "no matching advisories") || strings.Contains(low, "0 results") {
 		return nil, nil, false
@@ -117,13 +120,8 @@ func (s *Server) triggerSecragPackageEnrich(taskID, assetID int64, technologies 
 	}
 	for _, h := range pkgs {
 		dedupKey := fmt.Sprintf("%d\x00%s\x00%s", taskID, strings.ToLower(h.Package), strings.ToLower(h.Version))
-		if _, loaded := s.secragPkgSeen.LoadOrStore(dedupKey, true); loaded {
+		if _, seen := s.secragPkgSeen.Load(dedupKey); seen {
 			continue
-		}
-		if s.secragPkgSeenCount.Add(1) > 4096 {
-			s.secragPkgSeen.Clear()
-			s.secragPkgSeenCount.Store(1)
-			s.secragPkgSeen.Store(dedupKey, true)
 		}
 		hint := h
 		s.goBG(func() {
@@ -143,6 +141,13 @@ func (s *Server) triggerSecragPackageEnrich(taskID, assetID int64, technologies 
 			raw, ok := s.callSecragMCPTool(ctx, "mcp__secrag__kb_check_package", args)
 			if !ok {
 				return
+			}
+			if _, loaded := s.secragPkgSeen.LoadOrStore(dedupKey, true); !loaded {
+				if s.secragPkgSeenCount.Add(1) > 4096 {
+					s.secragPkgSeen.Clear()
+					s.secragPkgSeenCount.Store(1)
+					s.secragPkgSeen.Store(dedupKey, true)
+				}
 			}
 			advisories, docRefs, matched := parseSecragCVEOutput(raw)
 			if !matched {

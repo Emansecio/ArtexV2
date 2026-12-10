@@ -32,12 +32,16 @@ func renderDegradedMCPBlock(degraded map[string]string) string {
 	return b.String()
 }
 
+func bountyScopeGuidance(globalNames []string) string {
+	if slices.Contains(globalNames, "bounty_program_lookup") {
+		return "\n\n<bounty-scope-guidance>\nOffline bug bounty catalog (read-only, zero external traffic; deferred): load bounty_program_lookup via SearchExtraTools(query=\"select:bounty_program_lookup\") to check whether a discovered public host/domain is in_scope, out_of_scope, or eligible_for_bounty.\n</bounty-scope-guidance>"
+	}
+	return ""
+}
+
 // deferredSystem builds system-prompt segments and cache boundary from DeferredInfo.
 func deferredSystem(sysText string, def DeferredInfo) ([]string, int) {
-	sysText += def.FindingGuidance + def.KnowledgeBaseGuidance + def.TrafficSuiteGuidance
-	if slices.Contains(def.GlobalNames, "bounty_program_lookup") {
-		sysText += "\n\n<bounty-scope-guidance>\nOffline bug bounty catalog (read-only, zero external traffic; deferred): load bounty_program_lookup via SearchExtraTools(query=\"select:bounty_program_lookup\") to check whether a discovered public host/domain is in_scope, out_of_scope, or eligible_for_bounty.\n</bounty-scope-guidance>"
-	}
+	sysText += def.FindingGuidance + def.KnowledgeBaseGuidance + def.TrafficSuiteGuidance + bountyScopeGuidance(def.GlobalNames)
 	block := actool.RenderDeferredToolsBlockWithMeta(def.GlobalNames, def.ServerInstructions)
 	degraded := strings.TrimPrefix(renderDegradedMCPBlock(def.DegradedMCPs), "\n\n")
 	switch {

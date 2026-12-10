@@ -26,12 +26,13 @@ import (
 )
 
 const (
-	oobWaitTimeout           = 3 * time.Second
-	oobInteractshWaitTimeout = 8 * time.Second
-	oobCallbackBodyCap       = 64 * 1024
-	oobEnvCallbackURL        = "ARTEX_OOB_CALLBACK_URL"
-	oobEnvListenAddr         = "ARTEX_OOB_LISTEN_ADDR"
+	oobWaitTimeout     = 3 * time.Second
+	oobCallbackBodyCap = 64 * 1024
+	oobEnvCallbackURL  = "ARTEX_OOB_CALLBACK_URL"
+	oobEnvListenAddr   = "ARTEX_OOB_LISTEN_ADDR"
 )
+
+var oobInteractshWaitTimeout = 8 * time.Second
 
 var (
 	xmlExternalEntityRE = regexp.MustCompile(`(?i)(\b(?:SYSTEM|PUBLIC\s+["'][^"']*["'])\s+["'])(https?://[^"']+)(["'])`)
@@ -183,51 +184,8 @@ func (s *Server) runOOBOracle(ctx context.Context, f *db.DBFinding, bindings []d
 			if safety := traffic.ClassifyReplaySafety(proofReq.Method, proofReq.URL, proofReq.Headers, proofReq.Body, nil); !safety.Safe {
 				return oInc("oob_callback", 0, fmt.Sprintf("%s: %s", traffic.ErrReplayUnsafe, safety.Reason))
 			}
-			oobMgr := s.m.OOB()
-			s.ensureOOBReconciler()
-			wasActive := oobMgr.Status(*f.TaskID).Active
-			taskStoppedOrMissing := true
-			if t, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); ok && t != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
-				taskStoppedOrMissing = false
-			}
-			corrID, fqdn, merr := oobMgr.MintInteractshOnly(ctx, *f.TaskID, 0, "finding-oracle", "", "", f.VulnClass)
-			if merr == nil && fqdn != "" {
-				if !wasActive && taskStoppedOrMissing {
-					defer oobMgr.StopTask(*f.TaskID)
-				}
-				mutatedReq := injectOOBCallback(proofReq, "http://"+fqdn)
-				if isMutatingOracleMethod(mutatedReq.Method) {
-					mutatedReq.RefreshCSRF = true
-				}
-				res, sendErr := s.oracleSend(ctx, mutatedReq)
-				if sendErr != nil {
-					if errors.Is(sendErr, traffic.ErrReplayUnsafe) {
-						return oInc("oob_callback", 0, sendErr.Error())
-					}
-					if !isOOBTimeoutErr(sendErr) {
-						return oInc("oob_callback", 1, sendErr.Error())
-					}
-				}
-				if res.AuthStale {
-					return oStale("oob_callback", 1, "session expired during OOB verification")
-				}
-				deadline := time.Now().Add(oobInteractshWaitTimeout)
-				for time.Now().Before(deadline) {
-					if hits, perr := oobMgr.Poll(ctx, *f.TaskID, corrID, true); perr == nil && len(hits) > 0 {
-						h := hits[0]
-						return oRes("oob_callback", OracleProven, 3, 1, fmt.Sprintf("OOB %s callback verified via Interactsh corr_id=%s from %s (%s)", h.Protocol, corrID, h.RemoteAddr, h.Summary))
-					}
-					select {
-					case <-ctx.Done():
-						return oInc("oob_callback", 1, "OOB verification canceled before callback arrived")
-					case <-time.After(500 * time.Millisecond):
-					}
-				}
-				resInc := oInc("oob_callback", 1, fmt.Sprintf("no OOB Interactsh callback received within %s timeout (corr_id=%s saved for late reconciliation)", oobInteractshWaitTimeout, corrID))
-				resInc.OOBCorrID = corrID
-				return resInc
-			} else if !wasActive {
-				oobMgr.StopTask(*f.TaskID)
+			if res, ok := s.runInteractshOOBCheck(ctx, s.m.OOB(), f, proofReq); ok {
+				return res
 			}
 		}
 		return oInc("oob_callback", 0, "public target requires ARTEX_OOB_CALLBACK_URL for out-of-band verification")
@@ -285,6 +243,69 @@ func (s *Server) runOOBOracle(ctx context.Context, f *db.DBFinding, bindings []d
 	case <-ctx.Done():
 		return oInc("oob_callback", 1, "OOB verification canceled before callback arrived")
 	}
+}
+
+// runInteractshOOBCheck executes the Interactsh OOB probe and retains the task
+// poller when returning OracleInconclusive with a corrID for late reconciliation.
+func (s *Server) runInteractshOOBCheck(ctx context.Context, oobMgr *OOBManager, f *db.DBFinding, proofReq traffic.ReplayRequest) (OracleResult, bool) {
+	if s == nil || oobMgr == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return OracleResult{}, false
+	}
+	s.ensureOOBReconciler()
+	wasActive := oobMgr.Status(*f.TaskID).Active
+	taskStoppedOrMissing := true
+	if s.m != nil {
+		if t, ok := s.m.Task(strconv.FormatInt(*f.TaskID, 10)); ok && t != nil && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+			taskStoppedOrMissing = false
+		}
+	}
+	corrID, fqdn, merr := oobMgr.MintInteractshOnly(ctx, *f.TaskID, 0, "finding-oracle", "", "", f.VulnClass)
+	if merr != nil || fqdn == "" {
+		if !wasActive {
+			oobMgr.StopTask(*f.TaskID)
+		}
+		return OracleResult{}, false
+	}
+	keepPollerAlive := false
+	if !wasActive && taskStoppedOrMissing {
+		defer func() {
+			if !keepPollerAlive {
+				oobMgr.StopTask(*f.TaskID)
+			}
+		}()
+	}
+	mutatedReq := injectOOBCallback(proofReq, "http://"+fqdn)
+	if isMutatingOracleMethod(mutatedReq.Method) {
+		mutatedReq.RefreshCSRF = true
+	}
+	res, sendErr := s.oracleSend(ctx, mutatedReq)
+	if sendErr != nil {
+		if errors.Is(sendErr, traffic.ErrReplayUnsafe) {
+			return oInc("oob_callback", 0, sendErr.Error()), true
+		}
+		if !isOOBTimeoutErr(sendErr) {
+			return oInc("oob_callback", 1, sendErr.Error()), true
+		}
+	}
+	if res.AuthStale {
+		return oStale("oob_callback", 1, "session expired during OOB verification"), true
+	}
+	deadline := time.Now().Add(oobInteractshWaitTimeout)
+	for time.Now().Before(deadline) {
+		if hits, perr := oobMgr.Poll(ctx, *f.TaskID, corrID, true); perr == nil && len(hits) > 0 {
+			h := hits[0]
+			return oRes("oob_callback", OracleProven, 3, 1, fmt.Sprintf("OOB %s callback verified via Interactsh corr_id=%s from %s (%s)", h.Protocol, corrID, h.RemoteAddr, h.Summary)), true
+		}
+		select {
+		case <-ctx.Done():
+			return oInc("oob_callback", 1, "OOB verification canceled before callback arrived"), true
+		case <-time.After(min(500*time.Millisecond, oobInteractshWaitTimeout)):
+		}
+	}
+	keepPollerAlive = true
+	resInc := oInc("oob_callback", 1, fmt.Sprintf("no OOB Interactsh callback received within %s timeout (corr_id=%s saved for late reconciliation)", oobInteractshWaitTimeout, corrID))
+	resInc.OOBCorrID = corrID
+	return resInc, true
 }
 
 func isInternalOOBTarget(host string) bool {

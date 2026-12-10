@@ -618,6 +618,10 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 	finishStatus, finishReason := "failed", "retest failed to start"
 	var findingTaskID int64
 	var activeRetest *db.FindingRetest
+	var autoVerifyInTok, autoVerifyOutTok atomic.Int64
+	autoVerifyStart := time.Now()
+	var isAutoVerify bool
+	var findingVulnClass string
 	if c.AgentKey == db.FindingRetestAgentKey {
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
 		if err != nil {
@@ -629,8 +633,14 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 		}
 		activeRetest = r
 		if r != nil {
-			if f, ferr := s.m.pg.GetFinding(r.FindingID); ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
-				findingTaskID = *f.TaskID
+			isAutoVerify = r.Mode == "auto_verify"
+			if f, ferr := s.m.pg.GetFinding(r.FindingID); ferr == nil && f != nil {
+				if f.TaskID != nil && *f.TaskID > 0 {
+					findingTaskID = *f.TaskID
+				}
+				if isAutoVerify {
+					findingVulnClass = firstNonEmpty(normalizeOracleClass(f.VulnClass, f.Name), strings.ToLower(strings.TrimSpace(f.VulnClass)))
+				}
 			}
 		}
 		if r != nil && r.Status == "pending" {
@@ -641,7 +651,28 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "retest stopped or service shut down"
 				}
-				s.finishRetest(r.ID, finishStatus, finishReason)
+				out := s.finishRetestOutcome(r.ID, finishStatus, finishReason)
+				if isAutoVerify && s.m != nil && s.m.pg != nil {
+					evVerdict := finishStatus
+					evReason := finishReason
+					if out.FinalStatus != "" {
+						evVerdict = out.FinalStatus
+					}
+					if evVerdict == "failed" && evReason == "" {
+						evReason = "Agent did not save the retest conclusion; please review the conversation and retest again"
+					}
+					_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
+						TaskID:       findingTaskID,
+						FindingID:    r.FindingID,
+						Stage:        "auto_verify",
+						VulnClass:    findingVulnClass,
+						Verdict:      evVerdict,
+						Reason:       evReason,
+						DurationMS:   time.Since(autoVerifyStart).Milliseconds(),
+						InputTokens:  int(autoVerifyInTok.Load()),
+						OutputTokens: int(autoVerifyOutTok.Load()),
+					})
+				}
 			}()
 			if ctx.Err() != nil {
 				return
@@ -677,32 +708,6 @@ func (s *Server) runConversationTurnWithPersist(ctx context.Context, cancel cont
 		ConversationID: c.ID, Enabled: func() bool { return gate },
 		WaitBound: convWait, Interceptor: s.m.interceptor,
 	})
-	var autoVerifyInTok, autoVerifyOutTok atomic.Int64
-	autoVerifyStart := time.Now()
-	isAutoVerify := c.AgentKey == db.FindingRetestAgentKey && activeRetest != nil && activeRetest.Mode == "auto_verify"
-	if isAutoVerify {
-		var findingVulnClass string
-		if activeRetest != nil && s.m != nil && s.m.pg != nil {
-			if f, ferr := s.m.pg.GetFinding(activeRetest.FindingID); ferr == nil && f != nil {
-				findingVulnClass = firstNonEmpty(normalizeOracleClass(f.VulnClass, f.Name), strings.ToLower(strings.TrimSpace(f.VulnClass)))
-			}
-		}
-		defer func() {
-			if s.m != nil && s.m.pg != nil && activeRetest != nil {
-				_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
-					TaskID:       findingTaskID,
-					FindingID:    activeRetest.FindingID,
-					Stage:        "auto_verify",
-					VulnClass:    findingVulnClass,
-					Verdict:      finishStatus,
-					Reason:       finishReason,
-					DurationMS:   time.Since(autoVerifyStart).Milliseconds(),
-					InputTokens:  int(autoVerifyInTok.Load()),
-					OutputTokens: int(autoVerifyOutTok.Load()),
-				})
-			}
-		}()
-	}
 	if findingTaskID > 0 {
 		ri := agent.RunInfoFrom(gctx)
 		ri.TaskID = findingTaskID

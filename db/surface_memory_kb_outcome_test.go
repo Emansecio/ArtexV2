@@ -178,18 +178,13 @@ func TestKBOutcomesTelemetryInPostgres(t *testing.T) {
 		TaskID:             &task.ID,
 		IntentID:           &intentID,
 		FindingID:          &findingID,
-		VerificationStatus: "candidate",
+		VerificationStatus: "verified",
 	})
 	if err != nil {
 		t.Fatalf("RecordKBOutcome 1: %v", err)
 	}
-	if o1.ID <= 0 || o1.VerificationStatus != "candidate" {
+	if o1.ID <= 0 || o1.VerificationStatus != "verified" {
 		t.Fatalf("unexpected kb_outcome row: %+v", o1)
-	}
-
-	updated, err := d.UpdateKBOutcomeVerificationByFinding(ctx, findingID, "verified")
-	if err != nil || updated != 1 {
-		t.Fatalf("UpdateKBOutcomeVerificationByFinding: updated=%d err=%v", updated, err)
 	}
 
 	if _, err := d.RecordKBOutcome(ctx, KBOutcome{

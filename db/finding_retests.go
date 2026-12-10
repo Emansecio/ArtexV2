@@ -487,6 +487,13 @@ func (d *DB) FinishFindingRetestWithOptions(id int64, status, reason string, opt
 		if finalStatus == "completed" {
 			switch verdict {
 			case "reproduced":
+				if mode == "auto_verify" && priorFPCount >= 1 {
+					noteText := fmt.Sprintf("verify consensus diverged (round 1 false_positive vs round 2 reproduced): %s", sum)
+					if err := execIgnore(tx, `UPDATE findings SET verification_status='needs_review', verification_note=$2 WHERE id=$1 AND verification_status IN ('candidate','unverified','not_assessed')`, findingID, noteText); err != nil {
+						return err
+					}
+					return nil
+				}
 				isCrit := strings.EqualFold(severity, SeverityCritical)
 				if mode == "auto_verify" && isCrit && curVf == VerificationCandidate && opts.RequireCriticalReproducedConsensus && priorReproCount == 0 && priorFPCount == 0 {
 					out.NeedsConsensus = true
@@ -616,6 +623,6 @@ func (d *DB) RecoverFindingRetests() error {
 	}
 	return execIgnore(d, `UPDATE findings f SET verification_status='needs_review',
 		verification_note='server restarted before automated verification completed; re-run verification or review manually'
-		WHERE f.verification_status='candidate' AND f.created_at < now() - interval '60 seconds'
+		WHERE f.verification_status='candidate'
 		  AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.finding_id = f.id AND r.status IN ('pending','running'))`)
 }

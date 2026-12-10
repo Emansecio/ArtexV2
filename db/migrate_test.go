@@ -149,16 +149,23 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		{32, "0032_oob_interactions_task_idx.sql"}, {33, "0033_harden_rm_intercept_rule.sql"},
 		{34, "0034_opendesign_qoder_cli.sql"},
 		{35, "0035_verification_pipeline_metrics.sql"},
-		{36, "0036_finding_screenshots.sql"}, {37, "0037_surface_memory_and_kb_outcomes.sql"}}
+		{36, "0036_finding_screenshots.sql"}, {37, "0037_surface_memory_and_kb_outcomes.sql"},
+		{38, "0038_finding_dedup_key.sql"}}
 	if len(applied) != len(want) {
 		t.Fatalf("schema_migrations = %+v, want %d migrations", applied, len(want))
 	}
-	var hasOOBIdx bool
+	var hasOOBIdx, hasDedupIdx bool
 	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='oob_interactions' AND indexname='idx_oob_interactions_task_received')`).Scan(&hasOOBIdx); err != nil {
 		t.Fatal(err)
 	}
 	if !hasOOBIdx {
 		t.Errorf("missing idx_oob_interactions_task_received index after Open")
+	}
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='findings' AND indexname='idx_findings_task_dedup_key')`).Scan(&hasDedupIdx); err != nil {
+		t.Fatal(err)
+	}
+	if !hasDedupIdx {
+		t.Errorf("missing idx_findings_task_dedup_key index after Open")
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)

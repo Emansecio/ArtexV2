@@ -20,14 +20,14 @@ const executeExtraTool = "ExecuteExtraTool"
 var noTargetTools = toolSet(
 	"web_search",
 	"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep",
-	"Skill", "SearchExtraTools", "AskUserQuestion",
+	"Skill", "SearchExtraTools", "AskUserQuestion", "Compress",
 	"TodoWrite", "sleep", "TaskOutput", "TaskStop", "TaskList",
 	"shell_read", "shell_close", "shell_list",
 	// exploration graph, assets, findings, goals (agent.ToolSet)
 	"graph_overview", "list_findings", "list_facts", "node_detail", "expand_digest",
 	"get_worker_output", "get_worker_trace", "search_all_worker_traces",
 	"add_hint", "add_intent", "steer_work", "kill_work",
-	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
+	"set_goals", "set_constraints", "set_engagement_charter", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",
 	"save_task_credential", "list_task_credentials", "ingest_bbot", "ingest_scan_output", "record_coverage", "clone_reference_dir",
@@ -37,7 +37,7 @@ var noTargetTools = toolSet(
 	"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph",
 	"list_task_findings", "add_task_hint", "get_task_worker_trace",
 	"list_task_worker_traces", "search_task_worker_traces", "get_task_node_detail",
-	"update_finding_report", "get_finding_traffic", "bind_finding_traffic",
+	"update_finding_report", "get_finding_traffic", "bind_finding_traffic", "bind_finding_screenshot",
 	"get_finding_retest_context", "record_finding_retest_result",
 	"delete_assets_by_host", "create_skill", "update_skill_file",
 	// the operator runs the command, not the platform

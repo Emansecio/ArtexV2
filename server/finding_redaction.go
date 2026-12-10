@@ -25,6 +25,7 @@ var (
 	rrPANRE          = regexp.MustCompile(`\b\d{13,19}\b|\b\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?\b`)
 	rrSSNRE          = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
 	rrCPFRE          = regexp.MustCompile(`\b(\d{3})\.(\d{3})\.(\d{3})-(\d{2})\b`)
+	rrQuerySecretRE  = regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|id_token|session_token|auth_token|api_key|apikey|api-key|client_secret|secret|secret_key|password|passwd|auth|signature|sig|x-amz-security-token|x-amz-credential)=)([^&#\s'"\x60<>]+)`)
 
 	rrExampleEmailDomains = map[string]bool{
 		"example.com": true, "example.org": true, "example.net": true,
@@ -135,6 +136,14 @@ func redactFindingReport(markdown string) (string, ReportRedactionStats) {
 	s = pbProviderTokRE.ReplaceAllStringFunc(s, func(string) string {
 		stats.Credentials++
 		return "<redacted-token>"
+	})
+	s = rrQuerySecretRE.ReplaceAllStringFunc(s, func(m string) string {
+		sub := rrQuerySecretRE.FindStringSubmatch(m)
+		if len(sub) != 3 || rrIsRedactedValue(sub[2]) {
+			return m
+		}
+		stats.Credentials++
+		return sub[1] + "<redacted>"
 	})
 	for _, spec := range []struct {
 		re    *regexp.Regexp

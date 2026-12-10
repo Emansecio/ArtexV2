@@ -451,6 +451,21 @@ func (m *OOBManager) Poll(ctx context.Context, taskID int64, corrID string, only
 	if err != nil {
 		return nil, err
 	}
+	return oobRowsToTraffic(rows), nil
+}
+
+// PollCorrIDs polls interactions belonging only to the given corrIDs and, when
+// onlyUnconsumed is true, marks only those matching rows consumed so concurrent
+// workers or oracles on the same task never lose their callbacks.
+func (m *OOBManager) PollCorrIDs(ctx context.Context, taskID int64, corrIDs []string, onlyUnconsumed bool) ([]traffic.OOBInteraction, error) {
+	rows, err := m.PollDBCorrIDs(ctx, taskID, corrIDs, onlyUnconsumed)
+	if err != nil {
+		return nil, err
+	}
+	return oobRowsToTraffic(rows), nil
+}
+
+func oobRowsToTraffic(rows []db.OOBInteraction) []traffic.OOBInteraction {
 	out := make([]traffic.OOBInteraction, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, traffic.OOBInteraction{
@@ -464,7 +479,76 @@ func (m *OOBManager) Poll(ctx context.Context, taskID int64, corrID string, only
 			ReceivedAt:      r.ReceivedAt.UTC().Format(time.RFC3339),
 		})
 	}
-	return out, nil
+	return out
+}
+
+// PollDBCorrIDs triggers an immediate poll on any active runner, returns DB
+// interactions matching corrIDs, and marks only those matching rows consumed
+// when onlyUnconsumed is true.
+func (m *OOBManager) PollDBCorrIDs(ctx context.Context, taskID int64, corrIDs []string, onlyUnconsumed bool) ([]db.OOBInteraction, error) {
+	if m == nil || m.pg == nil {
+		return nil, errors.New("oob manager unavailable")
+	}
+	if taskID <= 0 {
+		return nil, nil
+	}
+	corrSet := make(map[string]bool, len(corrIDs))
+	clean := make([]string, 0, len(corrIDs))
+	for _, cid := range corrIDs {
+		cid = strings.TrimSpace(cid)
+		if cid != "" && !corrSet[cid] {
+			corrSet[cid] = true
+			clean = append(clean, cid)
+		}
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	if len(clean) == 1 {
+		return m.PollDB(ctx, taskID, clean[0], onlyUnconsumed, oobMaxPollHits)
+	}
+	m.mu.Lock()
+	r := m.runners[taskID]
+	m.mu.Unlock()
+	if r != nil {
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = m.pollRunnerOnce(pCtx, r)
+		cancel()
+	}
+	rows, err := m.pg.ListOOBInteractions(taskID, "", onlyUnconsumed, 200)
+	if err != nil {
+		return nil, err
+	}
+	var matched []db.OOBInteraction
+	if len(rows) < 200 {
+		for _, row := range rows {
+			if corrSet[row.CorrID] {
+				matched = append(matched, row)
+			}
+		}
+	} else {
+		seenID := make(map[int64]bool)
+		for _, cid := range clean {
+			cRows, cErr := m.pg.ListOOBInteractions(taskID, cid, onlyUnconsumed, oobMaxPollHits)
+			if cErr != nil {
+				return nil, cErr
+			}
+			for _, row := range cRows {
+				if !seenID[row.ID] {
+					seenID[row.ID] = true
+					matched = append(matched, row)
+				}
+			}
+		}
+	}
+	if onlyUnconsumed && len(matched) > 0 {
+		ids := make([]int64, 0, len(matched))
+		for _, row := range matched {
+			ids = append(ids, row.ID)
+		}
+		_, _ = m.pg.MarkOOBInteractionsConsumed(taskID, ids)
+	}
+	return matched, nil
 }
 
 // PollDB triggers an immediate poll on any active runner and returns DB interactions.

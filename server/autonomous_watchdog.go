@@ -16,7 +16,9 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/enrich"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/hook"
 )
 
 const (
@@ -478,6 +480,14 @@ func (e *Engine) runTerminalAutonomousCleanup(parentCtx context.Context, t *Task
 	iid := cleanupIntent.ID
 	taskEmit := func(a db.Activity) { nid := iid; a.NodeID, a.Worker = &nid, "cleanup"; em.emit(a) }
 	cleanCtx = e.attachDeltaSink(cleanCtx, t.ID, "cleanup", &iid)
+	cleanWait := intercept.DefaultTargetWaitBound
+	if e.m != nil && e.m.UnattendedMode() {
+		cleanWait = 0
+	}
+	cleanCtx = intercept.WithTargetScope(
+		intercept.WithTaskContext(cleanCtx, t.ID, fmt.Sprintf("cleanup · #%d", iid), taskEmit),
+		t.targetScope(cleanWait),
+	)
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	var assets *db.AssetStore
 	var enricher *enrich.Engine
@@ -485,9 +495,16 @@ func (e *Engine) runTerminalAutonomousCleanup(parentCtx context.Context, t *Task
 		assets = e.m.assets
 		enricher = e.m.enrich
 	}
+	var guardHooks *hook.Registry
+	if t.Guard != nil {
+		guardHooks = t.Guard.Hooks()
+	}
+	if guardHooks == nil {
+		guardHooks = hook.NewRegistry()
+	}
 	log.Printf("[cleanup] task %s (%s): running terminal cleanup intent #%d with %s reserve", t.ID, exitKind, iid, reserve)
 	e.BeginLLMCall(t.ID)
-	reason, _, runErr := worker.Execute(cleanCtx, "cleanup", wTaskID, assets, t.Store, cleanupIntent, t.Guard.Hooks(), taskEmit, enricher, nil)
+	reason, _, runErr := worker.Execute(cleanCtx, "cleanup", wTaskID, assets, t.Store, cleanupIntent, guardHooks, taskEmit, enricher, nil)
 	e.EndLLMCall(t.ID)
 
 	state := "done"

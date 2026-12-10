@@ -40,28 +40,28 @@ func TestWorkerStopHookBlocksOnceWhenNoWrites(t *testing.T) {
 	// Fewer than 3 probes -> allowed to stop.
 	h.PostToolUse(context.Background(), "Bash", nil, nil, false)
 	h.PostToolUse(context.Background(), "Read", nil, nil, false)
-	if block, _, _ := h.Stop(context.Background(), nil); block {
-		t.Fatal("should not block with <3 probes")
+	if prevent, blocking, _ := h.Stop(context.Background(), nil); prevent || len(blocking) != 0 {
+		t.Fatalf("should not block with <3 probes, got prevent=%v blocking=%v", prevent, blocking)
 	}
 
-	// 3rd probe with 0 writes -> blocks once.
+	// 3rd probe with 0 writes -> injects blocking nudge once without hard-terminating.
 	h.PostToolUse(context.Background(), "traffic_get", nil, nil, false)
-	if block, reasons, msg := h.Stop(context.Background(), nil); !block || len(reasons) == 0 || !strings.Contains(msg, "record_fact") {
-		t.Fatalf("expected 1st stop block, got block=%v reasons=%v msg=%q", block, reasons, msg)
+	if prevent, blocking, _ := h.Stop(context.Background(), nil); prevent || len(blocking) != 1 || !strings.Contains(blocking[0], "record_fact") {
+		t.Fatalf("expected 1st stop nudge (prevent=false, blocking=[...]), got prevent=%v blocking=%v", prevent, blocking)
 	}
 	// Second stop attempt must NOT loop infinitely.
-	if block, _, _ := h.Stop(context.Background(), nil); block {
-		t.Fatal("workerStopHook must block at most once")
+	if prevent, blocking, _ := h.Stop(context.Background(), nil); prevent || len(blocking) != 0 {
+		t.Fatalf("workerStopHook must nudge at most once, got prevent=%v blocking=%v", prevent, blocking)
 	}
 
-	// Fresh hook with writes > 0 -> never blocks.
+	// Fresh hook with writes > 0 -> never nudges.
 	writes = WriteCounts{Facts: 1}
 	h2 := &workerStopHook{writesFn: func() WriteCounts { return writes }}
 	for range 4 {
 		h2.PostToolUse(context.Background(), "Bash", nil, nil, false)
 	}
-	if block, _, _ := h2.Stop(context.Background(), nil); block {
-		t.Fatal("should not block when worker already persisted writes")
+	if prevent, blocking, _ := h2.Stop(context.Background(), nil); prevent || len(blocking) != 0 {
+		t.Fatalf("should not block when worker already persisted writes, got prevent=%v blocking=%v", prevent, blocking)
 	}
 }
 
@@ -72,22 +72,22 @@ func TestPlannerStopHookBlocksOnceWhenFrontierEmpty(t *testing.T) {
 		hasActive: func() (bool, error) { return activeIntent, nil },
 		goalMet:   func() (bool, string) { return goalMet, "" },
 	}
-	if block, reasons, _ := h.Stop(context.Background(), nil); !block || len(reasons) == 0 {
-		t.Fatalf("expected plannerStopHook to block on empty frontier with open goal, got block=%v reasons=%v", block, reasons)
+	if prevent, blocking, _ := h.Stop(context.Background(), nil); prevent || len(blocking) != 1 || !strings.Contains(blocking[0], "add_intent") {
+		t.Fatalf("expected plannerStopHook nudge (prevent=false, blocking=[...]) on empty frontier with open goal, got prevent=%v blocking=%v", prevent, blocking)
 	}
-	// Must block at most once.
-	if block, _, _ := h.Stop(context.Background(), nil); block {
-		t.Fatal("plannerStopHook must block at most once")
+	// Must nudge at most once.
+	if prevent, blocking, _ := h.Stop(context.Background(), nil); prevent || len(blocking) != 0 {
+		t.Fatalf("plannerStopHook must nudge at most once, got prevent=%v blocking=%v", prevent, blocking)
 	}
 
-	// When goalMet=true or activeIntent=true, never blocks.
+	// When goalMet=true or activeIntent=true, never nudges.
 	h2 := &plannerStopHook{
 		hasGoal:   func() (bool, error) { return true, nil },
 		hasActive: func() (bool, error) { return true, nil },
 		goalMet:   func() (bool, string) { return false, "" },
 	}
-	if block, _, _ := h2.Stop(context.Background(), nil); block {
-		t.Fatal("should not block when active intents exist")
+	if prevent, blocking, _ := h2.Stop(context.Background(), nil); prevent || len(blocking) != 0 {
+		t.Fatalf("should not block when active intents exist, got prevent=%v blocking=%v", prevent, blocking)
 	}
 }
 

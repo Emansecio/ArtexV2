@@ -31,6 +31,9 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			if err := t.as.RecordCoverage(t.taskID, e); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			t.mu.Lock()
+			t.writes.Coverage++
+			t.mu.Unlock()
 			if gaps := db.BuildCoverageLedger([]db.CoverageEntry{e}, nil, db.CoverageCompleteness{}).Gaps; len(gaps) > 0 {
 				return actool.Text("recorded, but counted as a gap: " + gaps[0].Kind), nil
 			}

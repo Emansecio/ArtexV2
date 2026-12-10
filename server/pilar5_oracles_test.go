@@ -351,10 +351,14 @@ func TestPilar5S1QuoteUnescapeAndCaseInsensitiveHeaders(t *testing.T) {
 		{
 			text:     normalizeEvidenceText(`<div>user&apos;s &quot;admin&quot; &lt;script&gt;alert(1)&lt;/script&gt;</div>`),
 			headText: normalizeEvidenceText("HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\nX-Custom-Auth: ok\r\n"),
+			isHTML:   true,
 		},
 	}
-	if !quoteInBodies(normalizeEvidenceText(`<script>alert(1)</script>`), bodies) {
-		t.Fatalf("expected HTML-unescaped body quote to match")
+	if !quoteInBodies(normalizeEvidenceText(`user's "admin"`), bodies) {
+		t.Fatalf("expected non-XSS HTML-unescaped text quote to match")
+	}
+	if quoteInBodies(normalizeEvidenceText(`<script>alert(1)</script>`), bodies) {
+		t.Fatalf("escaped XSS tag in HTML response must NOT pass S1 quote check")
 	}
 	if !quoteInBodies(normalizeEvidenceText(`content-security-policy: default-src 'self'`), bodies) {
 		t.Fatalf("expected case-insensitive header name quote to match")

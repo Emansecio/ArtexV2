@@ -309,8 +309,8 @@ function FindingDetailInner() {
                       <div className="flex flex-wrap items-center gap-2 font-mono">
                         <Badge variant="outline">{oracle.oracle}</Badge>
                         <Badge variant={oracle.verdict === "proven" ? "default" : oracle.verdict === "disproved" ? "destructive" : "secondary"}>{oracle.verdict}</Badge>
-                        {oracle.controls_used && <span className="text-muted-foreground">{t("Controls")}: {oracle.controls_used}</span>}
-                        {oracle.duration_ms && <span className="text-muted-foreground tabular-nums">{oracle.duration_ms}ms</span>}
+                        {oracle.controls_used != null && oracle.controls_used > 0 && <span className="text-muted-foreground">{t("Controls")}: {oracle.controls_used}</span>}
+                        {oracle.duration_ms != null && oracle.duration_ms > 0 && <span className="text-muted-foreground tabular-nums">{oracle.duration_ms}ms</span>}
                       </div>
                       {oracle.summary && <p className="text-foreground leading-relaxed">{oracle.summary}</p>}
                       {oracle.details && (

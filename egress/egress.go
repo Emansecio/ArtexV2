@@ -9,6 +9,9 @@ package egress
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +31,8 @@ import (
 	"unicode"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Profile is one noise level. The zero Profile is off. Later levers (scanner
@@ -862,6 +867,67 @@ type stored struct {
 	body []byte
 }
 
+// DecodeWAFBodyPreview returns a bounded (up to wafBodyPreviewMaxBytes) preview
+// of raw, decompressing single-layer gzip, deflate, br, or zstd Content-Encoding
+// when present so WAF signature matching inspects plaintext bytes.
+func DecodeWAFBodyPreview(hdr http.Header, raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	clip := func() []byte {
+		if len(raw) > wafBodyPreviewMaxBytes {
+			return raw[:wafBodyPreviewMaxBytes]
+		}
+		return raw
+	}
+	if hdr == nil {
+		return clip()
+	}
+	enc := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" {
+		return clip()
+	}
+	var r io.Reader = bytes.NewReader(raw)
+	switch {
+	case strings.Contains(enc, "gzip"):
+		gr, err := gzip.NewReader(r)
+		if err != nil {
+			return clip()
+		}
+		defer gr.Close()
+		r = gr
+	case strings.Contains(enc, "deflate"):
+		if len(raw) >= 2 && raw[0]&0x0f == 8 && raw[0]>>4 <= 7 && (uint(raw[0])<<8|uint(raw[1]))%31 == 0 {
+			zr, err := zlib.NewReader(r)
+			if err != nil {
+				return clip()
+			}
+			defer zr.Close()
+			r = zr
+		} else {
+			fr := flate.NewReader(r)
+			defer fr.Close()
+			r = fr
+		}
+	case strings.Contains(enc, "br"):
+		r = brotli.NewReader(r)
+	case strings.Contains(enc, "zstd"):
+		zr, err := zstd.NewReader(r)
+		if err != nil {
+			return clip()
+		}
+		defer zr.Close()
+		r = zr
+	default:
+		return clip()
+	}
+	out, err := io.ReadAll(io.LimitReader(r, wafBodyPreviewMaxBytes))
+	if (err == nil || len(out) > 0) && len(out) > 0 {
+		return out
+	}
+	return clip()
+}
+
 // send makes one request within the host's limits. A 429/503 pauses the host
 // and, for a bodiless GET/HEAD/OPTIONS, is retried up to MaxRetries times; a
 // request that may change state is never retried. The slots are held until
@@ -889,7 +955,7 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 		if resp.Body != nil && t.g.adaptiveEnabled() && isWAFInspectableStatus(resp.StatusCode) {
 			origBody := resp.Body
 			preview, readErr := io.ReadAll(io.LimitReader(origBody, wafBodyPreviewMaxBytes))
-			bodyPreview = preview
+			bodyPreview = DecodeWAFBodyPreview(resp.Header, preview)
 			var reader io.Reader
 			if readErr != nil {
 				reader = io.MultiReader(bytes.NewReader(preview), errReader{err: readErr})

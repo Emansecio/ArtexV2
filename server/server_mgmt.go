@@ -33,6 +33,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/oauth"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -795,7 +796,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	for _, t := range s.trafficSuiteTools() {
+	for _, t := range append(s.trafficSuiteTools(), traffic.SeedToolMetas()...) {
 		if t.Name() == key {
 			schema, _ := json.Marshal(t.InputSchema())
 			bindings, _ := json.Marshal(trafficToolDefaultAgents(t.Name()))

@@ -106,6 +106,8 @@ type Engine struct {
 	llmHealth                                                                                                   *llmpool.Registry
 	recoverTaskChain                                                                                            func(t *Task) bool
 	selectIntentProfile                                                                                         func(taskID string, intent *db.Node) (int64, bool)
+	globalProfileID                                                                                             func() int64
+	onTechDiscovered                                                                                            func(taskID, assetID int64, technologies []string)
 	antiStagnationAdvisor                                                                                       func(ctx context.Context, t *Task, intentID int64) (string, error)
 	usageQ                                                                                                      chan usageActivityWrite
 	autoRecover                                                                                                 map[string]map[int64]int
@@ -139,6 +141,12 @@ func (e *Engine) SetTaskChainRecovery(fn func(t *Task) bool) { e.recoverTaskChai
 
 func (e *Engine) SetIntentProfileSelector(fn func(taskID string, intent *db.Node) (int64, bool)) {
 	e.selectIntentProfile = fn
+}
+func (e *Engine) SetGlobalProfileIDResolver(fn func() int64) {
+	e.globalProfileID = fn
+}
+func (e *Engine) SetOnTechDiscovered(fn func(taskID, assetID int64, technologies []string)) {
+	e.onTechDiscovered = fn
 }
 func (e *Engine) SetAntiStagnationAdvisor(fn func(ctx context.Context, t *Task, intentID int64) (string, error)) {
 	e.antiStagnationAdvisor = fn
@@ -1470,6 +1478,19 @@ func (e *Engine) runInitialPreRecon(ctx context.Context, t *Task) {
 		log.Printf("[prerecon] task %s persist fact: %v", t.ID, aerr)
 		return
 	}
+	if e.onTechDiscovered != nil {
+		dispatched := false
+		for _, s := range rep.Sites {
+			if len(s.Technologies) > 0 {
+				e.onTechDiscovered(taskID, s.AssetID, s.Technologies)
+				dispatched = true
+			}
+		}
+		if !dispatched && len(allTech) > 0 {
+			e.onTechDiscovered(taskID, 0, allTech)
+		}
+	}
+	e.recordTaskSurfaceMemory(preCtx, t)
 	e.emitActivity(t, db.Activity{
 		Worker:  "system",
 		Kind:    "text",
@@ -1564,6 +1585,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					log.Printf("[goalless] task %s failed to settle into done: %v", t.ID, err)
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: "All goals have been met, the direct-injected intents have finished executing, and the task is over"})
+					e.retireTaskLoops(t.ID)
 				}
 			}
 			return
@@ -1846,17 +1868,10 @@ func (e *Engine) hasHealthyProfileForQuotaReopen(t *Task) bool {
 		}
 		return true
 	}
-	if e.llmHealth != nil {
-		snap := e.llmHealth.Snapshot()
-		if len(snap) > 0 {
-			healthy := false
-			for _, hs := range snap {
-				if !hs.Open() && !isPermanentBillingError(hs.LastError) {
-					healthy = true
-					break
-				}
-			}
-			if !healthy {
+	if e.llmHealth != nil && e.globalProfileID != nil {
+		if gid := e.globalProfileID(); gid > 0 {
+			hs := e.llmHealth.Get(gid)
+			if hs.Open() || isPermanentBillingError(hs.LastError) {
 				return false
 			}
 		}
@@ -2367,4 +2382,17 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (e *Engine) claimNext(t *Task, name string) (*db.Node, string) {
 	n, token, _ := t.Store.ClaimNextIntentToken(name)
 	return n, token
+}
+
+func (e *Engine) recordTaskSurfaceMemory(ctx context.Context, t *Task) {
+	if e == nil || e.m == nil || e.m.pg == nil || e.m.assets == nil || t == nil {
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	RecordTaskCompanySurfaceMemory(rctx, e.m.pg, e.m.assets, taskID)
 }

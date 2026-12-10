@@ -16,9 +16,10 @@ import (
 // MainAgent is the human-interface orchestrator for a task.
 type MainAgent struct {
 	runnerBase
-	maxTurns  int
-	steerWork func(intentID int64, msg string) error
-	charterFn func() db.EngagementCharter
+	maxTurns         int
+	steerWork        func(intentID int64, msg string) error
+	charterFn        func() db.EngagementCharter
+	onTechDiscovered func(taskID, assetID int64, technologies []string)
 }
 
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
@@ -36,6 +37,9 @@ func mainAgentEffectiveMaxTurns(configured int) int {
 
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 func (m *MainAgent) SetCharterResolver(fn func() db.EngagementCharter)      { m.charterFn = fn }
+func (m *MainAgent) SetOnTechDiscovered(fn func(taskID, assetID int64, technologies []string)) {
+	m.onTechDiscovered = fn
+}
 
 func (m *MainAgent) charter() db.EngagementCharter {
 	if m != nil && m.charterFn != nil {
@@ -96,6 +100,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal)
 	tsx.SetNotifyHint(notifyHint)
 	tsx.SetTrafficOverviewProvider(m.trafficOverview)
+	tsx.SetOnTechDiscovered(m.onTechDiscovered)
 	tsx.steerWork = m.steerWork
 
 	refDirs := m.referenceDirs()

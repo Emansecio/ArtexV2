@@ -288,12 +288,13 @@ type MemoryOptions struct {
 // (messages, usage) persists across calls (FR-07.1/2). Not safe for concurrent
 // Prompt calls on the same Session.
 type Session struct {
-	opts      Options
-	registry  *tool.Registry
-	compactor harness.Compactor
-	planCtrl  *plan.Controller
-	messages  []llm.Message
-	usage     llm.Usage
+	opts           Options
+	registry       *tool.Registry
+	compactor      harness.Compactor
+	planCtrl       *plan.Controller
+	messages       []llm.Message
+	usage          llm.Usage
+	sessionStarted bool
 
 	sessionID string
 	store     *transcript.Store
@@ -482,8 +483,11 @@ func (s *Session) Messages() []llm.Message { return s.messages }
 // SeedMessages appends pre-built context messages (such as auto-injected
 // SkillInvocationMessage blocks) before the first turn of a fresh session.
 func (s *Session) SeedMessages(msgs ...llm.Message) {
-	if len(msgs) > 0 {
-		s.messages = append(s.messages, msgs...)
+	for _, m := range msgs {
+		s.messages = append(s.messages, m)
+		if s.writer != nil {
+			s.writer.RecordMessage(m, llm.Usage{})
+		}
 	}
 }
 
@@ -491,7 +495,12 @@ func (s *Session) SeedMessages(msgs ...llm.Message) {
 func (s *Session) Usage() llm.Usage { return s.usage }
 
 // Reset clears the conversation.
-func (s *Session) Reset() { s.cancelSpeculative(); s.messages = nil; s.usage = llm.Usage{} }
+func (s *Session) Reset() {
+	s.cancelSpeculative()
+	s.messages = nil
+	s.usage = llm.Usage{}
+	s.sessionStarted = false
+}
 
 // ResetWithBoundary inserts a non-destructive compact boundary marker into the
 // session so the next Prompt sends only post-boundary messages to the model
@@ -542,6 +551,7 @@ func (s *Session) Resume(sessionID string) error {
 	msgs, usage := transcript.Messages(recs)
 	s.messages = cleanResumed(msgs)
 	s.usage = usage
+	s.sessionStarted = len(s.messages) > 0
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
 	return nil
@@ -617,12 +627,15 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 
 	// UserPromptSubmit hooks may inject additional context (FR-08.2).
 	if hf, ok := s.opts.Hooks.(hookFirer); ok {
-		if len(s.messages) == 0 {
+		if !s.sessionStarted {
 			hf.FireSessionStart(ctx)
+			s.sessionStarted = true
 		}
 		if extra := hf.FireUserPromptSubmit(ctx, input); extra != "" {
 			input = input + "\n\n" + extra
 		}
+	} else {
+		s.sessionStarted = true
 	}
 	// Surface any background-task completions that landed since the previous turn
 	// returned, before the new user message.

@@ -42,6 +42,21 @@ type boundBody struct {
 	headText  string // whitespace-normalized response status line + headers
 	truncated bool   // body was longer than verificationReadCap
 	nonText   bool   // binary or non-UTF-8 content: never claimed as a match for body
+	isHTML    bool   // response declared an HTML Content-Type
+}
+
+func hasHTMLContentType(respHead string) bool {
+	for _, line := range strings.Split(respHead, "\n") {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "Content-Type") {
+			continue
+		}
+		low := strings.ToLower(value)
+		if strings.Contains(low, "text/html") || strings.Contains(low, "application/xhtml") {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeEvidenceText trims and collapses every run of whitespace to one space.
@@ -140,6 +155,7 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 	var bb boundBody
 	if snap.RespHead != "" {
 		bb.headText = normalizeEvidenceHeaders(snap.RespHead)
+		bb.isHTML = hasHTMLContentType(snap.RespHead)
 	}
 	if len(raw) > verificationReadCap {
 		bb.truncated = true
@@ -275,6 +291,21 @@ func (s *Server) assessFixedSnapshots(snaps []db.TrafficEvidenceSnapshot, quotes
 }
 
 var evidenceHeaderNameRE = regexp.MustCompile(`(?i)\b([A-Za-z][A-Za-z0-9-]*)\s*:`)
+var xssTagQuoteRE = regexp.MustCompile(`(?i)<\s*/?\s*(?:script|svg|img|iframe|object|embed|video|audio|body|details|marquee|math|style|link|meta|base|form|input|button|textarea|select|a)\b|<[a-z][^>]*\bon[a-z]+\s*=`)
+
+func looksLikeHTMLBody(bb boundBody) bool {
+	if bb.isHTML {
+		return true
+	}
+	low := strings.ToLower(bb.text)
+	return strings.Contains(low, "<!doctype html") ||
+		strings.Contains(low, "<html") ||
+		strings.Contains(low, "<head") ||
+		strings.Contains(low, "<body") ||
+		strings.Contains(low, "<div") ||
+		strings.Contains(low, "<span") ||
+		strings.Contains(low, "<script")
+}
 
 func normalizeHeaderNamesLower(s string) string {
 	return evidenceHeaderNameRE.ReplaceAllStringFunc(s, func(m string) string {
@@ -288,6 +319,7 @@ func normalizeHeaderNamesLower(s string) string {
 
 func quoteInBodies(nq string, bodies []boundBody) bool {
 	unescQuote := normalizeEvidenceText(html.UnescapeString(nq))
+	hasXSSTags := xssTagQuoteRE.MatchString(nq) || (unescQuote != "" && xssTagQuoteRE.MatchString(unescQuote))
 	hasColon := strings.Contains(nq, ":")
 	var lowerHdrQuote string
 	if hasColon {
@@ -298,10 +330,11 @@ func quoteInBodies(nq string, bodies []boundBody) bool {
 			if strings.Contains(bb.text, nq) {
 				return true
 			}
-			if unescQuote != "" && unescQuote != nq && strings.Contains(bb.text, unescQuote) {
+			allowHTMLUnescape := !(hasXSSTags && looksLikeHTMLBody(bb))
+			if allowHTMLUnescape && unescQuote != "" && unescQuote != nq && strings.Contains(bb.text, unescQuote) {
 				return true
 			}
-			if strings.Contains(bb.text, "&") {
+			if allowHTMLUnescape && strings.Contains(bb.text, "&") {
 				unescBody := normalizeEvidenceText(html.UnescapeString(bb.text))
 				if strings.Contains(unescBody, nq) || (unescQuote != "" && strings.Contains(unescBody, unescQuote)) {
 					return true

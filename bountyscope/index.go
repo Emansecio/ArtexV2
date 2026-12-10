@@ -459,7 +459,7 @@ func parseBugcrowd(data []byte) ([]*Program, error) {
 			OffersBounties: offers,
 		}
 		for _, t := range item.Targets.InScope {
-			ident := firstNonEmpty(t.URI, t.Target, t.Name)
+			ident := firstNonEmpty(t.URI, t.Target, t.IPAddress, t.Name)
 			elig := offers
 			if t.EligibleForBounty != nil {
 				elig = *t.EligibleForBounty
@@ -469,7 +469,7 @@ func parseBugcrowd(data []byte) ([]*Program, error) {
 			}
 		}
 		for _, t := range item.Targets.OutOfScope {
-			ident := firstNonEmpty(t.URI, t.Target, t.Name)
+			ident := firstNonEmpty(t.URI, t.Target, t.IPAddress, t.Name)
 			if e, ok := normalizeTargetEntry(ident, t.Type, false, false, t.MaxSeverity); ok {
 				p.OutOfScope = append(p.OutOfScope, e)
 			}
@@ -484,6 +484,7 @@ func parseBugcrowd(data []byte) ([]*Program, error) {
 type bcTarget struct {
 	Target            string `json:"target"`
 	URI               string `json:"uri"`
+	IPAddress         string `json:"ipAddress"`
 	Name              string `json:"name"`
 	Type              string `json:"type"`
 	MaxSeverity       string `json:"max_severity"`

@@ -80,6 +80,8 @@ func (d *DB) CompleteTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot,
 			{`DELETE FROM skill_usage WHERE task_id=$1 OR exploration_id=$2`, []any{taskID, expID}},
 			{`DELETE FROM tool_usage WHERE task_id=$1 OR exploration_id=$2`, []any{taskID, expID}},
 			{`DELETE FROM side_question_sessions WHERE task_id=$1`, []any{taskID}},
+			{`DELETE FROM verification_pipeline_events WHERE task_id=$1`, []any{taskID}},
+			{`DELETE FROM kb_outcomes WHERE task_id=$1`, []any{taskID}},
 			{`DELETE FROM findings WHERE task_id=$1`, []any{taskID}},
 			{`DELETE FROM task_relations WHERE task_id=$1 OR source_task_id=$1`, []any{taskID}},
 			{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
@@ -261,6 +263,9 @@ func (d *DB) restoreTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot, 
 					return fmt.Errorf("restore finding traffic: %w", err)
 				}
 				return nil
+			},
+			func() error {
+				return insertBatch("verification_pipeline_events", "finding_screenshot_bindings", "kb_outcomes")
 			},
 			func() error {
 				if streamedLLMRecords != "" {
@@ -449,6 +454,12 @@ var archiveDefaults = map[string]map[string]string{
 	"coverage_ledger_history":      {"evidence": `""`, "reason": `""`, "worker": `""`},
 	"activity_outbox":              {"attempts": `0`},
 	"llm_context":                  {"status": `"ok"`},
+	"verification_pipeline_events": {
+		"oracle_name": `""`, "vuln_class": `""`, "verdict": `""`, "reason": `""`,
+		"duration_ms": `0`, "input_tokens": `0`, "output_tokens": `0`,
+	},
+	"finding_screenshot_bindings": {"mime_type": `"image/png"`, "caption": `""`, "metadata": `{}`, "position": `0`},
+	"kb_outcomes":                 {"section_id": `""`, "verification_status": `"unverified"`},
 }
 
 func fillArchiveDefaults(table string, raw json.RawMessage) (json.RawMessage, error) {
@@ -474,6 +485,7 @@ var allowedRestoreTables = map[string]bool{
 	"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 	"task_constraints": true, "activity": true, "activity_outbox": true, "main_sessions": true,
 	"task_asset_links": true, "findings": true, "finding_retests": true,
+	"verification_pipeline_events": true, "finding_screenshot_bindings": true, "kb_outcomes": true,
 	"passive_signals": true, "llm_records": true, "llm_usage": true, "llm_context": true,
 	"skill_usage": true, "tool_usage": true, "side_question_sessions": true, "side_question_requests": true,
 	"task_auth_profiles": true, "oob_correlations": true, "oob_interactions": true,

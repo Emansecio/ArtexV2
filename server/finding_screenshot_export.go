@@ -2,11 +2,15 @@ package server
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -186,6 +190,40 @@ func RenderFindingScreenshotsMarkdown(findingID int64, bindings []db.FindingScre
 	return sb.String()
 }
 
+// RenderFindingsScreenshotsMarkdown renders a combined Markdown screenshot appendix
+// for multi-finding exports (e.g. md-single) with redacted captions and S1 notice.
+func RenderFindingsScreenshotsMarkdown(findings []*db.DBFinding, screenshotsByFinding map[int64][]db.FindingScreenshotBinding) string {
+	if len(screenshotsByFinding) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	wroteHeader := false
+	for _, f := range findings {
+		bindings := screenshotsByFinding[f.ID]
+		if len(bindings) == 0 {
+			continue
+		}
+		if !wroteHeader {
+			wroteHeader = true
+			sb.WriteString("\n## Complementary Visual Evidence (Untrusted Screenshots)\n\n")
+			sb.WriteString("> **Trust Notice:** ")
+			sb.WriteString(ScreenshotS1Disclaimer)
+			sb.WriteString("\n\n")
+		}
+		for i, b := range bindings {
+			caption := strings.TrimSpace(redactTextForExport(b.Caption))
+			if caption == "" {
+				caption = fmt.Sprintf("Screenshot %d", i+1)
+			}
+			caption = strings.ReplaceAll(caption, "\n", " ")
+			caption = strings.ReplaceAll(caption, "\r", " ")
+			path := screenshotExportFilePath(f.ID, b)
+			fmt.Fprintf(&sb, "- **Finding #%d** — **%s** (`%s`, `%s`, %d bytes, sha256:`%s`)\n", f.ID, caption, path, b.MimeType, b.ByteSize, b.BlobSHA256)
+		}
+	}
+	return sb.String()
+}
+
 // WriteFindingScreenshotsToZip writes one finding's screenshot manifest and
 // verified image blobs from stageDir into zw under evidence/<findingID>/screenshots/.
 func WriteFindingScreenshotsToZip(zw *zip.Writer, findingID int64, bindings []db.FindingScreenshotBinding, stageDir string) error {
@@ -237,7 +275,11 @@ func writeFindingsEvidenceZipWithStagedScreenshots(out io.Writer, findings []*db
 			zw.Close()
 			return err
 		}
-		md := redactTextForExport(report.SingleFindingMarkdown(f, now))
+		md := redactTextForExport(report.SingleFindingMarkdownWithOptions(f, now, report.FindingMarkdownOptions{
+			RenderCurl: func(b db.FindingTrafficBinding) string {
+				return RenderDeterministicReproducer(stageStore, b).Curl
+			},
+		}))
 		if ss := screenshotsByFinding[f.ID]; len(ss) > 0 {
 			md += RenderFindingScreenshotsMarkdown(f.ID, ss)
 		}
@@ -254,6 +296,7 @@ func writeFindingsEvidenceZipWithStagedScreenshots(out io.Writer, findings []*db
 			}
 			redactedBinding := b
 			redactedBinding.Note = redactTextForExport(b.Note)
+			redactedBinding.Snapshot.URL = redactTextForExport(b.Snapshot.URL)
 			redactedBinding.Snapshot.ReqHead = redactTextForExport(b.Snapshot.ReqHead)
 			redactedBinding.Snapshot.RespHead = redactTextForExport(b.Snapshot.RespHead)
 			if err := json.NewEncoder(mw).Encode(redactedBinding); err != nil {
@@ -291,25 +334,37 @@ func writeFindingsEvidenceZipWithStagedScreenshots(out io.Writer, findings []*db
 					if _, err := io.WriteString(hw, redactedHead+"\n\n"); err != nil {
 						return err
 					}
-					const maxTextRedactBytes = 2 << 20
-					if bodyLen <= maxTextRedactBytes {
-						rawBody, err := io.ReadAll(body)
+					redactedPayload, omitBinaryNotice, isText, rerr := prepareExportBodyForZip(body, bodyLen)
+					if rerr != nil {
+						return rerr
+					}
+					if isText {
+						if _, err := hw.Write(redactedPayload); err != nil {
+							return err
+						}
+						bw, err := zw.Create(prefix + side + ".bin")
 						if err != nil {
 							return err
 						}
-						if utf8.Valid(rawBody) && !bytes.ContainsRune(rawBody, 0) {
-							if _, err := io.WriteString(hw, redactTextForExport(string(rawBody))); err != nil {
-								return err
-							}
-						} else {
-							if _, err := hw.Write(rawBody); err != nil {
-								return err
-							}
-						}
-					} else {
-						if _, err := io.Copy(hw, body); err != nil {
+						_, err = bw.Write(redactedPayload)
+						return err
+					}
+					if omitBinaryNotice != "" {
+						if _, err := io.WriteString(hw, omitBinaryNotice); err != nil {
 							return err
 						}
+						bw, err := zw.Create(prefix + side + ".bin")
+						if err != nil {
+							return err
+						}
+						_, err = io.WriteString(bw, omitBinaryNotice)
+						return err
+					}
+					if _, err := body.Seek(0, io.SeekStart); err != nil {
+						return err
+					}
+					if _, err := io.Copy(hw, body); err != nil {
+						return err
 					}
 					if _, err := body.Seek(0, io.SeekStart); err != nil {
 						return err
@@ -351,4 +406,109 @@ func WriteFindingsEvidenceZipWithScreenshots(ctx context.Context, store *evidenc
 		return err
 	}
 	return writeFindingsEvidenceZipWithStagedScreenshots(out, findings, screenshotsByFinding, stageDir, now)
+}
+
+func writeFindingsEvidenceZipFileWithScreenshots(ctx context.Context, store *evidence.Store, path string, findings []*db.DBFinding, stageDir string, now time.Time) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	writeErr := WriteFindingsEvidenceZipWithScreenshots(ctx, store, f, findings, stageDir, now)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	for _, entry := range archive.File {
+		r, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		_, readErr := io.Copy(io.Discard, r)
+		if err := errors.Join(readErr, r.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasSensitiveExportBytes(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	check := func(b []byte) bool {
+		if len(b) == 0 {
+			return false
+		}
+		txt := string(bytes.ToValidUTF8(b, []byte(" ")))
+		if _, st := redactFindingReport(txt); st.Total > 0 {
+			return true
+		}
+		return redactTextForExport(txt) != txt
+	}
+	if check(raw) {
+		return true
+	}
+	// Inspect gzipped binary bodies if applicable (bounded at 16 MiB).
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		if gr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+			defer gr.Close()
+			if dec, err := io.ReadAll(io.LimitReader(gr, 16<<20)); err == nil && check(dec) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func prepareExportBodyForZip(r io.Reader, bodyLen int64) (redactedText []byte, omitNotice string, isText bool, err error) {
+	const maxInMemoryRedactBytes = 16 << 20
+	if bodyLen <= maxInMemoryRedactBytes {
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
+			return []byte(redactTextForExport(string(raw))), "", true, nil
+		}
+		if hasSensitiveExportBytes(raw) {
+			return nil, fmt.Sprintf("[omitted unredactable binary payload containing sensitive data, %d bytes]", bodyLen), false, nil
+		}
+		return nil, "", false, nil
+	}
+	// Stream large (>16 MiB) bodies chunk-by-chunk so >2 MiB textual bodies are redacted without unbounded RAM.
+	br := bufio.NewReaderSize(r, 1<<20)
+	var out bytes.Buffer
+	buf := make([]byte, 0, 1<<20)
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if !utf8.Valid(line) || bytes.ContainsRune(line, 0) {
+				if hasSensitiveExportBytes(line) {
+					return nil, fmt.Sprintf("[omitted unredactable binary payload containing sensitive data, %d bytes]", bodyLen), false, nil
+				}
+				return nil, "", false, nil
+			}
+			buf = append(buf, line...)
+			if len(buf) >= 1<<20 {
+				out.WriteString(redactTextForExport(string(buf)))
+				buf = buf[:0]
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, "", false, rerr
+		}
+	}
+	if len(buf) > 0 {
+		out.WriteString(redactTextForExport(string(buf)))
+	}
+	return out.Bytes(), "", true, nil
 }

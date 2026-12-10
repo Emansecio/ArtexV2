@@ -157,7 +157,7 @@ func (c Config) CompactionWindow() int {
 	if k <= 0 {
 		k = defaultWindowK
 	}
-	return min(max(k, minWindowK), maxWindowK) * 1000
+	return min(k, maxWindowK) * 1000
 }
 
 func (c Config) ContextWindowTokens() int {

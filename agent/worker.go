@@ -48,6 +48,7 @@ type runnerBase struct {
 	tx              *transcript.Store
 	window          int
 	windowFn        func() int
+	windowCtxFn     func(context.Context) int
 	runTimeout      time.Duration
 	proxyAddr       string
 	proxyCACert     string
@@ -63,14 +64,17 @@ type runnerBase struct {
 	stagnationKB    func(context.Context, string) []string
 }
 
-func (b *runnerBase) SetNonStreaming(fn func() bool)                        { b.nonStreamingFn = fn }
-func (b *runnerBase) SetNoaEnabled(fn func() bool)                          { b.noaEnabledFn = fn }
-func (b *runnerBase) SetMaxTokens(fn func() int)                            { b.maxTokensFn = fn }
-func (b *runnerBase) SetMidStreamRetry(fn func() (int, time.Duration))      { b.midStreamFn = fn }
-func (b *runnerBase) SetSummaryProvider(p llm.Provider)                     { b.summaryProv = p }
-func (b *runnerBase) SetProxy(addr, caCert string)                          { b.proxyAddr, b.proxyCACert = addr, caCert }
-func (b *runnerBase) SetWebSearch(o WebSearchOpts)                          { b.webSearch = o }
-func (b *runnerBase) SetCompactionWindowResolver(fn func() int)             { b.windowFn = fn }
+func (b *runnerBase) SetNonStreaming(fn func() bool)                   { b.nonStreamingFn = fn }
+func (b *runnerBase) SetNoaEnabled(fn func() bool)                     { b.noaEnabledFn = fn }
+func (b *runnerBase) SetMaxTokens(fn func() int)                       { b.maxTokensFn = fn }
+func (b *runnerBase) SetMidStreamRetry(fn func() (int, time.Duration)) { b.midStreamFn = fn }
+func (b *runnerBase) SetSummaryProvider(p llm.Provider)                { b.summaryProv = p }
+func (b *runnerBase) SetProxy(addr, caCert string)                     { b.proxyAddr, b.proxyCACert = addr, caCert }
+func (b *runnerBase) SetWebSearch(o WebSearchOpts)                     { b.webSearch = o }
+func (b *runnerBase) SetCompactionWindowResolver(fn func() int)        { b.windowFn = fn }
+func (b *runnerBase) SetCompactionWindowCtxResolver(fn func(context.Context) int) {
+	b.windowCtxFn = fn
+}
 func (b *runnerBase) SetRunTimeout(run time.Duration)                       { b.runTimeout = run }
 func (b *runnerBase) SetReferenceDirsResolver(fn func() []db.ReferenceDir)  { b.refDirsFn = fn }
 func (b *runnerBase) SetTrafficOverviewProvider(fn TrafficOverviewProvider) { b.trafficOverview = fn }
@@ -100,6 +104,12 @@ func (b *runnerBase) compactionWindow() int {
 		return b.windowFn()
 	}
 	return b.window
+}
+func (b *runnerBase) compactionWindowCtx(ctx context.Context) int {
+	if b.windowCtxFn != nil {
+		return b.windowCtxFn(ctx)
+	}
+	return b.compactionWindow()
 }
 
 type runnerOptSpec struct {
@@ -212,12 +222,26 @@ type taskGuidanceBase struct {
 	injectConstraints func() bool
 	lessonsBlock      string
 	lessonsNonce      string
+	lessonsResolver   func(ctx context.Context, cues, techTags []string) string
 	charterFn         func() db.EngagementCharter
+	onTechDiscovered  func(taskID, assetID int64, technologies []string)
 }
 
 func (g *taskGuidanceBase) SetConstraintInject(fn func() bool)                { g.injectConstraints = fn }
 func (g *taskGuidanceBase) SetLessonsNonce(nonce string)                      { g.lessonsNonce = nonce }
 func (g *taskGuidanceBase) SetCharterResolver(fn func() db.EngagementCharter) { g.charterFn = fn }
+func (g *taskGuidanceBase) SetLessonsResolver(fn func(ctx context.Context, cues, techTags []string) string) {
+	g.lessonsResolver = fn
+}
+func (g *taskGuidanceBase) SetOnTechDiscovered(fn func(taskID, assetID int64, technologies []string)) {
+	g.onTechDiscovered = fn
+}
+func (g *taskGuidanceBase) resolveCueLessons(ctx context.Context, cues, techTags []string) string {
+	if g == nil || g.lessonsResolver == nil {
+		return ""
+	}
+	return g.lessonsResolver(ctx, cues, techTags)
+}
 func (g *taskGuidanceBase) wantConstraints() bool {
 	return g.injectConstraints == nil || g.injectConstraints()
 }
@@ -226,6 +250,53 @@ func (g *taskGuidanceBase) SetLessonsBlock(block string) {
 	if block != "" && g.lessonsNonce == "" {
 		g.lessonsNonce = NewTaskNonce()
 	}
+}
+func extractLessonCueTerms(texts ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range texts {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_')
+		}) {
+			if len(tok) < 3 || seen[tok] {
+				continue
+			}
+			switch tok {
+			case "the", "and", "for", "with", "from", "that", "this", "into", "via", "are", "was", "were", "has", "have", "check", "test", "verify", "endpoint", "target":
+				continue
+			}
+			seen[tok] = true
+			out = append(out, tok)
+			if len(out) >= 24 {
+				return out
+			}
+		}
+	}
+	return out
+}
+func assetTechnologies(assets []*db.Asset) []string {
+	if len(assets) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var tags []string
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		for _, raw := range a.Technologies {
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				continue
+			}
+			low := strings.ToLower(t)
+			if !seen[low] {
+				seen[low] = true
+				tags = append(tags, t)
+			}
+		}
+	}
+	return tags
 }
 func (g *taskGuidanceBase) charter() db.EngagementCharter {
 	if g.charterFn == nil {
@@ -347,6 +418,7 @@ var workerWrapupDisabledTools = []string{
 	"TaskOutput", "Monitor",
 	"traffic_replay", "traffic_auth_matrix", "traffic_race", "traffic_fuzz",
 	"traffic_rewrite_rule", "traffic_ws_send", "traffic_token_entropy", "traffic_session", "traffic_oob",
+	"inspect_subagent",
 }
 
 func proxyEnv(proxyAddr, caCert string) []string {
@@ -383,7 +455,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of an authorized s
 - **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this time and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "version/fingerprint matching a CVE", "the parameter looks injectable", or "inference from external vulnerability databases/changelogs/code diffs" as confirmed, and don't substitute querying a CVE database or comparing patch versions for actually triggering it. Can't trigger it but suspicion remains → record an inferred fact with record_fact (the suspicion point + why it couldn't be triggered) for the planner; don't force it into a finding. Before registering, check list_findings for an existing finding with the same root cause, endpoint, and parameter: the same defect again means extending that finding's evidence, not registering a duplicate (duplicates burn reviewer trust); a genuinely distinct entry point, parameter, or privilege level remains its own finding per the adversarial gate. When your confidence is not high, also fill report_finding's optional fields: counterevidence = what you tested that did not work; confidence_rationale = why the conclusion holds. Both are optional and never block reporting.
 
 
-**Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
+**Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When inspecting large JS bundles, source trees, OpenAPI specs, or multi-record HTTP traffic in active_verification or static_analysis mode, prefer inspect_subagent (if available) to keep raw text out of your main context. When egress_health appears in your overview showing quarantined/throttled hosts, back off or switch to healthy targets. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
 
 After completing this intent, summarize in one sentence what you did and which facts you wrote back.
 
@@ -546,7 +618,7 @@ func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, spli
 	if !split {
 		return deferredSystem(staticPart+dynamicTail, def)
 	}
-	stat := staticPart + def.FindingGuidance + def.KnowledgeBaseGuidance + def.TrafficSuiteGuidance
+	stat := staticPart + def.FindingGuidance + def.KnowledgeBaseGuidance + def.TrafficSuiteGuidance + bountyScopeGuidance(def.GlobalNames)
 	if block := actool.RenderDeferredToolsBlockWithMeta(def.GlobalNames, def.ServerInstructions); block != "" {
 		stat += "\n\n" + block
 	}
@@ -1303,10 +1375,26 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetEnrich(enr)
 	tsx.SetNotifyFinding(notifyFinding)
 	tsx.SetTrafficOverviewProvider(w.trafficOverview)
+	tsx.SetOnTechDiscovered(w.onTechDiscovered)
 
 	refDirs := w.referenceDirs()
 	base := append(append(tsx.DropCoverageTools(tsx.WorkerTools()), w.extraTools...), defaultToolsExcept(w.workDir, "MultiEdit")...)
 	intentMode := ResolveIntentMode(intent)
+	var (
+		inspectTools   []actool.CoreTool
+		inspectOutDir  string
+		inspectSubTool actool.CoreTool
+	)
+	if intentMode == IntentModeActiveVerification || intentMode == IntentModeStaticAnalysis {
+		inspectProv := w.summaryProv
+		if inspectProv == nil {
+			inspectProv = w.prov
+		}
+		if inspectProv != nil {
+			inspectSubTool = buildLazyInspectSubagentTool(inspectProv, &inspectTools, &inspectOutDir)
+			base = append(base, inspectSubTool)
+		}
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, IntentMode: intentMode})
 	ctx = WithReferenceMounts(ctx, ToReferenceMounts(refDirs), w.secretDenyFiles)
 
@@ -1408,6 +1496,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if sharedNote := ensureAndListSharedScripts(w.workDir, taskDirFromWorkDir(w.workDir, runDir)); sharedNote != "" {
 		dynamicTail += "\n\n" + sharedNote
 	}
+	if cueBlock := w.resolveCueLessons(ctx, extractLessonCueTerms(nodeSummary(intent), string(intentMode)), assetTechnologies(intentAssets)); cueBlock != "" && cueBlock != w.lessonsBlock {
+		dynamicTail += "\n\n" + frameLessonsBlockWithNonce(cueBlock, w.lessonsNonce)
+	}
 	dynamicTail += workerModeGuidance(intentMode) + "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
 	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 
@@ -1420,8 +1511,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	toolOutDir := TaskToolOutputDir(w.workDir, taskID, runDir)
 	kbDedup, kbBudget := newKBReadDedup(), newKBCallBudget(resolveKBBudget(defaultWorkerKBBudget))
+	workerKBRefs := newKBRefRegistry()
+	if ts != nil && intent.ID > 0 {
+		workerKBRefs.SetOnInvoked(func(added []string) {
+			_ = ts.MergeIntentKBRefs(intent.ID, added)
+		})
+	}
 	readDedup := newReadDedup()
-	compCfg := compactionConfigWithSpill(w.compactionWindow(), toolOutDir)
+	compCfg := compactionConfigWithSpill(w.compactionWindowCtx(ctx), toolOutDir)
 	compCfg.MicroCacheTTL = microCacheTTLFor("")
 	compCfg.RestatementFn = w.buildCompactionRestatementFn(ctx, taskID, intent, ts)
 	attachKBCompactionResetWithBudget(compCfg, kbDedup, kbBudget)
@@ -1430,16 +1527,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if !staticZeroEgress {
 		fetchedTools = wrapCachedWebFetch(withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert), w.probeCache)
 	}
-	workerTools := wrapReadDedup(wrapKBTools(fetchedTools, kbDedup, kbBudget, nil), readDedup, runDir)
-	if intentMode == IntentModeActiveVerification || intentMode == IntentModeStaticAnalysis {
-		inspectProv := w.summaryProv
-		if inspectProv == nil {
-			inspectProv = w.prov
-		}
-		if subTool := buildInspectSubagentTool(inspectProv, workerTools, toolOutDir); subTool != nil {
-			workerTools = append(workerTools, subTool)
-		}
-	}
+	workerTools := wrapReadDedup(wrapKBTools(fetchedTools, kbDedup, kbBudget, workerKBRefs), readDedup, runDir)
+	inspectOutDir = toolOutDir
+	inspectTools = workerTools
 	workerEffort := ""
 	if intentMode == IntentModePassiveDiscovery || intentMode == IntentModeReporting {
 		workerEffort = "low"
@@ -1492,10 +1582,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			syncNote = w.buildResumeTrafficSyncNote(ctx, taskID, s.Messages())
 		}
 	}
-	if len(s.Messages()) == 0 && len(def.AutoSkills) > 0 {
+	isFreshRun := len(s.Messages()) == 0
+	if isFreshRun && len(def.AutoSkills) > 0 {
 		s.SeedMessages(def.AutoSkills...)
 	}
-	if len(s.Messages()) == 0 && hasExistingTranscript {
+	if isFreshRun && hasExistingTranscript {
 		overviewRaw = tsx.graphOverviewDataCtx(ctx)
 		if def.KnowledgeBaseGuidance == "" {
 			delete(overviewRaw, "tech_kb_hints")
@@ -1506,13 +1597,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if strings.TrimSpace(input) == "" {
 		input = "Start executing the intent claimed in system: do only it, produce only facts, assets, findings, stop when done."
 	}
-	if len(s.Messages()) > 0 && message == "" {
+	if !isFreshRun && message == "" {
 		input = "Continue." + syncNote
 	}
 	if message != "" {
 		if alreadyRecorded {
 			input = "Continue executing the new intent entered in the previous human conversation. Do not repeat actions already completed." + syncNote
-		} else if len(s.Messages()) > 0 {
+		} else if !isFreshRun {
 			input = workerChatMarker(requestID) + "\n[New intent entered via human conversation]\n" + message +
 				"\n\nExecute this human input immediately; after completing it, decide from the context whether the original task needs to continue." + syncNote
 		} else {
@@ -1743,4 +1834,41 @@ func buildCleanSlateResumeInput(intent *db.Node, ts *db.ExplorationStore, todos 
 	}
 	b.WriteString("\nContinue from the next unverified step without repeating completed work. Record any remaining facts/assets/findings and stop when done.")
 	return b.String()
+}
+
+func buildLazyInspectSubagentTool(prov llm.Provider, toolsPtr *[]actool.CoreTool, outDirPtr *string) actool.CoreTool {
+	var once sync.Once
+	var inner actool.CoreTool
+	return actool.Build(actool.Spec{
+		Name:        inspectSubagentToolName,
+		Description: "Delegates heavy read-only inspection (large JS bundles, source directories, OpenAPI specs, or recorded HTTP traffic) to an isolated 8-turn subagent that returns only concise structured findings without bloating your main context.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"prompt": map[string]any{
+					"type":        "string",
+					"description": "Concrete read-only inspection task (which files, endpoints, or traffic_ids to examine and what facts to extract).",
+				},
+			},
+			"required": []any{"prompt"},
+		},
+		ReadOnly: func(json.RawMessage) bool { return true },
+		Run: func(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			once.Do(func() {
+				var tools []actool.CoreTool
+				if toolsPtr != nil {
+					tools = *toolsPtr
+				}
+				var outDir string
+				if outDirPtr != nil {
+					outDir = *outDirPtr
+				}
+				inner = buildInspectSubagentTool(prov, tools, outDir)
+			})
+			if inner == nil {
+				return actool.Errorf("inspect_subagent unavailable: no read-only tools"), nil
+			}
+			return inner.Call(ctx, input, tc)
+		},
+	})
 }

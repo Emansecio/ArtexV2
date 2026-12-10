@@ -270,7 +270,7 @@ func (t *Traffic) RunRace(ctx context.Context, spec RaceSpec, opts ToolOptions) 
 						gov.ObserveResponse(hk, 0, nil, dur, true)
 					}
 				} else if res.status > 0 {
-					gov.ObserveResponse(hk, res.status, res.headers, dur, false)
+					gov.ObserveResponseWithBody(hk, res.status, res.headers, egress.DecodeWAFBodyPreview(res.headers, res.body), dur, false)
 				}
 			}
 		}

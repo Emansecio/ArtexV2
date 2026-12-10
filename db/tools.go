@@ -89,9 +89,31 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 
 // RefreshToolDefaultsIfUnchanged updates a system tool only when its description matches oldDesc.
 func (d *DB) RefreshToolDefaultsIfUnchanged(key, oldDesc, newDesc string, schema json.RawMessage) (bool, error) {
+	return d.RefreshToolDefaultsIfMatchesAny(key, []string{oldDesc}, newDesc, schema)
+}
+
+// RefreshToolDefaultsIfMatchesAny updates a system tool's description and schema
+// when its current description matches any known legacy default (or newDesc
+// when schema is stale), preserving operator-customized descriptions.
+func (d *DB) RefreshToolDefaultsIfMatchesAny(key string, oldDescs []string, newDesc string, schema json.RawMessage) (bool, error) {
+	cands := make([]string, 0, len(oldDescs)+1)
+	seen := make(map[string]bool, len(oldDescs)+1)
+	for _, od := range oldDescs {
+		if od != "" && !seen[od] {
+			seen[od] = true
+			cands = append(cands, od)
+		}
+	}
+	if newDesc != "" && !seen[newDesc] {
+		cands = append(cands, newDesc)
+	}
+	if len(cands) == 0 {
+		return false, nil
+	}
 	n, err := execAffected(d,
-		`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system AND description=$4`,
-		key, newDesc, defaultJSON(schema, "{}"), oldDesc)
+		`UPDATE tools SET description=$3, schema=$4::jsonb, updated_at=now()
+		 WHERE key=$1 AND system AND description = ANY($2::text[]) AND (description <> $3 OR schema <> $4::jsonb)`,
+		key, cands, newDesc, string(defaultJSON(schema, "{}")))
 	if err != nil || n == 0 {
 		return false, err
 	}

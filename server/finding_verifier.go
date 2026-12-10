@@ -35,6 +35,7 @@ func (r *serverFindingRecorder) RecordWithFastOracle(ctx context.Context, input 
 		return rec, nil, err
 	}
 	if rec.MergedIntoFindingID > 0 {
+		r.s.recordFindingKBOutcomes(ctx, input, rec.FindingID)
 		if len(refs) > 0 && hasProofOrVerificationRef(refs) {
 			r.s.enqueueFindingReverificationOnBind(rec.FindingID)
 		}
@@ -199,6 +200,7 @@ func (s *Server) enqueueFindingVerification(findingID int64) {
 }
 
 func (s *Server) enqueueFindingReverificationOnBind(findingID int64) {
+	s.recordFindingKBOutcomes(context.Background(), db.RecordFindingInput{}, findingID)
 	s.enqueueFindingVerificationFrom(findingID, []string{
 		db.VerificationCandidate,
 		db.VerificationNeedsReview,
@@ -439,6 +441,9 @@ func (s *Server) applyOracleResultDecision(ctx context.Context, f *db.DBFinding,
 			_, err := apply(db.VerificationBlocked, 0, res.Summary, "")
 			return bindings, res, oracleRaw, true, err
 		}
+		if res.Verdict == OracleInconclusive && res.OOBCorrID != "" && s != nil && s.m != nil && s.m.pg != nil && f != nil {
+			_ = s.m.pg.SetFindingOracleResultFrom(ctx, f.ID, allowedFrom, oracleRaw)
+		}
 		return bindings, res, oracleRaw, false, nil
 	}
 }
@@ -676,6 +681,9 @@ func (s *Server) launchAutoVerifyConvExcluding(ctx context.Context, f *db.DBFind
 	}
 	if !created || conv == nil || retest == nil {
 		releaseSlot()
+		if len(oracleRaw) > 0 {
+			_, _ = s.m.pg.Exec(`UPDATE findings SET oracle_result=$2::jsonb WHERE id=$1`, f.ID, string(oracleRaw))
+		}
 		return retest, nil
 	}
 	_, _ = s.m.pg.Exec(`UPDATE findings SET oracle_result=$2::jsonb WHERE id=$1`, f.ID, string(oracleRaw))
@@ -811,20 +819,65 @@ func (s *Server) fallbackFindingNeedsReview(findingID int64, oracleRaw json.RawM
 }
 
 func (s *Server) recordFindingKBOutcomes(ctx context.Context, input db.RecordFindingInput, findingID int64) {
-	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 || input.ExplorationID <= 0 || input.IntentID <= 0 {
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
 		return
 	}
-	node, err := s.m.pg.Exploration(input.ExplorationID).GetNode(input.IntentID)
-	if err != nil || node == nil || len(node.Payload) == 0 {
+	f, _ := s.m.pg.GetFinding(findingID)
+
+	type expIntent struct {
+		expID    int64
+		intentID int64
+	}
+	var sources []expIntent
+	seenSource := map[expIntent]bool{}
+	addSource := func(expID, intentID int64) {
+		if expID <= 0 || intentID <= 0 {
+			return
+		}
+		k := expIntent{expID: expID, intentID: intentID}
+		if !seenSource[k] {
+			seenSource[k] = true
+			sources = append(sources, k)
+		}
+	}
+
+	expID, intentID := input.ExplorationID, input.IntentID
+	if expID <= 0 || intentID <= 0 {
+		ri := agent.RunInfoFrom(ctx)
+		if expID <= 0 {
+			expID = ri.ExplorationID
+		}
+		if intentID <= 0 {
+			intentID = ri.IntentID
+		}
+	}
+	addSource(expID, intentID)
+	if f != nil && f.NodeID != nil && *f.NodeID > 0 {
+		if rows, qErr := s.m.pg.QueryContext(ctx, `
+SELECT n.exploration_id, n.id
+  FROM exploration_edges e
+  JOIN exploration_nodes n ON n.id = e.src_id
+ WHERE e.dst_id = $1 AND n.kind = 'intent'`, *f.NodeID); qErr == nil {
+			for rows.Next() {
+				var eID, iID int64
+				if rows.Scan(&eID, &iID) == nil {
+					addSource(eID, iID)
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	if len(sources) == 0 {
 		return
 	}
-	var payload struct {
-		KBRefs []string `json:"kb_refs"`
+
+	status := ""
+	if f != nil {
+		status = strings.TrimSpace(f.VerificationStatus)
 	}
-	if json.Unmarshal(node.Payload, &payload) != nil || len(payload.KBRefs) == 0 {
-		return
+	if status == "" {
+		status = strings.TrimSpace(input.InitialVerificationStatus)
 	}
-	status := strings.TrimSpace(input.InitialVerificationStatus)
 	if status == "" {
 		status = db.VerificationUnverified
 	}
@@ -832,23 +885,56 @@ func (s *Server) recordFindingKBOutcomes(ctx context.Context, input db.RecordFin
 	if input.TaskID > 0 {
 		tid := input.TaskID
 		taskIDPtr = &tid
+	} else if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+		tid := *f.TaskID
+		taskIDPtr = &tid
 	}
-	intentID := input.IntentID
+
+	existing := map[string]bool{}
+	if rows, qErr := s.m.pg.QueryContext(ctx, `SELECT kb_doc_id, COALESCE(section_id,'') FROM kb_outcomes WHERE finding_id=$1`, findingID); qErr == nil {
+		for rows.Next() {
+			var docID, secID string
+			if rows.Scan(&docID, &secID) == nil {
+				existing[strings.TrimSpace(docID)+":"+strings.TrimSpace(secID)] = true
+			}
+		}
+		_ = rows.Close()
+	}
+
 	fid := findingID
-	for _, ref := range payload.KBRefs {
-		docID, secID, _ := strings.Cut(strings.TrimSpace(ref), ":")
-		docID = strings.TrimSpace(docID)
-		if docID == "" {
+	for _, src := range sources {
+		node, err := s.m.pg.Exploration(src.expID).GetNode(src.intentID)
+		if err != nil || node == nil || len(node.Payload) == 0 {
 			continue
 		}
-		_, _ = s.m.pg.RecordKBOutcome(ctx, db.KBOutcome{
-			KBDocID:            docID,
-			SectionID:          strings.TrimSpace(secID),
-			TaskID:             taskIDPtr,
-			IntentID:           &intentID,
-			FindingID:          &fid,
-			VerificationStatus: status,
-		})
+		var payload struct {
+			KBRefs []string `json:"kb_refs"`
+		}
+		if json.Unmarshal(node.Payload, &payload) != nil || len(payload.KBRefs) == 0 {
+			continue
+		}
+		curIntentID := src.intentID
+		for _, ref := range payload.KBRefs {
+			docID, secID, _ := strings.Cut(strings.TrimSpace(ref), ":")
+			docID = strings.TrimSpace(docID)
+			secID = strings.TrimSpace(secID)
+			if docID == "" {
+				continue
+			}
+			key := docID + ":" + secID
+			if existing[key] {
+				continue
+			}
+			existing[key] = true
+			_, _ = s.m.pg.RecordKBOutcome(ctx, db.KBOutcome{
+				KBDocID:            docID,
+				SectionID:          secID,
+				TaskID:             taskIDPtr,
+				IntentID:           &curIntentID,
+				FindingID:          &fid,
+				VerificationStatus: status,
+			})
+		}
 	}
 }
 
@@ -949,16 +1035,36 @@ func (s *Server) runManualFindingVerification(ctx context.Context, findingID int
 	if f == nil {
 		return nil, OracleResult{}, nil, db.ErrFindingNotFound
 	}
-	bindings, res, oracleRaw, handled, aErr := s.evaluateFindingOracle(ctx, f, true)
+	var (
+		bindings  []db.FindingTrafficBinding
+		res       OracleResult
+		oracleRaw json.RawMessage
+		handled   bool
+		aErr      error
+	)
+	if !s.withOracleSlot(ctx, func() {
+		bindings, res, oracleRaw, handled, aErr = s.evaluateFindingOracle(ctx, f, true)
+	}) {
+		return nil, OracleResult{}, nil, ctx.Err()
+	}
 	if aErr != nil {
 		return nil, res, nil, aErr
 	}
 	var startedRetest *db.FindingRetest
 	if !handled {
 		if mode == "full" && s.autoVerifyUnavailableReason() == "" {
-			if retest, cErr := s.launchAutoVerifyConv(ctx, f, bindings, res, oracleRaw); cErr == nil {
-				startedRetest = retest
+			retest, cErr := s.launchAutoVerifyConv(ctx, f, bindings, res, oracleRaw)
+			if cErr != nil {
+				log.Printf("[verifier #%d] launchAutoVerifyConv: %v", findingID, cErr)
+				next := f.VerificationStatus
+				if next == "" || next == db.VerificationCandidate || next == db.VerificationUnverified {
+					next = db.VerificationNeedsReview
+				}
+				_, _ = s.m.pg.ApplyFindingVerificationDecisionForce(context.Background(), findingID, next, f.PoELevel, "auto-verify initialization failed: "+cErr.Error(), oracleRaw, "")
+				updated, _ := s.m.pg.GetFinding(findingID)
+				return updated, res, nil, cErr
 			}
+			startedRetest = retest
 		} else {
 			next := f.VerificationStatus
 			if next == "" || next == db.VerificationCandidate || next == db.VerificationUnverified {
@@ -969,6 +1075,60 @@ func (s *Server) runManualFindingVerification(ctx context.Context, findingID int
 	}
 	updated, _ := s.m.pg.GetFinding(findingID)
 	return updated, res, startedRetest, nil
+}
+
+func (s *Server) beginManualVerify(ctx context.Context, findingID int64) (context.Context, func(), bool) {
+	var taskID int64
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if f, err := s.m.pg.GetFinding(findingID); err == nil && f != nil && f.TaskID != nil {
+			taskID = *f.TaskID
+		}
+	}
+	s.verifyMu.Lock()
+	if s.verifyInFlight == nil {
+		s.verifyInFlight = map[int64]bool{}
+	}
+	if s.verifyRerun == nil {
+		s.verifyRerun = map[int64][]string{}
+	}
+	if s.verifyTaskIDs == nil {
+		s.verifyTaskIDs = map[int64]int64{}
+	}
+	if s.verifyCancels == nil {
+		s.verifyCancels = map[int64]context.CancelCauseFunc{}
+	}
+	if s.verifyInFlight[findingID] {
+		s.verifyMu.Unlock()
+		return nil, nil, false
+	}
+	runCtx, cancel := context.WithCancelCause(ctx)
+	var stopAfter func() bool
+	if s.ctx != nil {
+		stopAfter = context.AfterFunc(s.ctx, func() { cancel(errTaskStoppedForVerify) })
+	}
+	s.verifyInFlight[findingID] = true
+	s.verifyTaskIDs[findingID] = taskID
+	s.verifyCancels[findingID] = cancel
+	s.verifyMu.Unlock()
+
+	finish := func() {
+		if stopAfter != nil {
+			stopAfter()
+		}
+		cancel(nil)
+		s.verifyMu.Lock()
+		nextAllowed := s.verifyRerun[findingID]
+		stopped := errors.Is(context.Cause(runCtx), errTaskStoppedForVerify) || (s.ctx != nil && s.ctx.Err() != nil)
+		delete(s.verifyRerun, findingID)
+		delete(s.verifyInFlight, findingID)
+		delete(s.verifyTaskIDs, findingID)
+		delete(s.verifyCancels, findingID)
+		s.verifyMu.Unlock()
+		if !stopped && len(nextAllowed) > 0 {
+			s.enqueueFindingVerificationFrom(findingID, nextAllowed)
+		}
+	}
+	return runCtx, finish, true
 }
 
 func parseVerifyMode(w http.ResponseWriter, raw string) (string, bool) {
@@ -995,34 +1155,19 @@ func (s *Server) verifyFinding(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.verifyMu.Lock()
-	if s.verifyInFlight == nil {
-		s.verifyInFlight = map[int64]bool{}
-	}
-	if s.verifyInFlight[id] {
-		s.verifyMu.Unlock()
+	runCtx, finish, acquired := s.beginManualVerify(r.Context(), id)
+	if !acquired {
 		writeErr(w, http.StatusConflict, "verification already in flight")
 		return
 	}
-	s.verifyInFlight[id] = true
-	s.verifyMu.Unlock()
-	defer func() {
-		s.verifyMu.Lock()
-		delete(s.verifyInFlight, id)
-		s.verifyMu.Unlock()
-	}()
+	defer finish()
 
-	var updated *db.DBFinding
-	var res OracleResult
-	var retest *db.FindingRetest
-	var err error
-	if !s.withVerifySlot(r.Context(), func() { updated, res, retest, err = s.runManualFindingVerification(r.Context(), id, mode) }) {
-		writeErr(w, 503, "verification cancelled")
-		return
-	}
+	updated, res, retest, err := s.runManualFindingVerification(runCtx, id, mode)
 	if err != nil {
 		if err == db.ErrFindingNotFound {
 			writeErr(w, 404, "finding not found")
+		} else if errors.Is(err, context.Canceled) || errors.Is(context.Cause(runCtx), errTaskStoppedForVerify) {
+			writeErr(w, 503, "verification cancelled")
 		} else {
 			writeErr(w, 500, err.Error())
 		}
@@ -1078,22 +1223,12 @@ func (s *Server) bulkVerifyFindings(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(idx int, id int64) {
 			defer wg.Done()
-			s.verifyMu.Lock()
-			if s.verifyInFlight == nil {
-				s.verifyInFlight = map[int64]bool{}
-			}
-			if s.verifyInFlight[id] {
-				s.verifyMu.Unlock()
+			runCtx, finish, acquired := s.beginManualVerify(r.Context(), id)
+			if !acquired {
 				results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: "verification already in flight"}
 				return
 			}
-			s.verifyInFlight[id] = true
-			s.verifyMu.Unlock()
-			defer func() {
-				s.verifyMu.Lock()
-				delete(s.verifyInFlight, id)
-				s.verifyMu.Unlock()
-			}()
+			defer finish()
 
 			if !req.IncludeDismissed && s.m != nil && s.m.pg != nil {
 				if existing, gErr := s.m.pg.GetFinding(id); gErr == nil && existing != nil &&
@@ -1109,20 +1244,20 @@ func (s *Server) bulkVerifyFindings(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if !s.withOracleSlot(r.Context(), func() {
-				updated, res, _, err := s.runManualFindingVerification(r.Context(), id, mode)
-				if err != nil {
-					results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: err.Error()}
-					return
+			updated, res, _, err := s.runManualFindingVerification(runCtx, id, mode)
+			if err != nil {
+				errText := err.Error()
+				if errors.Is(err, context.Canceled) || errors.Is(context.Cause(runCtx), errTaskStoppedForVerify) {
+					errText = "cancelled"
 				}
-				br := bulkResult{ID: id, FindingID: id, OK: true, Verdict: res.Verdict, OracleResult: &res}
-				if updated != nil {
-					br.VerificationStatus = updated.VerificationStatus
-				}
-				results[idx] = br
-			}) {
-				results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: "cancelled"}
+				results[idx] = bulkResult{ID: id, FindingID: id, OK: false, Error: errText}
+				return
 			}
+			br := bulkResult{ID: id, FindingID: id, OK: true, Verdict: res.Verdict, OracleResult: &res}
+			if updated != nil {
+				br.VerificationStatus = updated.VerificationStatus
+			}
+			results[idx] = br
 		}(i, fid)
 	}
 	wg.Wait()

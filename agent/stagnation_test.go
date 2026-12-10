@@ -25,11 +25,17 @@ func TestDetectStagnation(t *testing.T) {
 		t.Fatalf("repeats=%v want 3", got[0]["repeats"])
 	}
 
-	// a finding produced after the first repeat disarms the direction
-	findingPayload, _ := json.Marshal(map[string]any{"summary": "IDOR found"})
+	// an unrelated finding does NOT silence stagnation for this direction (A07)
+	unrelatedPayload, _ := json.Marshal(map[string]any{"summary": "XSS in unrelated /static/widget"})
+	if got := detectStagnation(done, []*db.Node{{ID: 25, Kind: db.KindFinding, Payload: unrelatedPayload}}); len(got) != 1 {
+		t.Fatalf("expected unrelated finding not to silence stagnation, got %+v", got)
+	}
+
+	// a finding tied to the stagnated direction disarms it
+	findingPayload, _ := json.Marshal(map[string]any{"summary": "IDOR found on https://target.example.com/api/v3"})
 	findings := []*db.Node{{ID: 25, Kind: db.KindFinding, Payload: findingPayload}}
 	if got := detectStagnation(done, findings); len(got) != 0 {
-		t.Fatalf("expected no stagnation once a finding exists, got %+v", got)
+		t.Fatalf("expected no stagnation once a related finding exists, got %+v", got)
 	}
 
 	// below the repeat threshold: nothing

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
@@ -59,7 +60,8 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 }
 
 // Responseheaders releases any admitted egress slot for f and feeds non-replay
-// responses into the adaptive egress governor.
+// responses into the adaptive egress governor (deferring buffered HTTP bodies
+// to Response(f) so WAF challenge body previews are inspected).
 func (s *sink) Responseheaders(f *mproxy.Flow) {
 	if s == nil || f == nil {
 		return
@@ -80,13 +82,35 @@ func (s *sink) Responseheaders(f *mproxy.Flow) {
 	if f.Response.Header != nil && f.Response.Header.Get("X-Artex-Policy-Block") != "" {
 		return
 	}
+	isSSE := f.Response.Header != nil && strings.Contains(strings.ToLower(f.Response.Header.Get("Content-Type")), "text/event-stream")
+	if f.Response.Body != nil || f.Request.Method == http.MethodConnect || f.Stream || isSSE {
+		s.observeFlowEgress(f)
+		s.egressObserved.Store(keyOf(f), f.Done())
+		return
+	}
+	// go-mitmproxy populates f.Response.Body only once the body is buffered and
+	// Response(f) fires; defer observation until Response(f) (or stream/error
+	// fallback) so up to 4 KiB of decoded body is available for WAF detection.
+	s.egressPending.Store(keyOf(f), f.Done())
+}
+
+func (s *sink) observeFlowEgress(f *mproxy.Flow) {
+	if s == nil || f == nil || f.Request == nil || f.Request.URL == nil || f.Response == nil {
+		return
+	}
+	if s.isFlowReplay(f) {
+		return
+	}
+	if f.Response.Header != nil && f.Response.Header.Get("X-Artex-Policy-Block") != "" {
+		return
+	}
 	var latency time.Duration
 	if !f.StartTime.IsZero() {
 		latency = time.Since(f.StartTime)
 	}
 	host := egress.HostKey(f.Request.URL)
 	gov := egress.Current()
-	gov.ObserveResponse(host, f.Response.StatusCode, f.Response.Header, latency, false)
+	gov.ObserveResponseWithBody(host, f.Response.StatusCode, f.Response.Header, egress.DecodeWAFBodyPreview(f.Response.Header, f.Response.Body), latency, false)
 	if isAuth, authKey := egress.ClassifyAuthAttempt(f.Request.Method, f.Request.URL); isAuth && egress.IsAuthSuccessResponse(f.Response.StatusCode, f.Response.Header, authKey) {
 		taskID, _ := strconv.ParseInt(sanitizeTaskIDAttr(s.peekTaskID(f)), 10, 64)
 		gov.RecordAuthSuccess(taskID, host, authKey)

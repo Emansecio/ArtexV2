@@ -114,7 +114,7 @@ if want_go; then
 
   if [ "$FULL" -eq 1 ]; then
     RACE_PKGS=(
-      ./agent ./archivestore ./bountyscope ./cmd/artex ./config ./db ./egress ./enrich
+      ./agent ./archivestore ./bountyscope ./cmd/artex ./cmd/artex-archive-check ./config ./db ./egress ./enrich
       ./evidence ./guard ./intercept ./llmpool ./llmrec ./mcphttp ./notify
       ./oauth ./report ./server ./sidequestion ./skills ./toolbox ./traffic
       ./traffic/analyzer ./traffic/hookvm ./traffic/rewrite

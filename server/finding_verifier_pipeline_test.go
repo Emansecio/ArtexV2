@@ -640,7 +640,7 @@ func TestVerifyAndBulkVerifyHTTPContract(t *testing.T) {
 	}
 
 	tpID := record("TP Redirect", fmt.Sprintf("GET %s/redir?next=https://evil.example/pwn", srv.URL))
-	fpID := record("FP Redirect", fmt.Sprintf("GET %s/redir?next=/internal", srv.URL))
+	fpID := record("FP Redirect", fmt.Sprintf("GET %s/redir-fp?next=/internal", srv.URL))
 
 	// 1. Single verify endpoint must return UI contract keys (oracle, retest_queued, mode, finding)
 	// as well as backwards-compatible oracle_result.

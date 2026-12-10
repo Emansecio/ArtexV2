@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -61,6 +62,56 @@ type RefreshRecipe struct {
 	Pinned               bool              `json:"pinned,omitempty"`
 	BrowserRefreshURL    string            `json:"browser_refresh_url,omitempty"`
 	BrowserRefreshSteps  []BrowserStep     `json:"browser_refresh_steps,omitempty"`
+	LocalStorage         map[string]string `json:"local_storage,omitempty"`
+	SessionStorage       map[string]string `json:"session_storage,omitempty"`
+}
+
+type browserOutDirKey struct{}
+type browserStorageHarvestKey struct{}
+
+type browserStorageHarvest struct {
+	localStorage   map[string]string
+	sessionStorage map[string]string
+}
+
+func withBrowserOutDir(ctx context.Context, dir string) context.Context {
+	if strings.TrimSpace(dir) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, browserOutDirKey{}, dir)
+}
+
+func browserOutDirForTask(dataDir string, taskID int64) string {
+	if strings.TrimSpace(dataDir) == "" || taskID <= 0 {
+		return ""
+	}
+	return filepath.Join(dataDir, "tasks", strconv.FormatInt(taskID, 10), "browser-out")
+}
+
+func browserTempDirFromCtx(ctx context.Context) string {
+	if ctx != nil {
+		if dir, ok := ctx.Value(browserOutDirKey{}).(string); ok && strings.TrimSpace(dir) != "" {
+			if err := os.MkdirAll(dir, 0o755); err == nil {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+func withBrowserStorageHarvest(ctx context.Context, sink *browserStorageHarvest) context.Context {
+	if sink == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, browserStorageHarvestKey{}, sink)
+}
+
+func browserStorageHarvestFromCtx(ctx context.Context) *browserStorageHarvest {
+	if ctx == nil {
+		return nil
+	}
+	sink, _ := ctx.Value(browserStorageHarvestKey{}).(*browserStorageHarvest)
+	return sink
 }
 
 type refreshCall struct {
@@ -702,22 +753,51 @@ func (m *SessionManager) executeBrowserRefresh(ctx context.Context, taskID int64
 			}
 		}
 	}
-	harvestCookies, harvestHeaders, err := browserFn(ctx, taskID, recipe)
+	browserCtx := ctx
+	if m.pg != nil && taskID > 0 {
+		if v, ok := managersByPG.Load(m.pg); ok {
+			if mgr, ok := v.(*Manager); ok && mgr != nil && mgr.dir != "" {
+				browserCtx = withBrowserOutDir(browserCtx, browserOutDirForTask(mgr.dir, taskID))
+			}
+		}
+	}
+	harvestSink := &browserStorageHarvest{}
+	browserCtx = withBrowserStorageHarvest(browserCtx, harvestSink)
+	harvestCookies, harvestHeaders, err := browserFn(browserCtx, taskID, recipe)
 	if err != nil {
 		_ = m.pg.UpdateTaskAuthProfileStatus(taskID, prof.Name, "failed", nil, nil)
 		return false, err
 	}
 	now := time.Now().UTC()
-	if len(harvestCookies) > 0 || len(harvestHeaders) > 0 {
-		mergedCookies := cloneStringMap(prof.Cookies)
-		for k, v := range harvestCookies {
-			mergedCookies[k] = v
+	hasStorage := len(harvestSink.localStorage) > 0 || len(harvestSink.sessionStorage) > 0
+	if len(harvestCookies) > 0 || len(harvestHeaders) > 0 || hasStorage {
+		mergedCookies := mergeStringMap(prof.Cookies, harvestCookies)
+		mergedHeaders := mergeStringMap(prof.Headers, harvestHeaders)
+		if hasStorage {
+			updatedRecipe := recipe
+			if len(prof.RefreshRecipe) > 0 {
+				var parsed RefreshRecipe
+				if json.Unmarshal(prof.RefreshRecipe, &parsed) == nil {
+					updatedRecipe = parsed
+				}
+			}
+			if len(harvestSink.localStorage) > 0 {
+				updatedRecipe.LocalStorage = mergeStringMap(updatedRecipe.LocalStorage, harvestSink.localStorage)
+			}
+			if len(harvestSink.sessionStorage) > 0 {
+				updatedRecipe.SessionStorage = mergeStringMap(updatedRecipe.SessionStorage, harvestSink.sessionStorage)
+			}
+			recipeRaw, _ := json.Marshal(updatedRecipe)
+			updatedProf := prof
+			updatedProf.Cookies = mergedCookies
+			updatedProf.Headers = mergedHeaders
+			updatedProf.RefreshRecipe = recipeRaw
+			updatedProf.Status = "valid"
+			updatedProf.LastVerifiedAt = &now
+			_, _ = m.pg.UpsertTaskAuthProfile(updatedProf)
+		} else {
+			_, _ = m.pg.UpdateTaskAuthProfileCredentials(taskID, prof.Name, mergedCookies, mergedHeaders, "valid", &now, prof.ExpiresAt)
 		}
-		mergedHeaders := cloneStringMap(prof.Headers)
-		for k, v := range harvestHeaders {
-			mergedHeaders[k] = v
-		}
-		_, _ = m.pg.UpdateTaskAuthProfileCredentials(taskID, prof.Name, mergedCookies, mergedHeaders, "valid", &now, prof.ExpiresAt)
 		m.mu.Lock()
 		m.refreshGen[fmt.Sprintf("%d:%s", taskID, prof.Name)]++
 		m.mu.Unlock()
@@ -795,8 +875,23 @@ func runBrowserRefreshSteps(ctx context.Context, tools []actool.CoreTool, recipe
 // harvestBrowserAuthState reads cookies and storage tokens directly from the
 // active Patchright MCP session right after browser refresh steps complete.
 func harvestBrowserAuthState(ctx context.Context, tools []actool.CoreTool, targetURL string, recipe RefreshRecipe) (map[string]string, map[string]string) {
+	cookies, headers, localStore, sessionStore := harvestBrowserAuthStateWithStorage(ctx, tools, targetURL, recipe)
+	if sink := browserStorageHarvestFromCtx(ctx); sink != nil {
+		if len(localStore) > 0 {
+			sink.localStorage = localStore
+		}
+		if len(sessionStore) > 0 {
+			sink.sessionStorage = sessionStore
+		}
+	}
+	return cookies, headers
+}
+
+func harvestBrowserAuthStateWithStorage(ctx context.Context, tools []actool.CoreTool, targetURL string, recipe RefreshRecipe) (map[string]string, map[string]string, map[string]string, map[string]string) {
 	cookies := map[string]string{}
 	headers := map[string]string{}
+	localStore := map[string]string{}
+	sessionStore := map[string]string{}
 	var targetHost string
 	if u, err := url.Parse(targetURL); err == nil {
 		targetHost = strings.ToLower(u.Hostname())
@@ -804,7 +899,8 @@ func harvestBrowserAuthState(ctx context.Context, tools []actool.CoreTool, targe
 	if stTool := findBrowserMCPTool(tools, "browser_storage_state", "storage_state"); stTool != nil {
 		var arg json.RawMessage = json.RawMessage(`{}`)
 		tmpPath := ""
-		if f, err := os.CreateTemp("", "artex-storage-harvest-*.json"); err == nil {
+		tmpDir := browserTempDirFromCtx(ctx)
+		if f, err := os.CreateTemp(tmpDir, "artex-storage-harvest-*.json"); err == nil {
 			tmpPath = f.Name()
 			_ = f.Close()
 			_ = os.Remove(tmpPath)
@@ -816,11 +912,11 @@ func harvestBrowserAuthState(ctx context.Context, tools []actool.CoreTool, targe
 		if res, err := stTool.Call(ctx, arg, &actool.ToolContext{}); err == nil && !res.IsError {
 			if tmpPath != "" {
 				if data, rerr := os.ReadFile(tmpPath); rerr == nil && len(data) > 0 {
-					parseBrowserStorageState(string(data), targetHost, cookies, headers, recipe)
+					parseBrowserStorageStateWithStorage(string(data), targetHost, cookies, headers, localStore, recipe)
 				}
 			}
-			if len(cookies) == 0 && len(headers) == 0 {
-				parseBrowserStorageState(mcpResultText(res), targetHost, cookies, headers, recipe)
+			if len(cookies) == 0 && len(headers) == 0 && len(localStore) == 0 {
+				parseBrowserStorageStateWithStorage(mcpResultText(res), targetHost, cookies, headers, localStore, recipe)
 			}
 		}
 	}
@@ -831,17 +927,28 @@ func harvestBrowserAuthState(ctx context.Context, tools []actool.CoreTool, targe
 			}
 		}
 	}
-	for _, toolName := range []string{"browser_localstorage_list", "browser_sessionstorage_list"} {
-		if lsTool := findBrowserMCPTool(tools, toolName); lsTool != nil {
-			if res, err := lsTool.Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{}); err == nil && !res.IsError {
-				extractStorageBearerToken(mcpResultText(res), headers, recipe)
-			}
+	if lsTool := findBrowserMCPTool(tools, "browser_localstorage_list"); lsTool != nil {
+		if res, err := lsTool.Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{}); err == nil && !res.IsError {
+			raw := mcpResultText(res)
+			parseStorageMap(raw, localStore)
+			extractStorageBearerToken(raw, headers, recipe)
 		}
 	}
-	return cookies, headers
+	if ssTool := findBrowserMCPTool(tools, "browser_sessionstorage_list"); ssTool != nil {
+		if res, err := ssTool.Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{}); err == nil && !res.IsError {
+			raw := mcpResultText(res)
+			parseStorageMap(raw, sessionStore)
+			extractStorageBearerToken(raw, headers, recipe)
+		}
+	}
+	return cookies, headers, localStore, sessionStore
 }
 
 func parseBrowserStorageState(raw, targetHost string, cookies, headers map[string]string, recipe RefreshRecipe) {
+	parseBrowserStorageStateWithStorage(raw, targetHost, cookies, headers, nil, recipe)
+}
+
+func parseBrowserStorageStateWithStorage(raw, targetHost string, cookies, headers, localStore map[string]string, recipe RefreshRecipe) {
 	start := strings.IndexByte(raw, '{')
 	if start < 0 {
 		return
@@ -887,9 +994,57 @@ func parseBrowserStorageState(raw, targetHost string, cookies, headers map[strin
 		}
 		for _, item := range o.LocalStorage {
 			candidates = append(candidates, struct{ k, v string }{item.Name, item.Value})
+			if localStore != nil && item.Name != "" {
+				localStore[item.Name] = item.Value
+			}
 		}
 	}
 	selectBestAuthToken(candidates, headers, recipe)
+}
+
+func parseStorageMap(raw string, dst map[string]string) {
+	if dst == nil {
+		return
+	}
+	if start := strings.IndexByte(raw, '{'); start >= 0 {
+		var kv map[string]string
+		if json.Unmarshal([]byte(raw[start:]), &kv) == nil {
+			for k, v := range kv {
+				if strings.TrimSpace(k) != "" {
+					dst[k] = v
+				}
+			}
+			return
+		}
+	}
+	if start := strings.IndexByte(raw, '['); start >= 0 {
+		var items []struct {
+			Key   string `json:"key"`
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		}
+		if json.Unmarshal([]byte(raw[start:]), &items) == nil {
+			for _, it := range items {
+				k := strings.TrimSpace(it.Key)
+				if k == "" {
+					k = strings.TrimSpace(it.Name)
+				}
+				if k != "" {
+					dst[k] = it.Value
+				}
+			}
+			return
+		}
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
+		if k, v, ok := strings.Cut(line, "="); ok {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				dst[k] = strings.TrimSpace(v)
+			}
+		}
+	}
 }
 
 func parseBrowserCookieList(raw, targetHost string, cookies map[string]string) {
@@ -1045,13 +1200,26 @@ func applyProfileToBrowserTools(ctx context.Context, prof db.TaskAuthProfile, to
 	}
 	if setCookie := findBrowserMCPTool(tools, "browser_cookie_set", "cookie_set"); setCookie != nil {
 		applied := 0
+		var cookieErr error
 		for _, c := range cookieList {
 			raw, _ := json.Marshal(c)
-			if res, err := setCookie.Call(ctx, raw, &actool.ToolContext{}); err == nil && !res.IsError {
-				applied++
+			res, err := setCookie.Call(ctx, raw, &actool.ToolContext{})
+			if err != nil {
+				cookieErr = fmt.Errorf("browser_cookie_set: %w", err)
+				break
 			}
+			if res.IsError {
+				cookieErr = fmt.Errorf("browser_cookie_set failed: %s", mcpResultText(res))
+				break
+			}
+			applied++
 		}
-		return applied, nil
+		if cookieErr == nil {
+			return applied, nil
+		}
+		if findBrowserMCPTool(tools, "browser_set_storage_state", "set_storage_state") == nil {
+			return applied, cookieErr
+		}
 	}
 	if setSt := findBrowserMCPTool(tools, "browser_set_storage_state", "set_storage_state"); setSt != nil {
 		stateBytes, err := json.Marshal(map[string]any{
@@ -1061,7 +1229,8 @@ func applyProfileToBrowserTools(ctx context.Context, prof db.TaskAuthProfile, to
 		if err != nil {
 			return 0, err
 		}
-		f, err := os.CreateTemp("", "artex-storage-apply-*.json")
+		tmpDir := browserTempDirFromCtx(ctx)
+		f, err := os.CreateTemp(tmpDir, "artex-storage-apply-*.json")
 		if err != nil {
 			return 0, fmt.Errorf("create temp storage state: %w", err)
 		}
@@ -1333,6 +1502,20 @@ func cloneStringMap(in map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(in))
 	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeStringMap(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 && len(overlay) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
 		out[k] = v
 	}
 	return out

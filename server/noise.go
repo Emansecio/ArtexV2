@@ -2,8 +2,10 @@ package server
 
 import (
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -79,6 +81,45 @@ func (s *Server) taskEgressTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := egressSnapshotPayload(egress.Current())
+	allowed := map[string]bool{}
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 && s.m != nil && s.m.assets != nil {
+		if hosts, herr := s.m.assets.HostsByTask(taskID); herr == nil {
+			for _, h := range hosts {
+				if norm := normalizeEgressHostKey(h); norm != "" {
+					allowed[norm] = true
+				}
+			}
+		}
+	}
+	rawHosts, _ := payload["hosts"].([]egress.HostNoise)
+	filtered := make([]egress.HostNoise, 0, len(rawHosts))
+	quarantined := 0
+	for _, h := range rawHosts {
+		if !allowed[normalizeEgressHostKey(h.Host)] {
+			continue
+		}
+		if h.Quarantined {
+			quarantined++
+		}
+		filtered = append(filtered, h)
+	}
+	payload["hosts"] = filtered
+	payload["quarantined_count"] = quarantined
 	payload["task_id"] = t.ID
 	writeJSON(w, 200, payload)
+}
+
+func normalizeEgressHostKey(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	} else if strings.Count(s, ":") == 1 {
+		if idx := strings.LastIndexByte(s, ':'); idx > 0 {
+			s = s[:idx]
+		}
+	}
+	return strings.TrimSuffix(strings.Trim(s, "[]"), ".")
 }

@@ -15,7 +15,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const trafficSessionDescription = "Manage task-scoped authentication/session profiles ('unauth', 'user_a', 'user_b', 'admin') stored encrypted at rest. Supports action='list' (secret-free summaries), 'upsert', 'capture_from_traffic' (extracts Cookie/Authorization/CSRF headers from a captured from_id), 'verify' (runs validity_oracle), 'refresh' (runs refresh_recipe with singleflight anti-loop protection), and 'delete'. Raw tokens/cookies are never printed back in tool output."
+const trafficSessionDescription = "Manage task-scoped authentication/session profiles ('unauth', 'user_a', 'user_b', 'admin') stored encrypted at rest. Supports action='list' (secret-free summaries), 'upsert', 'capture_from_traffic' (extracts Cookie/Authorization/CSRF headers from a captured from_id), 'verify' (runs validity_oracle), 'refresh' (runs HTTP login macro or SPA browser_refresh_url + browser_refresh_steps via Patchright MCP and harvests cookies, tokens, local_storage, and session_storage), 'apply_to_browser' (injects profile cookies into the active browser MCP context), 'export_cli_env' (writes a task-scoped headers-<name>.txt file under session-env/ for nuclei/katana/ffuf/dalfox), and 'delete'. Raw tokens/cookies are never printed back in tool output."
 
 func resolveToolTaskID(ctx context.Context, fallback json.RawMessage) int64 {
 	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
@@ -56,8 +56,38 @@ func (s *Server) toolTrafficSession() actool.CoreTool {
 			"headers":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Auth headers (e.g. Authorization, X-API-Key)"},
 			"cookies":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Session cookies map"},
 			"validity_oracle": map[string]any{"type": "object", "description": "Optional {check_url, method, expect_status, logged_in_regex, logged_out_regex}"},
-			"refresh_recipe":  map[string]any{"type": "object", "description": "Optional {login_from_id, credential_domain, credential_username, override_json, override_headers, extract_token_json_path, extract_header, inject_header_name, inject_prefix}"},
-			"task_id":         strParam("Optional fallback task ID when invoked outside a task worker"),
+			"refresh_recipe": map[string]any{
+				"type":        "object",
+				"description": "Optional {login_from_id, credential_domain, credential_username, override_json, override_headers, extract_token_json_path, extract_header, inject_header_name, inject_prefix, pinned, browser_refresh_url, browser_refresh_steps, local_storage, session_storage}",
+				"properties": map[string]any{
+					"login_from_id":           strParam("Captured login exchange ID to replay"),
+					"credential_domain":       strParam("Optional task_credentials domain filter"),
+					"credential_username":     strParam("Optional task_credentials username filter"),
+					"override_json":           map[string]any{"type": "object", "description": "JSON field overrides for login replay"},
+					"override_headers":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Header overrides for login replay"},
+					"extract_token_json_path": strParam("JSON dot-path to extract auth token from login response"),
+					"extract_header":          strParam("Response header to extract auth token from"),
+					"inject_header_name":      strParam("Target header name (default Authorization)"),
+					"inject_prefix":           strParam("Token prefix (default 'Bearer ')"),
+					"pinned":                  map[string]any{"type": "boolean", "description": "Prevent passive MITM rotation from overwriting this profile"},
+					"browser_refresh_url":     strParam("Login URL for browser-driven SPA/PKCE refresh"),
+					"browser_refresh_steps": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"action":   strParam("navigate | fill | click | wait | eval"),
+								"selector": strParam("Target element selector or ref"),
+								"value":    strParam("Value, URL, ms delay, or script; supports {{username}} and {{password}}"),
+							},
+						},
+						"description": "Ordered browser steps executed after navigating to browser_refresh_url",
+					},
+					"local_storage":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Origin localStorage key-value pairs (harvested on browser refresh and injected by XSS oracle)"},
+					"session_storage": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Origin sessionStorage key-value pairs (harvested on browser refresh and injected by XSS oracle)"},
+				},
+			},
+			"task_id": strParam("Optional fallback task ID when invoked outside a task worker"),
 		}, "action"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			if s == nil || s.m == nil || s.m.pg == nil {
@@ -171,7 +201,8 @@ func (s *Server) toolTrafficSession() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				applied, err := applyProfileToBrowserTools(ctx, prof, tools)
+				browserCtx := withBrowserOutDir(ctx, browserOutDirForTask(s.m.dir, taskID))
+				applied, err := applyProfileToBrowserTools(browserCtx, prof, tools)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}

@@ -101,7 +101,9 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	if len(again.Bindings) != 3 || again.Version != 1 || again.Bindings[1].Note != "proof" {
 		t.Fatalf("duplicate changed bindings: %+v", again)
 	}
-	other, err := s.Record(ctx, in, []db.TrafficRef{refs[2]})
+	otherIn := in
+	otherIn.VulnClass = "TEST_OTHER"
+	other, err := s.Record(ctx, otherIn, []db.TrafficRef{refs[2]})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -40,6 +40,7 @@ const (
 	fuzzLenBucketDivisor   = 64
 	fuzzWordBucketDivisor  = 8
 	fuzzGrepSnippetMax     = 240
+	fuzzOOBSettleWindow    = 300 * time.Millisecond
 
 	fuzzModeSniper       = "sniper"
 	fuzzModeBatteringRam = "battering_ram"
@@ -822,16 +823,61 @@ func (t *Traffic) RunFuzz(ctx context.Context, spec FuzzSpec, opts ToolOptions) 
 		if pollBase == nil {
 			pollBase = context.Background()
 		}
-		pollCtx, pollCancel := context.WithTimeout(pollBase, 3*time.Second)
-		hitCorr := map[string]bool{}
-		if hits, perr := opts.OOB.Poll(pollCtx, taskIDNum, "", true); perr == nil {
-			for _, h := range hits {
-				if h.CorrID != "" {
-					hitCorr[h.CorrID] = true
-				}
+		if fuzzOOBSettleWindow > 0 {
+			timer := time.NewTimer(fuzzOOBSettleWindow)
+			select {
+			case <-timer.C:
+			case <-pollBase.Done():
+				timer.Stop()
 			}
 		}
-		pollCancel()
+		hitCorr := map[string]bool{}
+		if pollBase.Err() == nil {
+			corrSet := make(map[string]bool, len(comboCorrIDs))
+			corrList := make([]string, 0, len(comboCorrIDs))
+			for _, cid := range comboCorrIDs {
+				if cid != "" && !corrSet[cid] {
+					corrSet[cid] = true
+					corrList = append(corrList, cid)
+				}
+			}
+			slices.Sort(corrList)
+			pollCtx, pollCancel := context.WithTimeout(pollBase, 3*time.Second)
+			type corrBatchPoller interface {
+				PollCorrIDs(ctx context.Context, taskID int64, corrIDs []string, onlyUnconsumed bool) ([]OOBInteraction, error)
+			}
+			if cp, ok := opts.OOB.(corrBatchPoller); ok {
+				if hits, perr := cp.PollCorrIDs(pollCtx, taskIDNum, corrList, true); perr == nil {
+					for _, h := range hits {
+						if corrSet[h.CorrID] {
+							hitCorr[h.CorrID] = true
+						}
+					}
+				}
+			} else if len(corrList) == 1 {
+				if hits, perr := opts.OOB.Poll(pollCtx, taskIDNum, corrList[0], true); perr == nil {
+					for _, h := range hits {
+						if corrSet[h.CorrID] {
+							hitCorr[h.CorrID] = true
+						}
+					}
+				}
+			} else if len(corrList) > 1 {
+				if hits, perr := opts.OOB.Poll(pollCtx, taskIDNum, "", false); perr == nil {
+					var matched []string
+					for _, h := range hits {
+						if corrSet[h.CorrID] && !hitCorr[h.CorrID] {
+							hitCorr[h.CorrID] = true
+							matched = append(matched, h.CorrID)
+						}
+					}
+					for _, cid := range matched {
+						_, _ = opts.OOB.Poll(pollCtx, taskIDNum, cid, true)
+					}
+				}
+			}
+			pollCancel()
+		}
 		for idx, corrID := range comboCorrIDs {
 			if idx >= 0 && idx < len(results) && results[idx] != nil {
 				results[idx].oobCorrID = corrID

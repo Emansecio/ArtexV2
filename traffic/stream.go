@@ -52,9 +52,17 @@ type streamRow struct {
 }
 
 func (s *sink) WebSocketStart(f *mproxy.Flow) { s.startStream(f, "websocket") }
-func (s *sink) SSEStart(f *mproxy.Flow)       { s.startStream(f, "sse") }
-func (s *sink) WebSocketEnd(f *mproxy.Flow)   { s.finishFlowStream(f) }
-func (s *sink) SSEEnd(f *mproxy.Flow)         { s.finishFlowStream(f) }
+func (s *sink) SSEStart(f *mproxy.Flow) {
+	if s != nil && f != nil {
+		if _, pending := s.egressPending.LoadAndDelete(keyOf(f)); pending {
+			s.observeFlowEgress(f)
+			s.egressObserved.Store(keyOf(f), f.Done())
+		}
+	}
+	s.startStream(f, "sse")
+}
+func (s *sink) WebSocketEnd(f *mproxy.Flow) { s.finishFlowStream(f) }
+func (s *sink) SSEEnd(f *mproxy.Flow)       { s.finishFlowStream(f) }
 
 func (s *sink) drainStream(f *mproxy.Flow, st *streamState) {
 	if st.kind == "websocket" && f.WebScoket != nil {

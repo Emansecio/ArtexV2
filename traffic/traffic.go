@@ -446,8 +446,8 @@ func (t *Traffic) DB() *sql.DB {
 
 type sink struct {
 	mproxy.BaseAddon
-	t                                                       *Traffic
-	paced, paceRelease, connMeta, flowMeta, streams, bypass sync.Map
+	t                                                                                      *Traffic
+	paced, paceRelease, connMeta, flowMeta, streams, bypass, egressPending, egressObserved sync.Map
 }
 
 type recordResultNotifier struct {

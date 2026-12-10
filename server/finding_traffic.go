@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -69,6 +71,10 @@ func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 		"GET " + base: s.getFindingTraffic, "POST " + base: s.bindFindingTraffic, "PUT " + base + "/order": s.editFindingTraffic,
 		"PATCH " + base + "/{binding_id}": s.editFindingTraffic, "DELETE " + base + "/{binding_id}": s.editFindingTraffic,
 		"GET " + base + "/{binding_id}": s.getFindingTrafficDetail, "GET " + base + "/{binding_id}/body": s.getFindingTrafficBody,
+		"GET /api/exploration/findings/{id}/screenshots":                    s.listFindingScreenshots,
+		"POST /api/exploration/findings/{id}/screenshots":                   s.attachFindingScreenshot,
+		"GET /api/exploration/findings/{id}/screenshots/{binding_id}/image": s.getFindingScreenshotImage,
+		"DELETE /api/exploration/findings/{id}/screenshots/{binding_id}":    s.deleteFindingScreenshot,
 	} {
 		mux.HandleFunc(pattern, h)
 	}
@@ -131,12 +137,28 @@ func trafficSummary(in *db.FindingTraffic) *db.FindingTraffic {
 	return &out
 }
 
+type findingTrafficHTTPResponse struct {
+	*db.FindingTraffic
+	Reproducers []DeterministicReproducer `json:"reproducers,omitempty"`
+}
+
+func (s *Server) findingTrafficResponse(out *db.FindingTraffic) findingTrafficHTTPResponse {
+	var repros []DeterministicReproducer
+	if out != nil && len(out.Bindings) > 0 {
+		repros = RenderFindingReproducers(s.evidenceStore(), out.Bindings, 3)
+	}
+	return findingTrafficHTTPResponse{
+		FindingTraffic: trafficSummary(out),
+		Reproducers:    repros,
+	}
+}
+
 func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	if id, ok := s.findingTrafficAccess(w, r, false); ok {
 		if out, err := s.m.pg.GetFindingTraffic(r.Context(), id); err != nil {
 			evidenceError(w, err)
 		} else {
-			writeJSON(w, 200, trafficSummary(out))
+			writeJSON(w, 200, s.findingTrafficResponse(out))
 		}
 	}
 }
@@ -168,7 +190,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 			if hasProofOrVerificationRef(body.Refs) && (beforeVer < 0 || out.Version > beforeVer) {
 				s.enqueueFindingReverificationOnBind(id)
 			}
-			writeJSON(w, 200, trafficSummary(out))
+			writeJSON(w, 200, s.findingTrafficResponse(out))
 		}
 	}
 }
@@ -315,7 +337,7 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
-	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id is the standalone finding record ID returned by report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and its version; an empty list is normal — for non-HTTP findings such as TCP, or when nothing was captured, reports can still be written from text/command evidence and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response), and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id is still the exploration node ID.",
+	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id is the standalone finding record ID returned by report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list, its version, and sanitized deterministic `reproducers` (up to 3 prioritized curl + RawHTTP reproductions); an empty list is normal — for non-HTTP findings such as TCP, or when nothing was captured, reports can still be written from text/command evidence and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response), and offset (also returns a single `reproducer`). When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id is still the exploration node ID.",
 		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID"), "binding_id": strParam("binding ID from the list; omit to return the list"), "side": strParam("request or response, default response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -362,4 +384,289 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 			repro := RenderDeterministicReproducer(store, b)
 			return jsonResult(map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview, "reproducer": repro})
 		})
+}
+
+func (s *Server) resolveTaskScreenshotFile(ctx context.Context, findingID int64, rawPath string) ([]byte, error) {
+	if s == nil || s.m == nil || s.m.dir == "" {
+		return nil, errors.New("data directory not configured")
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		return nil, err
+	}
+	if f == nil {
+		return nil, db.ErrFindingNotFound
+	}
+	var allowedRoots []string
+	dataRoot, err := filepath.Abs(s.m.dir)
+	if err != nil {
+		return nil, err
+	}
+	if realData, err := filepath.EvalSymlinks(dataRoot); err == nil {
+		dataRoot = realData
+	}
+	if f.TaskID != nil && *f.TaskID > 0 {
+		taskRoot := filepath.Join(dataRoot, "tasks", strconv.FormatInt(*f.TaskID, 10))
+		allowedRoots = append(allowedRoots,
+			filepath.Join(taskRoot, "browser-out"),
+			filepath.Join(taskRoot, "artifacts"),
+			filepath.Join(taskRoot, "evidence"),
+			filepath.Join(taskRoot, "uploads"),
+		)
+	}
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		taskRoot := filepath.Join(dataRoot, "tasks", strconv.FormatInt(ri.TaskID, 10))
+		allowedRoots = append(allowedRoots,
+			filepath.Join(taskRoot, "browser-out"),
+			filepath.Join(taskRoot, "artifacts"),
+			filepath.Join(taskRoot, "evidence"),
+			filepath.Join(taskRoot, "uploads"),
+		)
+	}
+	if len(allowedRoots) == 0 {
+		return nil, errors.New("image_path requires a task-scoped finding")
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || cleaned == "." {
+		return nil, errors.New("image_path is empty")
+	}
+	var candPaths []string
+	if filepath.IsAbs(cleaned) {
+		candPaths = []string{cleaned}
+	} else {
+		for _, root := range allowedRoots {
+			candPaths = append(candPaths, filepath.Join(root, cleaned))
+		}
+		if f.TaskID != nil && *f.TaskID > 0 {
+			candPaths = append(candPaths, filepath.Join(dataRoot, "tasks", strconv.FormatInt(*f.TaskID, 10), cleaned))
+		}
+	}
+	for _, cand := range candPaths {
+		abs, err := filepath.Abs(cand)
+		if err != nil {
+			continue
+		}
+		realPath, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			continue
+		}
+		withinRoot := false
+		for _, root := range allowedRoots {
+			rel, rerr := filepath.Rel(root, realPath)
+			if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				withinRoot = true
+				break
+			}
+		}
+		if !withinRoot {
+			continue
+		}
+		st, err := os.Stat(realPath)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if st.Size() > evidence.MaxScreenshotBytes {
+			return nil, evidence.ErrScreenshotTooBig
+		}
+		return os.ReadFile(realPath)
+	}
+	return nil, errors.New("image_path not found inside task browser-out/artifacts/evidence/uploads directory")
+}
+
+func (s *Server) toolBindFindingScreenshot() actool.CoreTool {
+	return wrTool("bind_finding_screenshot",
+		"Attach a PNG, JPEG, or WEBP screenshot as complementary visual evidence to a finding (finding_id is the standalone finding record ID). Screenshots are strictly untrusted visual context and never substitute for S1 HTTP/traffic proof. Supply either image_path (relative or absolute path inside the task browser-out/artifacts/evidence/uploads directory) or image_base64.",
+		objSchema(map[string]any{
+			"finding_id":   strParam("standalone finding record ID"),
+			"image_path":   strParam("screenshot file path under the task's browser-out, artifacts, evidence, or uploads directory"),
+			"image_base64": strParam("base64-encoded PNG/JPEG/WEBP image bytes (alternative to image_path)"),
+			"mime_type":    strParam("optional image MIME type: image/png, image/jpeg, or image/webp"),
+			"caption":      strParam("short description of what the screenshot shows"),
+			"metadata":     map[string]any{"type": "object", "description": "optional metadata (url, viewport, etc.)"},
+		}, "finding_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID   json.RawMessage `json:"finding_id"`
+				ImagePath   string          `json:"image_path"`
+				ImageBase64 string          `json:"image_base64"`
+				MimeType    string          `json:"mime_type"`
+				Caption     string          `json:"caption"`
+				Metadata    map[string]any  `json:"metadata"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id := parseProfileID(a.FindingID)
+			if err := s.agentFindingTrafficAccess(ctx, id, true); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			var imgBytes []byte
+			switch {
+			case strings.TrimSpace(a.ImageBase64) != "":
+				rawB64 := strings.TrimSpace(a.ImageBase64)
+				if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx > 0 {
+					rawB64 = rawB64[idx+1:]
+				}
+				dec, err := base64.StdEncoding.DecodeString(rawB64)
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("invalid image_base64: %v", err)), nil
+				}
+				imgBytes = dec
+			case strings.TrimSpace(a.ImagePath) != "":
+				dec, err := s.resolveTaskScreenshotFile(ctx, id, a.ImagePath)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				imgBytes = dec
+			default:
+				return actool.Errorf("provide image_path or image_base64"), nil
+			}
+			binding, err := s.evidenceStore().AttachScreenshot(ctx, id, bytes.NewReader(imgBytes), a.MimeType, a.Caption, a.Metadata)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"binding":           binding,
+				"trust_level":       ScreenshotTrustLevel,
+				"replaces_s1_proof": false,
+			})
+		})
+}
+
+func (s *Server) listFindingScreenshots(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, false)
+	if !ok {
+		return
+	}
+	list, err := s.m.pg.FindingScreenshots(r.Context(), id)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	writeJSON(w, 200, BuildFindingScreenshotManifest(id, list))
+}
+
+func (s *Server) attachFindingScreenshot(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, true)
+	if !ok {
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	var imgBytes []byte
+	var mimeType, caption string
+	var metadata map[string]any
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(evidence.MaxScreenshotBytes + (1 << 20)); err != nil {
+			writeErr(w, 400, "invalid multipart upload")
+			return
+		}
+		file, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeErr(w, 400, "file field is required")
+			return
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(io.LimitReader(file, evidence.MaxScreenshotBytes+1))
+		if err != nil {
+			writeErr(w, 400, "failed to read screenshot upload")
+			return
+		}
+		imgBytes = raw
+		mimeType = strings.TrimSpace(r.FormValue("mime_type"))
+		if mimeType == "" && hdr != nil {
+			mimeType = strings.TrimSpace(hdr.Header.Get("Content-Type"))
+		}
+		caption = r.FormValue("caption")
+		if rawMeta := strings.TrimSpace(r.FormValue("metadata")); rawMeta != "" {
+			_ = json.Unmarshal([]byte(rawMeta), &metadata)
+		}
+	} else {
+		var body struct {
+			ImageBase64 string         `json:"image_base64"`
+			MimeType    string         `json:"mime_type"`
+			Caption     string         `json:"caption"`
+			Metadata    map[string]any `json:"metadata"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, evidence.MaxScreenshotBytes*2)).Decode(&body) != nil {
+			writeErr(w, 400, "invalid body")
+			return
+		}
+		rawB64 := strings.TrimSpace(body.ImageBase64)
+		if rawB64 == "" {
+			writeErr(w, 400, "image_base64 is required")
+			return
+		}
+		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx > 0 {
+			rawB64 = rawB64[idx+1:]
+		}
+		dec, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			writeErr(w, 400, "invalid image_base64")
+			return
+		}
+		imgBytes, mimeType, caption, metadata = dec, body.MimeType, body.Caption, body.Metadata
+	}
+	binding, err := s.evidenceStore().AttachScreenshot(r.Context(), id, bytes.NewReader(imgBytes), mimeType, caption, metadata)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	writeJSON(w, 201, map[string]any{
+		"binding":           binding,
+		"trust_level":       ScreenshotTrustLevel,
+		"replaces_s1_proof": false,
+	})
+}
+
+func (s *Server) getFindingScreenshotImage(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, false)
+	if !ok {
+		return
+	}
+	bid, ok := pathInt(r, "binding_id")
+	if checkCond(w, 400, !ok || bid <= 0, "invalid binding id") {
+		return
+	}
+	list, err := s.m.pg.FindingScreenshots(r.Context(), id)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	var target *db.FindingScreenshotBinding
+	for i := range list {
+		if list[i].ID == bid {
+			target = &list[i]
+			break
+		}
+	}
+	if target == nil {
+		evidenceError(w, db.ErrScreenshotNotFound)
+		return
+	}
+	f, length, err := s.evidenceStore().OpenScreenshot(*target)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", target.MimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) deleteFindingScreenshot(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, true)
+	if !ok {
+		return
+	}
+	bid, ok := pathInt(r, "binding_id")
+	if checkCond(w, 400, !ok || bid <= 0, "invalid binding id") {
+		return
+	}
+	if err := s.m.pg.DeleteFindingScreenshot(r.Context(), id, bid); err != nil {
+		evidenceError(w, err)
+		return
+	}
+	writeOK(w)
 }

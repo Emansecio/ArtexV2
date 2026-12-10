@@ -693,6 +693,8 @@ func (s *sink) sweepFinished() {
 	}
 	s.sweepFinishedStreams()
 	sweepDoneMap(&s.bypass, bypassDone, nil)
+	sweepDoneMap(&s.egressPending, bypassDone, nil)
+	sweepDoneMap(&s.egressObserved, bypassDone, nil)
 	sweepDoneMap(&s.paceRelease, paceDone, func(v any) {
 		if pl, ok := v.(paceLease); ok && pl.release != nil {
 			pl.release()
@@ -791,7 +793,17 @@ func (s *sink) Request(f *mproxy.Flow) {
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
+	if s == nil {
+		return
+	}
 	s.releasePace(f)
+	if f != nil {
+		s.egressPending.Delete(keyOf(f))
+		_, alreadyObserved := s.egressObserved.LoadAndDelete(keyOf(f))
+		if f.Request != nil && f.Response != nil && !alreadyObserved {
+			s.observeFlowEgress(f)
+		}
+	}
 	if f == nil || f.Request == nil || f.Response == nil {
 		if f != nil {
 			s.takeAttribution(f).notifier.Resolve("")
@@ -909,12 +921,16 @@ func (s *sink) applyStreamResponse(f *mproxy.Flow, res rewrite.Result) {
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	if f != nil {
 		s.releasePace(f)
+		_, pending := s.egressPending.LoadAndDelete(keyOf(f))
+		s.egressObserved.Delete(keyOf(f))
 		if err != nil && isTimeoutError(err) && !s.isFlowReplay(f) && f.Request != nil && f.Request.URL != nil {
 			var latency time.Duration
 			if !f.StartTime.IsZero() {
 				latency = time.Since(f.StartTime)
 			}
 			egress.Current().ObserveResponse(egress.HostKey(f.Request.URL), 0, nil, latency, true)
+		} else if pending {
+			s.observeFlowEgress(f)
 		}
 		s.bypass.Delete(keyOf(f))
 		if v, ok := s.flowMeta.LoadAndDelete(keyOf(f)); ok {
@@ -951,6 +967,10 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 		return in
 	}
 	s.releasePace(f)
+	if _, pending := s.egressPending.LoadAndDelete(keyOf(f)); pending {
+		s.observeFlowEgress(f)
+	}
+	s.egressObserved.Delete(keyOf(f))
 	s.bypass.Delete(keyOf(f))
 	if v, ok := s.flowMeta.LoadAndDelete(keyOf(f)); ok {
 		if fa, ok := v.(flowAttribution); ok {

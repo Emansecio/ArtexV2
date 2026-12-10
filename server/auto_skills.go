@@ -73,6 +73,10 @@ func resolveAutoSkills(intentMode, query string) []string {
 // visible registry, fires reg.OnInvoke to unlock dependent MCPs, and wraps each
 // skill in llm.SkillInvocationMessage (which survives compaction).
 func buildAutoSkillMessages(reg *skill.Registry, names []string) []llm.Message {
+	return buildAutoSkillMessagesWithMeter(reg, names, nil)
+}
+
+func buildAutoSkillMessagesWithMeter(reg *skill.Registry, names []string, onInvokeRecord func(skillName string)) []llm.Message {
 	if reg == nil || len(names) == 0 {
 		return nil
 	}
@@ -97,6 +101,12 @@ func buildAutoSkillMessages(reg *skill.Registry, names []string) []llm.Message {
 		body := strings.TrimSpace(s.Instructions)
 		if body == "" {
 			continue
+		}
+		if s.Dir != "" {
+			body = strings.ReplaceAll(body, "${SKILL_DIR}", s.Dir)
+		}
+		if onInvokeRecord != nil {
+			onInvokeRecord(s.Name)
 		}
 		if reg.OnInvoke != nil {
 			if extra := reg.OnInvoke(s); extra != "" {

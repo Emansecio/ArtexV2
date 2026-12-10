@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -920,6 +921,180 @@ func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
 		JOIN exploration_nodes intent ON intent.id=e.src_id AND intent.exploration_id=e.exploration_id
 		WHERE e.exploration_id=$1 AND e.rel=$2 AND finding.kind='finding'
 		  AND intent.kind='intent' AND intent.state IN ('done','blocked','exhausted','stopped')`, s.expID, RelYields)
+}
+
+// ActiveIntents returns open and running intent nodes ordered by id asc.
+func (s *ExplorationStore) ActiveIntents() ([]*Node, error) {
+	if s == nil {
+		return nil, nil
+	}
+	return querySlice(s.db, scanNode, `SELECT `+nodeCols+` FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running') ORDER BY id ASC`, s.expID)
+}
+
+func sortedUniquePositiveIDs(ids []int64) []int64 {
+	var out []int64
+	for _, id := range ids {
+		if id > 0 {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func extractPayloadInt64s(v any) []int64 {
+	var out []int64
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			switch n := item.(type) {
+			case float64:
+				if n > 0 {
+					out = append(out, int64(n))
+				}
+			case json.Number:
+				if id, err := n.Int64(); err == nil && id > 0 {
+					out = append(out, id)
+				}
+			case string:
+				if id, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil && id > 0 {
+					out = append(out, id)
+				}
+			}
+		}
+	case float64:
+		if x > 0 {
+			out = append(out, int64(x))
+		}
+	case string:
+		if id, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil && id > 0 {
+			out = append(out, id)
+		}
+	}
+	return sortedUniquePositiveIDs(out)
+}
+
+// FindDuplicateActiveIntent checks open/running intents for an exact match on
+// (trimmed_lower_summary, sorted_asset_ids, mode) without collapsing digits.
+func (s *ExplorationStore) FindDuplicateActiveIntent(summary string, assetIDs []int64, mode string) (int64, error) {
+	if s == nil {
+		return 0, nil
+	}
+	wantSummary := strings.ToLower(strings.TrimSpace(summary))
+	if wantSummary == "" {
+		return 0, nil
+	}
+	wantAssets := sortedUniquePositiveIDs(assetIDs)
+	wantMode := strings.ToLower(strings.TrimSpace(mode))
+	active, err := s.ActiveIntents()
+	if err != nil {
+		return 0, err
+	}
+	for _, n := range active {
+		if n == nil {
+			continue
+		}
+		var p map[string]any
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		gotSummary, _ := p["summary"].(string)
+		if strings.ToLower(strings.TrimSpace(gotSummary)) != wantSummary {
+			continue
+		}
+		gotMode, _ := p["mode"].(string)
+		if strings.ToLower(strings.TrimSpace(gotMode)) != wantMode {
+			continue
+		}
+		var gotAssets []int64
+		if raw, ok := p["asset_ids"]; ok && raw != nil {
+			gotAssets = extractPayloadInt64s(raw)
+		} else if raw, ok := p["target_ids"]; ok && raw != nil {
+			gotAssets = extractPayloadInt64s(raw)
+		} else if raw, ok := p["target_id"]; ok && raw != nil {
+			gotAssets = extractPayloadInt64s(raw)
+		}
+		if slices.Equal(gotAssets, wantAssets) {
+			return n.ID, nil
+		}
+	}
+	return 0, nil
+}
+
+// AnchorsByNodeIDs returns asset IDs anchored to each given exploration node ID.
+func (s *ExplorationStore) AnchorsByNodeIDs(nodeIDs []int64) (map[int64][]int64, error) {
+	out := map[int64][]int64{}
+	if s == nil || len(nodeIDs) == 0 {
+		return out, nil
+	}
+	ids := sortedUniquePositiveIDs(nodeIDs)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT node_id, asset_id FROM exploration_anchors WHERE node_id = ANY($1::bigint[]) ORDER BY node_id, asset_id`, formatBigintArray(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nid, aid int64
+		if err := rows.Scan(&nid, &aid); err != nil {
+			return nil, err
+		}
+		out[nid] = append(out[nid], aid)
+	}
+	return out, rows.Err()
+}
+
+// MergeIntentKBRefs atomically merges deduplicated kb_refs into an intent node's payload.kb_refs.
+func (s *ExplorationStore) MergeIntentKBRefs(intentID int64, refs []string) error {
+	if s == nil || intentID <= 0 || len(refs) == 0 {
+		return nil
+	}
+	return withTx(s.db, func(tx *sql.Tx) error {
+		var raw []byte
+		err := tx.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, intentID, s.expID).Scan(&raw)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &payload)
+		}
+		seen := map[string]bool{}
+		var merged []string
+		add := func(v string) {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				return
+			}
+			seen[v] = true
+			merged = append(merged, v)
+		}
+		if existing, ok := payload["kb_refs"].([]any); ok {
+			for _, it := range existing {
+				if str, ok := it.(string); ok {
+					add(str)
+				}
+			}
+		}
+		before := len(merged)
+		for _, r := range refs {
+			add(r)
+		}
+		if len(merged) == before {
+			return nil
+		}
+		payload["kb_refs"] = merged
+		nextRaw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		return execIgnore(tx, `UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(jsonbClean(nextRaw)), intentID, s.expID)
+	})
 }
 
 // Frontier returns open intents ordered by priority desc then id asc.

@@ -8,6 +8,7 @@ import (
 	"iter"
 	"log"
 	"math/rand/v2"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -719,6 +720,10 @@ func (s *Server) wrapChatProvider(label string, prov llm.Provider, healthProfile
 }
 
 func (r *taskLLMRuntime) CompactionWindow() int {
+	return r.CompactionWindowFor(context.Background())
+}
+
+func (r *taskLLMRuntime) CompactionWindowFor(ctx context.Context) int {
 	defWindow := (agent.Config{}).CompactionWindow()
 	if pt, err := r.loadTask(); err == nil && pt != nil {
 		if roleID, ok := taskRoleOverrideProfileID(pt.RoleLLMProfiles, r.agentKey); ok {
@@ -728,6 +733,22 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 			return defWindow
 		}
 		if len(pt.LLMProfileIDs) > 0 {
+			if pin, ok := llmProfilePinFrom(ctx); ok && pin > 0 {
+				allowed := pt.ActiveLLMProfileID != nil && *pt.ActiveLLMProfileID == pin
+				if !allowed {
+					for _, pid := range pt.ReadyLLMProfileIDs {
+						if pid == pin {
+							allowed = true
+							break
+						}
+					}
+				}
+				if allowed {
+					if cfg, ok := r.s.loadProfileConfig(pin); ok {
+						return cfg.CompactionWindow()
+					}
+				}
+			}
 			if pt.ActiveLLMProfileID != nil {
 				if cfg, ok := r.s.loadProfileConfig(*pt.ActiveLLMProfileID); ok {
 					return cfg.CompactionWindow()
@@ -851,6 +872,7 @@ func (s *Server) invalidateTaskLLMCaches(taskID string) {
 type commonTaskAgent interface {
 	SetFindingRecorder(agent.FindingRecorder)
 	SetCompactionWindowResolver(func() int)
+	SetCompactionWindowCtxResolver(func(context.Context) int)
 	SetNonStreaming(func() bool)
 	SetMaxTokens(func() int)
 	SetMidStreamRetry(func() (int, time.Duration))
@@ -877,6 +899,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	configure := func(a commonTaskAgent, rt *taskLLMRuntime, key string) {
 		a.SetFindingRecorder(s.findingRecorder())
 		a.SetCompactionWindowResolver(rt.CompactionWindow)
+		a.SetCompactionWindowCtxResolver(rt.CompactionWindowFor)
 		a.SetNonStreaming(rt.nonStreaming)
 		a.SetMaxTokens(rt.maxTokens)
 		a.SetMidStreamRetry(rt.midStreamRetry)
@@ -898,6 +921,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProbeCache(probeCache)
 	wk.SetTrafficOverviewProvider(s.trafficOverviewForTask)
 	wk.SetResumeTrafficSyncProvider(s.resumeTrafficSyncForTask)
+	wk.SetOnTechDiscovered(s.triggerSecragPackageEnrich)
 
 	pl := agent.NewPlanner(plannerRT, "task-router", s.m.dir, tx, plannerRT.CompactionWindow(), s.agentMaxTurns("planner"))
 	configure(pl, plannerRT, "planner")
@@ -909,6 +933,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetCharterResolver(t.EngagementCharter)
 	pl.SetLessonsNonce(lessonsNonce)
 	pl.SetTrafficOverviewProvider(s.trafficOverviewForTask)
+	pl.SetOnTechDiscovered(s.triggerSecragPackageEnrich)
 	pl.SetBountyEligibleHost(func(host string) bool {
 		return s.m.IsBountyEligibleHostForTask(t, host)
 	})
@@ -924,6 +949,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetSteerWork(s.engine.SteerWork)
 	main.SetCharterResolver(t.EngagementCharter)
 	main.SetTrafficOverviewProvider(s.trafficOverviewForTask)
+	main.SetOnTechDiscovered(s.triggerSecragPackageEnrich)
 
 	bundle := &taskAgentBundle{runtime: goalRT, plannerRuntime: plannerRT, workerRuntime: workerRT, mainRuntime: mainRT, pl: pl, wk: wk, main: main}
 	s.taskAgents[t.ID] = bundle
@@ -957,19 +983,20 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 	}
 	if snap := egress.Current().Snapshot(); len(snap) > 0 {
 		taskHosts := map[string]bool{}
+		addTaskHost := func(raw string) {
+			if nh := hostWithoutPort(raw); nh != "" {
+				taskHosts[nh] = true
+			}
+		}
 		if out.SurfaceSummary != nil {
 			for _, h := range out.SurfaceSummary.Hosts {
-				if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
-					taskHosts[nh] = true
-				}
+				addTaskHost(h)
 			}
 		}
 		if s.m.assets != nil && taskID > 0 {
 			if scopedHosts, err := s.m.assets.HostsByTaskWithSources(taskID); err == nil {
 				for _, h := range scopedHosts {
-					if nh := strings.ToLower(strings.TrimSpace(h)); nh != "" {
-						taskHosts[nh] = true
-					}
+					addTaskHost(h)
 				}
 			}
 		}
@@ -998,7 +1025,7 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 			default:
 				continue
 			}
-			if len(taskHosts) == 0 || !taskHosts[strings.ToLower(hn.Host)] {
+			if len(taskHosts) == 0 || !taskHosts[hostWithoutPort(hn.Host)] {
 				continue
 			}
 			degraded = append(degraded, agent.TrafficEgressHealth{
@@ -1018,6 +1045,30 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 		}
 		if len(degraded) > 0 {
 			out.EgressHealth = degraded
+		}
+	}
+	if s.m.passiveIntel != nil && s.m.passiveIntel.engine != nil {
+		if st := s.m.passiveIntel.engine.Stats(); st != nil {
+			as := &agent.TrafficAnalyzerStats{
+				Enqueued:       st.Enqueued.Load(),
+				Analyzed:       st.Analyzed.Load(),
+				SignalsEmitted: st.SignalsEmitted.Load(),
+				Dropped:        st.Dropped.Load(),
+				Timeouts:       st.Timeouts.Load(),
+				DedupHits:      st.DedupHits.Load(),
+			}
+			if as.Enqueued > 0 || as.Analyzed > 0 || as.SignalsEmitted > 0 || as.Dropped > 0 || as.Timeouts > 0 || as.DedupHits > 0 {
+				out.AnalyzerStats = as
+				if as.Dropped > 0 || as.Timeouts > 0 {
+					log.Printf("[passive-analyzer] task=%d enqueued=%d analyzed=%d signals=%d dropped=%d timeouts=%d",
+						taskID, as.Enqueued, as.Analyzed, as.SignalsEmitted, as.Dropped, as.Timeouts)
+				}
+			}
+		}
+	}
+	if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
+		if attrs := t.Guard.Attributions(); len(attrs) > 0 {
+			out.GuardAttributions = attrs
 		}
 	}
 	if s.m.pg == nil {
@@ -1069,10 +1120,19 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 			}
 		}
 	}
-	if len(names) > 0 {
+	var tripNotices []string
+	if hs := s.m.taskHookSet(taskID); hs != nil {
+		for _, n := range hs.DrainTripNotices() {
+			if msg := strings.TrimSpace(n.Message); msg != "" {
+				tripNotices = append(tripNotices, msg)
+			}
+		}
+	}
+	if len(names) > 0 || len(tripNotices) > 0 {
 		out.ActiveRewrites = &agent.TrafficRewritesOverview{
-			Count: len(names),
-			Names: names,
+			Count:       len(names),
+			Names:       names,
+			TripNotices: tripNotices,
 		}
 	}
 	if findings, err := s.m.pg.ListTaskFindingsWithTraffic(ctx, taskID); err == nil && len(findings) >= 2 {
@@ -1108,6 +1168,17 @@ func (s *Server) trafficOverviewForTask(ctx context.Context, taskID int64) agent
 		}
 	}
 	return out
+}
+
+func hostWithoutPort(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(s, "[]")
 }
 
 func (s *Server) resumeTrafficSyncForTask(_ context.Context, in agent.ResumeTrafficSyncInput) string {

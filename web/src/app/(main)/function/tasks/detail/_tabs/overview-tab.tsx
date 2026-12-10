@@ -20,7 +20,8 @@ import { setVisibleInterval } from "@/lib/polling";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   AssetInterceptKind, AssetInterceptRule, Finding, ModelTokenStat, NewAssetType,
-  Stats, Task, TaskConstraint, TaskGoal, TaskKBTelemetry, TaskNode, TaskScopeRow,
+  Stats, Task, TaskConstraint, TaskEgressResponse, TaskGoal, TaskKBTelemetry,
+  TaskLessonsResponse, TaskNode, TaskOutcome, TaskScopeRow,
 } from "@/lib/types";
 
 const cacheHitRate = (cr: number, inp: number) => (inp <= 0 ? "—" : `${Math.round((cr / inp) * 100)}%`);
@@ -203,6 +204,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
   const [kbTelemetry, setKBTelemetry] = React.useState<TaskKBTelemetry | null>(null);
+  const [outcome, setOutcome] = React.useState<TaskOutcome | null>(null);
+  const [egressState, setEgressState] = React.useState<TaskEgressResponse | null>(null);
+  const [lessonsResp, setLessonsResp] = React.useState<TaskLessonsResponse | null>(null);
+  const [extractingLessons, setExtractingLessons] = React.useState(false);
   const [goals, setGoals] = React.useState<TaskGoal[]>([]);
   const [goalText, setGoalText] = React.useState("");
   const [goalVuln, setGoalVuln] = React.useState("");
@@ -214,6 +219,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const tokensReqSeqRef = React.useRef(0);
   const kbReqSeqRef = React.useRef(0);
   const goalsReqSeqRef = React.useRef(0);
+  const telemetryReqSeqRef = React.useRef(0);
 
   const loadTokens = React.useCallback(async () => {
     const seq = ++tokensReqSeqRef.current;
@@ -222,6 +228,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const loadKBTelemetry = React.useCallback(async () => {
     const seq = ++kbReqSeqRef.current;
     try { const r = await api.taskKBTelemetry(taskId); if (seq === kbReqSeqRef.current) setKBTelemetry(r); } catch {}
+  }, [taskId]);
+  const loadTaskTelemetryPanels = React.useCallback(async () => {
+    const seq = ++telemetryReqSeqRef.current;
+    const [outRes, egRes, lesRes] = await Promise.allSettled([
+      api.taskOutcome(taskId),
+      api.taskEgress(taskId),
+      api.taskLessons(taskId),
+    ]);
+    if (seq !== telemetryReqSeqRef.current) return;
+    if (outRes.status === "fulfilled") setOutcome(outRes.value);
+    if (egRes.status === "fulfilled") setEgressState(egRes.value);
+    if (lesRes.status === "fulfilled") setLessonsResp(lesRes.value);
   }, [taskId]);
   const loadGoals = React.useCallback(async () => {
     const seq = ++goalsReqSeqRef.current;
@@ -259,11 +277,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         void loadKBTelemetry();
       } catch {} finally { loading = false; }
     };
-    setKBTelemetry(null);
-    void load(); void loadTokens(); void loadGoals();
+    setKBTelemetry(null); setOutcome(null); setEgressState(null); setLessonsResp(null);
+    void load(); void loadTokens(); void loadGoals(); void loadTaskTelemetryPanels();
     const stopPolling = setVisibleInterval(() => Promise.allSettled([load(), loadTokens(), loadGoals()]), 3000);
-    return () => { cancelled = true; tokensReqSeqRef.current += 1; kbReqSeqRef.current += 1; goalsReqSeqRef.current += 1; stopPolling(); };
-  }, [taskId, loadTokens, loadKBTelemetry, loadGoals]);
+    const stopTelemetryPolling = setVisibleInterval(() => loadTaskTelemetryPanels(), 5000);
+    return () => { cancelled = true; tokensReqSeqRef.current += 1; kbReqSeqRef.current += 1; goalsReqSeqRef.current += 1; telemetryReqSeqRef.current += 1; stopPolling(); stopTelemetryPolling(); };
+  }, [taskId, loadTokens, loadKBTelemetry, loadGoals, loadTaskTelemetryPanels]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -562,6 +581,117 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
+
+      {outcome && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <CheckIcon className="size-4 text-emerald-500" /> {t("Task outcome & verification")}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3 text-sm">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div>
+                <div className="text-xs text-muted-foreground">{t("Findings (total / confirmed / open)")}</div>
+                <div className="mt-0.5 font-semibold tabular-nums">{outcome.findings.total} / {outcome.findings.confirmed} / {outcome.findings.open}</div>
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">{t("Auto-verify runs")}</div>
+                <div className="mt-0.5 font-semibold tabular-nums">{outcome.verification.auto_verify_runs}</div>
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">{t("S1 downgrades")}</div>
+                <div className="mt-0.5 font-semibold tabular-nums">{outcome.verification.s1_downgrades}</div>
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">{t("Consensus rounds")}</div>
+                <div className="mt-0.5 font-semibold tabular-nums">{outcome.verification.consensus_rounds}</div>
+              </div>
+            </div>
+            {outcome.verification.oracle_verdicts?.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {outcome.verification.oracle_verdicts.map((ov) => (
+                  <Badge key={`${ov.oracle}-${ov.vuln_class}`} variant="outline" className="font-mono text-xs tabular-nums">
+                    {ov.oracle} ({ov.vuln_class || "*"}): {ov.proven}/{ov.total}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {egressState && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <ShieldAlertIcon className="size-4 text-amber-500" /> {t("Task egress")}
+              <Badge variant="secondary">{t("Profile")}: {egressState.profile}</Badge>
+              {(egressState.quarantined_count ?? 0) > 0 && (
+                <Badge variant="destructive">{t("Quarantined")}: {egressState.quarantined_count}</Badge>
+              )}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            {egressState.hosts.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {egressState.hosts.map((h) => (
+                  <div key={h.host} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs">
+                    <span className="font-mono font-medium">{h.host}</span>
+                    <div className="flex flex-wrap items-center gap-2 tabular-nums text-muted-foreground">
+                      <span>RPM {h.rpm}</span>
+                      {h.cur_limit != null && h.max_limit != null && <span>{h.cur_limit}/{h.max_limit}</span>}
+                      {h.quarantined && <Badge variant="destructive">{t("Quarantined")}</Badge>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-sm">{t("No task-scoped egress activity recorded yet.")}</p>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <BookOpenIcon className="size-4 text-violet-500" /> {t("RSI Lessons")}
+            {lessonsResp && <Badge variant="secondary">{lessonsResp.mode}</Badge>}
+          </CardTitle>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={extractingLessons}
+            onClick={() => {
+              setExtractingLessons(true);
+              void api.extractTaskLessons(taskId)
+                .then(() => loadTaskTelemetryPanels())
+                .finally(() => setExtractingLessons(false));
+            }}
+          >
+            <RefreshCwIcon className={`size-3.5 ${extractingLessons ? "animate-spin" : ""}`} /> {t("Extract lessons")}
+          </Button>
+        </CardHeader>
+        <CardContent>
+          {lessonsResp && lessonsResp.lessons && lessonsResp.lessons.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {lessonsResp.lessons.map((l) => (
+                <div key={l.id} className="flex flex-col gap-1 rounded-md border p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={l.kind === "negative" ? "destructive" : l.kind === "positive" ? "default" : "secondary"}>{l.kind}</Badge>
+                    <span className="font-medium">{l.cue}</span>
+                    <span className="text-muted-foreground tabular-nums">{t("Support {count}", { count: l.support })}</span>
+                  </div>
+                  <p className="text-muted-foreground">{l.action}</p>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-muted-foreground text-sm">{t("No lessons extracted for this task yet.")}</p>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

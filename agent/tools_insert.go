@@ -242,6 +242,9 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					_ = t.as.SetTaskAssetSource(taskID, id, "agent", summary, sourceNodeID)
 				}
 				_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+				if taskID > 0 && id > 0 && len(item.Technologies) > 0 && t.onTechDiscovered != nil {
+					t.onTechDiscovered(taskID, id, item.Technologies)
+				}
 			}
 			return jsonResult(map[string]any{"results": results, "errors": errs})
 		}),

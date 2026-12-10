@@ -70,7 +70,8 @@ func (s *Server) runRaceTOCTOUOracle(ctx context.Context, f *db.DBFinding, bindi
 			taskIDStr = strconv.FormatInt(*f.TaskID, 10)
 		}
 		opts := traffic.ToolOptions{
-			CheckURL: targetGateURLChecker("finding_oracle"),
+			DialContext: s.oraclePinnedDialContext(),
+			CheckURL:    targetGateURLChecker("finding_oracle"),
 		}
 		if s.m.Sessions() != nil {
 			opts.Session = s.m.Sessions()
@@ -82,10 +83,14 @@ func (s *Server) runRaceTOCTOUOracle(ctx context.Context, f *db.DBFinding, bindi
 			TimeoutSec:   10,
 			TaskID:       taskIDStr,
 		}, opts)
-		if rErr == nil && rep.TotalSent > 0 {
+		if rErr != nil && isTargetGateOracleSummary(ctx, rErr.Error()) {
+			return oInc("target_gate", 0, rErr.Error())
+		}
+		completed := rep.TotalSent - rep.Errors
+		if rErr == nil && completed > 0 {
 			usedRunRace = true
 			strategyLabel = string(rep.StrategyUsed)
-			controlsUsed = rep.TotalSent
+			controlsUsed = completed
 			anomaly = rep.RaceAnomalyDetected
 			for _, cl := range rep.Clusters {
 				if cl.Status >= 200 && cl.Status < 300 {
@@ -108,6 +113,7 @@ func (s *Server) runRaceTOCTOUOracle(ctx context.Context, f *db.DBFinding, bindi
 		results := make([]attempt, burstSize)
 		var readyWG, doneWG sync.WaitGroup
 		gate := make(chan struct{})
+		barrierCtx := context.WithValue(ctx, oracleSkipRefreshCSRFCtxKey{}, true)
 		readyWG.Add(burstSize)
 		doneWG.Add(burstSize)
 		for i := 0; i < burstSize; i++ {
@@ -120,15 +126,19 @@ func (s *Server) runRaceTOCTOUOracle(ctx context.Context, f *db.DBFinding, bindi
 					results[idx].err = ctx.Err()
 					return
 				}
-				r, err := s.oracleSend(ctx, proofReq)
+				r, err := s.oracleSend(barrierCtx, proofReq)
 				results[idx] = attempt{res: r, err: err}
 			}(i)
 		}
 		readyWG.Wait()
 		close(gate)
 		doneWG.Wait()
+		var firstErr error
 		for _, a := range results {
 			if a.err != nil {
+				if firstErr == nil {
+					firstErr = a.err
+				}
 				continue
 			}
 			controlsUsed++
@@ -142,6 +152,15 @@ func (s *Server) runRaceTOCTOUOracle(ctx context.Context, f *db.DBFinding, bindi
 			} else if a.res.Status == 400 || a.res.Status == 409 || a.res.Status == 410 || a.res.Status == 422 || a.res.Status == 429 {
 				rejectCount++
 			}
+		}
+		if controlsUsed == 0 {
+			if authStale {
+				return oStale(oracleName, 0, "session expired during race condition burst")
+			}
+			if firstErr != nil {
+				return oInc(oracleName, 0, firstErr.Error())
+			}
+			return oInc(oracleName, 0, "race burst failed to complete any requests")
 		}
 	}
 
@@ -299,6 +318,14 @@ func (s *Server) runCSRFOracle(ctx context.Context, f *db.DBFinding, bindings []
 		return oInc(oracleName, 0, "no cookie-authenticated baseline available for CSRF verification")
 	}
 
+	if proofReq.TaskID == "" {
+		if f != nil && f.TaskID != nil && *f.TaskID > 0 {
+			proofReq.TaskID = strconv.FormatInt(*f.TaskID, 10)
+		} else if ctx != nil {
+			proofReq.TaskID, _ = ctx.Value(oracleTaskIDCtxKey{}).(string)
+		}
+	}
+
 	// Control 1: valid request using RefreshReplayCSRF.
 	validReq := proofReq
 	validReq.RefreshCSRF = true
@@ -325,6 +352,9 @@ func (s *Server) runCSRFOracle(ctx context.Context, f *db.DBFinding, bindings []
 		return oInc(oracleName, controls, mErr.Error())
 	}
 	controls++
+	if missingRes.AuthStale {
+		return oStale(oracleName, controls, "session expired during CSRF missing-token probe")
+	}
 	if missingRes.Status == 400 || missingRes.Status == 403 || missingRes.Status == 419 || missingRes.Status == 422 {
 		return oRes(oracleName, OracleDisproved, 0, controls, fmt.Sprintf("CSRF protection enforced: cross-origin missing-token request rejected with HTTP %d (valid baseline HTTP %d)", missingRes.Status, validRes.Status))
 	}
@@ -340,6 +370,9 @@ func (s *Server) runCSRFOracle(ctx context.Context, f *db.DBFinding, bindings []
 			return oInc(oracleName, controls, iErr.Error())
 		}
 		controls++
+		if invRes.AuthStale {
+			return oStale(oracleName, controls, "session expired during CSRF invalid-token probe")
+		}
 		if invRes.Status == 400 || invRes.Status == 403 || invRes.Status == 419 || invRes.Status == 422 {
 			return oRes(oracleName, OracleDisproved, 0, controls, fmt.Sprintf("CSRF token validation enforced: invalid token rejected with HTTP %d", invRes.Status))
 		}
@@ -683,7 +716,7 @@ func (s *Server) runSensitiveExposureOracle(ctx context.Context, f *db.DBFinding
 		dirListingTitleRE.MatchString(ctrlBody) && dirListingLinkRE.MatchString(ctrlBody)); ok {
 		return res
 	}
-	return oRes(oracleName, OracleDisproved, 0, 2, fmt.Sprintf("HTTP %d response did not contain recognizable .git/.env/directory-listing signatures", proofRes.Status))
+	return oInc(oracleName, 2, fmt.Sprintf("HTTP %d response did not match .git/.env/directory-listing signatures; deferring to blind verifier", proofRes.Status))
 }
 
 func hostCanaryReflected(res traffic.ReplayResult, canary string) (string, bool) {
@@ -758,11 +791,20 @@ func (s *Server) runHostHeaderOracle(ctx context.Context, f *db.DBFinding, bindi
 		},
 	}
 
+	completedProbes := 0
+	var firstProbeErr error
 	for _, p := range probes {
 		res, pErr := s.oracleSend(ctx, p.req)
 		if pErr != nil {
+			if firstProbeErr == nil {
+				firstProbeErr = pErr
+			}
+			if isTargetGateOracleSummary(ctx, pErr.Error()) {
+				return oInc("target_gate", controls, pErr.Error())
+			}
 			continue
 		}
+		completedProbes++
 		controls++
 		if res.AuthStale {
 			return oStale(oracleName, controls, "session expired during host header canary probe")
@@ -772,6 +814,16 @@ func (s *Server) runHostHeaderOracle(ctx context.Context, f *db.DBFinding, bindi
 				return oRes(oracleName, OracleProven, 3, controls, fmt.Sprintf("host header injection verified via %s: canary %s reflected in %s", p.header, canary, where))
 			}
 		}
+	}
+	if completedProbes == 0 {
+		if firstProbeErr != nil {
+			return oInc(oracleName, controls, firstProbeErr.Error())
+		}
+		return oInc(oracleName, controls, "all host header canary probes failed")
+	}
+	lowText := strings.ToLower(f.VulnClass + " " + f.Name + " " + f.Summary)
+	if strings.Contains(lowText, "password reset") || strings.Contains(lowText, "reset poisoning") {
+		return oInc(oracleName, controls, fmt.Sprintf("no synchronous canary reflection for password reset poisoning (%s may deliver poisoned link out-of-band); deferring to blind verifier", canary))
 	}
 	return oRes(oracleName, OracleDisproved, 0, controls, fmt.Sprintf("canary host %s was not reflected in Location or response URLs via Host or X-Forwarded-Host", canary))
 }

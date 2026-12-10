@@ -20,9 +20,10 @@ const (
 )
 
 type parsedOpenAPIRoute struct {
-	method, tmpl, rawPath string
-	unauthed, privileged  bool
-	readOnlyFld           []string
+	method, tmpl, rawPath         string
+	unauthed, privileged, hasBody bool
+	readOnlyFld                   []string
+	bodyFields                    []string
 }
 
 type hostOpenAPISpec struct {
@@ -120,8 +121,11 @@ func (h *hostSurfaceTracker) setSpecAndDiff(ex traffic.ObservedExchange, spec *h
 		if obsCopy[r.tmpl][r.method] {
 			continue
 		}
+		observed := len(obsCopy[r.tmpl]) > 0
 		if !r.privileged && !r.unauthed {
-			continue
+			if !observed || (!r.hasBody && len(r.bodyFields) == 0 && len(r.readOnlyFld) == 0) {
+				continue
+			}
 		}
 		tpl := map[string]any{
 			"method": r.method,
@@ -133,6 +137,9 @@ func (h *hostSurfaceTracker) setSpecAndDiff(ex traffic.ObservedExchange, spec *h
 		if r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
 			tpl["headers"].(map[string]string)["Content-Type"] = "application/json"
 			bodyObj := map[string]any{}
+			for _, f := range r.bodyFields {
+				bodyObj[f] = "test"
+			}
 			for _, f := range r.readOnlyFld {
 				bodyObj[f] = "test"
 			}
@@ -140,7 +147,7 @@ func (h *hostSurfaceTracker) setSpecAndDiff(ex traffic.ObservedExchange, spec *h
 				tpl["body"] = string(raw)
 			}
 		}
-		if len(obsCopy[r.tmpl]) == 0 {
+		if !observed {
 			if len(privCallTemplates) < 15 {
 				privCallTemplates = append(privCallTemplates, tpl)
 			}
@@ -236,10 +243,11 @@ func parseOpenAPIStructural(body []byte, normalizer *HostPathNormalizer, host st
 				continue
 			}
 			upper := strings.ToUpper(method)
+			roFields, bodyFields, hasBody := collectOpenAPIBodyMetadata(doc, op)
 			out.routes[upper+" "+tmpl] = parsedOpenAPIRoute{
 				method: upper, tmpl: tmpl, rawPath: fullPath,
 				unauthed: hasEmptySecurityOverride(op), privileged: isHighInterestRoute(fullPath),
-				readOnlyFld: collectBOPLASchemaFields(doc, op),
+				hasBody: hasBody, readOnlyFld: roFields, bodyFields: bodyFields,
 			}
 		}
 	}
@@ -256,10 +264,17 @@ func hasEmptySecurityOverride(op map[string]any) bool {
 	return false
 }
 
-func collectBOPLASchemaFields(root, op map[string]any) []string {
-	found := make(map[string]bool)
-	inspect := func(s any) { collectSchemaProps(root, s, 0, map[string]bool{}, found) }
+func collectOpenAPIBodyMetadata(root, op map[string]any) (roFields, bodyFields []string, hasBody bool) {
+	roFound := make(map[string]bool)
+	allFound := make(map[string]bool)
+	inspect := func(s any) {
+		if s != nil {
+			hasBody = true
+		}
+		collectSchemaPropsWithAll(root, s, 0, map[string]bool{}, roFound, allFound)
+	}
 	if rb, ok := asStringMap(resolveInternalRef(root, op["requestBody"], 0, map[string]bool{})); ok {
+		hasBody = true
 		if content, ok := asStringMap(rb["content"]); ok {
 			for _, mediaRaw := range content {
 				if media, ok := asStringMap(mediaRaw); ok {
@@ -271,15 +286,25 @@ func collectBOPLASchemaFields(root, op map[string]any) []string {
 	if params, ok := op["parameters"].([]any); ok {
 		for _, pRaw := range params {
 			if p, ok := asStringMap(resolveInternalRef(root, pRaw, 0, map[string]bool{})); ok && p["in"] == "body" {
+				hasBody = true
 				inspect(p["schema"])
 			}
 		}
 	}
-	return mapKeysSorted(found, 6)
+	return mapKeysSorted(roFound, 6), mapKeysSorted(allFound, 8), hasBody
+}
+
+func collectBOPLASchemaFields(root, op map[string]any) []string {
+	ro, _, _ := collectOpenAPIBodyMetadata(root, op)
+	return ro
 }
 
 func collectSchemaProps(root, node any, depth int, visited, found map[string]bool) {
-	if depth >= maxOpenAPIRefDepth || len(found) >= 8 {
+	collectSchemaPropsWithAll(root, node, depth, visited, found, nil)
+}
+
+func collectSchemaPropsWithAll(root, node any, depth int, visited, roFound, allFound map[string]bool) {
+	if depth >= maxOpenAPIRefDepth || len(roFound) >= 8 {
 		return
 	}
 	m, ok := asStringMap(resolveInternalRef(root, node, depth, visited))
@@ -288,20 +313,23 @@ func collectSchemaProps(root, node any, depth int, visited, found map[string]boo
 	}
 	if props, ok := asStringMap(m["properties"]); ok {
 		for propName, propSchemaRaw := range props {
+			if allFound != nil && len(allFound) < 12 {
+				allFound[propName] = true
+			}
 			pm, ok := asStringMap(resolveInternalRef(root, propSchemaRaw, depth+1, visited))
 			if !ok {
 				continue
 			}
 			if ro, _ := pm["readOnly"].(bool); ro || boplaKeys[strings.ToLower(propName)] {
-				found[propName] = true
+				roFound[propName] = true
 			}
-			collectSchemaProps(root, pm, depth+1, visited, found)
+			collectSchemaPropsWithAll(root, pm, depth+1, visited, roFound, allFound)
 		}
 	}
 	for _, comb := range []string{"allOf", "oneOf", "anyOf"} {
 		if arr, ok := m[comb].([]any); ok {
 			for _, item := range arr {
-				collectSchemaProps(root, item, depth+1, visited, found)
+				collectSchemaPropsWithAll(root, item, depth+1, visited, roFound, allFound)
 			}
 		}
 	}

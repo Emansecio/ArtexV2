@@ -216,6 +216,10 @@ func (e *Engine) evaluateAndEnforceStopLoss(ctx context.Context, t *Task, metric
 		}
 	}
 
+	if lc.StopLoss.Action != db.StopLossActionPause {
+		e.runTerminalAutonomousCleanup(ctx, t, "stop_loss")
+	}
+
 	if !e.beginTaskOperation(t.ID) {
 		e.settling.Delete(t.ID)
 		return false

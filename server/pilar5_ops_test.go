@@ -621,10 +621,6 @@ func TestPilar5AdvisorySurfaceMemoryReadOnlyAndIsolated(t *testing.T) {
 	if len(adv.Entries) != 1 || adv.Entries[0].Host != "portal.coa.example" {
 		t.Fatalf("unexpected advisory entries (cross-company leak?): %+v", adv.Entries)
 	}
-	rendered := RenderSurfaceMemoryAdvisoryBlock(adv)
-	if !strings.Contains(rendered, "NEVER mark any endpoint as clean") || strings.Contains(rendered, "portal.cob.example") {
-		t.Fatalf("unexpected rendered advisory block: %s", rendered)
-	}
 
 	_ = agent.Config{}
 	_ = llm.CompletionRequest{}

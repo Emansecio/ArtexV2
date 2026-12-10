@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/traffic/hookvm"
@@ -20,9 +23,10 @@ import (
 )
 
 const (
-	TamperHooksEnabledEnv   = "ARTEX_TAMPER_HOOKS_ENABLED"
-	DefaultHookTimeout      = 25 * time.Millisecond
-	DefaultPhaseHookTimeout = 100 * time.Millisecond
+	TamperHooksEnabledEnv      = "ARTEX_TAMPER_HOOKS_ENABLED"
+	DefaultHookTimeout         = 25 * time.Millisecond
+	DefaultPhaseHookTimeout    = 100 * time.Millisecond
+	DefaultHookTimeoutMaxCount = 3
 )
 
 func TamperHooksEnabledFromEnv() bool {
@@ -59,6 +63,17 @@ type compiledHook struct {
 	priority, version int
 	matchers          *rewrite.CompiledMatchers
 	prog              *hookvm.Program
+	timeouts          atomic.Int64
+	tripped           atomic.Bool
+}
+
+// HookTripNotice describes a HookVM hook auto-disabled by the timeout circuit breaker.
+type HookTripNotice struct {
+	HookID   int64         `json:"hook_id"`
+	HookName string        `json:"hook_name"`
+	Phase    rewrite.Phase `json:"phase"`
+	Timeouts int64         `json:"timeouts"`
+	Message  string        `json:"message"`
 }
 
 type HookSet struct {
@@ -68,6 +83,10 @@ type HookSet struct {
 	hookTimeout, phaseTimeout time.Duration
 	maxSteps                  int
 	maxMemory                 int64
+	maxTimeouts               int64
+	tripMu                    sync.Mutex
+	onTrip                    func(HookTripNotice)
+	tripNotices               []HookTripNotice
 }
 
 func newHookSet(traceKey []byte) *HookSet {
@@ -75,6 +94,7 @@ func newHookSet(traceKey []byte) *HookSet {
 		traceKey: append([]byte(nil), traceKey...), errors: &rewrite.ErrorLog{},
 		hookTimeout: DefaultHookTimeout, phaseTimeout: DefaultPhaseHookTimeout,
 		maxSteps: hookvm.DefaultMaxSteps, maxMemory: hookvm.DefaultMaxMemory,
+		maxTimeouts: DefaultHookTimeoutMaxCount,
 	}
 }
 
@@ -104,7 +124,7 @@ func compileHookDef(def HookDef) (*compiledHook, error) {
 	}
 	ver := defaultOr(def.Version, 1)
 	snap, _ := json.Marshal(map[string]any{"kind": rewrite.SourceKindHook, "id": def.ID, "name": def.Name, "version": ver, "sha256": sha})
-	return &compiledHook{def.ID, def.Name, string(snap), def.Phase, def.Priority, ver, cm, prog}, nil
+	return &compiledHook{id: def.ID, name: def.Name, snapshot: string(snap), phase: def.Phase, priority: def.Priority, version: ver, matchers: cm, prog: prog}, nil
 }
 
 func CompileHooks(defs []HookDef, traceKey []byte) (*HookSet, map[int64]string) {
@@ -154,6 +174,100 @@ func (s *HookSet) LastError(id int64) *rewrite.LastError {
 	return nil
 }
 
+// OnCircuitTrip registers a callback invoked once when a hook exceeds maxTimeouts
+// (>3 by default) and is auto-disabled by the circuit breaker.
+func (s *HookSet) OnCircuitTrip(fn func(HookTripNotice)) {
+	if s == nil {
+		return
+	}
+	s.tripMu.Lock()
+	s.onTrip = fn
+	s.tripMu.Unlock()
+}
+
+// SetTimeoutsForTest overrides per-hook and per-phase timeouts in tests.
+func (s *HookSet) SetTimeoutsForTest(hookTimeout, phaseTimeout time.Duration) {
+	if s == nil {
+		return
+	}
+	if hookTimeout > 0 {
+		s.hookTimeout = hookTimeout
+	}
+	if phaseTimeout > 0 {
+		s.phaseTimeout = phaseTimeout
+	}
+}
+
+// IsTripped reports whether hook id has been auto-disabled due to repeated timeouts.
+func (s *HookSet) IsTripped(id int64) bool {
+	if s == nil {
+		return false
+	}
+	for _, h := range s.req {
+		if h.id == id && h.tripped.Load() {
+			return true
+		}
+	}
+	for _, h := range s.resp {
+		if h.id == id && h.tripped.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainTripNotices returns and clears any pending circuit-breaker notifications for workers.
+func (s *HookSet) DrainTripNotices() []HookTripNotice {
+	if s == nil {
+		return nil
+	}
+	s.tripMu.Lock()
+	defer s.tripMu.Unlock()
+	if len(s.tripNotices) == 0 {
+		return nil
+	}
+	out := s.tripNotices
+	s.tripNotices = nil
+	return out
+}
+
+func (s *HookSet) recordHookTimeout(h *compiledHook, phase rewrite.Phase) bool {
+	if s == nil || h == nil {
+		return false
+	}
+	limit := s.maxTimeouts
+	if limit <= 0 {
+		limit = DefaultHookTimeoutMaxCount
+	}
+	cnt := h.timeouts.Add(1)
+	if cnt <= limit {
+		return false
+	}
+	if h.tripped.CompareAndSwap(false, true) {
+		msg := fmt.Sprintf("tamper hook %q (id=%d, phase=%s) auto-disabled after %d timeouts (> %d limit); circuit breaker open", h.name, h.id, phase, cnt, limit)
+		log.Printf("[traffic] %s", msg)
+		if h.id != 0 {
+			s.errors.Record(h.id, "circuit_open")
+		}
+		notice := HookTripNotice{
+			HookID:   h.id,
+			HookName: h.name,
+			Phase:    phase,
+			Timeouts: cnt,
+			Message:  msg,
+		}
+		s.tripMu.Lock()
+		s.tripNotices = append(s.tripNotices, notice)
+		cb := s.onTrip
+		s.tripMu.Unlock()
+		if cb != nil {
+			cb(notice)
+		}
+		return true
+	}
+	return false
+}
+
 func DryRunHook(def HookDef, in rewrite.Input, traceKey []byte) (rewrite.Result, error) {
 	ch, err := compileHookDef(def)
 	if err != nil {
@@ -187,6 +301,10 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 	var lines []rewrite.TraceLine
 	changed := false
 	for _, h := range hooks {
+		if h.tripped.Load() {
+			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeSkipped, "circuit_open"))
+			continue
+		}
 		if !h.matchers.MatchHead(curReq, curResp) {
 			continue
 		}
@@ -207,6 +325,9 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 				s.errors.Record(h.id, "timeout")
 			}
 			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeError, "timeout"))
+			if s.recordHookTimeout(h, phase) {
+				lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeSkipped, "circuit_open"))
+			}
 			continue
 		}
 		timeout := min(remaining, defaultOr(s.hookTimeout, DefaultHookTimeout))
@@ -216,6 +337,9 @@ func (s *HookSet) Apply(phase rewrite.Phase, in rewrite.Input, tainted map[strin
 				s.errors.Record(h.id, errClass)
 			}
 			lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeError, errClass))
+			if errClass == "timeout" && s.recordHookTimeout(h, phase) {
+				lines = append(lines, hookTraceEvent(h, phase, rewrite.OutcomeSkipped, "circuit_open"))
+			}
 			continue
 		}
 		if len(hLines) > 0 {

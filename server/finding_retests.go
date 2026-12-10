@@ -244,6 +244,7 @@ func isActiveRetestProbeTool(tool string) bool {
 	case "get_finding_retest_context", "record_finding_retest_result",
 		"get_finding_traffic", "bind_finding_traffic", "update_finding_report",
 		"traffic_search", "traffic_sitemap", "traffic_get", "traffic_blob", "traffic_messages", "traffic_rewrite_rule",
+		"traffic_signals", "bounty_program_lookup", "Compress",
 		"SearchExtraTools", "ExecuteExtraTool",
 		"web_search", "Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "Skill", "AskUserQuestion", "TodoWrite",
 		"sleep", "TaskOutput", "TaskStop", "TaskList",
@@ -393,7 +394,8 @@ func findingHasHTTPBinding(ft *db.FindingTraffic) bool {
 
 func isHTTPDifferentialOracleClass(cls string) bool {
 	switch cls {
-	case "sqli", "idor", "open_redirect", "xss", "cors", "lfi", "ssti", "crlf", "auth_bypass":
+	case "sqli", "idor", "open_redirect", "xss", "cors", "lfi", "ssti", "crlf", "auth_bypass",
+		"race_toctou", "csrf", "graphql_authz", "mass_assignment", "sensitive_exposure", "host_header":
 		return true
 	default:
 		return false
@@ -429,6 +431,7 @@ func (s *Server) readControlExchange(ctx context.Context, controlID string, star
 		var bb boundBody
 		if ex.RespHead != "" {
 			bb.headText = normalizeEvidenceHeaders(ex.RespHead)
+			bb.isHTML = hasHTMLContentType(ex.RespHead)
 		}
 		if len(raw) > verificationReadCap {
 			bb.truncated = true
@@ -830,15 +833,19 @@ func (s *Server) retestFinishOptions(retestID int64) db.RetestFinishOptions {
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {
+	_ = s.finishRetestOutcome(id, status, reason)
+}
+
+func (s *Server) finishRetestOutcome(id int64, status, reason string) db.RetestFinishOutcome {
 	opts := s.retestFinishOptions(id)
 	out, err := s.m.pg.FinishFindingRetestWithOptions(id, status, reason, opts)
 	if err != nil {
 		log.Printf("[retest %d] finish: %v", id, err)
-		return
+		return out
 	}
 	if out.NeedsConsensus && out.FindingID > 0 {
 		s.launchConsensusVerificationRound(out.FindingID, out.ConsensusReason)
-		return
+		return out
 	}
 	var promotedFinding *db.DBFinding
 	if out.FindingID > 0 && out.FinalStatus == "completed" {
@@ -878,13 +885,18 @@ func (s *Server) finishRetest(id int64, status, reason string) {
 			s.m.wakeNotifier()
 		}
 	}
+	return out
 }
 
 func (s *Server) launchConsensusVerificationRound(findingID int64, consensusReason string) {
 	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
 		return
 	}
-	if s.ctx != nil && s.ctx.Err() != nil {
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
 		s.fallbackFindingNeedsReview(findingID, nil, "server shutting down before consensus verification")
 		return
 	}
@@ -901,7 +913,7 @@ func (s *Server) launchConsensusVerificationRound(findingID int64, consensusReas
 	if f.TaskID != nil {
 		tid = *f.TaskID
 	}
-	_ = s.m.pg.RecordVerificationPipelineEvent(context.Background(), db.VerificationPipelineEvent{
+	_ = s.m.pg.RecordVerificationPipelineEvent(baseCtx, db.VerificationPipelineEvent{
 		TaskID:    tid,
 		FindingID: f.ID,
 		Stage:     "consensus",
@@ -921,12 +933,12 @@ func (s *Server) launchConsensusVerificationRound(findingID int64, consensusReas
 		}
 	}
 	var bindings []db.FindingTrafficBinding
-	if ft, ferr := s.m.pg.GetFindingTraffic(context.Background(), f.ID); ferr == nil && ft != nil {
+	if ft, ferr := s.m.pg.GetFindingTraffic(baseCtx, f.ID); ferr == nil && ft != nil {
 		bindings = ft.Bindings
 	}
 	var oracle OracleResult
 	_ = json.Unmarshal(f.OracleResult, &oracle)
-	if _, cErr := s.launchAutoVerifyConvExcluding(context.Background(), f, bindings, oracle, f.OracleResult, excludeIDs...); cErr != nil {
+	if _, cErr := s.launchAutoVerifyConvExcluding(baseCtx, f, bindings, oracle, f.OracleResult, excludeIDs...); cErr != nil {
 		s.fallbackFindingNeedsReview(findingID, nil, "failed to start consensus verification: "+cErr.Error())
 	}
 }

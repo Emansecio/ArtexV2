@@ -33,6 +33,7 @@ func (s *Server) seedFindingWorkflowTools() {
 		s.upgradeFindingWorkflowToolsV2Reporter(flag)
 	}
 	s.upgradeTrafficSuiteToolsV1()
+	s.upgradeTrafficSuiteToolsV2()
 }
 
 func (s *Server) upgradeFindingWorkflowToolsV2Reporter(flag string) {
@@ -146,6 +147,48 @@ func (s *Server) upgradeTrafficSuiteToolsV1() {
 	for _, role := range []string{"retester", "pentest"} {
 		if err := s.m.pg.AddAgentToToolBinding(role, []string{"traffic_search", "traffic_get", "traffic_blob", "traffic_messages"}); err != nil {
 			log.Printf("[traffic-suite] bind %s to traffic read tools: %v", role, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+func (s *Server) upgradeTrafficSuiteToolsV2() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "traffic_suite_tools_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	metas := map[string]actool.CoreTool{}
+	for _, mt := range traffic.SeedToolMetas() {
+		metas[mt.Name()] = mt
+	}
+	for _, mt := range s.trafficSuiteTools() {
+		metas[mt.Name()] = mt
+	}
+	if ft := s.toolGetFindingTraffic(); ft != nil {
+		metas[ft.Name()] = ft
+	}
+	legacyByKey := map[string][]string{
+		"traffic_session": {
+			"Manage task-scoped authentication/session profiles ('unauth', 'user_a', 'user_b', 'admin') stored encrypted at rest. Supports action='list' (secret-free summaries), 'upsert', 'capture_from_traffic' (extracts Cookie/Authorization/CSRF headers from a captured from_id), 'verify' (runs validity_oracle), 'refresh' (runs refresh_recipe with singleflight anti-loop protection), and 'delete'. Raw tokens/cookies are never printed back in tool output.",
+		},
+		"traffic_fuzz": {
+			"Run a bounded stateful fuzzing campaign (sniper, battering_ram, pitchfork, or cluster_bomb) over one captured exchange, up to 250 requests at 10 concurrent, paced by the egress governor. Sessions, rotating CSRF and the destructive-endpoint safety classifier are applied automatically; responses are clustered server-side and only outliers are returned with their recorded traffic_id.",
+		},
+		"traffic_auth_matrix": {
+			"Verify access control (IDOR/BOLA/BFLA) across named traffic_session profiles in batch. Replays up to 20 captured request_ids against up to 5 test_profiles (e.g. ['unauth', 'user_b']), optionally applying object_id_swaps. Enforces safe_methods_only=true by default (when false, executes unauth/lower-privilege profiles BEFORE owner_profile). Filters enforced responses server-side and returns up to 15 anomalous candidates with recorded replay traffic_ids.",
+		},
+		"get_finding_traffic": {
+			"Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id is the standalone finding record ID returned by report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and its version; an empty list is normal — for non-HTTP findings such as TCP, or when nothing was captured, reports can still be written from text/command evidence and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response), and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id is still the exploration node ID.",
+		},
+	}
+	for key, mt := range metas {
+		schema, _ := json.Marshal(mt.InputSchema())
+		if _, err := s.m.pg.RefreshToolDefaultsIfMatchesAny(key, legacyByKey[key], mt.Description(), schema); err != nil {
+			log.Printf("[traffic-suite] refresh %s v2: %v", key, err)
 			return
 		}
 	}

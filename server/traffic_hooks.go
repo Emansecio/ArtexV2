@@ -127,6 +127,11 @@ func (m *Manager) reloadTamperHooks() {
 		}
 	}
 	hs, loadErrs := traffic.CompileHooks(defs, db.TrafficTraceKey())
+	if hs != nil {
+		hs.OnCircuitTrip(func(notice traffic.HookTripNotice) {
+			log.Printf("[traffic] global %s", notice.Message)
+		})
+	}
 	for id, msg := range decodeErrs {
 		loadErrs[id] = msg
 	}

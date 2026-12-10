@@ -306,6 +306,11 @@ func sanitizeXSSQueryURL(rawURL string) (string, bool) {
 		}
 		q[k] = vals
 	}
+	if u.Fragment != "" {
+		u.Fragment = ""
+		u.RawFragment = ""
+		changed = true
+	}
 	if !changed {
 		return "", false
 	}
@@ -413,6 +418,16 @@ func (s *Server) collectXSSSessionState(f *db.DBFinding, req traffic.ReplayReque
 	var cookies []xssOracleCookie
 	for _, k := range oracleSortedKeys(cookieMap) {
 		cookies = append(cookies, xssOracleCookie{Name: k, Value: cookieMap[k], URL: originURL})
+	}
+	if len(cookies) > 0 {
+		filtered := make([]traffic.ReplayHeader, 0, len(headers))
+		for _, h := range headers {
+			if strings.EqualFold(strings.TrimSpace(h.Name), "Cookie") {
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		headers = filtered
 	}
 	return cookies, localStore, sessionStore, headers
 }

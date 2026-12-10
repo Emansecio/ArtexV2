@@ -180,11 +180,64 @@ var (
 )
 
 type kbRefRegistry struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
+	mu        sync.Mutex
+	seen      map[string]struct{}
+	invoked   map[string]struct{}
+	onInvoked func(added []string)
 }
 
-func newKBRefRegistry() *kbRefRegistry { return &kbRefRegistry{seen: map[string]struct{}{}} }
+func newKBRefRegistry() *kbRefRegistry {
+	return &kbRefRegistry{seen: map[string]struct{}{}, invoked: map[string]struct{}{}}
+}
+
+func (r *kbRefRegistry) SetOnInvoked(fn func(added []string)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onInvoked = fn
+	r.mu.Unlock()
+}
+
+func (r *kbRefRegistry) recordInvoked(refs []string) {
+	if r == nil || len(refs) == 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.invoked == nil {
+		r.invoked = map[string]struct{}{}
+	}
+	var added []string
+	for _, raw := range refs {
+		ref, ok := normalizeKBRef(raw)
+		if !ok {
+			continue
+		}
+		if _, exists := r.invoked[ref]; !exists {
+			r.invoked[ref] = struct{}{}
+			added = append(added, ref)
+		}
+	}
+	cb := r.onInvoked
+	r.mu.Unlock()
+	if len(added) > 0 && cb != nil {
+		cb(added)
+	}
+}
+
+func (r *kbRefRegistry) InvokedRefs() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	out := make([]string, 0, len(r.invoked))
+	for ref := range r.invoked {
+		out = append(out, ref)
+	}
+	r.mu.Unlock()
+	slices.Sort(out)
+	return out
+}
 
 func (r *kbRefRegistry) Observe(text string) {
 	if r == nil || text == "" {
@@ -194,13 +247,17 @@ func (r *kbRefRegistry) Observe(text string) {
 	if len(matches) == 0 {
 		return
 	}
+	inv := make([]string, 0, len(matches))
 	r.mu.Lock()
 	for _, m := range matches {
 		if len(m) >= 3 {
-			r.seen[m[1]+":"+m[2]], r.seen[m[1]+":0"] = struct{}{}, struct{}{}
+			ref := m[1] + ":" + m[2]
+			r.seen[ref], r.seen[m[1]+":0"] = struct{}{}, struct{}{}
+			inv = append(inv, ref)
 		}
 	}
 	r.mu.Unlock()
+	r.recordInvoked(inv)
 }
 
 func (r *kbRefRegistry) Seed(refs []string) {
@@ -542,6 +599,7 @@ func (t *kbGuardTool) Call(ctx context.Context, input json.RawMessage, tc *actoo
 	if t.refs != nil {
 		if t.isRead && parsedOK && !strings.HasPrefix(text, "Document/section not found (") {
 			t.refs.ObserveDocSections(key.DocID, text)
+			t.refs.recordInvoked([]string{strconv.FormatInt(key.DocID, 10) + ":" + strconv.FormatInt(key.SectionID, 10)})
 		} else {
 			t.refs.Observe(text)
 		}

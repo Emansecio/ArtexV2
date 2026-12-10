@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 )
 
@@ -135,6 +136,12 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 	}
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
 	t.Cleanup(func() { _ = m.pg.DeleteTask(tid) })
+	if _, err := m.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    "https://blocked.example/login",
+		TaskID: tid,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	egress.Current().QuarantineHost("blocked.example", 2*time.Second)
 	t.Cleanup(func() { egress.Current().QuarantineHost("blocked.example", 0) })
 

@@ -90,23 +90,6 @@ RETURNING id, kb_doc_id, section_id, task_id, intent_id, finding_id, verificatio
 	return &out, nil
 }
 
-// UpdateKBOutcomeVerificationByFinding synchronizes verification_status for all
-// PostgreSQL kb_outcomes rows linked to findingID.
-func (d *DB) UpdateKBOutcomeVerificationByFinding(ctx context.Context, findingID int64, verificationStatus string) (int64, error) {
-	if findingID <= 0 {
-		return 0, nil
-	}
-	status := strings.ToLower(strings.TrimSpace(utf8Clean(verificationStatus)))
-	if status == "" {
-		status = "unverified"
-	}
-	res, err := d.ExecContext(ctx, `UPDATE kb_outcomes SET verification_status=$1 WHERE finding_id=$2`, status, findingID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
 // ListKBOutcomesByTask returns KB attribution rows recorded for taskID.
 func (d *DB) ListKBOutcomesByTask(ctx context.Context, taskID int64, limit int) ([]KBOutcome, error) {
 	if taskID <= 0 {

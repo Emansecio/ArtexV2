@@ -296,16 +296,50 @@ func (s *Server) askAntiStagnationSideQuestion(ctx context.Context, t *Task, int
 	if err != nil || snap == nil {
 		return "", err
 	}
+	if atCap := withLockVal(&s.side.mu, func() bool { return len(s.side.runs) >= 4 }); atCap {
+		return "", nil
+	}
 	provider, err := s.sideProvider(snap.Model)
 	if err != nil {
 		return "", err
 	}
 	callCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, antiStagnationSideTimeout)
-		defer cancel()
+		var timeoutCancel context.CancelFunc
+		callCtx, timeoutCancel = context.WithTimeout(ctx, antiStagnationSideTimeout)
+		defer timeoutCancel()
 	}
+	var runCancel context.CancelFunc
+	callCtx, runCancel = context.WithCancel(callCtx)
+	defer runCancel()
+	if s.ctx != nil {
+		stopAfter := context.AfterFunc(s.ctx, runCancel)
+		defer stopAfter()
+	}
+	runID := fmt.Sprintf("anti-stagnation-%d-%d-%d", taskID, intentID, time.Now().UnixNano())
+	doneCh := make(chan struct{})
+	stopReason := withLockVal(&s.side.mu, func() string {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return "shutdown"
+		}
+		if len(s.side.runs) >= 4 {
+			return "cap"
+		}
+		s.side.runs[runID] = sideRun{key: parent.Key(), parent: parent, cancel: runCancel, done: doneCh}
+		return ""
+	})
+	if stopReason == "shutdown" {
+		return "", s.ctx.Err()
+	}
+	if stopReason == "cap" {
+		return "", nil
+	}
+	defer withLock(&s.side.mu, func() {
+		if run, ok := s.side.runs[runID]; ok {
+			close(run.done)
+		}
+		delete(s.side.runs, runID)
+	})
 	callCtx = llmrec.WithTaskID(callCtx, t.ID)
 	var summaryProv llm.Provider
 	if s.m.pg != nil {

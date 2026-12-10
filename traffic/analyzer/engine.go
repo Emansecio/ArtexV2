@@ -110,13 +110,21 @@ func (e *Engine) processExchange(ex traffic.ObservedExchange) {
 		if len(payload) == 0 {
 			payload = ex.ReqBody
 		}
-		if sigs := analyzeStreamFrame(ex, tmpl, payload); len(sigs) > 0 && e.sink != nil {
-			e.sink(Result{
-				TaskID:     ex.TaskID,
-				Host:       ex.Host,
-				ExchangeID: ex.ID,
-				Signals:    sigs,
-			})
+		sigs := analyzeStreamFrame(ex, tmpl, payload)
+		if ctx.Err() != nil {
+			e.stats.Timeouts.Add(1)
+		}
+		e.stats.Analyzed.Add(1)
+		if len(sigs) > 0 {
+			e.stats.SignalsEmitted.Add(int64(len(sigs)))
+			if e.sink != nil {
+				e.sink(Result{
+					TaskID:     ex.TaskID,
+					Host:       ex.Host,
+					ExchangeID: ex.ID,
+					Signals:    sigs,
+				})
+			}
 		}
 		return
 	}

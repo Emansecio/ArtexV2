@@ -60,7 +60,8 @@ var (
 		"passive_signals", "tech_kb_hints", "stagnation_warning", "task_credentials",
 		"traffic_surface_summary", "traffic_sessions", "oob_interactions", "active_task_rewrites",
 		"chain_candidates", "active_planted_artifacts",
-		"hypothesis_queue", "coverage_frontier", "company_surface_memory",
+		"hypothesis_queue", "coverage_frontier", "company_surface_memory", "egress_health",
+		"traffic_analyzer_stats", "guard_attributions",
 	}
 	intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents"}
 )
@@ -203,6 +204,14 @@ func isEmptyOverviewValue(v any) bool {
 		return s == nil || len(s.Entries) == 0
 	case SurfaceMemoryAdvisory:
 		return len(s.Entries) == 0
+	case []TrafficEgressHealth:
+		return len(s) == 0
+	case *TrafficAnalyzerStats:
+		return s == nil || (s.Enqueued == 0 && s.Analyzed == 0 && s.SignalsEmitted == 0 && s.Dropped == 0 && s.Timeouts == 0 && s.DedupHits == 0)
+	case TrafficAnalyzerStats:
+		return s.Enqueued == 0 && s.Analyzed == 0 && s.SignalsEmitted == 0 && s.Dropped == 0 && s.Timeouts == 0 && s.DedupHits == 0
+	case map[string]int:
+		return len(s) == 0
 	}
 	return false
 }

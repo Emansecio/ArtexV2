@@ -167,6 +167,9 @@ func BuildFrontier(in FrontierInput) ([]HypothesisCandidate, *CoverageFrontier) 
 		if rc == "" {
 			continue
 		}
+		if strings.EqualFold(method, "SSE_EVENT") && tool == "traffic_ws_send" {
+			tool = "traffic_messages"
+		}
 		score := 40
 		switch sev {
 		case "critical":
@@ -547,6 +550,12 @@ func extractHostFromSurface(surface, fallback string) string {
 func mapPassiveSignalToRisk(cat, ruleID, title string) (riskClass, suggestedTool string) {
 	c := strings.ToLower(cat + " " + ruleID + " " + title)
 	switch {
+	case strings.Contains(c, "stream_secret_leak"):
+		return "info_disclosure", "traffic_messages"
+	case strings.Contains(c, "stream_privileged_op"):
+		return "bfla", "traffic_ws_send"
+	case strings.Contains(c, "stream_idor_surface"):
+		return "idor", "traffic_ws_send"
 	case strings.Contains(c, "cors"):
 		return "cors", "traffic_replay"
 	case strings.Contains(c, "graphql"):

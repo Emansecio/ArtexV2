@@ -133,6 +133,15 @@ func envelopeOverview() map[string]any {
 				{Host: "app.example.test", Endpoint: envSurfaceMem, Method: "GET", AuthRole: "user", Summary: "historical billing export"},
 			},
 		},
+		"egress_health": []TrafficEgressHealth{
+			{Host: "app.example.test", Status: "throttled", CurLimit: 2, MaxLimit: 10},
+		},
+		"traffic_analyzer_stats": &TrafficAnalyzerStats{
+			Enqueued: 5, Analyzed: 5, SignalsEmitted: 2,
+		},
+		"guard_attributions": map[string]int{
+			"blocked": 1, "blocked:Bash": 1,
+		},
 		"coverage": map[string]any{"pct": 40},
 	}
 }

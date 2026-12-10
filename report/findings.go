@@ -33,9 +33,20 @@ func findingTitle(f *db.DBFinding) string {
 	return nz(f.Name, nz(f.VulnClass, "Uncategorized"))
 }
 
+// FindingMarkdownOptions customizes finding Markdown rendering (such as injecting
+// server-side deterministic, fully redacted cURL reproducers).
+type FindingMarkdownOptions struct {
+	RenderCurl func(db.FindingTrafficBinding) string
+}
+
 // FindingsMarkdown combines a batch of findings into a summary report (summary + grouped by severity,
 // each entry with class/status/owning task/evidence/detailed report).
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
+	return FindingsMarkdownWithOptions(fs, generatedAt, FindingMarkdownOptions{})
+}
+
+// FindingsMarkdownWithOptions renders the findings summary Markdown with optional hooks.
+func FindingsMarkdownWithOptions(fs []*db.DBFinding, generatedAt time.Time, opts FindingMarkdownOptions) string {
 	items := append([]*db.DBFinding(nil), fs...)
 	sortFindingsForExport(items)
 
@@ -83,18 +94,18 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	}
 	if len(verifiedItems) > 0 && len(reviewItems) > 0 {
 		b.WriteString("## Verified Vulnerability Details\n\n")
-		writeFindingMarkdownEntries(&b, verifiedItems)
+		writeFindingMarkdownEntries(&b, verifiedItems, opts)
 		b.WriteString("## Needs Manual Review (Unverified)\n\n")
-		writeFindingMarkdownEntries(&b, reviewItems)
+		writeFindingMarkdownEntries(&b, reviewItems, opts)
 		return b.String()
 	}
 
 	b.WriteString("## Vulnerability Details\n\n")
-	writeFindingMarkdownEntries(&b, items)
+	writeFindingMarkdownEntries(&b, items, opts)
 	return b.String()
 }
 
-func writeFindingMarkdownEntries(b *strings.Builder, items []*db.DBFinding) {
+func writeFindingMarkdownEntries(b *strings.Builder, items []*db.DBFinding, opts FindingMarkdownOptions) {
 	for i, f := range items {
 		fmt.Fprintf(b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 		if f.VulnClass != "" {
@@ -117,13 +128,18 @@ func writeFindingMarkdownEntries(b *strings.Builder, items []*db.DBFinding) {
 		}
 		b.WriteString(qualityNarrative(q))
 		b.WriteString(detailedReportFull(f.Report, "**Detailed report:**"))
-		b.WriteString(findingTrafficMarkdown(f, false))
+		b.WriteString(findingTrafficMarkdown(f, false, opts))
 		b.WriteString("---\n\n")
 	}
 }
 
 // SingleFindingMarkdown renders a single vulnerability as a standalone Markdown (used for "one file per vulnerability" packaging).
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
+	return SingleFindingMarkdownWithOptions(f, generatedAt, FindingMarkdownOptions{})
+}
+
+// SingleFindingMarkdownWithOptions renders a single vulnerability Markdown with optional hooks.
+func SingleFindingMarkdownWithOptions(f *db.DBFinding, generatedAt time.Time, opts FindingMarkdownOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 	if f.VulnClass != "" {
@@ -148,7 +164,7 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	}
 	b.WriteString(qualityNarrative(q))
 	b.WriteString(detailedReportFull(f.Report, "## Detailed Report"))
-	b.WriteString(findingTrafficMarkdown(f, true))
+	b.WriteString(findingTrafficMarkdown(f, true, opts))
 	return b.String()
 }
 
@@ -238,7 +254,7 @@ func findingTrafficIDs(f *db.DBFinding) string {
 	return strings.Join(ids, ",")
 }
 
-func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
+func findingTrafficMarkdown(f *db.DBFinding, attachments bool, opts FindingMarkdownOptions) string {
 	stale := reportStale(f.Report, f.EvidenceVersion, f.ReportEvidenceVersion)
 	if len(f.TrafficBindings) == 0 && !stale {
 		return ""
@@ -255,82 +271,20 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 		if attachments {
 			fmt.Fprintf(&out, "   [Request message](evidence/%d/%d/request.http) · [Response message](evidence/%d/%d/response.http) · [cURL reproducer](evidence/%d/%d/reproducer.sh)\n", f.ID, b.ID, f.ID, b.ID, f.ID, b.ID)
 		}
-		if curlCmd := renderSanitizedCurlFromSnapshot(b.Snapshot); curlCmd != "" {
-			out.WriteString("\n   ```sh\n   ")
-			out.WriteString(strings.ReplaceAll(curlCmd, "\n", "\n   "))
-			out.WriteString("\n   ```\n")
+		if opts.RenderCurl != nil {
+			if curlCmd := strings.TrimSpace(opts.RenderCurl(b)); curlCmd != "" {
+				if !attachments {
+					// Outside a ZIP bundle there is no local request.bin file.
+					curlCmd = strings.ReplaceAll(curlCmd, " --data-binary '@request.bin'", "")
+					curlCmd = strings.ReplaceAll(curlCmd, " --data-binary '@payload.bin'", "")
+					curlCmd = strings.ReplaceAll(curlCmd, " --data-binary '@multipart.bin'", "")
+				}
+				out.WriteString("\n   ```sh\n   ")
+				out.WriteString(strings.ReplaceAll(curlCmd, "\n", "\n   "))
+				out.WriteString("\n   ```\n")
+			}
 		}
 	}
 	out.WriteString("\n")
 	return out.String()
-}
-
-var reportJWTRedactRE = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-
-func posixQuoteReport(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func redactReportHeaderValue(name, val string) string {
-	low := strings.ToLower(strings.TrimSpace(name))
-	switch low {
-	case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-session-token":
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
-			return "Bearer <redacted>"
-		}
-		return "<redacted>"
-	case "cookie", "set-cookie":
-		parts := strings.Split(val, ";")
-		for idx, part := range parts {
-			k, _, ok := strings.Cut(strings.TrimSpace(part), "=")
-			if !ok {
-				continue
-			}
-			lead := ""
-			if strings.HasPrefix(part, " ") {
-				lead = " "
-			}
-			parts[idx] = lead + strings.TrimSpace(k) + "=<redacted>"
-			if low == "set-cookie" && idx == 0 {
-				break
-			}
-		}
-		return strings.Join(parts, ";")
-	default:
-		return reportJWTRedactRE.ReplaceAllString(val, "<redacted-jwt>")
-	}
-}
-
-func renderSanitizedCurlFromSnapshot(snap db.TrafficEvidenceSnapshot) string {
-	rawURL := strings.TrimSpace(snap.URL)
-	if rawURL == "" {
-		return ""
-	}
-	rawURL = reportJWTRedactRE.ReplaceAllString(rawURL, "<redacted-jwt>")
-	method := strings.ToUpper(strings.TrimSpace(snap.Method))
-	if method == "" {
-		method = "GET"
-	}
-	parts := []string{"curl", "-i", "-sS", "-k"}
-	if method != "GET" {
-		parts = append(parts, "-X", posixQuoteReport(method))
-	}
-	for _, line := range strings.Split(strings.ReplaceAll(snap.ReqHead, "\r\n", "\n"), "\n") {
-		name, val, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if !ok || strings.HasPrefix(line, "HTTP/") || strings.HasPrefix(line, method+" ") {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		low := strings.ToLower(name)
-		switch low {
-		case "", "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection":
-			continue
-		}
-		parts = append(parts, "-H", posixQuoteReport(name+": "+redactReportHeaderValue(name, strings.TrimSpace(val))))
-	}
-	if snap.ReqLen > 0 {
-		parts = append(parts, "--data-binary", "'@request.bin'")
-	}
-	parts = append(parts, posixQuoteReport(rawURL))
-	return strings.Join(parts, " ")
 }

@@ -65,7 +65,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolGetTaskGraph(), s.toolListTaskFindings(), s.toolAddHint(),
 		s.toolGetWorkerTrace(), s.toolListWorkerTraces(), s.toolSearchWorkerTraces(),
 		s.toolGetTaskNodeDetail(), s.toolUpdateFindingReport(),
-		s.toolGetFindingTraffic(), s.toolBindFindingTraffic(),
+		s.toolGetFindingTraffic(), s.toolBindFindingTraffic(), s.toolBindFindingScreenshot(),
 	}
 }
 
@@ -469,6 +469,11 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
+			if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+				s.extractTaskLessonsAsync(ri.TaskID)
+			} else if f, gerr := s.m.pg.GetFinding(findingID); gerr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
+				s.extractTaskLessonsAsync(*f.TaskID)
+			}
 			status = effectiveStatus
 			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(cleanReport), status)
 			if status == db.VerificationVerified {
@@ -500,9 +505,10 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 }
 
 var orchestrationToolDefaultAgents = map[string]string{
-	"bind_finding_traffic": `["reporter"]`,
-	"mcp_status":           `["auto","worker","pentest"]`,
-	"ask_operator":         `["worker"]`,
+	"bind_finding_traffic":    `["reporter"]`,
+	"bind_finding_screenshot": `["auto","worker","pentest","reporter"]`,
+	"mcp_status":              `["auto","worker","pentest"]`,
+	"ask_operator":            `["worker"]`,
 }
 
 func (s *Server) seedOrchestrationTools() {

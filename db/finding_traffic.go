@@ -496,53 +496,46 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		}
 	}
 	// Structural deduplication at creation time: if an active finding in this task
-	// shares the same canonical fingerprint (vulnclass + host/template path + param),
-	// merge new evidence and traffic refs into the existing finding instead of
-	// spawning duplicate candidates and redundant verifiers.
-	if in.TaskID > 0 {
-		var prepURLs []string
-		for _, p := range prepared {
-			if u := strings.TrimSpace(p.Snapshot.URL); u != "" {
-				prepURLs = append(prepURLs, u)
-			}
+	// shares the same canonical dedup key (vulnclass + method + privilege tier +
+	// host/template path + sorted parameter set), merge new evidence and traffic
+	// refs into the existing finding instead of spawning duplicate candidates.
+	dedupKey := ComputeFindingDedupKey(in, prepared)
+	if in.TaskID > 0 && dedupKey != "" {
+		dup, derr := findDuplicateActiveFindingTx(tx, in.TaskID, dedupKey)
+		if derr != nil {
+			return nil, derr
 		}
-		if fp := ComputeFindingFingerprint(in.VulnClass, in.Name, in.Summary, in.Evidence, in.AssetIDs, prepURLs); fp != "" {
-			dup, derr := findDuplicateActiveFindingTx(tx, in.TaskID, fp)
-			if derr != nil {
-				return nil, derr
+		if dup != nil {
+			if err := AddFindingTrafficTx(tx, dup.ID, prepared); err != nil {
+				return nil, err
 			}
-			if dup != nil {
-				if err := AddFindingTrafficTx(tx, dup.ID, prepared); err != nil {
+			newEv := strings.TrimSpace(in.Evidence)
+			if newEv != "" && !strings.Contains(dup.Evidence, newEv) {
+				mergedEv := dup.Evidence
+				if strings.TrimSpace(mergedEv) != "" {
+					mergedEv += "\n\n---\n[Merged additional evidence by " + in.Worker + "]:\n" + newEv
+				} else {
+					mergedEv = newEv
+				}
+				if err := execIgnore(tx, `UPDATE findings SET evidence=$2, evidence_version=evidence_version+1 WHERE id=$1`, dup.ID, mergedEv); err != nil {
 					return nil, err
 				}
-				newEv := strings.TrimSpace(in.Evidence)
-				if newEv != "" && !strings.Contains(dup.Evidence, newEv) {
-					mergedEv := dup.Evidence
-					if strings.TrimSpace(mergedEv) != "" {
-						mergedEv += "\n\n---\n[Merged additional evidence by " + in.Worker + "]:\n" + newEv
-					} else {
-						mergedEv = newEv
-					}
-					if err := execIgnore(tx, `UPDATE findings SET evidence=$2, evidence_version=evidence_version+1 WHERE id=$1`, dup.ID, mergedEv); err != nil {
-						return nil, err
-					}
-				} else if len(prepared) > 0 {
-					_ = execIgnore(tx, `UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, dup.ID)
-				}
-				if in.IntentID > 0 && dup.NodeID > 0 {
-					_ = execIgnore(tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, in.ExplorationID, in.IntentID, RelYields, dup.NodeID)
-				}
-				tr, terr := FindingTrafficTx(tx, dup.ID)
-				if terr != nil {
-					return nil, terr
-				}
-				return &RecordedFinding{
-					FindingID:           dup.ID,
-					NodeID:              dup.NodeID,
-					MergedIntoFindingID: dup.ID,
-					Traffic:             tr,
-				}, nil
+			} else if len(prepared) > 0 {
+				_ = execIgnore(tx, `UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, dup.ID)
 			}
+			if in.IntentID > 0 && dup.NodeID > 0 {
+				_ = execIgnore(tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, in.ExplorationID, in.IntentID, RelYields, dup.NodeID)
+			}
+			tr, terr := FindingTrafficTx(tx, dup.ID)
+			if terr != nil {
+				return nil, terr
+			}
+			return &RecordedFinding{
+				FindingID:           dup.ID,
+				NodeID:              dup.NodeID,
+				MergedIntoFindingID: dup.ID,
+				Traffic:             tr,
+			}, nil
 		}
 	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
@@ -570,9 +563,9 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if !ValidVerificationStatus(initialVerif) {
 		return nil, fmt.Errorf("invalid initial verification status %q", initialVerif)
 	}
-	if out.FindingID, err = queryScalar[int64](tx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,verification_status)
-		VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
-		in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale, initialVerif); err != nil {
+	if out.FindingID, err = queryScalar[int64](tx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,verification_status,dedup_key)
+		VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,'')) RETURNING id`,
+		in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale, initialVerif, dedupKey); err != nil {
 		return nil, err
 	}
 	if initialVerif != VerificationCandidate {

@@ -343,6 +343,8 @@ type Manager struct {
 	hookLoadErrs                                                        map[int64]string
 	rewriteMu, hookMu, taskRewriteMu, companyMu, taskStateMu, workersMu sync.Mutex // companyMu/taskStateMu serialize PG writes with in-memory mirrors
 	taskRewriteTimers                                                   map[int64]*time.Timer
+	taskHookSets                                                        map[int64]*traffic.HookSet
+	onHookTrip                                                          func(*Task, traffic.HookTripNotice)
 	mu                                                                  sync.RWMutex
 	tasks                                                               map[string]*Task
 	liveTokenSpendFn                                                    atomic.Pointer[func(string) int64]
@@ -365,6 +367,15 @@ func (m *Manager) SetMCPPool(p *mcpPool) {
 		return
 	}
 	m.mcpPool.Store(p)
+}
+
+func (m *Manager) SetOnHookCircuitTrip(fn func(*Task, traffic.HookTripNotice)) {
+	if m == nil {
+		return
+	}
+	m.taskRewriteMu.Lock()
+	m.onHookTrip = fn
+	m.taskRewriteMu.Unlock()
 }
 
 func (m *Manager) MCPPool() *mcpPool {
@@ -900,12 +911,43 @@ func materializeBrowserMCPForTask(base *pgdb.MCPServer, taskID int64, proxyAddr,
 	}
 	if collectorPath := resolveBrowserClientCollector(dataDir); collectorPath != "" && !slices.Contains(args, "--init-script") {
 		args = append(args, "--init-script", collectorPath)
+	} else if !slices.Contains(args, "--init-script") {
+		log.Printf("[browser-mcp] warning: client-collector.js not found in tools/patchright-mcp or %s", filepath.Join(dataDir, "patchright-mcp"))
 	}
 	cp.Args, cp.Env = encodeJSON(args), encodeJSON(env)
 	return cp
 }
 
+func materializePatchrightScripts(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	dstDir := filepath.Join(dataDir, "patchright-mcp")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return
+	}
+	srcDirs := []string{filepath.Join("tools", "patchright-mcp")}
+	if exe, err := os.Executable(); err == nil {
+		srcDirs = append(srcDirs, filepath.Join(filepath.Dir(exe), "tools", "patchright-mcp"))
+	}
+	for _, name := range []string{"client-collector.js", "xss-oracle.mjs"} {
+		dst := filepath.Join(dstDir, name)
+		if st, err := os.Stat(dst); err == nil && !st.IsDir() {
+			continue
+		}
+		for _, sd := range srcDirs {
+			src := filepath.Join(sd, name)
+			data, err := os.ReadFile(src)
+			if err == nil && len(data) > 0 {
+				_ = os.WriteFile(dst, data, 0o644)
+				break
+			}
+		}
+	}
+}
+
 func resolveBrowserClientCollector(dataDir string) string {
+	materializePatchrightScripts(dataDir)
 	candidates := []string{
 		filepath.Join("tools", "patchright-mcp", "client-collector.js"),
 	}
@@ -1876,6 +1918,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 			}
 		})
 		m.teardownTaskTrafficSuite(n)
+		m.recordTaskSurfaceMemory(n)
 		m.extractLessons(n)
 		m.wakeScheduler()
 		if status == "done" {
@@ -1902,6 +1945,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 		if term {
 			m.teardownTaskTrafficSuite(n)
+			m.recordTaskSurfaceMemory(n)
 			m.extractLessons(n)
 			m.wakeScheduler()
 			if status == "done" {
@@ -1910,6 +1954,15 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		}
 		return nil
 	})
+}
+
+func (m *Manager) recordTaskSurfaceMemory(taskID int64) {
+	if m == nil || m.pg == nil || m.assets == nil || taskID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	RecordTaskCompanySurfaceMemory(ctx, m.pg, m.assets, taskID)
 }
 
 func (m *Manager) extractLessons(taskID int64) {

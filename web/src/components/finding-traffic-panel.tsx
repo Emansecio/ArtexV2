@@ -5,6 +5,7 @@ import * as React from "react";
 import { ArrowDownIcon, ArrowUpIcon, Columns2Icon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { CopyButton } from "@/components/copy-button";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -362,89 +363,146 @@ export function FindingTrafficPanel({
           ) : null}
           {!data ? (
             <Skeleton className="h-28 w-full" />
-          ) : data.bindings.length === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyTitle>{t("No linked traffic")}</EmptyTitle>
-                <EmptyDescription>{t("Link baseline, vulnerability proof, and supplementary verification requests.")}</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
           ) : (
-            data.bindings.map((b, index) => (
-              <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline">
-                    {index + 1}. {roles[b.role]}
-                  </Badge>
-                  <Badge variant="secondary">
-                    {b.snapshot.method} · {b.snapshot.status}
-                  </Badge>
-                  <span className="text-xs text-muted-foreground">{t("Evidence #{id}", { id: b.id })}</span>
-                </div>
-                <Button
-                  variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
-                  onClick={() => setPreview(b.id)}
-                >
-                  <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
-                </Button>
-                {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(b.snapshot.captured_at * 1000).toLocaleString(intlLocale)}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
-                      {t("View message")}
-                    </Button>
-                    {!readOnly ? (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditing(b);
-                            setRole(b.role);
-                            setNote(b.note);
-                          }}
-                        >
-                          {t("Edit note")}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t("Move evidence {id} up", { id: b.id })}
-                          disabled={busy || index === 0}
-                          onClick={() => move(index, -1)}
-                        >
-                          <ArrowUpIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t("Move evidence {id} down", { id: b.id })}
-                          disabled={busy || index === data.bindings.length - 1}
-                          onClick={() => move(index, 1)}
-                        >
-                          <ArrowDownIcon />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
-                          }
-                        >
-                          {t("Unlink")}
-                        </Button>
-                      </>
-                    ) : null}
+            <>
+              {(() => {
+                const reproducers =
+                  data.reproducers && data.reproducers.length > 0
+                    ? data.reproducers
+                    : data.reproducer
+                      ? [data.reproducer]
+                      : [];
+                if (reproducers.length === 0) return null;
+                return (
+                  <div className="flex flex-col gap-2 rounded-md border bg-muted/20 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium">{t("Sanitized reproducers")}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {t("Deterministic curl and Raw HTTP commands generated from linked traffic evidence.")}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-2">
+                      {reproducers.map((rep, idx) => (
+                        <div key={`${rep.binding_id ?? idx}-${rep.url}`} className="flex min-w-0 flex-col gap-2 rounded-md border bg-background p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {rep.role ? (
+                                <Badge variant="outline">
+                                  {roles[rep.role as TrafficEvidenceRole] ?? rep.role}
+                                </Badge>
+                              ) : null}
+                              <Badge variant="secondary">{rep.method}</Badge>
+                              {rep.redacted_count != null && rep.redacted_count > 0 ? (
+                                <Badge variant="outline">{t("Redacted {count}", { count: rep.redacted_count })}</Badge>
+                              ) : null}
+                              {rep.body_truncated ? <Badge variant="outline">{t("Truncated")}</Badge> : null}
+                            </div>
+                            <CopyButton text={rep.curl} successMessage={t("Copy curl")} />
+                          </div>
+                          <pre className="max-h-36 overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-all">
+                            {rep.curl}
+                          </pre>
+                          {rep.raw_http_request ? (
+                            <details>
+                              <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+                                {t("Raw HTTP request")}
+                              </summary>
+                              <pre className="mt-1.5 max-h-48 overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                                {rep.raw_http_request}
+                              </pre>
+                            </details>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              </div>
-            ))
+                );
+              })()}
+              {data.bindings.length === 0 ? (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>{t("No linked traffic")}</EmptyTitle>
+                    <EmptyDescription>{t("Link baseline, vulnerability proof, and supplementary verification requests.")}</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                data.bindings.map((b, index) => (
+                  <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">
+                        {index + 1}. {roles[b.role]}
+                      </Badge>
+                      <Badge variant="secondary">
+                        {b.snapshot.method} · {b.snapshot.status}
+                      </Badge>
+                      <span className="text-xs text-muted-foreground">{t("Evidence #{id}", { id: b.id })}</span>
+                    </div>
+                    <Button
+                      variant="link"
+                      className="h-auto justify-start p-0 text-left whitespace-normal"
+                      onClick={() => setPreview(b.id)}
+                    >
+                      <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
+                    </Button>
+                    {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        {new Date(b.snapshot.captured_at * 1000).toLocaleString(intlLocale)}
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
+                          {t("View message")}
+                        </Button>
+                        {!readOnly ? (
+                          <>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => {
+                                setEditing(b);
+                                setRole(b.role);
+                                setNote(b.note);
+                              }}
+                            >
+                              {t("Edit note")}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t("Move evidence {id} up", { id: b.id })}
+                              disabled={busy || index === 0}
+                              onClick={() => move(index, -1)}
+                            >
+                              <ArrowUpIcon />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={t("Move evidence {id} down", { id: b.id })}
+                              disabled={busy || index === data.bindings.length - 1}
+                              onClick={() => move(index, 1)}
+                            >
+                              <ArrowDownIcon />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
+                              }
+                            >
+                              {t("Unlink")}
+                            </Button>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </>
           )}
         </CardContent>
       </Card>

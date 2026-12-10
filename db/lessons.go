@@ -85,7 +85,7 @@ func (d *DB) findingAssetCompanyID(ctx context.Context, assetIDs []int64) (int64
 	return ids[0], true
 }
 
-func (d *DB) collectAssetTechTags(ctx context.Context, taskID int64, assetIDs []int64) []string {
+func (d *DB) collectAssetTechTags(ctx context.Context, taskID int64, assetIDs []int64) ([]string, error) {
 	var rawRows []string
 	var err error
 	if len(assetIDs) > 0 {
@@ -97,10 +97,13 @@ func (d *DB) collectAssetTechTags(ctx context.Context, taskID int64, assetIDs []
 		rawRows, err = querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
 			var s string
 			return s, r.Scan(&s)
-		}, `SELECT COALESCE(array_to_json(a.technologies)::text, '[]') FROM assets a JOIN task_assets ta ON ta.asset_id=a.id WHERE ta.task_id=$1 AND a.technologies IS NOT NULL LIMIT 50`, taskID)
+		}, `SELECT COALESCE(array_to_json(a.technologies)::text, '[]') FROM assets a JOIN task_asset_links ta ON ta.asset_id=a.id WHERE ta.task_id=$1 AND a.technologies IS NOT NULL LIMIT 50`, taskID)
 	}
-	if err != nil || len(rawRows) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(rawRows) == 0 {
+		return nil, nil
 	}
 	seen := map[string]bool{}
 	var tags []string
@@ -121,11 +124,11 @@ func (d *DB) collectAssetTechTags(ctx context.Context, taskID int64, assetIDs []
 			seen[low] = true
 			tags = append(tags, low)
 			if len(tags) >= 12 {
-				return tags
+				return tags, nil
 			}
 		}
 	}
-	return tags
+	return tags, nil
 }
 
 // ExtractLessonsForTask derives candidate lessons from one task's findings and
@@ -160,7 +163,10 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 		return 0, err
 	}
 
-	taskTechTags := d.collectAssetTechTags(ctx, taskID, nil)
+	taskTechTags, err := d.collectAssetTechTags(ctx, taskID, nil)
+	if err != nil {
+		return 0, err
+	}
 	touched := map[int64]bool{}
 	for _, f := range findings {
 		var assetIDs []int64
@@ -182,7 +188,11 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 
 		techTags := taskTechTags
 		if len(assetIDs) > 0 {
-			if specific := d.collectAssetTechTags(ctx, 0, assetIDs); len(specific) > 0 {
+			specific, err := d.collectAssetTechTags(ctx, 0, assetIDs)
+			if err != nil {
+				return 0, err
+			}
+			if len(specific) > 0 {
 				techTags = specific
 			}
 		}
@@ -211,15 +221,16 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 			return nil
 		}
 
+		isOpenOrPending := f.status == "pending" || f.status == "in_progress"
 		isPositive := f.status == "confirmed" || f.status == "resolved" || f.status == "fixed" ||
-			(f.status == "pending" && f.verifStatus == VerificationVerified && f.poeLevel >= 3)
+			(isOpenOrPending && f.verifStatus == VerificationVerified && f.poeLevel >= 3)
 		isNegative := f.status == "false_positive" || f.status == "duplicate" || f.status == "ignored" || f.status == "risk_accepted" ||
-			(f.status == "pending" && f.verifStatus == VerificationFalsePositive)
+			(isOpenOrPending && f.verifStatus == VerificationFalsePositive)
 
 		switch {
 		case isPositive:
 			prefix := "Confirmed "
-			if f.status == "pending" {
+			if isOpenOrPending {
 				prefix = "Verified "
 			}
 			if err := add("positive", prefix+cue+": "+label, "finding", f.findingID, sourceDetail); err != nil {
@@ -235,7 +246,7 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 			}
 		case isNegative:
 			reason := f.status
-			if f.status == "pending" {
+			if isOpenOrPending {
 				reason = "verified_false_positive"
 			}
 			if err := add("negative", "Do not re-report without new mechanics: "+label+" (prior "+reason+")", "finding", f.findingID, sourceDetail); err != nil {
@@ -333,11 +344,18 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 	if limit <= 0 {
 		limit = 8
 	}
-	techTags := nonNil(d.collectAssetTechTags(ctx, taskID, nil))
-	rawVCs, _ := querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
+	rawTechTags, err := d.collectAssetTechTags(ctx, taskID, nil)
+	if err != nil {
+		return nil, err
+	}
+	techTags := nonNil(rawTechTags)
+	rawVCs, err := querySliceCtx(ctx, d, func(r rowScanner) (string, error) {
 		var vc string
 		return vc, r.Scan(&vc)
 	}, `SELECT DISTINCT COALESCE(vulnclass,'') FROM findings WHERE task_id=$1 AND COALESCE(vulnclass,'') <> '' LIMIT 20`, taskID)
+	if err != nil {
+		return nil, err
+	}
 	vulnClasses := make([]string, 0, len(rawVCs))
 	for _, raw := range rawVCs {
 		if c := CanonicalVulnClass(raw); c != "" {

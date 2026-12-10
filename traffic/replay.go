@@ -328,7 +328,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), readErr)
 	}
 	if egressGov != nil {
-		egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), false)
+		egressGov.ObserveResponseWithBody(egressHost, resp.StatusCode, resp.Header, egress.DecodeWAFBodyPreview(resp.Header, data), time.Since(start), false)
 	}
 	releaseEgress()
 	truncated := len(data) > maxReplayResponse
@@ -535,7 +535,7 @@ func (t *Traffic) replayRawFraming(ctx context.Context, req ReplayRequest, metho
 		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), readErr)
 	}
 	if egressGov != nil {
-		egressGov.ObserveResponse(egressHost, resp.StatusCode, resp.Header, time.Since(start), false)
+		egressGov.ObserveResponseWithBody(egressHost, resp.StatusCode, resp.Header, egress.DecodeWAFBodyPreview(resp.Header, data), time.Since(start), false)
 	}
 	releaseEgress()
 

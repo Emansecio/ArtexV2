@@ -105,9 +105,10 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	if assetIDs == nil {
 		aidsJSON = []byte("[]")
 	}
-	return queryScalar[int64](d, `INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		nullInt64(taskID), nullInt64(nodeID), vulnclass, name, severity, summary, evidence, worker, string(aidsJSON))
+	dedupKey := ComputeFindingFingerprint(vulnclass, name, summary, evidence, assetIDs, nil)
+	return queryScalar[int64](d, `INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids, dedup_key)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10, '')) RETURNING id`,
+		nullInt64(taskID), nullInt64(nodeID), vulnclass, name, severity, summary, evidence, worker, string(aidsJSON), dedupKey)
 }
 
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
@@ -183,9 +184,17 @@ func (f FindingFilter) where() (string, []any) {
 	add("severity", f.Severity)
 	add("status", f.Status)
 	add("report_state", f.ReportState)
-	add("verification_status", f.VerificationStatus)
+	switch f.VerificationStatus {
+	case "":
+	case VerificationUnverified:
+		conds = append(conds, "COALESCE(f.verification_status, 'unverified') IN ('unverified', 'not_assessed', 'blocked', '')")
+	case VerificationFalsePositive:
+		conds = append(conds, "(f.verification_status = 'false_positive' OR f.status = 'false_positive')")
+	default:
+		add("verification_status", f.VerificationStatus)
+	}
 	if f.ExcludeQuarantined && f.VerificationStatus == "" {
-		conds = append(conds, "COALESCE(f.verification_status, 'unverified') NOT IN ('candidate', 'false_positive')")
+		conds = append(conds, "COALESCE(f.verification_status, 'unverified') NOT IN ('candidate', 'false_positive') AND COALESCE(f.status, 'pending') <> 'false_positive'")
 	}
 	add("vulnclass", f.VulnClass)
 	if f.TaskID == FindingUnassignedTask {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -103,22 +104,127 @@ func sanitizeAdvisorySummary(s string) string {
 	return s
 }
 
-// RenderSurfaceMemoryAdvisoryBlock renders a compact read-only advisory text block
-// for injection inside an untrusted nonce data envelope.
-func RenderSurfaceMemoryAdvisoryBlock(adv *SurfaceMemoryAdvisory) string {
-	if adv == nil || len(adv.Entries) == 0 {
-		return ""
+// RecordTaskCompanySurfaceMemory persists advisory single-company HTTP/endpoint/auth
+// surface observations for taskID when the task belongs to a single company.
+// Recorded entries are advisory only and never mark targets or endpoints clean.
+func RecordTaskCompanySurfaceMemory(ctx context.Context, pg *db.DB, assets *db.AssetStore, taskID int64) int {
+	if pg == nil || assets == nil || taskID <= 0 {
+		return 0
 	}
-	var sb strings.Builder
-	sb.WriteString(adv.Notice)
-	sb.WriteByte('\n')
-	for _, item := range adv.Entries {
-		fmt.Fprintf(&sb, "- %s %s%s [role=%s, last_seen=%s]", item.Method, item.Host, item.Endpoint, item.AuthRole, item.LastSeenAt)
-		if item.Summary != "" {
-			sb.WriteString(": ")
-			sb.WriteString(item.Summary)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	companyID, err := pg.ResolveTaskSingleCompanyID(ctx, taskID)
+	if err != nil || companyID <= 0 {
+		return 0
+	}
+	httpAssets, err := assets.QueryByTask(taskID, "service", 200, 0)
+	if err != nil {
+		return 0
+	}
+	endpointAssets, _ := assets.QueryByTask(taskID, "endpoint", 200, 0)
+	now := time.Now().UTC()
+	seen := make(map[string]bool)
+	recorded := 0
+	record := func(rawURL, domain, method string, auth []map[string]any, status *int, title string, techs []string, params []map[string]any) {
+		host, endpoint := parseSurfaceHostAndEndpoint(rawURL, domain)
+		if host == "" {
+			return
 		}
-		sb.WriteByte('\n')
+		m := strings.ToUpper(strings.TrimSpace(method))
+		if m == "" {
+			m = "GET"
+		}
+		role := extractSurfaceAuthRole(auth)
+		key := host + "\x00" + endpoint + "\x00" + m + "\x00" + role
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		summary := buildSurfaceMemorySummary(status, title, techs, params)
+		if _, uerr := pg.UpsertCompanySurfaceMemory(ctx, db.SurfaceMemoryEntry{
+			CompanyID:  companyID,
+			TaskID:     &taskID,
+			Host:       host,
+			Endpoint:   endpoint,
+			Method:     m,
+			AuthRole:   role,
+			Summary:    summary,
+			LastSeenAt: now,
+		}); uerr == nil {
+			recorded++
+		}
 	}
-	return sb.String()
+	for _, a := range httpAssets {
+		if a == nil || strings.TrimSpace(a.URL) == "" {
+			continue
+		}
+		record(a.URL, a.Domain, a.Method, a.Auth, a.StatusCode, a.PageTitle, a.Technologies, a.Params)
+	}
+	for _, a := range endpointAssets {
+		if a == nil {
+			continue
+		}
+		record(a.URL, a.Domain, a.Method, a.Auth, a.StatusCode, a.PageTitle, a.Technologies, a.Params)
+	}
+	return recorded
+}
+
+func parseSurfaceHostAndEndpoint(rawURL, fallbackDomain string) (string, string) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil {
+			if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+				ep := u.EscapedPath()
+				if ep == "" {
+					ep = "/"
+				}
+				return h, ep
+			}
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(fallbackDomain))
+	return host, "/"
+}
+
+func extractSurfaceAuthRole(auth []map[string]any) string {
+	for _, item := range auth {
+		for _, k := range []string{"role", "username", "type"} {
+			if raw, ok := item[k]; ok {
+				if s := strings.TrimSpace(fmt.Sprint(raw)); s != "" && s != "<nil>" {
+					return strings.ToLower(s)
+				}
+			}
+		}
+	}
+	return "anon"
+}
+
+func buildSurfaceMemorySummary(status *int, title string, techs []string, params []map[string]any) string {
+	var parts []string
+	if status != nil && *status > 0 {
+		parts = append(parts, fmt.Sprintf("status=%d", *status))
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		parts = append(parts, "title="+t)
+	}
+	if len(techs) > 0 {
+		limit := min(len(techs), 4)
+		parts = append(parts, "tech="+strings.Join(techs[:limit], ","))
+	}
+	if len(params) > 0 {
+		var pnames []string
+		for _, p := range params {
+			if n := strings.TrimSpace(fmt.Sprint(p["name"])); n != "" && n != "<nil>" {
+				pnames = append(pnames, n)
+				if len(pnames) >= 4 {
+					break
+				}
+			}
+		}
+		if len(pnames) > 0 {
+			parts = append(parts, "params="+strings.Join(pnames, ","))
+		}
+	}
+	return sanitizeAdvisorySummary(strings.Join(parts, "; "))
 }

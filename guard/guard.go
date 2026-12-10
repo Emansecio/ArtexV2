@@ -80,7 +80,12 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 }
 
 // Hooks returns the hook registry to attach to an agent session.
-func (g *Guard) Hooks() *hook.Registry { return g.reg }
+func (g *Guard) Hooks() *hook.Registry {
+	if g == nil {
+		return nil
+	}
+	return g.reg
+}
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	effTool, _, _ := unwrapExtraTool(ev.ToolName, ev.Input)
@@ -433,14 +438,15 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 // of giving up at a WAF.
 func isEgressObservedTool(name string) bool {
 	switch name {
-	case "Bash", "WebFetch", "traffic_replay", "traffic_fuzz", "traffic_auth_matrix", "traffic_race":
+	case "Bash", "WebFetch", "traffic_replay", "traffic_fuzz", "traffic_auth_matrix", "traffic_race", "traffic_ws_send", "traffic_token_entropy":
 		return true
 	}
 	return strings.Contains(name, "browser_")
 }
 
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if !isEgressObservedTool(ev.ToolName) {
+	effTool, _, _ := unwrapExtraTool(ev.ToolName, ev.Input)
+	if !isEgressObservedTool(effTool) {
 		return hook.Result{}
 	}
 	class := "ok"
@@ -453,7 +459,7 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	g.mu.Lock()
 	g.attrib[class]++
 	if class == "blocked" {
-		g.attrib["blocked:"+ev.ToolName]++
+		g.attrib["blocked:"+effTool]++
 	}
 	g.mu.Unlock()
 	return hook.Result{}

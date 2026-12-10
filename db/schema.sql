@@ -1472,7 +1472,11 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL
 -- lessons still read status. Server whitelist, no CHECK (same as status).
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS oracle_result JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key TEXT;
 CREATE INDEX IF NOT EXISTS idx_findings_report_state ON findings (report_state, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_task_dedup_key
+    ON findings(task_id, dedup_key)
+    WHERE dedup_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

@@ -89,7 +89,7 @@ type AuthMatrixReport struct {
 	ArtifactPath       string                `json:"artifact_path,omitempty"`
 }
 
-const trafficAuthMatrixDescription = "Verify access control (IDOR/BOLA/BFLA) across named traffic_session profiles in batch. Replays up to 20 captured request_ids against up to 5 test_profiles (e.g. ['unauth', 'user_b']), optionally applying object_id_swaps. Enforces safe_methods_only=true by default (when false, executes unauth/lower-privilege profiles BEFORE owner_profile). Filters enforced responses server-side and returns up to 15 anomalous candidates with recorded replay traffic_ids."
+const trafficAuthMatrixDescription = "Verify access control (IDOR/BOLA/BFLA) across named traffic_session profiles in batch, with GraphQL awareness (extracts operation_name and treats GraphQL error/null-data denials as enforced) and recursive JSON key-path diffing (shared_json_keys across nested objects up to 4 levels + normalized similarity). Replays up to 20 captured request_ids against up to 5 test_profiles (e.g. ['unauth', 'user_b']), optionally applying object_id_swaps. Enforces safe_methods_only=true by default (when false, executes unauth/lower-privilege profiles BEFORE owner_profile). Filters enforced responses server-side and returns up to 15 anomalous candidates with recorded replay traffic_ids."
 
 func (s *Server) toolTrafficAuthMatrix() actool.CoreTool {
 	return wrTool("traffic_auth_matrix", trafficAuthMatrixDescription,
@@ -312,7 +312,8 @@ func (s *Server) RunAuthMatrix(ctx context.Context, taskID int64, spec AuthMatri
 		reqDur := time.Since(reqStart)
 		perCancel()
 		if !usesInnerTraffic || rerr != nil {
-			egress.Current().ObserveResponse(hostKey, res.Status, replayHeadersToHTTP(res.Headers), reqDur, isAuthMatrixTimeoutErr(rerr))
+			hdr := replayHeadersToHTTP(res.Headers)
+			egress.Current().ObserveResponseWithBody(hostKey, res.Status, hdr, egress.DecodeWAFBodyPreview(hdr, res.Body), reqDur, isAuthMatrixTimeoutErr(rerr))
 		}
 
 		if rerr != nil {

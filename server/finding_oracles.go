@@ -99,8 +99,20 @@ func oracleSortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func normalizeOracleClass(vulnClass, name string) string {
-	s := strings.ToLower(strings.TrimSpace(vulnClass + " " + name))
+func isGenericOracleClass(vc string) bool {
+	switch vc {
+	case "", "other", "general", "unknown", "misc", "misconfiguration",
+		"security_misconfiguration", "security misconfiguration",
+		"configuration", "vulnerability", "finding", "web",
+		"info_disclosure", "information disclosure", "information_disclosure",
+		"exposure", "injection", "input_validation":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyOracleClassText(s string) string {
 	switch {
 	case oracleContainsAny(s, "open redirect", "open_redirect", "unvalidated redirect"):
 		return "open_redirect"
@@ -121,14 +133,12 @@ func normalizeOracleClass(vulnClass, name string) string {
 		return "xss"
 	case oracleContainsAny(s, "sqli", "sql injection", "sql-injection"):
 		return "sqli"
-	case oracleContainsAny(s, "idor", "bola", "bfla", "broken object", "broken access", "insecure direct", "authorization bypass"):
+	case !strings.Contains(s, "jwt") && oracleContainsAny(s, "idor", "bola", "bfla", "broken object", "broken access", "insecure direct", "authorization bypass"):
 		return "idor"
 	case oracleContainsAny(s, "ssrf", "server-side request forgery", "server side request forgery", "blind xxe", "xxe", "xml external entity", "blind rce", "blind command injection", "out-of-band", "out of band") || oobWordRE.MatchString(s):
 		return "oob"
 	case oracleContainsAny(s, "cors", "cross-origin resource sharing", "access-control-allow-origin"):
 		return "cors"
-	case oracleContainsAny(s, "jwt", "alg:none", "alg none"):
-		return "auth_bypass"
 	case oracleContainsAny(s, "lfi", "local file inclusion", "path traversal", "directory traversal", "arbitrary file read"):
 		return "lfi"
 	case oracleContainsAny(s, "ssti", "server-side template injection", "server side template injection", "template injection"):
@@ -140,6 +150,21 @@ func normalizeOracleClass(vulnClass, name string) string {
 	default:
 		return ""
 	}
+}
+
+func normalizeOracleClass(vulnClass, name string) string {
+	vc := strings.ToLower(strings.TrimSpace(vulnClass))
+	if cls := classifyOracleClassText(vc); cls != "" {
+		return cls
+	}
+	if !isGenericOracleClass(vc) {
+		return ""
+	}
+	nm := strings.ToLower(strings.TrimSpace(name))
+	if nm == "" {
+		return ""
+	}
+	return classifyOracleClassText(nm)
 }
 
 func isReadOnlyOracleMethod(method string) bool {
@@ -400,6 +425,7 @@ type (
 	oracleTaskIDCtxKey                 struct{}
 	oracleProfileCtxKey                struct{}
 	oracleSkipAutoRefreshCtxKey        struct{}
+	oracleSkipRefreshCSRFCtxKey        struct{}
 	oracleAuthorizedInternalHostCtxKey struct{}
 )
 
@@ -454,7 +480,9 @@ func (s *Server) oracleSend(ctx context.Context, req traffic.ReplayRequest) (tra
 	if !safety.Safe {
 		return traffic.ReplayResult{}, fmt.Errorf("%w: %s", traffic.ErrReplayUnsafe, safety.Reason)
 	}
-	if isMutatingOracleMethod(req.Method) || len(safety.SingleUseFields) > 0 {
+	if skipCSRF, _ := ctx.Value(oracleSkipRefreshCSRFCtxKey{}).(bool); skipCSRF {
+		req.RefreshCSRF = false
+	} else if isMutatingOracleMethod(req.Method) || len(safety.SingleUseFields) > 0 {
 		req.RefreshCSRF = true
 	}
 	// Direct send pins resolved public IPs at dial time to prevent DNS rebinding.
@@ -505,27 +533,31 @@ func isOracleTimeoutErr(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func (s *Server) oracleDirectSend(ctx context.Context, req traffic.ReplayRequest) (traffic.ReplayResult, error) {
+func (s *Server) oraclePinnedDialContext() func(context.Context, string, string) (net.Conn, error) {
 	pinnedDial := intercept.PinnedDialer("finding_oracle", false)
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
-		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
+	return func(dCtx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		allowInternal := (s != nil && s.oracleAllowLoopback) || oracleInternalHostAllowed(dCtx, host)
+		if !allowInternal {
+			ips, err := lookupPublicIPs(dCtx, host, "dial")
 			if err != nil {
 				return nil, err
 			}
-			allowInternal := s.oracleAllowLoopback || oracleInternalHostAllowed(dCtx, host)
-			if !allowInternal {
-				ips, err := lookupPublicIPs(dCtx, host, "dial")
-				if err != nil {
-					return nil, err
-				}
-				if !intercept.GateOn(dCtx) {
-					addr = net.JoinHostPort(ips[0].String(), port)
-				}
+			if !intercept.GateOn(dCtx) {
+				addr = net.JoinHostPort(ips[0].String(), port)
 			}
-			return pinnedDial(dCtx, network, addr)
-		},
+		}
+		return pinnedDial(dCtx, network, addr)
+	}
+}
+
+func (s *Server) oracleDirectSend(ctx context.Context, req traffic.ReplayRequest) (traffic.ReplayResult, error) {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		DialContext:     s.oraclePinnedDialContext(),
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -579,12 +611,16 @@ func (s *Server) oracleDirectSend(ctx context.Context, req traffic.ReplayRequest
 		return traffic.ReplayResult{}, err
 	}
 	defer resp.Body.Close()
-	if gov != nil {
-		gov.ObserveResponse(hostKey, resp.StatusCode, resp.Header, time.Since(start), false)
-	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	elapsed := time.Since(start)
 	if err != nil {
+		if gov != nil {
+			gov.ObserveResponse(hostKey, resp.StatusCode, resp.Header, elapsed, isOracleTimeoutErr(err))
+		}
 		return traffic.ReplayResult{}, err
+	}
+	if gov != nil {
+		gov.ObserveResponseWithBody(hostKey, resp.StatusCode, resp.Header, egress.DecodeWAFBodyPreview(resp.Header, data), elapsed, false)
 	}
 	var hdrs []traffic.ReplayHeader
 	for k, vs := range resp.Header {

@@ -93,11 +93,13 @@ async function main() {
   try {
     browser = await chromium.launch(launchOpts);
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const hasExplicitCookies = Array.isArray(input.cookies) && input.cookies.length > 0;
     const extraHeaders = {};
     if (Array.isArray(input.headers)) {
       for (const h of input.headers) {
         const name = String(h?.name || '').trim();
         if (!name || /^(host|content-length|connection)$/i.test(name)) continue;
+        if (hasExplicitCookies && /^cookie$/i.test(name)) continue;
         extraHeaders[name] = String(h?.value || '');
       }
     }
@@ -193,11 +195,16 @@ async function main() {
       };
       window.__artexXssHit = (tag) => mark('callback', tag || 'marker');
 
-      const execMarkupRE = /(<script\b|<svg\b[^>]*\bon[a-z]+\s*=|<img\b[^>]*\bon[a-z]+\s*=|\bon(?:error|load|focus|click|mouseover)\s*=|javascript\s*:)/i;
-      const matchesSinkPayload = (val, requireMarkup) => {
+      const execMarkupWithScriptRE = /(<script\b|<svg\b[^>]*\bon[a-z]+\s*=|<img\b[^>]*\bon[a-z]+\s*=|\bon(?:error|load|focus|click|mouseover)\s*=|javascript\s*:)/i;
+      // HTML5 ignores <script> elements inserted via innerHTML/outerHTML/insertAdjacentHTML.
+      const execMarkupDOMSinkRE = /(<svg\b[^>]*\bon[a-z]+\s*=|<img\b[^>]*\bon[a-z]+\s*=|\bon(?:error|load|focus|click|mouseover)\s*=|javascript\s*:)/i;
+      const matchesSinkPayload = (val, requireMarkup, allowScriptTag = true) => {
         const s = String(val ?? '');
         if (!s) return false;
-        if (requireMarkup && !execMarkupRE.test(s)) return false;
+        if (requireMarkup) {
+          const re = allowScriptTag ? execMarkupWithScriptRE : execMarkupDOMSinkRE;
+          if (!re.test(s)) return false;
+        }
         if (tokens.length === 0) return false;
         const low = s.toLowerCase();
         return tokens.some((tok) => low.includes(tok.toLowerCase()));
@@ -241,7 +248,7 @@ async function main() {
               enumerable: desc.enumerable,
               get: desc.get,
               set(val) {
-                if (matchesSinkPayload(val, true)) {
+                if (matchesSinkPayload(val, true, false)) {
                   mark('sink:' + prop, String(val).slice(0, 160));
                 }
                 return desc.set.call(this, val);
@@ -252,7 +259,7 @@ async function main() {
         const origInsert = Element.prototype.insertAdjacentHTML;
         if (typeof origInsert === 'function') {
           Element.prototype.insertAdjacentHTML = function artexInsert(pos, html) {
-            if (matchesSinkPayload(html, true)) {
+            if (matchesSinkPayload(html, true, false)) {
               mark('sink:insertAdjacentHTML', String(html).slice(0, 160));
             }
             return origInsert.call(this, pos, html);

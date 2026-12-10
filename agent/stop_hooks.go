@@ -72,18 +72,24 @@ func (h *workerStopHook) PostToolUse(ctx context.Context, name string, input, re
 }
 
 func (h *workerStopHook) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	var nextBlocking []string
 	if h.next != nil {
-		if block, reasons, msg := h.next.Stop(ctx, messages); block {
+		block, reasons, msg := h.next.Stop(ctx, messages)
+		if block {
 			return block, reasons, msg
+		}
+		if len(reasons) > 0 {
+			nextBlocking = append(nextBlocking, reasons...)
 		}
 	}
 	if ctx.Err() != nil || h.writesFn == nil {
-		return false, nil, ""
+		return false, nextBlocking, ""
 	}
 	if h.probeCalls.Load() >= 3 && h.writesFn().Total() == 0 && h.nudged.CompareAndSwap(false, true) {
-		return true, []string{"worker_zero_writes"}, "You executed multiple investigative probes without persisting any evidence. Before finishing, call record_fact (even for a well-evidenced negative result), report_finding, or record_coverage to record what you observed."
+		nextBlocking = append(nextBlocking, "You executed multiple investigative probes without persisting any evidence. Before finishing, call record_fact (even for a well-evidenced negative result), report_finding, or record_coverage to record what you observed.")
+		return false, nextBlocking, ""
 	}
-	return false, nil, ""
+	return false, nextBlocking, ""
 }
 
 func (h *workerStopHook) FireSessionStart(ctx context.Context) {
@@ -130,23 +136,29 @@ func (h *plannerStopHook) PostToolUse(ctx context.Context, name string, input, r
 }
 
 func (h *plannerStopHook) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+	var nextBlocking []string
 	if h.next != nil {
-		if block, reasons, msg := h.next.Stop(ctx, messages); block {
+		block, reasons, msg := h.next.Stop(ctx, messages)
+		if block {
 			return block, reasons, msg
+		}
+		if len(reasons) > 0 {
+			nextBlocking = append(nextBlocking, reasons...)
 		}
 	}
 	if ctx.Err() != nil {
-		return false, nil, ""
+		return false, nextBlocking, ""
 	}
 	if met, _ := h.goalMet(); met {
-		return false, nil, ""
+		return false, nextBlocking, ""
 	}
 	openGoal, gErr := h.hasGoal()
 	activeIntent, aErr := h.hasActive()
 	if gErr == nil && openGoal && aErr == nil && !activeIntent && h.nudged.CompareAndSwap(false, true) {
-		return true, []string{"planner_empty_frontier"}, "Open goals remain and the active intent frontier is empty (0 open/running intents). Dispatch at least one non-duplicate intent via add_intent (or call goal_met if already proven) before stopping."
+		nextBlocking = append(nextBlocking, "Open goals remain and the active intent frontier is empty (0 open/running intents). Dispatch at least one non-duplicate intent via add_intent (or call goal_met if already proven) before stopping.")
+		return false, nextBlocking, ""
 	}
-	return false, nil, ""
+	return false, nextBlocking, ""
 }
 
 func (h *plannerStopHook) FireSessionStart(ctx context.Context) {

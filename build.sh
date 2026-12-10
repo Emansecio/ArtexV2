@@ -205,6 +205,14 @@ package_binary() {
   # Built-in skills are embedded in the artex binary and seeded on first start.
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
+  if [ -d tools/patchright-mcp ]; then
+    mkdir -p "$package_root/tools/patchright-mcp"
+    for f in client-collector.js xss-oracle.mjs; do
+      if [ -f "tools/patchright-mcp/$f" ]; then
+        cp "tools/patchright-mcp/$f" "$package_root/tools/patchright-mcp/"
+      fi
+    done
+  fi
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
   rm -rf "$package_root"
   ok "Release archive: $archive"
@@ -250,6 +258,15 @@ build_target() {
     ./cmd/artex
 
   compress_binary "$output" "$goos"
+  if [ -d tools/patchright-mcp ]; then
+    out_patchright_dir="$(dirname "$output")/tools/patchright-mcp"
+    mkdir -p "$out_patchright_dir"
+    for f in client-collector.js xss-oracle.mjs; do
+      if [ -f "tools/patchright-mcp/$f" ]; then
+        cp "tools/patchright-mcp/$f" "$out_patchright_dir/"
+      fi
+    done
+  fi
   if command -v file >/dev/null 2>&1; then file "$output"; fi
   if [ "$ARTEX_PACKAGE" = "1" ]; then package_binary "$output" "$goos" "$goarch"; fi
   ok "Build complete: $output"

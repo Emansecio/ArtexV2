@@ -15,8 +15,8 @@ improver) comes from the awesome-rsi list (lobehub).
 
 | value | behavior |
 |---|---|
-| unset / `off` | no selection, no logging, no prompt change (default) |
-| `shadow` | select lessons and log what would have been shown, without injecting |
+| unset / `shadow` | select lessons and log what would have been shown, without injecting (default) |
+| `off` | no selection, no logging, no prompt change |
 | `inject` | select, log, and append the block to the planner and worker system prompts |
 
 The block is code-owned: it is appended after the rendered prompt, so editing

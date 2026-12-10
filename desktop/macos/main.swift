@@ -8,6 +8,7 @@ private let artexMaxPortScan = 30
 
 private let artexPortLock = NSLock()
 private var artexActiveServerPortStorage = artexDefaultServerPort
+private var artexActiveProxyPortStorage = artexDefaultProxyPort
 
 private func activeArtexServerPort() -> Int {
     artexPortLock.lock()
@@ -18,6 +19,18 @@ private func activeArtexServerPort() -> Int {
 private func setActiveArtexServerPort(_ port: Int) {
     artexPortLock.lock()
     artexActiveServerPortStorage = port
+    artexPortLock.unlock()
+}
+
+private func activeArtexProxyPort() -> Int {
+    artexPortLock.lock()
+    defer { artexPortLock.unlock() }
+    return artexActiveProxyPortStorage
+}
+
+private func setActiveArtexProxyPort(_ port: Int) {
+    artexPortLock.lock()
+    artexActiveProxyPortStorage = port
     artexPortLock.unlock()
 }
 
@@ -206,10 +219,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private let appDir = ProcessInfo.processInfo.environment["ARTEX_HOME"] ?? "\(NSHomeDirectory())/ArtexV2"
-    private var serverPort: Int = artexDefaultServerPort
-    private var proxyPort: Int = artexDefaultProxyPort
-    private var serverAddr: String { "127.0.0.1:\(serverPort)" }
-    private var proxyAddr: String { "127.0.0.1:\(proxyPort)" }
+    private var serverPort: Int {
+        get { activeArtexServerPort() }
+        set { setActiveArtexServerPort(newValue) }
+    }
+    private var proxyPort: Int {
+        get { activeArtexProxyPort() }
+        set { setActiveArtexProxyPort(newValue) }
+    }
+    private var serverAddr: String { "127.0.0.1:\(activeArtexServerPort())" }
+    private var proxyAddr: String { "127.0.0.1:\(activeArtexProxyPort())" }
     private var baseURL: URL { URL(string: "http://\(serverAddr)/")! }
     private var healthURL: URL { URL(string: "http://\(serverAddr)/api/health")! }
 
@@ -405,6 +424,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             let user = NSUserName()
             env["ARTEX_PG_DSN"] = "postgres://\(user)@127.0.0.1:5432/artex?sslmode=disable"
         }
+        if env["ARTEX_JWT_KEY_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            env["ARTEX_JWT_KEY_DIR"] = workingDir
+        }
+        if (env["ARTEX_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) &&
+            FileManager.default.fileExists(atPath: "\(workingDir)/config.json") {
+            env["ARTEX_CONFIG"] = "\(workingDir)/config.json"
+        }
+        if (env["ARTEX_SKILL_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) &&
+            FileManager.default.fileExists(atPath: "\(workingDir)/skills") {
+            env["ARTEX_SKILL_DIR"] = "\(workingDir)/skills"
+        }
         // Local desktop app binds strictly to 127.0.0.1 (same-origin + anti-CSRF still enforced).
         env["ARTEX_ALLOW_LOCAL_BYPASS"] = "1"
         return env
@@ -416,11 +446,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let sem = DispatchSemaphore(value: 0)
         let resultLock = NSLock()
         var ok = false
-        let task = URLSession.shared.dataTask(with: req) { _, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             if err == nil, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                resultLock.lock()
-                ok = true
-                resultLock.unlock()
+                let hdrService = (http.value(forHTTPHeaderField: "X-Artex-Service") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                var jsonService = ""
+                if let data = data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let svc = obj["service"] as? String {
+                    jsonService = svc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+                if hdrService == "artex" || jsonService == "artex" {
+                    resultLock.lock()
+                    ok = true
+                    resultLock.unlock()
+                }
             }
             sem.signal()
         }
@@ -485,8 +524,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         if let explicit = baseEnv["ARTEX_BIN"], !explicit.isEmpty {
             candidates.append(explicit)
         }
-        candidates.append("\(appDir)/artex")
         candidates.append("\(appDir)/dist/artex-darwin-\(archName)/artex")
+        candidates.append("\(appDir)/artex")
         guard let binPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             let tried = candidates.joined(separator: ", ")
             completion(false, "Binário não encontrado (tentados: \(tried)). Execute ./build.sh ou ARTEX_OUTPUT=./artex ./build.sh primeiro (ou defina ARTEX_BIN / ARTEX_HOME).")
@@ -530,7 +569,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             }
             serverPort = chosenServer
             proxyPort = chosenProxy
-            setActiveArtexServerPort(chosenServer)
 
             let logHandle = FileHandle(forWritingAtPath: logPath)
             logHandle?.seekToEndOfFile()
@@ -538,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.currentDirectoryURL = URL(fileURLWithPath: workingDir)
-            proc.arguments = ["-addr", serverAddr, "-proxy", proxyAddr]
+            proc.arguments = ["-addr", serverAddr, "-proxy", proxyAddr, "-data", "\(workingDir)/data"]
             proc.environment = env
             if let fh = logHandle {
                 proc.standardOutput = fh

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -265,6 +266,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return s.recoverTransientExhaustedTaskChain(t, 2*time.Minute)
 	})
 	s.engine.SetIntentProfileSelector(s.selectIntentTierProfile)
+	s.engine.SetGlobalProfileIDResolver(func() int64 {
+		s.cfgMu.Lock()
+		defer s.cfgMu.Unlock()
+		return s.llmHealthProfileID
+	})
+	s.engine.SetOnTechDiscovered(s.triggerSecragPackageEnrich)
+	if m != nil {
+		m.SetOnHookCircuitTrip(func(t *Task, notice traffic.HookTripNotice) {
+			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: notice.Message})
+		})
+	}
 	if m != nil && m.passiveIntel != nil {
 		m.passiveIntel.onTechDiscovered = s.triggerSecragPackageEnrich
 	}
@@ -407,6 +419,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if m != nil {
 		m.SetTranscriptStore(s.sharedTranscriptStore())
 		s.goBG(func() { s.runStorageGCLoop(bgCtx) })
+		s.goBG(func() { s.runSurfaceMemoryPruneLoop(bgCtx) })
 	}
 	return s
 }
@@ -545,7 +558,14 @@ func (s *Server) onLLMProviderRecovered() {
 		if lc.Paused || lc.Queued || isTerminalStatus(lc.Status) || s.engine.IsPaused(t.ID) || s.engine.IsDeleting(t.ID) || s.engine.isSettling(t.ID) {
 			continue
 		}
-		if s.recoverTransientExhaustedTaskChain(t, 0) || s.engine.reopenTransientBlockedIntentsNow(t) > 0 {
+		recovered := s.recoverTransientExhaustedTaskChain(t, 0)
+		if s.engine.reopenTransientBlockedIntentsNow(t) > 0 {
+			recovered = true
+		}
+		if s.engine.reopenQuotaBlockedIntentsNow(t) > 0 {
+			recovered = true
+		}
+		if recovered {
 			t.Notify()
 		}
 	}
@@ -1453,7 +1473,7 @@ func (s *Server) Handler() http.Handler {
 		{"GET /api/task-archives", s.listTaskArchives}, {"GET /api/task-archives/{id}", s.getTaskArchive}, {"POST /api/tasks/{id}/archive", s.queueTaskArchive}, {"POST /api/tasks/archive/batch", s.queueTaskArchivesBatch},
 		{"POST /api/task-archives/{id}/restore", s.queueTaskArchiveRestore}, {"POST /api/task-archives/restore/batch", s.restoreTaskArchivesBatch}, {"DELETE /api/task-archives/{id}", s.queueTaskArchiveDelete}, {"POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch},
 		{"GET /api/tasks/{id}/credentials", s.listTaskCredentials}, {"POST /api/tasks/{id}/credentials", s.addTaskCredential}, {"DELETE /api/tasks/{id}/credentials/{cid}", s.deleteTaskCredential},
-		{"GET /api/tasks/{id}/coverage", s.taskCoverage}, {"GET /api/tasks/{id}/kb-telemetry", s.taskKBTelemetry}, {"GET /api/tasks/{id}/egress", s.taskEgressTelemetry}, {"GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph},
+		{"GET /api/tasks/{id}/coverage", s.taskCoverage}, {"GET /api/tasks/{id}/kb-telemetry", s.taskKBTelemetry}, {"GET /api/tasks/{id}/kb-outcomes", s.taskKBOutcomes}, {"GET /api/kb/outcomes", s.globalKBOutcomes}, {"GET /api/tasks/{id}/egress", s.taskEgressTelemetry}, {"GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph},
 		{"GET /api/tasks/{id}/asset-refs", s.taskAssetRefs}, {"POST /api/tasks/{id}/assets", s.attachTaskAssets}, {"DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset}, {"GET /api/tasks/{id}/intent-assets", s.taskIntentAssets},
 		{"GET /api/tasks/{id}/scope", s.taskScopeList}, {"POST /api/tasks/{id}/scope", s.taskScopeAdd}, {"DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete},
 		{"GET /api/tasks/{id}/goals", s.listGoals}, {"POST /api/tasks/{id}/goals", s.addGoal}, {"PATCH /api/tasks/{id}/goals/{gid}", s.editGoal}, {"DELETE /api/tasks/{id}/goals/{gid}", s.deleteGoal},
@@ -1466,7 +1486,7 @@ func (s *Server) Handler() http.Handler {
 		{"GET /api/workspace/list", s.wsList}, {"GET /api/workspace/read", s.wsRead}, {"POST /api/workspace/write", s.wsWrite}, {"POST /api/workspace/mkdir", s.wsMkdir}, {"DELETE /api/workspace/delete", s.wsDelete}, {"GET /api/workspace/download", s.wsDownload}, {"POST /api/workspace/upload", s.wsUpload},
 		{"GET /api/fs/complete", s.fsComplete},
 		// Assets & Companies
-		{"GET /api/assets", s.listAssets}, {"GET /api/assets/counts", s.assetCounts}, {"POST /api/assets", s.insertAssets}, {"DELETE /api/assets", s.deleteAssets},
+		{"GET /api/assets", s.listAssets}, {"GET /api/assets/counts", s.assetCounts}, {"POST /api/assets", s.insertAssetsWithSecrag}, {"DELETE /api/assets", s.deleteAssets},
 		{"GET /api/companies", s.listCompanies}, {"POST /api/companies", s.createCompany}, {"GET /api/companies/{id}", s.getCompany}, {"DELETE /api/companies/{id}", s.deleteCompany}, {"POST /api/companies/{id}/scope", s.addCompanyScope}, {"POST /api/companies/reattribute", s.reattribute},
 		// Exploration & Findings
 		{"GET /api/exploration/frontier", s.frontier}, {"GET /api/exploration/findings", s.findings}, {"GET /api/exploration/findings/groups", s.findingGroups},
@@ -1484,7 +1504,7 @@ func (s *Server) Handler() http.Handler {
 		{"GET /api/audit", s.getAudit}, {"POST /api/gc", s.gc},
 		{"GET /api/traffic", s.getTraffic}, {"GET /api/traffic/hosts", s.getTrafficHosts}, {"DELETE /api/traffic", s.deleteTraffic}, {"DELETE /api/traffic/hosts", s.deleteTrafficHosts}, {"DELETE /api/traffic/all", s.deleteAllTraffic},
 		{"GET /api/traffic/exchange", s.getTrafficExchange}, {"GET /api/traffic/stream", s.getTrafficStream}, {"GET /api/traffic/blob", s.getTrafficBlob},
-		{"POST /api/traffic/ingest", s.ingestTraffic}, {"POST /api/traffic/replay", s.replayTraffic}, {"POST /api/traffic/import/har", s.importTrafficHAR}, {"GET /api/traffic/export/har", s.exportTrafficHAR},
+		{"POST /api/traffic/ingest", s.ingestTrafficWithSecrag}, {"POST /api/traffic/replay", s.replayTraffic}, {"POST /api/traffic/import/har", s.importTrafficHAR}, {"GET /api/traffic/export/har", s.exportTrafficHAR},
 		{"GET /api/traffic/hooks/{id}/versions", s.tamperListHookVersions}, {"POST /api/traffic/hooks/{id}/rollback", s.tamperRollbackHook}, {"POST /api/traffic/hooks/dry-run", s.tamperDryRunHook},
 		{"GET /api/commands", s.pgListCommands}, {"GET /api/commands/stats", s.pgToolStats},
 		{"GET /api/llm", s.getLLM}, {"POST /api/llm", s.setLLM}, {"POST /api/llm/test", s.testLLM},
@@ -1543,6 +1563,7 @@ func (s *Server) Handler() http.Handler {
 // with a valid token gets the service name and version; the web UI's top bar
 // reads the version, and sends its token.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Artex-Service", "artex")
 	if !s.sessionOK(extractToken(r)) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
@@ -2817,7 +2838,107 @@ func (s *Server) taskKBTelemetry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "kb telemetry query failed")
 		return
 	}
-	writeJSON(w, 200, tel)
+	type taskKBTelemetryResponse struct {
+		*db.KBTelemetry
+		Outcomes       []db.KBOutcome         `json:"outcomes,omitempty"`
+		OutcomeSummary []db.KBDocOutcomeStats `json:"outcome_summary,omitempty"`
+	}
+	resp := taskKBTelemetryResponse{KBTelemetry: tel}
+	if s.m != nil && s.m.pg != nil {
+		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+			if outcomes, oerr := s.m.pg.ListKBOutcomesByTask(r.Context(), tid, 50); oerr == nil {
+				resp.Outcomes = outcomes
+			}
+			if summary, serr := s.m.pg.SummarizeKBOutcomes(r.Context(), 50); serr == nil {
+				resp.OutcomeSummary = summary
+			}
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) taskKBOutcomes(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "invalid task id")
+		return
+	}
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "database not available")
+		return
+	}
+	outcomes, err := s.m.pg.ListKBOutcomesByTask(r.Context(), id, 100)
+	if checkErr(w, err) {
+		return
+	}
+	summary, err := s.m.pg.SummarizeKBOutcomes(r.Context(), 50)
+	if checkErr(w, err) {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"task_id": id, "outcomes": outcomes, "summary": summary})
+}
+
+func (s *Server) globalKBOutcomes(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "database not available")
+		return
+	}
+	summary, err := s.m.pg.SummarizeKBOutcomes(r.Context(), 100)
+	writeJSONOrErr(w, 200, map[string]any{"summary": summary}, err)
+}
+
+func (s *Server) insertAssetsWithSecrag(w http.ResponseWriter, r *http.Request) {
+	var parsed struct {
+		TaskID int64 `json:"task_id"`
+		Assets []struct {
+			Technologies []string `json:"technologies"`
+		} `json:"assets"`
+	}
+	if r.Body != nil {
+		if body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20)); err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			_ = json.Unmarshal(body, &parsed)
+		}
+	}
+	s.insertAssets(w, r)
+	if parsed.TaskID > 0 {
+		for _, a := range parsed.Assets {
+			if len(a.Technologies) > 0 {
+				s.triggerSecragPackageEnrich(parsed.TaskID, 0, a.Technologies)
+			}
+		}
+	}
+}
+
+func (s *Server) ingestTrafficWithSecrag(w http.ResponseWriter, r *http.Request) {
+	var parsed struct {
+		Exchanges []traffic.ExternalExchange `json:"exchanges"`
+	}
+	if r.Body != nil {
+		if body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20)); err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			_ = json.Unmarshal(body, &parsed)
+		}
+	}
+	s.ingestTraffic(w, r)
+	for _, ex := range parsed.Exchanges {
+		tid, perr := strconv.ParseInt(strings.TrimSpace(ex.TaskID), 10, 64)
+		if perr != nil || tid <= 0 || len(ex.ResponseHeaders) == 0 {
+			continue
+		}
+		var techs []string
+		for k, v := range ex.ResponseHeaders {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "server" || lk == "x-powered-by" || lk == "x-aspnet-version" || lk == "x-generator" {
+				if val := strings.TrimSpace(v); val != "" {
+					techs = append(techs, val)
+				}
+			}
+		}
+		if len(techs) > 0 {
+			s.triggerSecragPackageEnrich(tid, 0, techs)
+		}
+	}
 }
 
 func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
@@ -3109,32 +3230,40 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.RemoveAll(stage)
-	if err = s.evidenceStore().StageFindingsExport(r.Context(), fs, stage, format == "md-zip"); err != nil {
-		evidenceError(w, err)
-		return
-	}
+	store := s.evidenceStore()
 	now := time.Now()
 	stamp := now.Format("20060102-150405")
 	setDownload := func(ct, name string) {
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	}
+	findingIDs := make([]int64, 0, len(fs))
+	for _, item := range fs {
+		findingIDs = append(findingIDs, item.ID)
+	}
 	switch format {
 	case "md-single":
-		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
-	case "md-zip":
-		findingIDs := make([]int64, 0, len(fs))
-		for _, item := range fs {
-			findingIDs = append(findingIDs, item.ID)
+		if err = store.StageFindingsExport(r.Context(), fs, stage, false); err != nil {
+			evidenceError(w, err)
+			return
 		}
-		screenshotsByFinding, ssErr := s.evidenceStore().StageScreenshotsExport(r.Context(), findingIDs, stage, true)
+		screenshotsByFinding, ssErr := store.StageScreenshotsExport(r.Context(), findingIDs, stage, false)
 		if ssErr != nil {
 			evidenceError(w, ssErr)
 			return
 		}
+		md := redactTextForExport(report.FindingsMarkdownWithOptions(fs, now, report.FindingMarkdownOptions{
+			RenderCurl: func(b db.FindingTrafficBinding) string {
+				return RenderDeterministicReproducer(store, b).Curl
+			},
+		}))
+		md += RenderFindingsScreenshotsMarkdown(fs, screenshotsByFinding)
+		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
+		_, _ = w.Write([]byte(md))
+	case "md-zip":
 		p := filepath.Join(stage, "findings.zip")
-		if checkErr(w, buildFindingsEvidenceZipWithScreenshots(p, fs, screenshotsByFinding, stage, now)) {
+		if err = writeFindingsEvidenceZipFileWithScreenshots(r.Context(), store, p, fs, stage, now); err != nil {
+			evidenceError(w, err)
 			return
 		}
 		file, err := os.Open(p)
@@ -3145,16 +3274,56 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		setDownload("application/zip", "findings-"+stamp+".zip")
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
+		if err = store.StageFindingsExport(r.Context(), fs, stage, false); err != nil {
+			evidenceError(w, err)
+			return
+		}
+		redactedFS := make([]*db.DBFinding, len(fs))
+		for i, f := range fs {
+			cp := *f
+			cp.Name = redactTextForExport(cp.Name)
+			cp.TaskDescription = redactTextForExport(cp.TaskDescription)
+			cp.Summary = redactTextForExport(cp.Summary)
+			redactedFS[i] = &cp
+		}
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write(report.FindingsCSV(redactedFS))
 	case "json":
+		if err = store.StageFindingsExport(r.Context(), fs, stage, false); err != nil {
+			evidenceError(w, err)
+			return
+		}
+		screenshotsByFinding, ssErr := store.StageScreenshotsExport(r.Context(), findingIDs, stage, false)
+		if ssErr != nil {
+			evidenceError(w, ssErr)
+			return
+		}
+		type findingJSONExport struct {
+			FindingDTO
+			Screenshots []ExportedScreenshotItem `json:"screenshots,omitempty"`
+		}
 		assets := s.resolveFindingAssets(fs)
-		out := make([]FindingDTO, len(fs))
+		out := make([]findingJSONExport, len(fs))
 		for idx, f := range fs {
 			for i := range f.TrafficBindings {
+				f.TrafficBindings[i].Note = redactTextForExport(f.TrafficBindings[i].Note)
+				f.TrafficBindings[i].Snapshot.URL = redactTextForExport(f.TrafficBindings[i].Snapshot.URL)
 				f.TrafficBindings[i].Snapshot.ReqHead, f.TrafficBindings[i].Snapshot.RespHead = "", ""
 			}
-			out[idx] = findingFromDB(f, assets)
+			dto := findingFromDB(f, assets)
+			dto.Name = redactTextForExport(dto.Name)
+			dto.TaskDescription = redactTextForExport(dto.TaskDescription)
+			dto.Summary = redactTextForExport(dto.Summary)
+			dto.Evidence = redactTextForExport(dto.Evidence)
+			dto.Report = redactTextForExport(dto.Report)
+			dto.VerificationNote = redactTextForExport(dto.VerificationNote)
+			dto.ConfidenceRationale = redactTextForExport(dto.ConfidenceRationale)
+			dto.Counterevidence = redactTextForExport(dto.Counterevidence)
+			var ss []ExportedScreenshotItem
+			if bindings := screenshotsByFinding[f.ID]; len(bindings) > 0 {
+				ss = BuildFindingScreenshotManifest(f.ID, bindings).Items
+			}
+			out[idx] = findingJSONExport{FindingDTO: dto, Screenshots: ss}
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
@@ -4994,10 +5163,47 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"entries": t.Guard.Audit(), "attributions": t.Guard.Attributions()})
 }
 
+func (s *Server) pruneExpiredSurfaceMemory(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if pruned, err := s.m.pg.PruneExpiredCompanySurfaceMemory(pctx, time.Now().UTC()); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("[surface-memory] prune expired failed: %v", err)
+	} else if pruned > 0 {
+		log.Printf("[surface-memory] pruned %d expired entries", pruned)
+	}
+}
+
+func (s *Server) runSurfaceMemoryPruneLoop(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.pruneExpiredSurfaceMemory(ctx)
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.pruneExpiredSurfaceMemory(ctx)
+		}
+	}
+}
+
 func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	force := q.Get("force") == "1" || strings.EqualFold(q.Get("force"), "true")
 	includeInactive := q.Get("include_inactive") == "1" || strings.EqualFold(q.Get("include_inactive"), "true")
+	s.pruneExpiredSurfaceMemory(r.Context())
 	res, err := s.RunStorageGC(r.Context(), StorageGCOptions{
 		Force:              force,
 		IncludeAllInactive: includeInactive,

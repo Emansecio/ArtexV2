@@ -66,6 +66,9 @@ func (m *Manager) syncTaskRewriteOverlay(taskID int64) {
 		delete(m.taskRewriteTimers, taskID)
 	}
 	if pt, err := m.pg.GetTask(taskID); err == nil && (pt == nil || isTerminalStatus(pt.Status)) {
+		if m.taskHookSets != nil {
+			delete(m.taskHookSets, taskID)
+		}
 		m.traffic.ClearTaskRewriteOverlay(taskIDStr)
 		return
 	}
@@ -114,11 +117,24 @@ func (m *Manager) syncTaskRewriteOverlay(taskID int64) {
 			}
 			if len(defs) > 0 {
 				compiled, _ := traffic.CompileHooks(defs, db.TrafficTraceKey())
+				if compiled != nil {
+					compiled.OnCircuitTrip(func(notice traffic.HookTripNotice) {
+						m.handleTaskHookCircuitTrip(taskID, notice)
+					})
+				}
 				hs = compiled
 			}
 		}
 	}
 
+	if m.taskHookSets == nil {
+		m.taskHookSets = make(map[int64]*traffic.HookSet)
+	}
+	if hs != nil {
+		m.taskHookSets[taskID] = hs
+	} else {
+		delete(m.taskHookSets, taskID)
+	}
 	m.traffic.SetTaskRewriteOverlay(taskIDStr, set, hs, m.taskScopeHosts(taskID))
 	if earliestExpiry != nil {
 		delay := time.Until(*earliestExpiry) + 50*time.Millisecond
@@ -131,6 +147,44 @@ func (m *Manager) syncTaskRewriteOverlay(taskID int64) {
 		m.taskRewriteTimers[taskID] = time.AfterFunc(delay, func() {
 			m.syncTaskRewriteOverlay(taskID)
 		})
+	}
+}
+
+func (m *Manager) taskHookSet(taskID int64) *traffic.HookSet {
+	if m == nil || taskID <= 0 {
+		return nil
+	}
+	m.taskRewriteMu.Lock()
+	defer m.taskRewriteMu.Unlock()
+	if m.taskHookSets == nil {
+		return nil
+	}
+	return m.taskHookSets[taskID]
+}
+
+func (m *Manager) handleTaskHookCircuitTrip(taskID int64, notice traffic.HookTripNotice) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	log.Printf("[traffic] task %d: %s", taskID, notice.Message)
+	t, ok := m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		return
+	}
+	if t.Store != nil {
+		_, _ = t.Store.AddNode(db.KindHint, map[string]any{
+			"text":      notice.Message,
+			"hook_id":   notice.HookID,
+			"hook_name": notice.HookName,
+			"phase":     notice.Phase,
+		}, 0, "active", "system", nil)
+		t.NotifyHint("system", []string{notice.Message})
+	}
+	m.taskRewriteMu.Lock()
+	cb := m.onHookTrip
+	m.taskRewriteMu.Unlock()
+	if cb != nil {
+		cb(t, notice)
 	}
 }
 
@@ -158,6 +212,9 @@ func (m *Manager) teardownTaskTrafficSuite(taskID int64) {
 		tm.Stop()
 		delete(m.taskRewriteTimers, taskID)
 	}
+	if m.taskHookSets != nil {
+		delete(m.taskHookSets, taskID)
+	}
 	if m.pg != nil {
 		if _, err := m.pg.DeleteTaskAgentRewriteRules(taskID); err != nil {
 			log.Printf("[traffic] task %d cleanup agent rewrite rules: %v", taskID, err)
@@ -170,7 +227,9 @@ func (m *Manager) teardownTaskTrafficSuite(taskID int64) {
 		m.traffic.ClearTaskRewriteOverlay(strconv.FormatInt(taskID, 10))
 	}
 	if m.dir != "" {
-		_ = os.RemoveAll(filepath.Join(m.dir, "tasks", strconv.FormatInt(taskID, 10), "session-env"))
+		taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(taskID, 10))
+		_ = os.RemoveAll(filepath.Join(taskDir, "session-env"))
+		_ = os.RemoveAll(filepath.Join(taskDir, "browser-out"))
 	}
 }
 
@@ -254,11 +313,13 @@ func (s *Server) toolTrafficRewriteRule() actool.CoreTool {
 						"priority": r.Priority, "created_by": r.CreatedBy, "note": r.Note,
 					})
 				}
+				hs := s.m.taskHookSet(taskID)
 				hookItems := make([]map[string]any, 0, len(hooks))
 				for _, h := range hooks {
 					hookItems = append(hookItems, map[string]any{
 						"id": h.ID, "name": h.Name, "enabled": h.Enabled, "phase": h.Phase,
 						"priority": h.Priority, "created_by": h.CreatedBy, "note": h.Note,
+						"tripped": hs != nil && hs.IsTripped(h.ID),
 					})
 				}
 				return jsonResult(map[string]any{

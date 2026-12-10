@@ -35,21 +35,126 @@ func normalizeDirection(summary string) string {
 
 const stagnationMinRepeats = 3
 
+func extractNodeAssetIDs(payload map[string]any, anchorIDs []int64) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || s == "<nil>" || s == "0" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, id := range anchorIDs {
+		if id > 0 {
+			add(strconv.FormatInt(id, 10))
+		}
+	}
+	collectIDs := func(v any) {
+		switch x := v.(type) {
+		case []any:
+			for _, item := range x {
+				switch n := item.(type) {
+				case float64:
+					if n > 0 {
+						add(fmt.Sprintf("%.0f", n))
+					}
+				case json.Number:
+					if id, err := n.Int64(); err == nil && id > 0 {
+						add(strconv.FormatInt(id, 10))
+					}
+				default:
+					add(fmt.Sprint(item))
+				}
+			}
+		case string:
+			add(x)
+		case float64:
+			if x > 0 {
+				add(fmt.Sprintf("%.0f", x))
+			}
+		}
+	}
+	if tg, ok := payload["asset_ids"]; ok && tg != nil {
+		collectIDs(tg)
+	} else if tg, ok := payload["target_ids"]; ok && tg != nil {
+		collectIDs(tg)
+	} else if tg, ok := payload["target_id"]; ok && tg != nil {
+		collectIDs(tg)
+	}
+	return out
+}
+
+func extractVulnClasses(text string) []string {
+	low := strings.ToLower(text)
+	if strings.TrimSpace(low) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range stagnationVulnMarkers {
+		if strings.Contains(low, m.needle) && !seen[m.canon] {
+			seen[m.canon] = true
+			out = append(out, m.canon)
+		}
+	}
+	return out
+}
+
+func sharesAnyKey(a, b map[string]bool) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func directionTokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.Fields(strings.ToLower(s)) {
+		tok := strings.Trim(f, ".,:;!?()[]{}\"'`")
+		if len(tok) >= 4 {
+			out[tok] = true
+		}
+	}
+	return out
+}
+
 func detectStagnation(done, findings []*db.Node) []map[string]any {
+	return detectStagnationScoped(done, findings, nil, nil)
+}
+
+func detectStagnationScoped(done, findings []*db.Node, nodeAssets map[int64][]int64, yields map[int64][]int64) []map[string]any {
 	type dir struct {
-		firstID int64
-		repeats int
-		summary string
+		firstID     int64
+		repeats     int
+		summary     string
+		intentIDs   map[int64]bool
+		assetIDs    map[string]bool
+		vulnClasses map[string]bool
+		tokens      map[string]bool
 	}
 	dirs := map[string]*dir{}
 	var order []string
-	recordDir := func(fp, summary string, nodeID int64) {
+	recordDir := func(fp, summary string, nodeID int64, assetIDs []string, vcs []string) {
 		if fp == "" {
 			return
 		}
 		d, ok := dirs[fp]
 		if !ok {
-			d = &dir{firstID: nodeID, summary: summary}
+			d = &dir{
+				firstID:     nodeID,
+				summary:     summary,
+				intentIDs:   map[int64]bool{},
+				assetIDs:    map[string]bool{},
+				vulnClasses: map[string]bool{},
+				tokens:      map[string]bool{},
+			}
 			dirs[fp] = d
 			order = append(order, fp)
 		}
@@ -57,20 +162,73 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 			d.firstID, d.summary = nodeID, summary
 		}
 		d.repeats++
+		d.intentIDs[nodeID] = true
+		for _, aid := range assetIDs {
+			d.assetIDs[aid] = true
+		}
+		for _, vc := range vcs {
+			d.vulnClasses[vc] = true
+		}
+		for tok := range directionTokens(summary) {
+			d.tokens[tok] = true
+		}
 	}
 	for _, n := range done {
 		var payload map[string]any
 		_ = json.Unmarshal(n.Payload, &payload)
 		summ, _ := payload["summary"].(string)
+		text, _ := payload["text"].(string)
+		assetIDs := extractNodeAssetIDs(payload, nodeAssets[n.ID])
+		vcs := extractVulnClasses(summ + " " + text)
 		if strings.TrimSpace(summ) != "" {
 			if fp := normalizeDirection(summ); fp != "" {
-				recordDir("text:"+fp, summ, n.ID)
+				recordDir("text:"+fp, summ, n.ID, assetIDs, vcs)
 			}
 		}
-		for _, sem := range extractIntentAssetVulnKeys(payload, summ) {
-			recordDir("sem:"+sem.key, sem.label, n.ID)
+		for _, sem := range extractIntentAssetVulnKeysWithAnchors(payload, summ, nodeAssets[n.ID]) {
+			recordDir("sem:"+sem.key, sem.label, n.ID, []string{sem.assetID}, []string{sem.vc})
 		}
 	}
+	type findingInfo struct {
+		id       int64
+		assetIDs map[string]bool
+		vcs      map[string]bool
+		tokens   map[string]bool
+	}
+	fInfos := make([]findingInfo, 0, len(findings))
+	for _, f := range findings {
+		if f == nil {
+			continue
+		}
+		var fp map[string]any
+		_ = json.Unmarshal(f.Payload, &fp)
+		fSum, _ := fp["summary"].(string)
+		fName, _ := fp["name"].(string)
+		fVC, _ := fp["vulnclass"].(string)
+		aSet := map[string]bool{}
+		for _, aid := range extractNodeAssetIDs(fp, nodeAssets[f.ID]) {
+			aSet[aid] = true
+		}
+		vcSet := map[string]bool{}
+		for _, vc := range extractVulnClasses(fVC + " " + fName + " " + fSum) {
+			vcSet[vc] = true
+		}
+		fInfos = append(fInfos, findingInfo{
+			id:       f.ID,
+			assetIDs: aSet,
+			vcs:      vcSet,
+			tokens:   directionTokens(fName + " " + fSum),
+		})
+	}
+	directYielded := map[int64]map[int64]bool{}
+	for srcID, dstIDs := range yields {
+		m := map[int64]bool{}
+		for _, dst := range dstIDs {
+			m[dst] = true
+		}
+		directYielded[srcID] = m
+	}
+
 	var out []map[string]any
 	seenLabels := map[string]bool{}
 	for _, fp := range order {
@@ -79,8 +237,42 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 			continue
 		}
 		produced := false
-		for _, f := range findings {
-			if f.ID > d.firstID {
+		for _, fi := range fInfos {
+			if fi.id <= d.firstID {
+				continue
+			}
+			// Direct yield from an intent in this stagnated group always counts.
+			yieldedByGroup := false
+			for iid := range d.intentIDs {
+				if directYielded[iid][fi.id] {
+					yieldedByGroup = true
+					break
+				}
+			}
+			if yieldedByGroup {
+				produced = true
+				break
+			}
+			// Filter by asset_ids when both group and finding carry assets.
+			if len(d.assetIDs) > 0 && len(fi.assetIDs) > 0 {
+				if !sharesAnyKey(d.assetIDs, fi.assetIDs) {
+					continue
+				}
+				if len(d.vulnClasses) > 0 && len(fi.vcs) > 0 && !sharesAnyKey(d.vulnClasses, fi.vcs) {
+					continue
+				}
+				produced = true
+				break
+			}
+			// Fallback: match by vuln class or shared direction tokens when unanchored.
+			if len(d.vulnClasses) > 0 && len(fi.vcs) > 0 && sharesAnyKey(d.vulnClasses, fi.vcs) {
+				if len(d.assetIDs) == 0 || sharesAnyKey(d.tokens, fi.tokens) {
+					produced = true
+					break
+				}
+				continue
+			}
+			if len(d.assetIDs) == 0 && sharesAnyKey(d.tokens, fi.tokens) {
 				produced = true
 				break
 			}
@@ -101,8 +293,10 @@ func detectStagnation(done, findings []*db.Node) []map[string]any {
 }
 
 type semanticStagnationKey struct {
-	key   string
-	label string
+	key     string
+	label   string
+	assetID string
+	vc      string
 }
 
 var stagnationVulnMarkers = []struct {
@@ -116,67 +310,44 @@ var stagnationVulnMarkers = []struct {
 	{"ssrf", "ssrf"}, {"ssti", "ssti"}, {"template injection", "ssti"},
 	{"xxe", "xxe"}, {"csrf", "csrf"}, {"rce", "rce"}, {"command injection", "rce"},
 	{"lfi", "lfi"}, {"path traversal", "lfi"},
-	{"jwt", "jwt"}, {"graphql", "graphql"}, {"auth bypass", "auth_bypass"},
+	{"jwt", "jwt"}, {"graphql", "graphql"}, {"auth bypass", "auth_bypass"}, {"auth_bypass", "auth_bypass"},
 	{"race condition", "race"}, {"toctou", "race"},
 }
 
 func extractIntentAssetVulnKeys(payload map[string]any, summary string) []semanticStagnationKey {
+	return extractIntentAssetVulnKeysWithAnchors(payload, summary, nil)
+}
+
+func extractIntentAssetVulnKeysWithAnchors(payload map[string]any, summary string, anchorIDs []int64) []semanticStagnationKey {
 	text, _ := payload["text"].(string)
 	combined := strings.ToLower(summary + " " + text)
 	if strings.TrimSpace(combined) == "" {
 		return nil
 	}
-	vc := ""
-	for _, m := range stagnationVulnMarkers {
-		if strings.Contains(combined, m.needle) {
-			vc = m.canon
-			break
-		}
-	}
-	if vc == "" {
+	vcs := extractVulnClasses(combined)
+	if len(vcs) == 0 {
 		return nil
 	}
-	var assetIDs []string
-	collectIDs := func(v any) {
-		switch x := v.(type) {
-		case []any:
-			for _, item := range x {
-				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" && s != "<nil>" {
-					assetIDs = append(assetIDs, s)
-				}
-			}
-		case string:
-			if s := strings.TrimSpace(x); s != "" {
-				assetIDs = append(assetIDs, s)
-			}
-		case float64:
-			if x > 0 {
-				assetIDs = append(assetIDs, fmt.Sprintf("%.0f", x))
-			}
-		}
-	}
-	if tg, ok := payload["asset_ids"]; ok && tg != nil {
-		collectIDs(tg)
-	} else if tg, ok := payload["target_ids"]; ok && tg != nil {
-		collectIDs(tg)
-	} else if tg, ok := payload["target_id"]; ok && tg != nil {
-		collectIDs(tg)
-	}
+	assetIDs := extractNodeAssetIDs(payload, anchorIDs)
 	if len(assetIDs) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
 	var out []semanticStagnationKey
 	for _, aid := range assetIDs {
-		k := aid + ":" + vc
-		if seen[k] {
-			continue
+		for _, vc := range vcs {
+			k := aid + ":" + vc
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, semanticStagnationKey{
+				key:     k,
+				label:   fmt.Sprintf("asset #%s (%s)", aid, vc),
+				assetID: aid,
+				vc:      vc,
+			})
 		}
-		seen[k] = true
-		out = append(out, semanticStagnationKey{
-			key:   k,
-			label: fmt.Sprintf("asset #%s (%s)", aid, vc),
-		})
 	}
 	return out
 }
@@ -273,8 +444,9 @@ type TrafficOOBOverview struct {
 
 // TrafficRewritesOverview summarizes active task-scoped rewrite rules and tamper hooks.
 type TrafficRewritesOverview struct {
-	Count int      `json:"count"`
-	Names []string `json:"names,omitempty"`
+	Count       int      `json:"count"`
+	Names       []string `json:"names,omitempty"`
+	TripNotices []string `json:"trip_notices,omitempty"`
 }
 
 // ExploitChainCandidate summarizes a ranked pair of findings that share mutated
@@ -334,6 +506,16 @@ type SurfaceMemoryAdvisory struct {
 	Entries       []SurfaceMemoryAdvisoryItem `json:"entries"`
 }
 
+// TrafficAnalyzerStats summarizes passive analyzer throughput and drops for graph_overview.
+type TrafficAnalyzerStats struct {
+	Enqueued       int64 `json:"enqueued"`
+	Analyzed       int64 `json:"analyzed"`
+	SignalsEmitted int64 `json:"signals_emitted"`
+	Dropped        int64 `json:"dropped,omitempty"`
+	Timeouts       int64 `json:"timeouts,omitempty"`
+	DedupHits      int64 `json:"dedup_hits,omitempty"`
+}
+
 // TrafficOverviewData carries optional runtime traffic suite summaries injected by server/.
 // Empty/zero fields are omitted from graph_overview.
 type TrafficOverviewData struct {
@@ -344,6 +526,8 @@ type TrafficOverviewData struct {
 	ChainCandidates      []ExploitChainCandidate  `json:"chain_candidates,omitempty"`
 	EgressHealth         []TrafficEgressHealth    `json:"egress_health,omitempty"`
 	CompanySurfaceMemory *SurfaceMemoryAdvisory   `json:"company_surface_memory,omitempty"`
+	AnalyzerStats        *TrafficAnalyzerStats    `json:"traffic_analyzer_stats,omitempty"`
+	GuardAttributions    map[string]int           `json:"guard_attributions,omitempty"`
 }
 
 // TrafficOverviewProvider supplies live traffic suite summaries for a task without coupling agent/ to traffic/ or server/.
@@ -351,38 +535,45 @@ type TrafficOverviewProvider func(ctx context.Context, taskID int64) TrafficOver
 
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 type ToolSet struct {
-	findingRecorder  FindingRecorder
-	as               *db.AssetStore
-	cs               *db.CompanyStore
-	ts               *db.ExplorationStore
-	worker           string
-	taskID           int64
-	coverageDisabled bool
-	workBase         string
-	ownerNode        int64
-	mu               sync.Mutex
-	GoalMet          bool
-	Reason           string
-	writes           WriteCounts
-	kbRefAllow       func(string) bool
-	kbDisabled       bool
-	killWork         func(intentID int64) error
-	steerWork        func(intentID int64, msg string) error
-	enrich           EnrichTrigger
-	notify           func()
-	notifyFinding    func(intentID int64, summary string)
-	resumeTask       func()
-	notifyGoal       func(texts []string)
-	notifyHint       func(origin string, texts []string)
-	onIntentCreated  func()
-	trafficOverview  TrafficOverviewProvider
-	stagnationKB     func(context.Context, string) []string
+	findingRecorder     FindingRecorder
+	as                  *db.AssetStore
+	cs                  *db.CompanyStore
+	ts                  *db.ExplorationStore
+	worker              string
+	taskID              int64
+	coverageDisabled    bool
+	workBase            string
+	ownerNode           int64
+	mu                  sync.Mutex
+	GoalMet             bool
+	Reason              string
+	writes              WriteCounts
+	plannerIntentsAdded int
+	kbRefAllow          func(string) bool
+	kbDisabled          bool
+	killWork            func(intentID int64) error
+	steerWork           func(intentID int64, msg string) error
+	enrich              EnrichTrigger
+	notify              func()
+	notifyFinding       func(intentID int64, summary string)
+	resumeTask          func()
+	notifyGoal          func(texts []string)
+	notifyHint          func(origin string, texts []string)
+	onIntentCreated     func()
+	trafficOverview     TrafficOverviewProvider
+	stagnationKB        func(context.Context, string) []string
+	bountyEligibleHost  func(string) bool
+	onTechDiscovered    func(taskID, assetID int64, technologies []string)
 }
 
 func (t *ToolSet) SetOnIntentCreated(fn func())                          { t.onIntentCreated = fn }
 func (t *ToolSet) SetTrafficOverviewProvider(fn TrafficOverviewProvider) { t.trafficOverview = fn }
 func (t *ToolSet) SetStagnationKBProvider(fn func(context.Context, string) []string) {
 	t.stagnationKB = fn
+}
+func (t *ToolSet) SetBountyEligibleHost(fn func(string) bool) { t.bountyEligibleHost = fn }
+func (t *ToolSet) SetOnTechDiscovered(fn func(taskID, assetID int64, technologies []string)) {
+	t.onTechDiscovered = fn
 }
 func (t *ToolSet) SetNotifyGoal(fn func([]string))         { t.notifyGoal = fn }
 func (t *ToolSet) SetNotifyHint(fn func(string, []string)) { t.notifyHint = fn }
@@ -415,11 +606,11 @@ type EnrichTrigger interface {
 }
 
 // WriteCounts breaks down what a worker persisted this run by node kind.
-type WriteCounts struct{ Facts, Assets, Findings int }
+type WriteCounts struct{ Facts, Assets, Findings, Coverage int }
 
-func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings }
+func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings + w.Coverage }
 func (w WriteCounts) String() string {
-	return fmt.Sprintf("facts=%d assets=%d findings=%d", w.Facts, w.Assets, w.Findings)
+	return fmt.Sprintf("facts=%d assets=%d findings=%d coverage=%d", w.Facts, w.Assets, w.Findings, w.Coverage)
 }
 
 func (t *ToolSet) Writes() WriteCounts {
@@ -682,14 +873,14 @@ func (t *ToolSet) graphOverviewDataCtx(ctx context.Context) map[string]any {
 		if serr == nil && len(srcs) == 0 {
 			if gv := t.ts.GraphVersion(); gv > 0 {
 				fp = fmt.Sprintf("gv:%d", gv)
-				cacheKey = fmt.Sprintf("%d:%d:%v:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled, t.trafficOverview != nil)
+				cacheKey = fmt.Sprintf("%d:%d:%v:%v:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled, t.trafficOverview != nil, t.bountyEligibleHost != nil)
 			}
 		}
 		if fp == "" {
 			if sfp, ferr := t.ts.OverviewFingerprint(); ferr == nil && sfp != "" {
 				fp = fmt.Sprintf("%s|gv:%d", sfp, t.ts.GraphVersion())
 				var kb strings.Builder
-				fmt.Fprintf(&kb, "%d:%d:%v:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled, t.trafficOverview != nil)
+				fmt.Fprintf(&kb, "%d:%d:%v:%v:%v:%v:%v", t.ts.ID(), t.taskID, t.coverageDisabled, t.as != nil, t.kbDisabled, t.trafficOverview != nil, t.bountyEligibleHost != nil)
 				if serr == nil {
 					for _, src := range srcs {
 						sfp2, _ := src.Store.OverviewFingerprint()
@@ -735,10 +926,12 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 		cdMore                                             []int64
 		rootDesc, rootGoal                                 string
 		covStats                                           *db.Coverage
+		covLedger                                          *db.CoverageLedger
 		hosts                                              []string
 		passiveSig                                         []db.PassiveSignal
 		techHints                                          []TechKBHint
 		trafficData                                        TrafficOverviewData
+		nodeAssets                                         map[int64][]int64
 	)
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
@@ -817,6 +1010,11 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 					covStats, hasCov = cov, true
 				}
 			})
+			run(func() {
+				if l, err := t.as.CoverageLedger(t.taskID); err == nil {
+					covLedger = l
+				}
+			})
 		}
 		run(func() {
 			if hs, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
@@ -829,9 +1027,34 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 		run(func() { techHints = t.collectTaskTechKBHints() })
 		if d := t.as.DB(); d != nil {
 			run(func() {
-				if sigs, err := d.ListTaskPassiveSignals(t.taskID, "medium", 15); err == nil {
-					passiveSig = sigs
+				sigs, err := d.ListTaskPassiveSignals(t.taskID, "medium", 15)
+				if err != nil {
+					return
 				}
+				seenSig := make(map[int64]bool, len(sigs))
+				for _, s := range sigs {
+					seenSig[s.ID] = true
+				}
+				for _, cat := range []string{"stream", "graphql"} {
+					lowSigs, lerr := d.ListTaskPassiveSignalsFiltered(t.taskID, "", cat, "low", 5)
+					if lerr != nil {
+						continue
+					}
+					for _, ls := range lowSigs {
+						if seenSig[ls.ID] || !isActionableLowPassiveSignal(ls) {
+							continue
+						}
+						seenSig[ls.ID] = true
+						sigs = append(sigs, ls)
+						if len(sigs) >= 20 {
+							break
+						}
+					}
+					if len(sigs) >= 20 {
+						break
+					}
+				}
+				passiveSig = sigs
 			})
 		}
 	}
@@ -893,7 +1116,21 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 		out["frontier_open"] = len(fr)
 	}
 	out["findings_total"], out["facts"] = len(vulnNodes), len(factNodes)
-	if stale := detectStagnation(recentDone, vulnNodes); len(stale) > 0 {
+	if t.ts != nil && len(recentDone) > 0 && len(vulnNodes) > 0 {
+		ids := make([]int64, 0, len(recentDone)+len(vulnNodes))
+		for _, n := range recentDone {
+			if n != nil && n.ID > 0 {
+				ids = append(ids, n.ID)
+			}
+		}
+		for _, n := range vulnNodes {
+			if n != nil && n.ID > 0 {
+				ids = append(ids, n.ID)
+			}
+		}
+		nodeAssets, _ = t.ts.AnchorsByNodeIDs(ids)
+	}
+	if stale := detectStagnationScoped(recentDone, vulnNodes, nodeAssets, yieldsOf); len(stale) > 0 {
 		warn := map[string]any{
 			"directions":  stale,
 			"instruction": "these directions were dispatched repeatedly with zero findings produced since their first attempt — do NOT re-dispatch the same approach again; open a materially different direction, or judge the goal on the existing evidence instead of grinding",
@@ -1043,6 +1280,20 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 	if m := trafficData.CompanySurfaceMemory; m != nil && len(m.Entries) > 0 {
 		out["company_surface_memory"] = m
 	}
+	if st := trafficData.AnalyzerStats; st != nil && !isEmptyOverviewValue(st) {
+		out["traffic_analyzer_stats"] = st
+	}
+	if len(trafficData.GuardAttributions) > 0 {
+		out["guard_attributions"] = trafficData.GuardAttributions
+	}
+	if hyps, cf := BuildFrontierFromOverview(out, covLedger, t.bountyEligibleHost); len(hyps) > 0 || cf != nil {
+		if len(hyps) > 0 {
+			out["hypothesis_queue"] = hyps
+		}
+		if cf != nil {
+			out["coverage_frontier"] = cf
+		}
+	}
 	if cacheKey != "" && len(related) == 0 {
 		now := time.Now()
 		overviewCache.mu.Lock()
@@ -1060,6 +1311,14 @@ func (t *ToolSet) computeGraphOverviewDataCtx(ctx context.Context, cacheKey, fp 
 		overviewCache.mu.Unlock()
 	}
 	return out
+}
+
+func isActionableLowPassiveSignal(s db.PassiveSignal) bool {
+	switch strings.ToLower(strings.TrimSpace(s.RuleID)) {
+	case "stream_idor_surface", "graphql_field_suggestions", "graphql_idor_surface":
+		return true
+	}
+	return false
 }
 
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
@@ -1469,6 +1728,28 @@ type intentItem struct {
 
 const maxIntentKBRefs = 3
 
+func normalizeKBRef(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	docPart, secPart, hasColon := strings.Cut(s, ":")
+	if hasColon && strings.Contains(secPart, ":") {
+		return "", false
+	}
+	docID, err := strconv.ParseInt(docPart, 10, 64)
+	if err != nil || docID <= 0 {
+		return "", false
+	}
+	var secID int64
+	if hasColon {
+		if secID, err = strconv.ParseInt(secPart, 10, 64); err != nil || secID < 0 {
+			return "", false
+		}
+	}
+	return fmt.Sprintf("%d:%d", docID, secID), true
+}
+
 func normalizeKBRefs(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -1476,25 +1757,10 @@ func normalizeKBRefs(raw []string) []string {
 	seen := make(map[string]struct{}, maxIntentKBRefs)
 	out := make([]string, 0, min(len(raw), maxIntentKBRefs))
 	for _, s := range raw {
-		s = strings.TrimSpace(s)
-		if s == "" {
+		norm, ok := normalizeKBRef(s)
+		if !ok {
 			continue
 		}
-		docPart, secPart, hasColon := strings.Cut(s, ":")
-		if hasColon && strings.Contains(secPart, ":") {
-			continue
-		}
-		docID, err := strconv.ParseInt(docPart, 10, 64)
-		if err != nil || docID <= 0 {
-			continue
-		}
-		var secID int64
-		if hasColon {
-			if secID, err = strconv.ParseInt(secPart, 10, 64); err != nil || secID < 0 {
-				continue
-			}
-		}
-		norm := fmt.Sprintf("%d:%d", docID, secID)
 		if _, dup := seen[norm]; dup {
 			continue
 		}
@@ -1529,23 +1795,30 @@ func filterKBRefsWithDropped(refs []string, allow func(string) bool) (kept, drop
 	return kept, dropped
 }
 
+const plannerRoundIntentCap = 4
+
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
-	id, _, err := t.addOneIntentWithWarnings(it)
+	id, _, _, err := t.addOneIntentDetailed(it)
 	return id, err
 }
 
 func (t *ToolSet) addOneIntentWithWarnings(it intentItem) (int64, []string, error) {
+	id, _, dropped, err := t.addOneIntentDetailed(it)
+	return id, dropped, err
+}
+
+func (t *ToolSet) addOneIntentDetailed(it intentItem) (int64, bool, []string, error) {
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, nil, fmt.Errorf("summary must not be empty")
+		return 0, false, nil, fmt.Errorf("summary must not be empty")
 	}
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
 		n, err := t.ts.GetNodeWithSources(pidv)
 		if err != nil || n == nil {
-			return 0, nil, fmt.Errorf("parent_id %d does not exist in this task or directly related tasks: parent_ids must be ids of existing [fact/finding] nodes; leave parent_ids empty for a top-level brand-new direction", pidv)
+			return 0, false, nil, fmt.Errorf("parent_id %d does not exist in this task or directly related tasks: parent_ids must be ids of existing [fact/finding] nodes; leave parent_ids empty for a top-level brand-new direction", pidv)
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
-			return 0, nil, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: intents can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; leave parent_ids empty for a top-level brand-new direction", pidv, n.Kind)
+			return 0, false, nil, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: intents can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; leave parent_ids empty for a top-level brand-new direction", pidv, n.Kind)
 		}
 	}
 	priority := it.Priority
@@ -1553,25 +1826,51 @@ func (t *ToolSet) addOneIntentWithWarnings(it intentItem) (int64, []string, erro
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	mode := NormalizeIntentMode(it.Mode)
+	if dupID, derr := t.ts.FindDuplicateActiveIntent(it.Summary, anchors, mode); derr != nil {
+		return 0, false, nil, fmt.Errorf("active intent dedup check failed: %w", derr)
+	} else if dupID > 0 {
+		return dupID, true, nil, nil
+	}
+	if t.worker == "planner" {
+		t.mu.Lock()
+		if t.plannerIntentsAdded >= plannerRoundIntentCap {
+			t.mu.Unlock()
+			return 0, false, nil, fmt.Errorf("planner round cap of %d new intents reached; wait for existing intents to progress or prioritize top %d", plannerRoundIntentCap, plannerRoundIntentCap)
+		}
+		t.plannerIntentsAdded++
+		t.mu.Unlock()
+	}
+	rollbackCap := func() {
+		if t.worker == "planner" {
+			t.mu.Lock()
+			if t.plannerIntentsAdded > 0 {
+				t.plannerIntentsAdded--
+			}
+			t.mu.Unlock()
+		}
+	}
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
 		if err != nil {
-			return 0, nil, fmt.Errorf("asset interception check failed: %w", err)
+			rollbackCap()
+			return 0, false, nil, fmt.Errorf("asset interception check failed: %w", err)
 		}
 		if len(hits) > 0 {
+			rollbackCap()
 			var b strings.Builder
 			fmt.Fprintf(&b, "the assets bound to intent \"%s\" failed the test-scope check; stop testing the related assets:", it.Summary)
 			for _, h := range hits {
 				fmt.Fprintf(&b, "\n - %s", h.Describe())
 			}
-			return 0, nil, fmt.Errorf("%s", b.String())
+			return 0, false, nil, fmt.Errorf("%s", b.String())
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
-	if mode := NormalizeIntentMode(it.Mode); mode != "" {
+	if mode != "" {
 		payload["mode"] = mode
 	}
 	kbRefs, droppedKBRefs := filterKBRefsWithDropped(normalizeKBRefs(it.KBRefs), t.kbRefAllow)
@@ -1580,7 +1879,8 @@ func (t *ToolSet) addOneIntentWithWarnings(it intentItem) (int64, []string, erro
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
-		return 0, nil, err
+		rollbackCap()
+		return 0, false, nil, err
 	}
 	for _, parent := range parents {
 		_ = t.ts.Link(parent, db.RelDerivedFrom, id)
@@ -1590,7 +1890,7 @@ func (t *ToolSet) addOneIntentWithWarnings(it intentItem) (int64, []string, erro
 			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
 		}
 	}
-	return id, droppedKBRefs, nil
+	return id, false, droppedKBRefs, nil
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
@@ -1612,15 +1912,20 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		jsonTool(func(_ context.Context, a in) (actool.Result, error) {
 			items, batch := batchOrSingle(a.Intents, a.intentItem)
 			ids := make([]int64, len(items))
-			errs, kbWarnings := map[string]string{}, map[string]string{}
+			errs, kbWarnings, dupWarnings := map[string]string{}, map[string]string{}, map[string]string{}
 			createdAny := false
 			for i, it := range items {
-				id, droppedKBRefs, err := t.addOneIntentWithWarnings(it)
+				id, isDup, droppedKBRefs, err := t.addOneIntentDetailed(it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
-				ids[i], createdAny = id, true
+				ids[i] = id
+				if isDup {
+					dupWarnings[strconv.Itoa(i)] = fmt.Sprintf("duplicate of existing open/running intent #%d; returning existing id", id)
+					continue
+				}
+				createdAny = true
 				if len(droppedKBRefs) > 0 {
 					kbWarnings[strconv.Itoa(i)] = "ignored unobserved kb_refs: " + strings.Join(droppedKBRefs, ", ") + " (query secrag first so doc_id:section_id refs are observed)"
 				}
@@ -1635,6 +1940,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
+				if dw := dupWarnings["0"]; dw != "" {
+					return actool.Text(fmt.Sprintf("intent already active: %d (warning: %s)", ids[0], dw)), nil
+				}
 				if warn := kbWarnings["0"]; warn != "" {
 					return actool.Text(fmt.Sprintf("intent created: %d (warning: %s)", ids[0], warn)), nil
 				}
@@ -1643,6 +1951,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			if len(dupWarnings) > 0 {
+				out["warnings"] = dupWarnings
 			}
 			if len(kbWarnings) > 0 {
 				out["kb_ref_warnings"] = kbWarnings

@@ -333,7 +333,37 @@ export type TrafficEvidenceRole = "baseline" | "proof" | "verification" | "suppo
 export interface TrafficEvidenceRef { traffic_id: string; role?: TrafficEvidenceRole; note?: string; }
 export interface TrafficEvidenceSnapshot { id: string; source_traffic_id: string; captured_at: number; url: string; method: string; status: number; content_type: string; req_head?: string; resp_head?: string; req_hash: string; resp_hash: string; req_len: number; resp_len: number; rewritten?: boolean; rewrite_rule_ids?: number[]; }
 export interface FindingTrafficBinding { id: string; finding_id: string; snapshot_id: string; role: TrafficEvidenceRole; note: string; position: number; created_at: string; snapshot: TrafficEvidenceSnapshot; }
-export interface FindingTraffic { finding_id: string; version: number; report_version: number; bindings: FindingTrafficBinding[]; }
+export interface DeterministicReproducer {
+  binding_id?: number;
+  role?: string;
+  method: string;
+  url: string;
+  curl: string;
+  raw_http_request: string;
+  raw_http_response?: string;
+  body_truncated?: boolean;
+  binary_body?: boolean;
+  multipart?: boolean;
+  redacted_count?: number;
+}
+export interface FindingTraffic { finding_id: string; version: number; report_version: number; bindings: FindingTrafficBinding[]; reproducer?: DeterministicReproducer | null; reproducers?: DeterministicReproducer[]; }
+export interface TaskOutcomeOracleStat { oracle: string; vuln_class: string; proven: number; disproved: number; inconclusive: number; blocked: number; total: number; }
+export interface TaskOutcome {
+  task_id: number;
+  status: string;
+  category_id: number;
+  company_id: number;
+  findings: { total: number; confirmed: number; open: number; false_positive: number; duplicate: number; critical: number; high: number; medium: number; low: number };
+  retests: { reproduced: number; fixed: number; inconclusive: number; false_positive: number; duplicate: number; needs_review: number };
+  tokens: TokenTotal;
+  tool_calls: number;
+  skill_misses: number;
+  wall_seconds: number;
+  verification: { oracle_verdicts: TaskOutcomeOracleStat[]; s1_downgrades: number; consensus_rounds: number; auto_verify_runs: number; auto_verify_duration_ms: number; auto_verify_input_tokens: number; auto_verify_output_tokens: number };
+}
+export interface TaskEgressResponse extends NoiseStatus { task_id: string; }
+export interface TaskLesson { id: number; kind: string; cue: string; action: string; category_id: number; company_id: number; status: string; support: number; tech_tags?: string[]; vuln_class?: string; evidence: string[]; }
+export interface TaskLessonsResponse { mode: string; lessons: TaskLesson[]; block: string; count: number; }
 export interface EvidenceBodyPreview { content: string; offset: number; total: number; next_offset: number; truncated: boolean; binary: boolean; }
 export interface FindingTrafficDetail { binding: FindingTrafficBinding; request: EvidenceBodyPreview; response: EvidenceBodyPreview; }
 export interface InterceptExecution { conversation_id: number | null; task_id: string | null; session: string; seq: number; items: Activity[]; }

@@ -332,8 +332,9 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		return nil, err
 	}
 	if _, err := os.Lstat(taskDir); err == nil {
-		// Never package ephemeral plaintext session headers into task archives.
+		// Never package ephemeral plaintext session headers or Playwright output/storage-state into task archives.
 		_ = os.RemoveAll(filepath.Join(taskDir, "session-env"))
+		_ = os.RemoveAll(filepath.Join(taskDir, "browser-out"))
 		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
 	} else if !os.IsNotExist(err) {
 		return nil, err

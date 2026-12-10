@@ -115,7 +115,8 @@ export default function FindingsPage() {
 
   const baseFilters = React.useMemo(() => ({
     severity, status, reportState, verificationStatus,
-    excludeQuarantined: excludeQuarantined || undefined, vulnclass, task, query, sort,
+    excludeQuarantined: (excludeQuarantined && verificationStatus !== "false_positive" && status !== "false_positive") || undefined,
+    vulnclass, task, query, sort,
   }), [excludeQuarantined, query, reportState, severity, sort, status, task, verificationStatus, vulnclass]);
 
   React.useEffect(() => {
@@ -656,7 +657,7 @@ export default function FindingsPage() {
             ["false_positive", t("False positive"), stats.false_positive ?? 0],
           ] as const).map(([val, label, count]) => (
             <Button key={val} type="button" size="sm" variant={verificationStatus === val ? "default" : "outline"}
-              className="h-7 gap-1.5 rounded-full px-3 text-xs" onClick={() => setVerificationStatus(val)}>
+              className="h-7 gap-1.5 rounded-full px-3 text-xs" onClick={() => { setVerificationStatus(val); if (val === "false_positive") setExcludeQuarantined(false); }}>
               <span>{label}</span>
               <span className="rounded-full bg-background/20 px-1.5 text-[11px] tabular-nums">{count}</span>
             </Button>

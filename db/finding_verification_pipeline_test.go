@@ -298,7 +298,7 @@ func TestFindingAutoVerifyConsensusHighSeverityRequiresTwoFPs(t *testing.T) {
 		t.Fatalf("expected diverged needs_review, got %+v", gotDiv)
 	}
 
-	// Case 3: High finding gets FP on Round 1, reproduced on Round 2 -> promoted to verified.
+	// Case 3: High finding gets FP on Round 1, reproduced on Round 2 -> symmetric consensus divergence routes to needs_review.
 	s1, _, _, _ := d.CreateAutoVerificationRun(ctx, fRescued.FindingID, oracleRaw, "")
 	_, _ = d.StartFindingRetest(ctx, s1.ID)
 	_ = d.RecordFindingRetestResult(ctx, *s1.ConversationID, "false_positive", "r1 fp", "c1")
@@ -307,12 +307,12 @@ func TestFindingAutoVerifyConsensusHighSeverityRequiresTwoFPs(t *testing.T) {
 	_, _ = d.StartFindingRetest(ctx, s2.ID)
 	_ = d.RecordFindingRetestResult(ctx, *s2.ConversationID, "reproduced", "r2 reproduced", "verified")
 	outS2, _ := d.FinishFindingRetestDetailed(s2.ID, "completed", "")
-	if !outS2.PromotedToVerified {
-		t.Fatalf("expected PromotedToVerified=true on round 2 reproduced, got %+v", outS2)
+	if outS2.PromotedToVerified {
+		t.Fatalf("expected PromotedToVerified=false on round 1 FP vs round 2 reproduced divergence, got %+v", outS2)
 	}
 	gotRes, _ := d.GetFinding(fRescued.FindingID)
-	if gotRes.VerificationStatus != VerificationVerified || gotRes.PoELevel < 3 {
-		t.Fatalf("expected verified PoE>=3, got %+v", gotRes)
+	if gotRes.VerificationStatus != VerificationNeedsReview || !strings.Contains(gotRes.VerificationNote, "diverged") {
+		t.Fatalf("expected diverged needs_review, got %+v", gotRes)
 	}
 }
 

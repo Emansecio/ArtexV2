@@ -131,7 +131,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir)+extraSys, def)
 	toolOutDir := SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir)
 	kbDedup, kbBudget := newKBReadDedup(), newKBCallBudget(resolveKBBudget(defaultChatKBBudget))
-	compCfg := compactionConfigWithSpill(c.window, toolOutDir)
+	compCfg := compactionConfigWithSpill(c.compactionWindowCtx(ctx), toolOutDir)
 	compCfg.MicroCacheTTL = microCacheTTLFor("1h")
 	attachKBCompactionResetWithBudget(compCfg, kbDedup, kbBudget)
 	chatTools := wrapKBTools(withWebFetch(ctx, tools, c.proxyAddr, c.proxyCACert), kbDedup, kbBudget, nil)
